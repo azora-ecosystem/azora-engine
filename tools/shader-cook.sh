@@ -60,7 +60,6 @@ for directory in "$ENGINE"/packages/*/shaders; do
     done
 done
 if [ "$SCOPE" != engine ]; then
-    IMPORTS+=(--import-path "$PROJECT")
     while IFS= read -r -d '' file; do PROJECT_SOURCES+=("$file"); done < <(
         python3 - "$PROJECT" <<'PYTHON'
 import os
@@ -71,7 +70,9 @@ import sys
 trivia = r'(?:[\s\ufeff]|//[^\r\n]*(?=[\r\n]|\Z)|/\*(?:[^*]|\*(?!/))*\*/)*'
 header = re.compile(rf'\A{trivia}@Execution\s*\(\s*"GPU"\s*\){trivia}module\s+')
 for directory, folders, files in os.walk(sys.argv[1]):
-    folders[:] = sorted(name for name in folders if not name.startswith(".") and name != "build")
+    # A nested game (for example a project backup) owns its own shader modules.
+    folders[:] = sorted(name for name in folders if not name.startswith(".") and name != "build"
+                        and not (Path(directory, name) / "azora.azon").is_file())
     for name in sorted(files):
         if not name.endswith(".az"):
             continue
@@ -80,6 +81,13 @@ for directory, folders, files in os.walk(sys.argv[1]):
             sys.stdout.buffer.write(os.fsencode(source) + b"\0")
 PYTHON
     )
+    # The compiler searches import directories recursively. Prefer the
+    # project's shader folder when it contains all project GPU modules.
+    shader_root="$PROJECT/shaders"
+    for file in ${PROJECT_SOURCES[@]+"${PROJECT_SOURCES[@]}"}; do
+        case "$file" in "$shader_root"/*) ;; *) shader_root="$PROJECT"; break ;; esac
+    done
+    if [ -d "$shader_root" ]; then IMPORTS+=(--import-path "$shader_root"); fi
 fi
 
 # What every library depends on: this script and the compiler that makes it.

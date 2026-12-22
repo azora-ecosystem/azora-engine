@@ -52,103 +52,85 @@ impl Vec<T, N> { // automatically inherit Vec’s declaration constraints
 
     oper+ &.(rhs: Self&): Self = self.add(rhs)
 
-    func &.add(rhs: Self&): Self {
-        return Self(
-            inline for f in reflect<Self>.fields {
-                self.${f.name} + rhs.${f.name}
-            }
-        )
-    }
-
-    oper+= !.(rhs: Self&): Unit {
+    func &.add(rhs: Self&): Self = .(
         inline for f in reflect<Self>.fields {
-            self.${f.name} += rhs.${f.name}
+            self.${f.name} + rhs.${f.name}
         }
+    )
+
+    oper+= !.(rhs: Self&): Unit
+    scope inline for f in reflect<Self>.fields {
+        self.${f.name} += rhs.${f.name}
     }
 
-    oper+ &.(rhs: T&): Self {
-        return Self(
-            inline for f in reflect<Self>.fields {
-                self.${f.name} + rhs
-            }
-        )
-    }
-
-    oper+= !.(rhs: T&): Unit {
+    oper+ &.(rhs: T&): Self = .(
         inline for f in reflect<Self>.fields {
-            self.${f.name} += rhs
+            self.${f.name} + rhs
         }
+    )
+
+    oper+= !.(rhs: T&): Unit
+    scope inline for f in reflect<Self>.fields {
+        self.${f.name} += rhs
     }
 
     oper- &.(rhs: Self&): Self = self.subtract(rhs)
 
-    func &.subtract(rhs: Self&): Self {
-        return Self(
-            inline for f in reflect<Self>.fields {
-                self.${f.name} - rhs.${f.name}
-            }
-        )
-    }
-
-    oper-= !.(rhs: Self&): Unit {
+    func &.subtract(rhs: Self&): Self = .(
         inline for f in reflect<Self>.fields {
-            self.${f.name} -= rhs.${f.name}
+            self.${f.name} - rhs.${f.name}
         }
+    )
+
+    oper-= !.(rhs: Self&): Unit
+    scope inline for f in reflect<Self>.fields {
+        self.${f.name} -= rhs.${f.name}
     }
 
-    oper- &.(rhs: T&): Self {
-        return Self(
-            inline for f in reflect<Self>.fields {
-                self.${f.name} - rhs
-            }
-        )
-    }
-
-    oper-= !.(rhs: T&): Unit {
+    oper- &.(rhs: T&): Self = .(
         inline for f in reflect<Self>.fields {
-            self.${f.name} -= rhs
+            self.${f.name} - rhs
         }
+    )
+
+    oper-= !.(rhs: T&): Unit
+    scope inline for f in reflect<Self>.fields {
+        self.${f.name} -= rhs
     }
 
-    oper* &.(rhs: Self&): Self {
-        return Self(
-            inline for f in reflect<Self>.fields {
-                self.${f.name} * rhs.${f.name}
-            }
-        )
-    }
-
-    oper*= !.(rhs: Self&): Unit {
+    oper* &.(rhs: Self&): Self = .(
         inline for f in reflect<Self>.fields {
-            self.${f.name} *= rhs.${f.name}
+            self.${f.name} * rhs.${f.name}
         }
+    )
+
+    oper*= !.(rhs: Self&): Unit
+    scope inline for f in reflect<Self>.fields {
+        self.${f.name} *= rhs.${f.name}
     }
 
     /** Returns this vector multiplied by a scalar. */
     func &.scale(factor: T): Self = self * factor
 
-    oper* &.(rhs: T&): Self {
-        return Self(
-            inline for f in reflect<Self>.fields {
-                self.${f.name} * rhs
-            }
-        )
-    }
-
-    oper*= !.(rhs: T&): Unit {
+    oper* &.(rhs: T&): Self = .(
         inline for f in reflect<Self>.fields {
-            self.${f.name} *= rhs
+            self.${f.name} * rhs
         }
+    )
+
+    oper*= !.(rhs: T&): Unit
+    scope inline for f in reflect<Self>.fields {
+        self.${f.name} *= rhs
     }
 
     oper/ &.(rhs: Self&): Self
     inline if T is Integer { inline "?! MathError" } {
         inline if T is Integer {
             inline for f in reflect<Self>.fields {
-                if rhs.${f.name} == 0 { error MathError.DivisionByZero }
+                if rhs.${f.name} == 0 { return MathError.DivisionByZero }
             }
         }
-        return Self(
+        return .(
             inline for f in reflect<Self>.fields {
                 self.${f.name} / rhs.${f.name}
             }
@@ -159,7 +141,7 @@ impl Vec<T, N> { // automatically inherit Vec’s declaration constraints
     inline if T is Integer { inline "?! MathError" } {
         inline if T is Integer {
             inline for f in reflect<Self>.fields {
-                if rhs.${f.name} == 0 { error MathError.DivisionByZero }
+                if rhs.${f.name} == 0 { return .DivisionByZero }
             }
         }
         inline for f in reflect<Self>.fields {
@@ -170,9 +152,9 @@ impl Vec<T, N> { // automatically inherit Vec’s declaration constraints
     oper/ &.(rhs: T&): Self
     inline if T is Integer { inline "?! MathError" } {
         inline if T is Integer {
-            if rhs == 0 then error MathError.DivisionByZero
+            if rhs == 0 then return .DivisionByZero
         }
-        return Self(
+        return .(
             inline for f in reflect<Self>.fields {
                 self.${f.name} / rhs
             }
@@ -182,7 +164,7 @@ impl Vec<T, N> { // automatically inherit Vec’s declaration constraints
     oper/= !.(rhs: T&): Unit
     inline if T is Integer { inline "?! MathError" } {
         inline if T is Integer {
-            if rhs == 0 then error MathError.DivisionByZero
+            if rhs == 0 then return .DivisionByZero
         }
         inline for f in reflect<Self>.fields {
             self.${f.name} /= rhs
@@ -193,10 +175,10 @@ impl Vec<T, N> { // automatically inherit Vec’s declaration constraints
     inline if T is Integer { inline "?! MathError" } {
         inline if T is Integer {
             inline for f in reflect<Self>.fields {
-                if rhs.${f.name} == 0 { error MathError.DivisionByZero }
+                if rhs.${f.name} == 0 then return .DivisionByZero
             }
         }
-        return Self(
+        return .(
             inline for f in reflect<Self>.fields {
                 self.${f.name} % rhs.${f.name}
             }
@@ -207,7 +189,7 @@ impl Vec<T, N> { // automatically inherit Vec’s declaration constraints
     inline if T is Integer { inline "?! MathError" } {
         inline if T is Integer {
             inline for f in reflect<Self>.fields {
-                if rhs.${f.name} == 0 { error MathError.DivisionByZero }
+                if rhs.${f.name} == 0 then return .DivisionByZero
             }
         }
         inline for f in reflect<Self>.fields {
@@ -218,9 +200,9 @@ impl Vec<T, N> { // automatically inherit Vec’s declaration constraints
     oper% &.(rhs: T&): Self
     inline if T is Integer { inline "?! MathError" } {
         inline if T is Integer {
-            if rhs == 0 then error MathError.DivisionByZero
+            if rhs == 0 then return MathError.DivisionByZero
         }
-        return Self(
+        return .(
             inline for f in reflect<Self>.fields {
                 self.${f.name} % rhs
             }
@@ -230,7 +212,7 @@ impl Vec<T, N> { // automatically inherit Vec’s declaration constraints
     oper%= !.(rhs: T&): Unit
     inline if T is Integer { inline "?! MathError" } {
         inline if T is Integer {
-            if rhs == 0 then error MathError.DivisionByZero
+            if rhs == 0 then return .DivisionByZero
         }
         inline for f in reflect<Self>.fields {
             self.${f.name} %= rhs
@@ -240,40 +222,38 @@ impl Vec<T, N> { // automatically inherit Vec’s declaration constraints
     inline for op in ["&", "|", "^"] {
         inline fin assignOp = "${op}="
 
-        oper$op &.(rhs: Self&): Self where T is Integer = Self(
+        oper$op &.(rhs: Self&): Self where T is Integer = .(
             inline for f in reflect<Self>.fields {
                 self.${f.name} $op rhs.${f.name}
             }
         )
 
-        oper$op &.(rhs: T&): Self where T is Integer = Self(
+        oper$op &.(rhs: T&): Self where T is Integer = .(
             inline for f in reflect<Self>.fields {
                 self.${f.name} $op rhs
             }
         )
 
-        oper$assignOp !.(rhs: Self&) where T is Integer {
-            inline for f in reflect<Self>.fields {
-                self.${f.name} $assignOp rhs.${f.name}
-            }
+        oper$assignOp !.(rhs: Self&) where T is Integer
+        scope inline for f in reflect<Self>.fields {
+            self.${f.name} $assignOp rhs.${f.name}
         }
 
-        oper$assignOp !.(rhs: T&) where T is Integer {
-            inline for f in reflect<Self>.fields {
-                self.${f.name} $assignOp rhs
-            }
+        oper$assignOp !.(rhs: T&) where T is Integer
+        scope inline for f in reflect<Self>.fields {
+            self.${f.name} $assignOp rhs
         }
     }
 
     oper+ &.(): Self = self
 
-    oper- &.(): Self where T is SignedNumber = Self(
+    oper- &.(): Self where T is SignedNumber = .(
         inline for f in reflect<Self>.fields {
             -self.${f.name}
         }
     )
 
-    oper~ &.(): Self where T is Integer = Self(
+    oper~ &.(): Self where T is Integer = .(
         inline for f in reflect<Self>.fields {
             ~self.${f.name}
         }
@@ -282,22 +262,21 @@ impl Vec<T, N> { // automatically inherit Vec’s declaration constraints
     inline for op in ["<<", ">>"] {
         inline fin assignOp = "${op}="
 
-        oper$op &.(rhs: Int&): Self where T is Integer = Self(
+        oper$op &.(rhs: Int&): Self where T is Integer = .(
             inline for f in reflect<Self>.fields {
                 self.${f.name} $op rhs
             }
         )
 
-        oper$assignOp !.(rhs: Int&) where T is Integer {
-            inline for f in reflect<Self>.fields {
-                self.${f.name} $assignOp rhs
-            }
+        oper$assignOp !.(rhs: Int&) where T is Integer
+        scope inline for f in reflect<Self>.fields {
+            self.${f.name} $assignOp rhs
         }
     }
 
     oper[] &.(index: Int): T ?! IndexError {
         inline for f in reflect<Self>.fields with i {
-            if index == i { return self.${f.name} }
+            if index == i then return self.${f.name}
         }
         return .OutOfBounds(index, N)
     }
@@ -347,8 +326,8 @@ impl Vec<T, N> { // automatically inherit Vec’s declaration constraints
      * Returns a normalized copy.
      */
     prop &.normalized: Self ?! MathError where T is FloatingPoint {
-        if self.length == 0 then error MathError.ZeroLength
-        return Self(
+        if self.length == 0 then return .ZeroLength
+        return .(
             inline for f in reflect<Self>.fields {
                 self.${f.name} / self.length as T
             }
@@ -360,7 +339,7 @@ impl Vec<T, N> { // automatically inherit Vec’s declaration constraints
      */
     func !.normalize() ?! MathError where T is FloatingPoint {
         fin length = self.length
-        if length == 0 then error MathError.ZeroLength
+        if length == 0 then return .ZeroLength
         fin divisor = length as T
         inline for f in reflect<Self>.fields {
             self.${f.name} /= divisor
@@ -372,58 +351,53 @@ impl Vec<T, N> { // automatically inherit Vec’s declaration constraints
     /**
      * Three-dimensional cross product.
      */
-    func &.cross(rhs: Self&): Self where N == 3 {
-        return Self(
-            self.y * rhs.z - self.z * rhs.y
-            self.z * rhs.x - self.x * rhs.z
-            self.x * rhs.y - self.y * rhs.x
-        )
-    }
+    func &.cross(rhs: Self&): Self where N == 3 = .(
+        self.y * rhs.z - self.z * rhs.y
+        self.z * rhs.x - self.x * rhs.z
+        self.x * rhs.y - self.y * rhs.x
+    )
 }
 
 inline for Ty in Numbers {
     oper+<N: Int> Ty&.(rhs: Vec<Ty, N>&): Vec<Ty, N>
-    where N in 2..4 {
-        return Vec<Ty, N>(
-            inline for f in reflect<Vec<Ty, N>>.fields {
-                self + rhs.${f.name}
-            }
-        )
-    }
+    where N in 2..4
+    scope return .(
+        inline for f in reflect<Vec<Ty, N>>.fields {
+            self + rhs.${f.name}
+        }
+    )
 }
 
 inline for Ty in Numbers {
     oper-<N: Int> Ty&.(rhs: Vec<Ty, N>&): Vec<Ty, N>
-    where N in 2..4 {
-        return Vec<Ty, N>(
-            inline for f in reflect<Vec<Ty, N>>.fields {
-                self - rhs.${f.name}
-            }
-        )
-    }
+    where N in 2..4
+    scope return .(
+        inline for f in reflect<Vec<Ty, N>>.fields {
+            self - rhs.${f.name}
+        }
+    )
 }
 
 inline for Ty in Numbers {
     oper*<N: Int> Ty&.(rhs: Vec<Ty, N>&): Vec<Ty, N>
-    where N in 2..4 {
-        return Vec<Ty, N>(
-            inline for f in reflect<Vec<Ty, N>>.fields {
-                self * rhs.${f.name}
-            }
-        )
-    }
+    where N in 2..4
+    scope return .(
+        inline for f in reflect<Vec<Ty, N>>.fields {
+            self * rhs.${f.name}
+        }
+    )
 }
 
 inline for Ty in Numbers {
     oper/<N: Int> Ty&.(rhs: Vec<Ty, N>&): Vec<Ty, N>
-    inline if Ty is Integer { inline "?! MathError" }
+    inline if Ty is Integer then inline "?! MathError"
     where N in 2..4 {
         inline if Ty is Integer {
             inline for f in reflect<Vec<Ty, N>>.fields {
-                if rhs.${f.name} == 0 { error MathError.DivisionByZero }
+                if rhs.${f.name} == 0 then return .DivisionByZero
             }
         }
-        return Vec<Ty, N>(
+        return .(
             inline for f in reflect<Vec<Ty, N>>.fields {
                 self / rhs.${f.name}
             }
@@ -437,10 +411,10 @@ inline for Ty in Numbers {
     where N in 2..4 {
         inline if Ty is Integer {
             inline for f in reflect<Vec<Ty, N>>.fields {
-                if rhs.${f.name} == 0 { error MathError.DivisionByZero }
+                if rhs.${f.name} == 0 then return .DivisionByZero
             }
         }
-        return Vec<Ty, N>(
+        return .(
             inline for f in reflect<Vec<Ty, N>>.fields {
                 self % rhs.${f.name}
             }
@@ -449,7 +423,7 @@ inline for Ty in Numbers {
 }
 
 impl Cast<Vec<T, N>> for Vec<U, N> {
-    prop &.castValue: Vec<T, N> = Vec<T, N>(
+    prop &.castValue: Vec<T, N> = .(
         inline for f in reflect<Vec<U, N>>.fields {
             self.${f.name} as T
         }
@@ -473,14 +447,14 @@ impl Vec<T, N> {
         )
     }
 
-    prop zero: Vec<T, N> = Vec<T, N>(0 as T)
-    prop one: Vec<T, N> = Vec<T, N>(1 as T)
-    prop right: Vec<T, N> = Vec<T, N>(inline for i in 0..<N { if i == 0 then 1 as T else 0 as T })
-    prop up: Vec<T, N> = Vec<T, N>(inline for i in 0..<N { if i == 1 then 1 as T else 0 as T })
-    prop forward: Vec<T, N> where N >= 3 = Vec<T, N>(inline for i in 0..<N { if i == 2 then 1 as T else 0 as T })
-    prop left: Vec<T, N> where T is SignedNumber = Vec<T, N>(inline for i in 0..<N { if i == 0 then -1 as T else 0 as T })
-    prop down: Vec<T, N> where T is SignedNumber = Vec<T, N>(inline for i in 0..<N { if i == 1 then -1 as T else 0 as T })
-    prop back: Vec<T, N> where T is SignedNumber && N >= 3 = Vec<T, N>(inline for i in 0..<N { if i == 2 then -1 as T else 0 as T })
+    prop zero: Vec<T, N> = .(0 as T)
+    prop one: Vec<T, N> = .(1 as T)
+    prop right: Vec<T, N> = .(inline for i in 0..<N then if i == 0 then 1 as T else 0 as T)
+    prop up: Vec<T, N> = .(inline for i in 0..<N then if i == 1 then 1 as T else 0 as T)
+    prop forward: Vec<T, N> where N >= 3 = .(inline for i in 0..<N then if i == 2 then 1 as T else 0 as T)
+    prop left: Vec<T, N> where T is SignedNumber = .(inline for i in 0..<N then if i == 0 then -1 as T else 0 as T)
+    prop down: Vec<T, N> where T is SignedNumber = .(inline for i in 0..<N then if i == 1 then -1 as T else 0 as T)
+    prop back: Vec<T, N> where T is SignedNumber && N >= 3 = .(inline for i in 0..<N then if i == 2 then -1 as T else 0 as T)
 }
 
 inline for [t, Ty] in [["i", "u", "f", ""], [Int, UInt, Float, Double]] {

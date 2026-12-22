@@ -449,7 +449,11 @@ if [ "$ACTION" = "run" ]; then
     # window as the active app, yet the window server kept the keyboard from it
     # until the player switched to another app and back: the car would not
     # drive. LaunchServices starts the bundle in "/", so the project folder
-    # travels in AZORA_WORKING_DIRECTORY, with every other AZORA_* setting.
+    # travels in AZORA_WORKING_DIRECTORY, with the game's own AZORA_* settings.
+    # AZORA_SHADER_DIR is the host's, not the game's: Studio points it at the
+    # Studio bundle, where this project's shaders are not cooked, so the game
+    # reads the shaders just copied into its own bundle instead.
+    unset AZORA_SHADER_DIR
     BUNDLE="$BUILD_DIR/$APP_NAME.app"
     mkdir -p "$BUNDLE/Contents/MacOS" "$BUNDLE/Contents/Resources"
     cp "$BUILD_DIR/$APP_NAME" "$BUNDLE/Contents/MacOS/$APP_NAME"
@@ -470,6 +474,16 @@ if [ "$ACTION" = "run" ]; then
 PLIST
     LOG="$BUILD_DIR/run.log"
     : > "$LOG"
+    # launchd cannot open stdout/stderr in TCC-protected folders such as
+    # Documents, even when Studio can. Give it a private per-run log, then
+    # let this script (which owns the project build) publish the output.
+    RUN_OUTPUT="$(mktemp "${TMPDIR:-/tmp}/azora-run.XXXXXXXX")"
+    publish_run_output() {
+        cat "$RUN_OUTPUT" >> "$LOG"
+        rm -f "$RUN_OUTPUT"
+        cat "$LOG"
+    }
+    trap publish_run_output EXIT
     ENVIRONMENT=(--env "AZORA_WORKING_DIRECTORY=$PROJECT_DIR")
     for name in $(compgen -e); do
         case "$name" in AZORA_WORKING_DIRECTORY) ;; AZORA_*) ENVIRONMENT+=(--env "$name=${!name}") ;; esac
@@ -481,8 +495,9 @@ PLIST
     # run lasts as long as the game. Why LaunchServices refused, if it did,
     # goes to the log with the game's own output.
     EXECUTABLE="$BUNDLE/Contents/MacOS/$APP_NAME"
-    if ! /usr/bin/open -n -F "${ENVIRONMENT[@]}" --stdout "$LOG" --stderr "$LOG" "$BUNDLE" 2>>"$LOG"; then
-        cat "$LOG"
+    if ! /usr/bin/open -n -F "${ENVIRONMENT[@]}" --stdout "$RUN_OUTPUT" --stderr "$RUN_OUTPUT" "$BUNDLE" 2>>"$LOG"; then
+        publish_run_output
+        trap - EXIT
         export AZORA_WORKING_DIRECTORY="$PROJECT_DIR"
         exec "$EXECUTABLE"
     fi
@@ -504,6 +519,5 @@ PLIST
     if [ -n "$GAME" ]; then
         while kill -0 "$GAME" 2>/dev/null; do sleep 0.25; done
     fi
-    cat "$LOG"
     exit 0
 fi
