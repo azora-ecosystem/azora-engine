@@ -4,7 +4,7 @@
 
 **Deployment and host requirements** · [Engine workspace](../../../workspace.azon)
 
-**Related work** · [Full ECS with Relations](../ecs-relations/README.md) · [Strata Materials](../strata-materials/README.md) · [Particle Effects](../particles/README.md) · [Photon Field](../photon-field/README.md) · [AutoLOD](../autolod/README.md) · [Reactive UI Builder](../reactive-ui-builder/README.md) · [Procedural Audio](../procedural-audio/README.md)
+**Related work** · [Full ECS with Relations](../ecs/README.md) · [Strata Materials](../strata-materials/README.md) · [Particle Effects](../particles/README.md) · [Photon Field](../photon-field/README.md) · [AutoLOD](../autolod/README.md) · [Reactive UI Builder](../reactive-ui-builder/README.md) · [Procedural Audio](../procedural-audio/README.md)
 
 **Studio starting point** — `azora-studio/native/src/host.az` in the sibling workspace.
 

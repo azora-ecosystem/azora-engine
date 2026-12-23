@@ -14,18 +14,20 @@
  * limitations under the License.
  */
 
-// Azora Engine — 3D math library.
-//
-// Vec3 and Mat4 are value types in spirit: every operation returns a new
-// instance (packs are reference types at runtime, so shared mutation is
-// avoided by convention here).
-//
-// Mat4 is row-major with translation in m03/m13/m23; the native runtime
-// converts to the GPU layout when a matrix crosses the FFI boundary.
-
+/**
+ * The engine's mathematics: vectors, matrices and rotations, and the transforms
+ * scenes and cameras are built from. `import engine.math` brings all of it.
+ *
+ * Vectors, matrices and quaternions are values in spirit: an operation answers a
+ * new one, and only those written on a `!` receiver change what they are given.
+ *
+ * A [Mat4] is stored a row at a time with its translation in `m03`, `m13` and
+ * `m23`; the renderer converts it to the graphics card's layout where a matrix
+ * leaves the engine.
+ */
 module engine.math
 
-
+exposed import engine.math.angle
 exposed import engine.math.vec
 exposed import engine.math.mat
 exposed import engine.math.quat
@@ -33,45 +35,19 @@ import std.math
 import std.reflection
 import std.simd::*
 
-func vec3Zero(): Vec3 = Vec3(0.0, 0.0, 0.0)
+func vec3Zero(): Vec3 = Vec3::zero
 
-func mat4Identity(): Mat4 {
-    return Mat4(
-        1.0, 0.0, 0.0, 0.0
-        0.0, 1.0, 0.0, 0.0
-        0.0, 0.0, 1.0, 0.0
-        0.0, 0.0, 0.0, 1.0
-    )
-}
+func mat4Identity(): Mat4 = Mat4::identity
 
-/// a × b (row-major: applies b first, then a).
-func mat4Mul(a: Mat4, b: Mat4): Mat4 {
-    return Mat4(
-        a.m00 * b.m00 + a.m01 * b.m10 + a.m02 * b.m20 + a.m03 * b.m30
-        a.m00 * b.m01 + a.m01 * b.m11 + a.m02 * b.m21 + a.m03 * b.m31
-        a.m00 * b.m02 + a.m01 * b.m12 + a.m02 * b.m22 + a.m03 * b.m32
-        a.m00 * b.m03 + a.m01 * b.m13 + a.m02 * b.m23 + a.m03 * b.m33
+/** `a * b`: [b] is applied first, then [a]. */
+func mat4Mul(a: Mat4&, b: Mat4&): Mat4 = a * b
 
-        a.m10 * b.m00 + a.m11 * b.m10 + a.m12 * b.m20 + a.m13 * b.m30
-        a.m10 * b.m01 + a.m11 * b.m11 + a.m12 * b.m21 + a.m13 * b.m31
-        a.m10 * b.m02 + a.m11 * b.m12 + a.m12 * b.m22 + a.m13 * b.m32
-        a.m10 * b.m03 + a.m11 * b.m13 + a.m12 * b.m23 + a.m13 * b.m33
-
-        a.m20 * b.m00 + a.m21 * b.m10 + a.m22 * b.m20 + a.m23 * b.m30
-        a.m20 * b.m01 + a.m21 * b.m11 + a.m22 * b.m21 + a.m23 * b.m31
-        a.m20 * b.m02 + a.m21 * b.m12 + a.m22 * b.m22 + a.m23 * b.m32
-        a.m20 * b.m03 + a.m21 * b.m13 + a.m22 * b.m23 + a.m23 * b.m33
-
-        a.m30 * b.m00 + a.m31 * b.m10 + a.m32 * b.m20 + a.m33 * b.m30
-        a.m30 * b.m01 + a.m31 * b.m11 + a.m32 * b.m21 + a.m33 * b.m31
-        a.m30 * b.m02 + a.m31 * b.m12 + a.m32 * b.m22 + a.m33 * b.m32
-        a.m30 * b.m03 + a.m31 * b.m13 + a.m32 * b.m23 + a.m33 * b.m33
-    )
-}
-
-/// a × b written into [result], the same to the bit as mat4Mul(a, b) but with no
-/// new matrix: for loops that multiply many. Each row of the product is two
-/// Double2 halves, a row of [a] scaling the rows of [b].
+/**
+ * `a * b` written into [result], the same to the bit as [mat4Mul] but with no new
+ * matrix: for loops that multiply many. Every number is read before one is
+ * written, so [result] may be the storage of [a] or of [b]. Each row of the
+ * product is two halves: a row of [a] scaling the rows of [b].
+ */
 func mat4MulInto(result: Mat4!, a: Mat4&, b: Mat4&) {
     fin b0l = Double2(b.m00, b.m01)
     fin b0h = Double2(b.m02, b.m03)
@@ -107,81 +83,73 @@ func mat4MulInto(result: Mat4!, a: Mat4&, b: Mat4&) {
     result.m33 = r3h.y
 }
 
-/// [m] copied into [result], field by field: a copy with no new matrix.
-func mat4CopyInto(result: Mat4!, m: Mat4&) {
-    inline for f in reflect<Mat4>.fields {
-        result.${f.name} = m.${f.name}
-    }
-}
+/** [m] copied into [result]: a copy with no new matrix. */
+func mat4CopyInto(result: Mat4!, m: Mat4&)
+scope inline for f in reflect<Mat4>.fields then result.${f.name} = m.${f.name}
 
-func mat4Translation(x: Double, y: Double, z: Double): Mat4 {
-    return Mat4(
-        1.0, 0.0, 0.0, x
-        0.0, 1.0, 0.0, y
-        0.0, 0.0, 1.0, z
-        0.0, 0.0, 0.0, 1.0
-    )
-}
+func mat4Translation(x: Double, y: Double, z: Double): Mat4 = .(
+    1, 0, 0, x
+    0, 1, 0, y
+    0, 0, 1, z
+    0, 0, 0, 1
+)
 
-func mat4Scale(x: Double, y: Double, z: Double): Mat4 {
-    return Mat4(
-        x, 0.0, 0.0, 0.0
-        0.0, y, 0.0, 0.0
-        0.0, 0.0, z, 0.0
-        0.0, 0.0, 0.0, 1.0
-    )
-}
+func mat4Scale(x: Double, y: Double, z: Double): Mat4 = .(
+    x, 0, 0, 0
+    0, y, 0, 0
+    0, 0, z, 0
+    0, 0, 0, 1
+)
 
 func mat4RotationX(rad: Double): Mat4 {
     fin c = cos(rad)
     fin s = sin(rad)
-    return Mat4(
-        1.0, 0.0, 0.0, 0.0
-        0.0, c, -s, 0.0
-        0.0, s, c, 0.0
-        0.0, 0.0, 0.0, 1.0
+    return .(
+        1, 0, 0, 0
+        0, c, -s, 0
+        0, s, c, 0
+        0, 0, 0, 1
     )
 }
 
 func mat4RotationY(rad: Double): Mat4 {
     fin c = cos(rad)
     fin s = sin(rad)
-    return Mat4(
-        c, 0.0, s, 0.0
-        0.0, 1.0, 0.0, 0.0,
-        -s, 0.0, c, 0.0
-        0.0, 0.0, 0.0, 1.0
+    return .(
+        c, 0, s, 0
+        0, 1, 0, 0
+        -s, 0, c, 0
+        0, 0, 0, 1
     )
 }
 
 func mat4RotationZ(rad: Double): Mat4 {
     fin c = cos(rad)
     fin s = sin(rad)
-    return Mat4(
-        c, -s, 0.0, 0.0
-        s, c, 0.0, 0.0
-        0.0, 0.0, 1.0, 0.0
-        0.0, 0.0, 0.0, 1.0
+    return .(
+        c, -s, 0, 0
+        s, c, 0, 0
+        0, 0, 1, 0
+        0, 0, 0, 1
     )
 }
 
-/// Right-handed perspective projection (depth 0..1, Metal/Vulkan convention).
 /**
- * A perspective projection with reversed depth: the near plane lands at depth
- * 1 and the far plane at 0. A float depth buffer then holds about the same
- * relative precision at every distance; with the near plane at 0 it held
+ * A right-handed perspective projection with reversed depth: the near plane
+ * lands at depth 1 and the far plane at 0. A float depth buffer then holds about
+ * the same relative precision at every distance; with the near plane at 0 it held
  * under a metre at two kilometres, so a road 35 cm over its ground flickered
  * through it in the distance. Depth tests compare with Greater, and depth
  * clears to 0.
  */
 func mat4Perspective(fovYDeg: Double, aspect: Double, zNear: Double, zFar: Double): Mat4 {
-    fin f = 1.0 / tan((fovYDeg * 3.14159265358979 / 180.0) * 0.5)
+    fin f = 1 / tan(fovYDeg * degreesToRadians * 0.5)
     fin range = zFar - zNear
-    return Mat4(
-        f / aspect, 0.0, 0.0, 0.0
-        0.0, f, 0.0, 0.0
-        0.0, 0.0, zNear / range, zNear * zFar / range
-        0.0, 0.0, -1.0, 0.0
+    return .(
+        f / aspect, 0, 0, 0
+        0, f, 0, 0
+        0, 0, zNear / range, zNear * zFar / range
+        0, 0, -1, 0
     )
 }
 
@@ -194,77 +162,74 @@ func mat4Perspective(fovYDeg: Double, aspect: Double, zNear: Double, zFar: Doubl
  * zero. [places] is clamped to 0..9.
  */
 func formatDecimal(value: Double, places: Int = 3): String {
-    var digits = places
-    if digits < 0 then digits = 0
-    if digits > 9 then digits = 9
+    var digits = clamp(places, 0, 9)
     var scale: Long = 1
     for step: Int in 0..<digits then scale *= 10
-    fin negative = value < 0.0
+    fin negative = value < 0
     fin magnitude = if negative then -value else value
     fin scaled = (magnitude * (scale as Double) + 0.5) as Long
     fin whole = scaled / scale
     var fraction = scaled % scale
-    var text = "${whole}"
-    if fraction != 0 {
-        // Leading zeros of the fraction are kept; trailing ones are not.
-        var width = digits
-        while fraction % 10 == 0 {
-            fraction /= 10
-            width--
-        }
-        var tail = "${fraction}"
-        var shown = stringLength(tail)
-        while shown < width {
-            tail = "0${tail}"
-            shown++
-        }
-        text = "${text}.${tail}"
+    fin sign = if negative && scaled != 0 then "-" else ""
+    if fraction == 0 then return "${sign}${whole}"
+    // Trailing zeros of the fraction are dropped; leading ones are not.
+    while fraction % 10 == 0 {
+        fraction /= 10
+        digits--
     }
-    if negative && scaled != 0 { text = "-${text}" }
-    return text
+    var tail = "${fraction}"
+    for i: Int in stringLength(tail)..<digits then tail = "0${tail}"
+    return "${sign}${whole}.${tail}"
 }
-
-/** Degrees to radians. */
-inline fin degreesToRadians: Double = 0.017453292519943295
 
 /** [v] turned by Euler angles in degrees, about X, then Y, then Z. */
 func rotateEuler(v: Vec3&, degrees: Vec3&): Vec3 {
-    fin ax = degrees.x * degreesToRadians
-    fin ay = degrees.y * degreesToRadians
-    fin az = degrees.z * degreesToRadians
-    fin y1 = v.y * cos(ax) - v.z * sin(ax)
-    fin z1 = v.y * sin(ax) + v.z * cos(ax)
-    fin x2 = v.x * cos(ay) + z1 * sin(ay)
-    fin z2 = -v.x * sin(ay) + z1 * cos(ay)
-    fin x3 = x2 * cos(az) - y1 * sin(az)
-    fin y3 = x2 * sin(az) + y1 * cos(az)
+    fin angle = degrees * degreesToRadians
+    fin y1 = v.y * cos(angle.x) - v.z * sin(angle.x)
+    fin z1 = v.y * sin(angle.x) + v.z * cos(angle.x)
+    fin x2 = v.x * cos(angle.y) + z1 * sin(angle.y)
+    fin z2 = -v.x * sin(angle.y) + z1 * cos(angle.y)
+    fin x3 = x2 * cos(angle.z) - y1 * sin(angle.z)
+    fin y3 = x2 * sin(angle.z) + y1 * cos(angle.z)
     return .(x3, y3, z2)
 }
 
 /** The inverse of [rotateEuler]: about Z, then Y, then X, backwards. */
 func unrotateEuler(v: Vec3&, degrees: Vec3&): Vec3 {
-    fin ax = -degrees.x * degreesToRadians
-    fin ay = -degrees.y * degreesToRadians
-    fin az = -degrees.z * degreesToRadians
-    fin x1 = v.x * cos(az) - v.y * sin(az)
-    fin y1 = v.x * sin(az) + v.y * cos(az)
-    fin x2 = x1 * cos(ay) + v.z * sin(ay)
-    fin z2 = -x1 * sin(ay) + v.z * cos(ay)
-    fin y3 = y1 * cos(ax) - z2 * sin(ax)
-    fin z3 = y1 * sin(ax) + z2 * cos(ax)
+    fin angle = -degrees * degreesToRadians
+    fin x1 = v.x * cos(angle.z) - v.y * sin(angle.z)
+    fin y1 = v.x * sin(angle.z) + v.y * cos(angle.z)
+    fin x2 = x1 * cos(angle.y) + v.z * sin(angle.y)
+    fin z2 = -x1 * sin(angle.y) + v.z * cos(angle.y)
+    fin y3 = y1 * cos(angle.x) - z2 * sin(angle.x)
+    fin z3 = y1 * sin(angle.x) + z2 * cos(angle.x)
     return .(x2, y3, z3)
 }
 
-/** Translation, Euler rotation (degrees) and scale as one model matrix. */
+/**
+ * Translation, Euler rotation (degrees, about X, then Y, then Z) and scale as one
+ * model matrix: the product of the five, written out, since every moving thing
+ * asks for one every frame.
+ */
 func trsMatrix(translation: Vec3&, rotation: Vec3&, scale: Vec3&): Mat4 {
-    fin rotate = mat4Mul(mat4RotationZ(rotation.z * degreesToRadians),
-        mat4Mul(mat4RotationY(rotation.y * degreesToRadians), mat4RotationX(rotation.x * degreesToRadians)))
-    return mat4Mul(mat4Translation(translation.x, translation.y, translation.z),
-        mat4Mul(rotate, mat4Scale(scale.x, scale.y, scale.z)))
+    fin ax = rotation.x * degreesToRadians
+    fin ay = rotation.y * degreesToRadians
+    fin az = rotation.z * degreesToRadians
+    fin cx = cos(ax)
+    fin sx = sin(ax)
+    fin cy = cos(ay)
+    fin sy = sin(ay)
+    fin cz = cos(az)
+    fin sz = sin(az)
+    fin yx = sy * sx
+    fin yz = sy * cx
+    return .(
+        cz * cy * scale.x, (cz * yx - sz * cx) * scale.y, (cz * yz + sz * sx) * scale.z, translation.x
+        sz * cy * scale.x, (sz * yx + cz * cx) * scale.y, (sz * yz - cz * sx) * scale.z, translation.y
+        -sy * scale.x, cy * sx * scale.y, cy * cx * scale.z, translation.z
+        0, 0, 0, 1
+    )
 }
 
-/**
- * [x] without its sign. `std.math.abs` is generic, and a generic comparison
- * does not lower natively yet; geometry is all `Double`, so it asks for this.
- */
-func absValue(x: Double): Double = if x < 0.0 then -x else x
+/** [x] without its sign. */
+func absValue(x: Double): Double = if x < 0 then -x else x

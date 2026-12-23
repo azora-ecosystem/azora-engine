@@ -1,0 +1,585 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * The world: who lives in it, who belongs to whom, and everything they have.
+ *
+ * An [Entity] is a place in the world's tables; its components are in storages,
+ * one for each type, which the world owns; so are resources, relations and
+ * events. Whatever a world holds goes with it, and whatever an entity has goes
+ * when the entity does.
+ *
+ * ## The clock
+ *
+ * [World.clock] moves whenever a system starts or ends, and every write is
+ * stamped with it. The world remembers when each system last ran, so "changed"
+ * means changed since the one asking last looked - whether that was the frame
+ * before or a second ago, and whatever ran in between.
+ *
+ * @since 0.0.1
+ */
+module engine.ecs.world
+
+import std.container.array
+import engine.ecs.access
+import engine.ecs.entity
+import engine.ecs.events
+import engine.ecs.key
+import engine.ecs.log
+import engine.ecs.presence
+import engine.ecs.relation
+import engine.ecs.storage
+
+/**
+ * One resource a world owns.
+ *
+ * Made where the type is known, by `insertResource`, so the slot knows how to
+ * destroy what it holds.
+ */
+pack ResourceSlot<T> {
+    var value: T
+}
+
+/** How a system has run in a world: a plan says what is to run, and the world remembers what has. */
+pack SystemRun {
+    /** The world's clock as it last started: what was written after is new to it. */
+    var began: Long = 0
+    var times: Int = 0
+    /** What its last run took, in milliseconds, where the plan is `measured`. */
+    var cost: Double = 0
+    /** The time and frame its interval counts from: when the frame it was first asked in began. */
+    var counting: Bool = false
+    var countedTime: Double = 0
+    var countedTick: Int = 0
+}
+
+pack World {
+    // Entities, by id.
+    var generations: Array<Int> = []
+    var alive: Array<Bool> = []
+    var names: Array<String> = []
+    var prefabs: Array<Bool> = []
+    /** Entities that stand for something the program keeps, and not for a thing in the scene. */
+    var resourceMarks: Array<Bool> = []
+    /** Ids whose entity is gone, to be used again. */
+    var freeIds: Array<Int> = []
+    /** Ids whose entity went while a system runs: free once it has ended, so that a query never meets a newcomer. */
+    var leavingIds: Array<Int> = []
+    /** How many ids were ever given out; every id is below it. */
+    var entityCount: Int = 0
+    var aliveCount: Int = 0
+    /** Who is alive and in the scene: what queries may answer. */
+    var scene: Presence = .()
+    /** Whose child each entity is. */
+    var hierarchy: RelationIndex = .("ChildOf", .(exclusive: true, acyclic: true))
+
+    // What entities have, and what the world itself does. Each is typed as what it is and not as
+    // `Any`, so that the world owns it: replacing one destroys the old, and a world that is
+    // dropped destroys them all.
+    var components: NameTable = .()
+    var storages: Array<Storage<Any>> = []
+    var resourceNames: NameTable = .()
+    var resources: Array<ResourceSlot<Any>> = []
+    /** When each resource was last written, in [resourceWrites]; -1 once it was taken out. */
+    var resourceStamps: Array<Int> = []
+    /** How many resource writes this world has seen. */
+    var resourceWrites: Int = 0
+    var relationNames: NameTable = .()
+    var relations: Array<Links<Any>> = []
+    var eventNames: NameTable = .()
+    var events: Array<Events<Any>> = []
+    /** What systems asked for and is still to be done. */
+    var pending: CommandLog = .()
+    /** Who is to go in the despawn at hand; kept for the room it has. */
+    var sweep: Presence = .()
+
+    // Time.
+    var tick: Int = 0
+    var totalTime: Double = 0.0
+    /** How long the frame before this one took, as [progress] was told. */
+    var deltaTime: Double = 0.0
+    var fixedTimestep: Double = 1.0 / 60.0
+    var fixedAccumulator: Double = 0.0
+    /** Moves whenever a system starts or ends. */
+    var clock: Long = 1
+    /** What was written after this is new to whoever runs now. */
+    var since: Long = 0
+    /** When each system last started, by its number. */
+    var runs: Array<SystemRun> = []
+    /** How many systems are running, one inside another. */
+    var running: Int = 0
+    /** The clock as this frame and the one before it began. */
+    var frameBegan: Long = 0
+    var lastFrameBegan: Long = 0
+    /** Moves whenever an entity comes, goes, or changes its place among the others. */
+    var revision: Long = 0
+}
+
+impl World {
+    /** An entity with nothing yet. */
+    func !.spawn(): Entity {
+        self.aliveCount++
+        self.revision++
+        if self.freeIds.size > 0 {
+            fin id = self.freeIds.removeAt(self.freeIds.size - 1)
+            // A component given to an entity already gone is not the next one's.
+            self.strip(id)
+            self.generations[id]++
+            self.alive[id] = true
+            self.scene.add(id)
+            return .(id, self.generations[id])
+        }
+        fin id = self.entityCount
+        self.entityCount++
+        self.generations.add(0)
+        self.alive.add(true)
+        self.names.add("")
+        self.prefabs.add(false)
+        self.resourceMarks.add(false)
+        self.scene.add(id)
+        return .(id, 0)
+    }
+
+    func !.spawnNamed(name: String): Entity {
+        fin entity = self.spawn()
+        self.names[entity.id] = name
+        return entity
+    }
+
+    /**
+     * Ends [entity] and everything it has.
+     *
+     * Its children stay, belonging to nobody, as do those linked to it by a
+     * relation; those of a relation whose rules say so (`onTargetGone: .Despawn`)
+     * go with it.
+     */
+    func !.despawn(entity: Entity) {
+        if !self.isAlive(entity) then return
+        for links in self.relations {
+            if links.index.rules.onTargetGone == .Despawn && links.index.countTo(entity.id) > 0 {
+                var leaving = take self.sweep
+                leaving.add(entity.id)
+                self.despawnAll(leaving)
+                self.sweep = take leaving
+                return
+            }
+        }
+        self.strip(entity.id)
+        self.bury(entity.id)
+        self.revision++
+    }
+
+    /** Ends [entity], its children, theirs, and so on. */
+    func !.despawnTree(entity: Entity) {
+        if !self.isAlive(entity) then return
+        var leaving = take self.sweep
+        leaving.add(entity.id)
+        self.gather(self.hierarchy, leaving)
+        self.despawnAll(leaving)
+        self.sweep = take leaving
+    }
+
+    /**
+     * Ends every entity whose id [leaving] holds, and empties it. Each storage
+     * closes its gaps once, however many of them leave it.
+     */
+    func !.despawnAll(leaving: Presence!) {
+        for links in self.relations {
+            if links.index.rules.onTargetGone != .Despawn || links.index.count == 0 then continue
+            self.gather(links.index, leaving)
+        }
+        for store in self.storages {
+            store.now = self.clock
+            storageRemoveAll<Any>(store, leaving)
+        }
+        var id = leaving.next(0)
+        while id >= 0 {
+            if id < self.entityCount && self.alive[id] then self.bury(id)
+            id = leaving.next(id + 1)
+        }
+        leaving.clear()
+        self.revision++
+    }
+
+    /** Takes from [id] every component it has. */
+    func !.strip(id: Int)
+    scope for store in self.storages {
+        if store.present.has(id) {
+            store.now = self.clock
+            storageRemoveRow<Any>(store, storageRow<Any>(store, id))
+        }
+    }
+
+    /** Ends who has [id], once it has no components. */
+    func !.bury(id: Int) {
+        for links in self.relations {
+            if links.index.count > 0 {
+                links.index.unlinkSource(id)
+                links.index.unlinkTarget(id)
+            }
+        }
+        if self.hierarchy.count > 0 {
+            self.hierarchy.unlinkSource(id)
+            self.hierarchy.unlinkTarget(id)
+        }
+        self.alive[id] = false
+        if self.names[id] != "" then self.names[id] = ""
+        self.prefabs[id] = false
+        self.resourceMarks[id] = false
+        self.scene.remove(id)
+        if self.running > 0 then self.leavingIds.add(id) else self.freeIds.add(id)
+        self.aliveCount--
+    }
+
+    /** Adds to [found] everyone linked to one of [found], and everyone linked to them. */
+    func &.gather(index: RelationIndex&, found: Presence!) {
+        var pending: Array<Int> = []
+        var id = found.next(0)
+        while id >= 0 {
+            pending.add(id)
+            id = found.next(id + 1)
+        }
+        while pending.size > 0 {
+            var link = index.firstLinkTo(pending.removeAt(pending.size - 1))
+            while link >= 0 {
+                if found.add(index.sources[link]) then pending.add(index.sources[link])
+                link = index.targetNext[link]
+            }
+        }
+    }
+
+    func &.isAlive(entity: Entity): Bool
+    scope return entity.id >= 0 && entity.id < self.entityCount &&
+        self.alive[entity.id] && self.generations[entity.id] == entity.generation
+
+    prop &.count: Int = self.aliveCount
+
+    /** The entity that has [id], which some storage has a component of: it is there, so nothing asks. */
+    func &.holder(id: Int): Entity = .(id, self.generations[id])
+
+    /** The entity that has [id] now, or had it last. */
+    func &.entityAt(id: Int): Entity
+    scope return if id < 0 || id >= self.entityCount then ::invalid else .(id, self.generations[id])
+
+    func !.setName(entity: Entity, name: String)
+    scope if self.isAlive(entity) then self.names[entity.id] = name
+
+    func &.getName(entity: Entity): String
+    scope return if self.isAlive(entity) then self.names[entity.id] else ""
+
+    /** The first entity called [name], or none. */
+    func &.lookup(name: String): Entity
+    scope return for id: Int in 0..<self.entityCount {
+        if self.alive[id] && self.names[id] == name then break .(id, self.generations[id])
+    } else ::invalid
+
+    /**
+     * Makes [child] a child of [parent], after the children it has, answering
+     * whether it is one: nobody may be their own ancestor.
+     */
+    func !.setParent(child: Entity, parent: Entity): Bool {
+        if !self.isAlive(child) || !self.isAlive(parent) then return false
+        if self.hierarchy.link(child.id, parent.id) < 0 then return false
+        self.revision++
+        return true
+    }
+
+    /** Makes [child] a child of [parent], or nobody's where [parent] is invalid. */
+    func !.attach(child: Entity, parent: Entity)
+    scope if parent.isValid then self.setParent(child, parent) else self.removeParent(child)
+
+    /** Leaves [entity] without a parent. */
+    func !.removeParent(entity: Entity)
+    scope if self.isAlive(entity) && self.hierarchy.unlinkSource(entity.id) > 0 then self.revision++
+
+    func &.getParent(entity: Entity): Entity
+    scope return if self.isAlive(entity) then self.entityAt(self.hierarchy.targetOf(entity.id)) else ::invalid
+
+    func &.getChildCount(entity: Entity): Int
+    scope return if self.isAlive(entity) then self.hierarchy.countTo(entity.id) else 0
+
+    /** [entity]'s children, in their order. */
+    func &.childrenOf(entity: Entity): Array<Entity> {
+        var children: Array<Entity> = []
+        var link = if self.isAlive(entity) then self.hierarchy.firstLinkTo(entity.id) else -1
+        while link >= 0 {
+            children.add(self.entityAt(self.hierarchy.sources[link]))
+            link = self.hierarchy.targetNext[link]
+        }
+        return children
+    }
+
+    /** Everybody in the scene who has no parent, prefabs too, by id. */
+    func &.roots(): Array<Entity> {
+        var roots: Array<Entity> = []
+        for id: Int in 0..<self.entityCount
+        then if self.alive[id] && !self.resourceMarks[id] && self.hierarchy.firstLinkOf(id) < 0
+        then roots.add(self.holder(id))
+        return roots
+    }
+
+    /** Puts [child] before [next] among the children of their parent, or after them all where [next] is nobody. */
+    func !.moveChild(child: Entity, next: Entity): Bool {
+        if !self.isAlive(child) then return false
+        fin link = self.hierarchy.firstLinkOf(child.id)
+        fin moved = self.hierarchy.reorder(link, if self.isAlive(next) then self.hierarchy.firstLinkOf(next.id) else -1)
+        if moved then self.revision++
+        return moved
+    }
+
+    func !.markPrefab(entity: Entity)
+    scope if self.isAlive(entity) then self.prefabs[entity.id] = true
+
+    func &.isPrefab(entity: Entity): Bool
+    scope return self.isAlive(entity) && self.prefabs[entity.id]
+
+    /** An entity for something the program keeps: a cache, a pipeline. No query over the scene answers it. */
+    func !.spawnResource(name: String): Entity {
+        fin entity = self.spawnNamed(name)
+        self.markResource(entity)
+        return entity
+    }
+
+    func !.markResource(entity: Entity) {
+        if !self.isAlive(entity) then return
+        self.resourceMarks[entity.id] = true
+        self.scene.remove(entity.id)
+    }
+
+    func &.isResource(entity: Entity): Bool
+    scope return self.isAlive(entity) && self.resourceMarks[entity.id]
+
+    /** Begins a frame [deltaTime] seconds after the last. */
+    func !.progress(deltaTime: Double) {
+        self.beginFrame(deltaTime)
+        self.fixedAccumulator += deltaTime
+    }
+
+    /** What [progress] does, without time for fixed steps: an editor's frame, where nothing is simulated. */
+    func !.beginFrame(deltaTime: Double) {
+        self.tick++
+        self.deltaTime = deltaTime
+        self.totalTime += deltaTime
+        for queue in self.events then queue.endFrame()
+        for store in self.storages {
+            if store.removedAt.size > 0 then storageForgetRemoved<Any>(store, self.lastFrameBegan)
+        }
+        self.lastFrameBegan = self.frameBegan
+        self.frameBegan = self.clock
+        self.since = self.clock
+        self.clock++
+    }
+
+    func !.setFixedTimestep(timestep: Double) scope self.fixedTimestep = timestep
+
+    /** Takes one fixed step out of the time that has passed, answering whether there was one. */
+    func !.consumeFixedStep(): Bool {
+        if self.fixedAccumulator < self.fixedTimestep then return false
+        self.fixedAccumulator -= self.fixedTimestep
+        return true
+    }
+
+    /**
+     * Starts system number [slot]: what was written since it last started is new
+     * to it. Answers what [endSystem] is to be given, so that one system may run
+     * another.
+     */
+    func !.beginSystem(slot: Int): Long {
+        self.expectSystem(slot)
+        fin outer = self.since
+        self.running++
+        self.clock++
+        self.since = self.runs[slot].began
+        self.runs[slot].began = self.clock
+        return outer
+    }
+
+    /** Makes room to remember how system number [slot] runs. */
+    func !.expectSystem(slot: Int) {
+        for i: Int in self.runs.size..slot then self.runs.add(.())
+    }
+
+    /**
+     * Forgets how systems have run here, for a session that starts over: Startup
+     * runs again, intervals count from now, and everything is new to everyone.
+     */
+    func !.restartSystems() scope self.runs.clear()
+
+    /** Ends what [beginSystem] started. */
+    func !.endSystem(outer: Long) {
+        self.clock++
+        self.commit()
+        self.since = outer
+        self.running--
+        if self.running > 0 then return
+        for id in self.leavingIds then self.freeIds.add(id)
+        self.leavingIds.clear()
+    }
+
+    /**
+     * Does what systems asked for through `Commands`, in the order they asked.
+     *
+     * What was asked of an entity that has gone meanwhile is passed over. Those
+     * asked to go one after another go together, for what one costs.
+     */
+    func !.commit() {
+        if self.pending.size == 0 then return
+        fin log = take self.pending
+        self.pending = .()
+        var leaving: Presence = .()
+        // The storages somebody is to leave, once no more leave right after.
+        var closing: Array<Int> = []
+        for i: Int in 0..<log.size {
+            if closing.size > 0 && log.kinds[i] != .Remove then self.close(closing)
+            fin entity = log.entities[i]
+            fin place = log.places[i]
+            fin alive = self.isAlive(entity)
+            if log.kinds[i] == .Despawn {
+                fin more = i + 1 < log.size && log.kinds[i + 1] == .Despawn
+                if leaving.count == 0 && !more {
+                    self.despawn(entity)
+                    continue
+                }
+                if alive then leaving.add(entity.id)
+                if !more then self.despawnAll(leaving)
+                continue
+            }
+            when log.kinds[i] {
+                .Insert -> storageGive<Any>(self.storageNow(place), entity, alive)
+                .Remove -> if alive && self.storages[place].present.has(entity.id) {
+                    if self.storages[place].leaving.count == 0 then closing.add(place)
+                    self.storages[place].leaving.add(entity.id)
+                }
+                .Attach -> if alive then self.attach(entity, log.parents[place])
+                else -> {}
+            }
+        }
+        self.close(closing)
+    }
+
+    /** Has everyone who is to leave the storages at [places] do so: each closes its gaps once. */
+    func !.close(places: Array<Int>!) {
+        for place in places {
+            var leaving = take self.storages[place].leaving
+            storageRemoveAll<Any>(self.storageNow(place), leaving)
+            leaving.clear()
+            self.storages[place].leaving = take leaving
+        }
+        places.clear()
+    }
+
+    /** The storage at [place], to be written at this moment. */
+    func !.storageNow(place: Int): Storage<Any>! {
+        let store: Storage<Any>! = self.storages[place]
+        store.now = self.clock
+        return store
+    }
+
+    @ProvidesAccess
+    prop &.stamp: Int = self.revision as Int
+}
+
+impl World {
+    /** The world itself, as a system asks for it. */
+    @ProvidesAccess
+    func fromWorld(world: World!): World! = world
+
+    /** Moves whenever an entity or a component comes or goes. */
+    @ProvidesAccess
+    func stamp(world: World&): Int = world.revision as Int
+}
+
+/** A system that asks for the world may do anything with it. */
+impl SystemParam for World {
+    func declareAccess(access: SystemAccess!) scope access.writesWorld = true
+}
+
+test "an id used again is another entity" {
+    var world: World = .()
+    fin first = world.spawnNamed("first")
+    world.despawn(first)
+    fin second = world.spawn()
+    assert second.id == first.id && second != first panic "the place is used again"
+    assert !world.isAlive(first) && world.isAlive(second) && world.getName(second) == "" panic "by somebody else"
+    world.despawn(first)
+    assert world.isAlive(second) && world.count == 1 panic "whom the old handle cannot reach"
+}
+
+test "a parent goes and its children stay" {
+    var world: World = .()
+    fin house = world.spawn()
+    fin door = world.spawn()
+    fin handle = world.spawn()
+    assert world.setParent(door, house) && world.setParent(handle, door) panic "a door has a handle"
+    assert !world.setParent(house, handle) && !world.setParent(house, house) panic "a house is in no door of its own"
+    assert world.getParent(handle) == door && world.getChildCount(house) == 1 panic "both ends agree"
+    world.despawn(door)
+    assert world.isAlive(handle) && !world.getParent(handle).isValid &&
+        world.getChildCount(house) == 0 panic "and nobody's child"
+    fin other = world.spawn()
+    assert other.id == door.id && world.getChildCount(other) == 0 panic "the place has no children of its old owner's"
+}
+
+test "a tree goes together" {
+    var world: World = .()
+    fin root = world.spawn()
+    for i: Int in 0..<10 {
+        fin branch = world.spawn()
+        world.setParent(branch, root)
+        for j: Int in 0..<10 then world.setParent(world.spawn(), branch)
+    }
+    fin apart = world.spawn()
+    world.despawnTree(root)
+    assert world.count == 1 && world.isAlive(apart) && world.hierarchy.count == 0 panic "only what is apart is left"
+}
+
+test "the roots are who has no parent" {
+    var world: World = .()
+    fin root = world.spawn()
+    fin child = world.spawn()
+    fin gone = world.spawn()
+    fin prefab = world.spawn()
+    world.spawnResource("clock")
+    world.setParent(child, root)
+    world.markPrefab(prefab)
+    world.despawn(gone)
+    fin roots = world.roots()
+    assert roots.size == 2 && roots[0] == root && roots[1] == prefab panic "a child, the dead and a resource are none"
+}
+
+test "children keep the order they are given" {
+    var world: World = .()
+    fin parent = world.spawn()
+    for name in ["a", "b", "c"] then world.setParent(world.spawnNamed(name), parent)
+    world.moveChild(world.lookup("c"), world.lookup("a"))
+    var order = ""
+    for child in world.childrenOf(parent) then order += world.getName(child)
+    assert order == "cab" panic "found ${order}"
+}
+
+test "a system sees what was written since it last started" {
+    var world: World = .()
+    var outer = world.beginSystem(3)
+    assert world.since == 0 panic "all of it, the first time"
+    fin wrote = world.clock
+    world.endSystem(outer)
+    outer = world.beginSystem(4)
+    fin inner = world.beginSystem(3)
+    assert world.since == wrote && world.clock > wrote panic "then only what came after"
+    world.endSystem(inner)
+    assert world.since == 0 panic "and the one it interrupted goes on as before"
+    world.endSystem(outer)
+}

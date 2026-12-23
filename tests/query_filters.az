@@ -32,70 +32,43 @@ import std.io
 import engine.core
 import engine.ecs
 
-@Component pack Position { var x: std::Int }
-@Component pack Frozen { var since: std::Int }
-@Component pack Tagged { var id: std::Int }
-
-func countOf(cursor: QueryCursor&): std::Int = cursor.count()
+@Component
+pack Position { var x: std::Int }
+@Component
+pack Frozen { var since: std::Int }
+@Component
+pack Tagged { var id: std::Int }
 
 func main() {
     var world: World = .()
-
     fin a = world.spawn()
     fin b = world.spawn()
     fin c = world.spawn()
     fin d = world.spawn()
 
-    // The rows go into storages the test owns, handed to the world below.
-    var positions: Storage<Position> = .([], [], [], [], 0)
-    var frozen: Storage<Frozen> = .([], [], [], [], 0)
-    var tagged: Storage<Tagged> = .([], [], [], [], 0)
+    // All four carry a Position; b and d are Frozen; a and b are Tagged.
+    for (entity, x) in [(a, 1), (b, 2), (c, 3), (d, 4)] then world.insert(entity, Position(x))
+    world.insert(b, Frozen(10))
+    world.insert(d, Frozen(20))
+    world.insert(a, Tagged(100))
+    world.insert(b, Tagged(200))
 
-    // All four carry a Position.
-    storageInsert<Position>(positions, a, .(1))
-    storageInsert<Position>(positions, b, .(2))
-    storageInsert<Position>(positions, c, .(3))
-    storageInsert<Position>(positions, d, .(4))
+    println("all=${QueryOf<Position>::provide(world).count}")
 
-    // b and d are Frozen.
-    storageInsert<Frozen>(frozen, b, .(10))
-    storageInsert<Frozen>(frozen, d, .(20))
-
-    // a and b are Tagged.
-    storageInsert<Tagged>(tagged, a, .(100))
-    storageInsert<Tagged>(tagged, b, .(200))
-
-    // Asking for a writable storage is what creates one, so the world already
-    // holds an empty storage of each type when the filled ones are registered.
-    ensureStorage<Position>(world)
-    ensureStorage<Frozen>(world)
-    ensureStorage<Tagged>(world)
-
-    // Each answers whether it *replaced* a registration, and each does.
-    fin p = registerStorage<Position>(world, take positions)
-    fin f = registerStorage<Frozen>(world, take frozen)
-    fin t = registerStorage<Tagged>(world, take tagged)
-    println("replacedAnything=${p || f || t}")
-
-    var all = QueryOf<Position>::provide(world)
-    println("all=${countOf(all.cursor)}")
-
-    var thawed = QueryWithout<QueryOf<Position>, Frozen>::provide(world)
-    println("withoutFrozen=${countOf(thawed.cursor)}")
-
-    var chilled = QueryWith<QueryOf<Position>, Frozen>::provide(world)
-    println("withFrozen=${countOf(chilled.cursor)}")
+    var thawed = QueryWhere<Without<Frozen>, Position>::provide(world)
+    println("withoutFrozen=${thawed.count}")
+    println("withFrozen=${QueryWhere<With<Frozen>, Position>::provide(world).count}")
 
     // Filters nest, and nesting is what composes them.
-    var only = QueryWithout<QueryWith<QueryOf<Position>, Tagged>, Frozen>::provide(world)
-    println("taggedNotFrozen=${countOf(only.cursor)}")
+    println("taggedNotFrozen=${QueryWhere<With<Tagged, Without<Frozen>>, Position>::provide(world).count}")
+    println("either=${QueryWhere<AnyOf<Tagged, Frozen>, Position>::provide(world).count}")
 
     // Walking yields exactly the rows the count promised. This is the half that
     // was silently dead natively: an unbound `hasNext` returned false and the
     // loop never ran, so the count agreed while the walk did nothing.
     var walked = 0
-    for row in thawed {
-        if row.isValid then walked++
+    for (entity, position) in thawed {
+        if entity.isValid && position.x % 2 == 1 then walked++
     }
     println("walkedThawed=${walked}")
 }

@@ -1,0 +1,112 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * What is underfoot, and what is in the way, of all a scene is made of: its
+ * boxes and ramps, its cooked triangle meshes, its landscapes and roads.
+ *
+ * [Ground] is a resource of the world that [gatherGround] keeps loaded around
+ * whoever plays. Ask it with [rayGround]: a character for the floor, a camera for
+ * room, a hand for whether it reaches.
+ *
+ * @since 0.1.0
+ */
+module engine.gameplay.ground
+
+import std.container.array
+import std.math
+import std.traits::{Copy, Clone}
+import engine.core
+import engine.ecs
+import engine.gameplay.solids
+import engine.landscape.collision::{ColliderSync, CollisionSurface, rayLandscape, syncLandscapeColliders}
+import engine.landscape.staticcollision::{prepareSolidCollision, sweepSceneCollision}
+import engine.math
+import engine.math.vec
+import engine.scene.transforms
+
+/** The landscapes and roads loaded for whoever plays; a resource of the world. */
+@Experimental(since: "0.1")
+pack Ground {
+    /** Where the project's assets are. */
+    var root: String = "."
+    /** How far around [around] the ground is kept, in metres. */
+    var reach: Double = 160.0
+    /** Whom the ground is loaded around; without one, everything is. */
+    var around: Entity = ::invalid
+    var surfaces: Array<CollisionSurface> = []
+    var sync: ColliderSync = .()
+}
+
+/** Reads the ground that came near and drops what is far, before the fixed steps that need it. */
+@System(phase: .PreUpdate, inSet: "GatherGround")
+func gatherGround(world: World!) {
+    if !hasResource<Ground>(world) then insertResource(world, Ground())
+    // Taken out of the world while it is brought up to date from the world.
+    var ground = takeResource<Ground>(world)
+    fin near = ground.around.isValid && world.isAlive(ground.around)
+    fin focus = if near then worldPosition(world, ground.around) else Vec3::zero
+    prepareSolidCollision(world, ground.root, focus)
+    syncLandscapeColliders(world, ground.root, ground.surfaces, ground.sync, focus, if near then ground.reach else -1.0)
+    insertResource(world, take ground)
+}
+
+/**
+ * The first thing a ray from [from] along [motion] meets, other than [besides]:
+ * [margin] metres before it, where something as wide has to have room.
+ */
+@Experimental(since: "0.1")
+func rayGround(world: World!, from: Vec3&, motion: Vec3&, margin: Double = 0.0, besides: Entity = ::invalid): RayHit {
+    var first: RayHit = .()
+    if hasResource<Solids>(world) then first = borrowResource<Solids>(world).struck(from, motion, margin, besides)
+    fin mesh = sweepSceneCollision(world, from, motion, margin, margin)
+    if mesh.hit && mesh.t < first.part && mesh.entity != besides {
+        first = .(mesh.t, .(mesh.nx, mesh.ny, mesh.nz), mesh.entity)
+    }
+    if hasResource<Ground>(world) {
+        fin land = rayLandscape(borrowResource<Ground>(world).surfaces, from, motion)
+        fin before = land.t - margin / max(motion.length, 0.000001)
+        if land.hit && before < first.part then first = .(max(0.0, before), .(land.nx, land.ny, land.nz), ::invalid)
+    }
+    return first
+}
+
+/** Whether nothing stands between [from] and [to], but for [besides]. */
+@Experimental(since: "0.1")
+func inSight(world: World!, from: Vec3&, to: Vec3&, besides: Entity = ::invalid): Bool {
+    fin hit = rayGround(world, from, to - from, besides: besides)
+    return !hit.met
+}
+
+test "the nearest of all is what a ray meets" {
+    var world: World = .()
+    assert inSight(world, .(0.0, 1.0, 0.0), .(0.0, 1.0, -10.0)) panic "nothing there"
+    insertResource(world, Solids([
+        testBox(.(0.0, 1.0, -8.0), .(1.0, 1.0, 1.0))
+        testBox(.(0.0, 1.0, -4.0), .(1.0, 1.0, 1.0), id: 8)
+    ]))
+    fin hit = rayGround(world, .(0.0, 1.0, 0.0), .(0.0, 0.0, -10.0), 0.2)
+    assert absValue(hit.part - 0.28) < 0.000001 && hit.entity == Entity(8, 0) panic "the near one: ${hit.part}"
+    assert !inSight(world, .(0.0, 1.0, 0.0), .(0.0, 1.0, -6.0)) panic "hidden"
+    assert inSight(world, .(0.0, 1.0, 0.0), .(0.0, 1.0, -6.0), besides: Entity(8, 0)) panic "but for itself"
+}
+
+test "a world without a landscape has no ground to load" {
+    var world: World = .()
+    gatherGround(world)
+    gatherGround(world)
+    assert borrowResource<Ground>(world).surfaces.size == 0 panic "none"
+}

@@ -1,0 +1,149 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * Which entities have something, one bit each.
+ *
+ * A query asks "who has all of these": the answer for sixty-four entities is one
+ * `and` of the words that hold their bits. Above the words sits a summary, one
+ * bit for each word with anybody in it, so a set of ten entities among a million
+ * is walked in ten steps, not a million.
+ *
+ * @since 0.1.0
+ */
+module engine.ecs.presence
+
+import std.container.array
+import std.math::{trailingZeros, bitCount}
+
+/** A set of entity ids. */
+pack Presence {
+    /** Bit `id & 63` of word `id >> 6` is set for every id in the set. */
+    var words: Array<Long> = []
+    /** Bit `w & 63` of word `w >> 6` is set where `words[w]` is not zero. */
+    var summary: Array<Long> = []
+    /** How many ids are in the set. */
+    var count: Int = 0
+}
+
+impl Presence {
+    func &.has(id: Int): Bool {
+        fin word = id >> 6
+        return id >= 0 && word < self.words.size && ((self.words[word] >> (id & 63)) & 1) != 0
+    }
+
+    /** The sixty-four bits of ids `word * 64` and on; none beyond the last word. */
+    func &.wordAt(word: Int): Long = if word < self.words.size then self.words[word] else 0
+
+    /** Adds [id], answering whether it was not there. */
+    func !.add(id: Int): Bool {
+        if id < 0 then return false
+        fin word = id >> 6
+        for i: Int in self.words.size..word {
+            if (i & 63) == 0 then self.summary.add(0)
+            self.words.add(0)
+        }
+        fin bit = bitAt(id)
+        if (self.words[word] & bit) != 0 then return false
+        self.words[word] |= bit
+        self.summary[word >> 6] |= bitAt(word)
+        self.count++
+        return true
+    }
+
+    /** Takes [id] out, answering whether it was there. */
+    func !.remove(id: Int): Bool {
+        if !self.has(id) then return false
+        fin word = id >> 6
+        self.words[word] ^= bitAt(id)
+        if self.words[word] == 0 then self.summary[word >> 6] ^= bitAt(word)
+        self.count--
+        return true
+    }
+
+    /** Empties the set, for no more than its ids cost: it keeps its room for the next ones. */
+    func !.clear() {
+        if self.count == 0 then return
+        for group: Int in 0..<self.summary.size {
+            var occupied = self.summary[group]
+            while occupied != 0 {
+                self.words[(group << 6) + trailingZeros(occupied)] = 0
+                occupied &= occupied - 1
+            }
+            self.summary[group] = 0
+        }
+        self.count = 0
+    }
+
+    /** The next id at or after [from], or -1. */
+    func &.next(from: Int): Int {
+        var word = if from < 0 then 0 else from >> 6
+        if word >= self.words.size then return -1
+        var bits = self.words[word]
+        // The ids below `from` in its own word are behind us.
+        if from > 0 then bits &= -bitAt(from)
+        if bits != 0 then return (word << 6) + trailingZeros(bits)
+        word++
+        // Then the summary finds the next word with anybody in it.
+        fin start = word >> 6
+        for group: Int in start..<self.summary.size {
+            var occupied = self.summary[group]
+            if group == start then occupied &= -bitAt(word)
+            if occupied == 0 then continue
+            word = (group << 6) + trailingZeros(occupied)
+            return (word << 6) + trailingZeros(self.words[word])
+        }
+        return -1
+    }
+}
+
+/** The bit [index] has in its word. */
+func bitAt(index: Int): Long {
+    fin one: Long = 1
+    return one << (index & 63)
+}
+
+test "a presence remembers who was added" {
+    var set: Presence = .()
+    assert set.add(3) && set.add(64) && set.add(63) && set.add(9000) panic "a new id is added"
+    assert !set.add(64) panic "an id is in the set once"
+    assert set.has(3) && set.has(63) && set.has(64) && set.has(9000) panic "every added id is there"
+    assert !set.has(4) && !set.has(-1) && !set.has(100000) panic "no other is"
+    assert set.count == 4 panic "four ids were added"
+    assert set.remove(63) && !set.remove(63) && !set.has(63) && set.count == 3 panic "an id leaves once"
+}
+
+test "a presence emptied takes the next ones" {
+    var set: Presence = .()
+    for i: Int in 0..<200 then set.add(i * 97)
+    set.clear()
+    assert set.count == 0 && set.next(0) == -1 && !set.has(97) panic "nobody is left"
+    assert set.add(97) && set.next(0) == 97 && set.next(98) == -1 && set.count == 1 panic "and it is used again"
+}
+
+test "a presence is walked in order" {
+    var set: Presence = .()
+    fin ids: Array<Int> = [0, 5, 63, 64, 127, 128, 4095, 4096, 300000]
+    for id in ids then set.add(id)
+    var found = set.next(0)
+    for id in ids {
+        assert found == id panic "expected ${id}, found ${found}"
+        found = set.next(found + 1)
+    }
+    assert found == -1 panic "nothing follows the last"
+    set.remove(300000)
+    assert set.next(4097) == -1 panic "a word emptied is passed over"
+}

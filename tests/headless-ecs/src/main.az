@@ -1,54 +1,70 @@
 module headless
+
 import std.io
+import engine.core
 import engine.ecs
+
+@Component
+pack Health { var points: Int }
+@Component
+pack Label { var text: String }
+
+pack Healed { var points: Int }
+
+@Resource
+pack Tally { var healed: Int = 0 }
+
+/** Heals who is hurt, and buries who is past it. */
+@System
+func tend(hurt: @query [Health!], commands: Commands, healed: Events<Healed>!) {
+    hurt.unpack { entity, health ->
+        if health.points <= 0 then commands.despawn(entity)
+        else if health.points < 100 {
+            healed.send(.(100 - health.points))
+            health.points = 100
+        }
+    }
+}
+
+@System(runAfter: "tend")
+func count(healed: Received<Healed>, tally: ResMut<Tally>) {
+    healed.forEach { event -> tally.edit().healed += event.points }
+}
 
 func main() {
     var world: World = .()
     fin first = world.spawn()
-    var values = storageInit<Int>(0)
-    var labels = storageInit<String>("")
-    storageInsert<String>(labels, first, "original")
-    storageInsert<Int>(values, first, 42)
-    assert storageGet<Int>(values, first) == 42 panic "insert must preserve a component"
-    storageInsert<Int>(values, first, 99)
-    assert storageCount<Int>(values) == 1 panic "replace must preserve one slot"
-    assert storageGet<Int>(values, first) == 99 panic "replace must update the component"
-    fin indexed = storageEntityAt<Int>(values, 1)
-    assert indexed.id == first.id panic "indexed entity must preserve identity"
-    assert storageGet<String>(labels, indexed) == "original" panic "entity must identify components across storages"
-    storageInsert<String>(labels, indexed, "updated")
-    assert storageCount<String>(labels) == 1 panic "second storage replacement must retain one entity"
-    assert storageRemove<Int>(values, first) panic "remove must find the component"
-    assert !storageHas<Int>(values, first) panic "removed component must disappear"
-    assert first.isValid panic "storage removal must preserve the caller's handle"
-    assert indexed.isValid panic "indexed entity snapshot must remain valid after removal"
-    assert storageGet<String>(labels, first) == "updated" panic "removal must preserve another storage's entity"
-    assert storageRemove<String>(labels, indexed) panic "independent storage must remove its own handle"
-    assert first.isValid && indexed.isValid panic "independent removals must preserve entity values"
+    world.insert(first, Label("original"))
+    world.insert(first, Health(42))
+    assert world.get<Health>(first).points == 42 panic "insert must preserve a component"
+    assert world.insert(first, Health(99)) panic "a second insert must say it replaced"
+    assert world.storage<Health>().count == 1 panic "replace must preserve one row"
+    assert world.get<Health>(first).points == 99 panic "replace must update the component"
+    assert world.get<Label>(first).text == "original" panic "an entity must identify components across storages"
+    assert world.remove<Health>(first) panic "remove must find the component"
+    assert !world.has<Health>(first) panic "a removed component must disappear"
+    assert world.isAlive(first) panic "removing a component must preserve its entity"
+    assert world.get<Label>(first).text == "original" panic "removal must preserve another storage's row"
+
     world.despawn(first)
     assert !world.isAlive(first) panic "despawn must invalidate the handle"
     fin second = world.spawn()
-    assert second.id == first.id panic "world must reuse a free slot"
-    assert second.generation != first.generation panic "reused slots must change generation"
-    assert !world.isAlive(first) panic "a stale handle must remain invalid"
-    var commands = commandBufferInit()
-    commands.despawn(second)
-    commands.apply(world)
-    assert !world.isAlive(second) panic "deferred despawn must apply to the world"
-    assert second.isValid panic "command cleanup must preserve the caller's handle"
-    commands.apply(world)
-    assert commands.despawns.size == 0 panic "applied command buffer must clear its owners"
-    fin third = world.spawn()
-    var query = queryScene(world)
-    assert query.count() == 1 panic "scene query must include the live entity"
-    fin fetched = query.next()
-    assert fetched.id == third.id && fetched.generation == third.generation panic "query must return an independent matching handle"
-    fin single = query.single()
-    assert single.ok && single.entity.id == third.id panic "single query must preserve its entity snapshot"
-    query.invalidateAt(1)
-    assert fetched.isValid && single.entity.isValid panic "query invalidation must preserve escaped handle snapshots"
-    query.reset()
-    assert !query.next().isValid panic "invalidated query row must not be yielded"
-    assert world.isAlive(third) panic "query cleanup must preserve the world entity"
+    assert second.id == first.id && second != first panic "a slot used again must be another entity"
+    assert !world.isAlive(first) && !world.has<Label>(second) panic "a stale handle must stay invalid, and leave nothing"
+
+    insertResource(world, Tally())
+    world.insert(second, Health(60))
+    fin dying = world.spawn()
+    world.insert(dying, Health(0))
+    fin plan = systemPlan()
+    world.progress(0.016)
+    runSystems(plan, world)
+    assert world.get<Health>(second).points == 100 panic "a query must write the stored component"
+    assert !world.isAlive(dying) panic "a command must be done once its system has ended"
+    assert resource<Tally>(world).healed == 40 panic "an event must reach the system after"
+    world.progress(0.016)
+    runSystems(plan, world)
+    assert resource<Tally>(world).healed == 40 panic "an event must reach a system once"
+
     println("headless ecs passed")
 }

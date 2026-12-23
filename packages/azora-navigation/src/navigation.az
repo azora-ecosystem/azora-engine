@@ -19,6 +19,7 @@ module azora.navigation
 
 import std.container.array
 import std.serializer
+import std.traits::{Clone, Copy, Equal, Hash}
 import engine.core
 
 /** Stable identity of one occurrence in a back stack. */
@@ -410,7 +411,7 @@ pack NavMutation<K> {
 impl NavBackStack<K> {
     /** Creates an isolated staging copy for one transaction. */
     func &.beginMutation(): NavMutation<K> {
-        var items: Array<NavStackItem<K>> = Array::fill<NavStackItem<K>>(self.capacity)
+        var items: Array<NavStackItem<K>> = .() * self.capacity
         for i: Int in 0..<self.count then items[i] = self.itemAt(i)
         return NavMutation<K>(items
             self.count, self._nextId, self.currentItem.id
@@ -1054,11 +1055,11 @@ func<K> navDisplay(
     return NavDisplay<K>(
         (-1)
         (-1)
-        (-1)
-        Array::fill<NavEntry<K>>(capacity)
+        (-1),
+        .() * capacity
         0
-        navOwnerStore(capacity)
-        Array::fill<NavEntryDecorator<K>>(capacity)
+        navOwnerStore(capacity),
+        .() * capacity
         0,
         .(.SinglePane, -1, -1, -1, 0, 0, 0, 0)
         navTransitionState(),
@@ -1096,7 +1097,7 @@ impl NavDisplay<K> {
             return false
         }
 
-        var next: Array<NavEntry<K>> = Array::fill<NavEntry<K>>(self.entries.size)
+        var next: Array<NavEntry<K>> = .() * self.entries.size
         var index = 0
         while index < stack.count {
             fin item = stack.itemAt(index)
@@ -1464,7 +1465,7 @@ func<T> navResultChannel(
     capacity: Int = 1
     policy: NavResultPolicy = .Once
 ): NavResultChannel<T> {
-    return .(key, sender, receiver, policy, Array::fill<T>(capacity), 0, 0, false)
+    return .(key, sender, receiver, policy, .() * capacity, 0, 0, false)
 }
 
 impl NavResultChannel<T> {
@@ -1543,7 +1544,7 @@ func<K> navSnapshot(
     codec: NavRouteCodec<K>
     stackId: Long = 1
 ): NavStackSnapshot ?! NavError {
-    var items: Array<NavItemSnapshot> = Array::fill<NavItemSnapshot>(stack.count)
+    var items: Array<NavItemSnapshot> = .() * stack.count
     var index = 0
     while index < stack.count {
         fin item = stack.itemAt(index)
@@ -1588,7 +1589,7 @@ func<K> navRestore(
     if snapshot.formatVersion != 1 || snapshot.routeVersion != codec.version() then return .SnapshotVersion
     if snapshot.itemCount < 1 || snapshot.itemCount > snapshot.items.size || snapshot.itemCount > capacity then return .SnapshotMalformed
 
-    var decoded: Array<NavStackItem<K>> = Array::fill<NavStackItem<K>>(capacity)
+    var decoded: Array<NavStackItem<K>> = .() * capacity
     var maximum: Long = 0
     for i: Int in 0..<snapshot.itemCount {
         fin saved = snapshot.items[i]
@@ -1802,44 +1803,46 @@ impl TestNavDisplay<K> {
     }
 }
 
-func navTestContent(context: NavEntryContext<Int>!) { }
+test scope {
+    func navTestContent(context: NavEntryContext<Int>!) { }
 
-func navTestEntry(item: NavStackItem<Int>&): NavEntry<Int> ?! NavError {
-    var metadata = navMetadata()
-    metadata = when item.key {
-        1 -> metadata.inPane(.Primary)
-        2 -> metadata.inPane(.Detail)
-        3 -> metadata.asDialog()
+    func navTestEntry(item: NavStackItem<Int>&): NavEntry<Int> ?! NavError {
+        var metadata = navMetadata()
+        metadata = when item.key {
+            1 -> metadata.inPane(.Primary)
+            2 -> metadata.inPane(.Detail)
+            3 -> metadata.asDialog()
+        }
+        return navEntry<Int>(item, { context -> navTestContent(context) }, take metadata)
     }
-    return navEntry<Int>(item, { context -> navTestContent(context) }, take metadata)
-}
 
-pack NavTestBackHandler {
-    var available: Bool
-}
-
-impl NavBackHandler for NavTestBackHandler {
-    func &.enabled(): Bool = self.available
-    func !.begin(event: NavBackGesture&): Bool = self.available
-    func !.progress(event: NavBackGesture&) { }
-    func !.cancel() { }
-    func !.complete() { }
-}
-
-pack NavIntCodec
-
-impl NavRouteCodec<Int> for NavIntCodec {
-    func &.version(): Int = 1
-
-    func &.encode(key: Int&): SerialValue ?! NavError = .Number("${key}")
-
-    func &.decode(value: SerialValue&): Int ?! NavError {
-        fin decoded = serialAsInt(value) catch -1
-        return if decoded < 0 then .SnapshotMalformed else decoded
+    pack NavTestBackHandler {
+        var available: Bool
     }
-}
 
-func navTestIntEqual(a: Int&, b: Int&): Bool = a == b
+    impl NavBackHandler for NavTestBackHandler {
+        func &.enabled(): Bool = self.available
+        func !.begin(event: NavBackGesture&): Bool = self.available
+        func !.progress(event: NavBackGesture&) { }
+        func !.cancel() { }
+        func !.complete() { }
+    }
+
+    pack NavIntCodec
+
+    impl NavRouteCodec<Int> for NavIntCodec {
+        func &.version(): Int = 1
+
+        func &.encode(key: Int&): SerialValue ?! NavError = .Number("${key}")
+
+        func &.decode(value: SerialValue&): Int ?! NavError {
+            fin decoded = serialAsInt(value) catch -1
+            return if decoded < 0 then .SnapshotMalformed else decoded
+        }
+    }
+
+    func navTestIntEqual(a: Int&, b: Int&): Bool = a == b
+}
 
 test "navigation assigns identity by occurrence" {
     var stack = navBackStack<Int>(1, 5)
@@ -1979,7 +1982,7 @@ test "snapshots preserve stable ids and advance allocation" {
 }
 
 test "deep-link plans apply atomically" {
-    var pushes: Array<Int> = Array::fill<Int>(2)
+    var pushes: Array<Int> = .() * 2
     pushes[0] = 8
     pushes[1] = 9
     fin plan = NavStackPlan<Int>(7, pushes, Array<NavNestedPlan>(), false)
@@ -1991,10 +1994,10 @@ test "deep-link plans apply atomically" {
 }
 
 test "top-level stack sets preserve independent histories" {
-    var roots: Array<Int> = Array::fill<Int>(2)
+    var roots: Array<Int> = .() * 2
     roots[0] = 0
     roots[1] = 1
-    var routeRoots: Array<Int> = Array::fill<Int>(2)
+    var routeRoots: Array<Int> = .() * 2
     routeRoots[0] = 10
     routeRoots[1] = 20
     var stacks = navStackSet<Int, Int>(

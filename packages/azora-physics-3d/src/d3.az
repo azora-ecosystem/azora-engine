@@ -25,11 +25,13 @@
 module engine.physics.d3
 
 import std.container.array
+import std.traits::Clone
 import engine.core
 import engine.ecs
 import engine.math.vec
 import engine.physics.core
 import engine.scene
+import engine.math::vec3Zero
 
 // ── Shapes ──────────────────────────────────────────────────────────────
 
@@ -442,8 +444,8 @@ func sweepBox3d(moving: Aabb3D, motion: Vec3, target: Aabb3D): Sweep3D {
     // out along the contact normal.
     if moving.overlaps(target) then return Sweep3D.Clear
 
-    var entryX = 0.0
-    var exitX = 1.0
+    var entryX: Double = 0
+    var exitX: Double = 1
     if motion.x == 0.0 {
         if moving.max.x <= target.min.x || moving.min.x >= target.max.x then return Sweep3D.Clear
     } else {
@@ -453,8 +455,8 @@ func sweepBox3d(moving: Aabb3D, motion: Vec3, target: Aabb3D): Sweep3D {
         exitX = realMaxOf(near, far)
     }
 
-    var entryY = 0.0
-    var exitY = 1.0
+    var entryY: Double = 0
+    var exitY: Double = 1
     if motion.y == 0.0 {
         if moving.max.y <= target.min.y || moving.min.y >= target.max.y then return Sweep3D.Clear
     } else {
@@ -464,8 +466,8 @@ func sweepBox3d(moving: Aabb3D, motion: Vec3, target: Aabb3D): Sweep3D {
         exitY = realMaxOf(near, far)
     }
 
-    var entryZ = 0.0
-    var exitZ = 1.0
+    var entryZ: Double = 0
+    var exitZ: Double = 1
     if motion.z == 0.0 {
         if moving.max.z <= target.min.z || moving.min.z >= target.max.z then return Sweep3D.Clear
     } else {

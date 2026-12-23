@@ -1,0 +1,196 @@
+# ECS
+
+[Guide program](../../tests/ecs_guide.az) · [Benchmark](../../tests/ecs-benchmark/src/main.az) · [0.1 plan](../../ROADMAPs/0.1/ecs/README.md) · [Gameplay package](../azora-gameplay/README.md)
+
+Entities, components, relations, events, resources and the systems that run over them. The package depends on `azora-core` alone, so a program without a window can use it, and Studio reads the same world a game runs. Every snippet below comes from [one program](../../tests/ecs_guide.az), which the tests run interpreted and as a native build.
+
+```azora
+import engine.core      // @Component, @System, @Relation, @Event, @Resource
+import engine.ecs       // everything else
+```
+
+## Components and entities
+
+A component is a pack. An entity is a number the world gives out, with the count of times it has been given out before, so a handle kept too long names nothing and not a stranger.
+
+```azora
+/** Where something is along the road, in metres. */
+@Component
+pack Position derives Clone { var x: Double = 0 }
+
+fin thief = world.spawnNamed("thief")
+world.insert(thief, Position(20))
+world.edit<Position>(thief).x += 5      // marks it as changed
+fin at = world.get<Position>(thief).x   // reads it
+world.despawn(thief)
+```
+
+| You want | Write |
+| --- | --- |
+| Give, take, ask | `world.insert(e, value)` · `world.remove<T>(e)` · `world.has<T>(e)` |
+| Read, write, look for | `world.get<T>(e)` · `world.edit<T>(e)` · `world.find<T>(e)`, null where there is none |
+| A tree of entities | `world.setParent(child, parent)` · `world.childrenOf(e)` · `world.despawnTree(e)` |
+| A copy, with its links | `world.cloneEntity(e)` · `world.cloneTree(e)` |
+
+`derives Clone` lets a component be copied with its entity. One without it stays behind.
+
+## Systems
+
+A function marked `@System` runs. Nothing registers it. What it works with are its parameters, and each time it runs it is given them.
+
+```azora
+@System(phase: .FixedUpdate)
+func drive(cars: @query [Position!, Speed&] without Stopped, world: World!) {
+    cars.unpack { _, position, speed -> position.x += speed.x * world.fixedTimestep }
+}
+```
+
+| Parameter | What the system gets |
+| --- | --- |
+| `@query [Position!, Speed&]` | Every entity that has both; `!` to write, `&` to read |
+| `… with T` · `… without T` · `… with [Prey, Changed<Fear>]` | The same, narrowed |
+| `QueryWhere<Related<Chases>, Position&>` | Any filter: `With`, `Without`, `AnyOf`, `Added`, `Changed`, `Related` |
+| `Single<Player&, Transform!>` | The one entity that has them |
+| `Res<T>` · `ResMut<T>` | A resource to read, or to `edit()` |
+| `Commands` | Changes to make once the system ends |
+| `Received<E>` · `Events<E>!` | Events sent since it last ran; the channel to send on |
+| `Removals<T>` | Entities that lost their `T` since it last ran |
+| `world: World!` | The world itself |
+
+`Added`, `Changed`, `Received` and `Removals` count from the last run of the system that asks. A system that runs once a second sees what a whole second brought, and two systems that ask the same question both get the answer.
+
+A runner with more to give than a world adds parameters of its own: the frame loop of `engine.game` also gives `time: Time&`.
+
+`unpack` is the fastest walk. `for row in cars` gives tuples (`row.0` is the entity) and can be left early.
+
+### When a system runs
+
+```azora
+@System(phase: .FixedUpdate, runAfter: "drive")
+func catchUp(chasers: QueryWhere<Related<Chases>, Position&>, commands: Commands, world: World!) { … }
+```
+
+Phases go in this order, once a frame:
+
+| Phase | What belongs in it |
+| --- | --- |
+| `.Startup` | Once, before the first frame |
+| `.PreUpdate` | What the others will want to know, such as input |
+| `.FixedUpdate` | The simulation, in steps of one length: none, one or several in a frame |
+| `.Update` · `.PostUpdate` | The game, then what follows from what moved: cameras, attachments |
+| `.RenderSky` … `.Render` | Drawing; [core.az](../azora-core/src/core.az) says what each stage can count on |
+| `.Audio` · `.Last` | Sound, then what waits for the frame to be over |
+
+Within a phase, `runBefore` and `runAfter` name systems or sets (`inSet`), and `order` breaks what is left even. Systems that wait for each other in a circle are reported by name, and a game refuses to start with them. `interval` runs a system once, every so many frames, or every so much time.
+
+Systems are found when the program is compiled, so the plan is known before it runs: `systemPlan().orderOf(.FixedUpdate)` lists it. `plan.batches(phase)` groups the systems that touch nothing in common, by what their parameters say they read and write. They still run one after another today.
+
+A game with a window has all this done by the frame loop. A program without one does it itself, and passes over the drawing stages before `.Render`:
+
+```azora
+var world: World = .()
+fin plan = systemPlan()
+for frame: Int in 0..<150 {
+    world.progress(1.0 / 60.0)
+    runSystems(plan, world)
+}
+```
+
+### Changing the world while it is walked
+
+Do not add or take components of the entities a query walks. Ask for `Commands`: what is asked is done when the system ends, in the order it was asked, and what was asked of an entity that has gone meanwhile is passed over.
+
+```azora
+commands.insert(police, Stopped())
+commands.remove<Speed>(police)
+commands.despawn(thief)
+```
+
+## Relations
+
+A relation links two entities and can carry a value. It is found from both ends, without a list to keep in step on either.
+
+```azora
+/** Who is after whom, and how close is close enough, in metres. */
+@Relation
+pack Chases derives Clone { var reach: Double = 5 }
+
+/** A car's wheel, which goes when the car does. */
+@Relation(exclusive: true, onTargetGone: .Despawn)
+pack WheelOf derives Clone
+
+world.relate(police, thief, Chases(reach: 6))
+world.countTo<Chases>(thief)            // how many are after it
+fin driver = world.sourcesOf<Drives>(thief)[0]
+linksOf<Chases>(world).eachTarget(police) { id, chase -> … }
+```
+
+| Rule | What it says |
+| --- | --- |
+| `exclusive: true` | One target at most; a new link takes the place of the old |
+| `acyclic: true` | Nobody may be reached from itself, so the links make a tree |
+| `onTargetGone: .Despawn` | Those linked to it go with it; with `.Detach`, the default, only the link goes |
+
+A clone takes its links with it. One to an entity inside the tree that was cloned leads to that entity's copy; one that leaves the tree still leads where it did, or is dropped with `outside: .Drop`.
+
+## Events and resources
+
+```azora
+@Event
+pack Caught {
+    var car: Entity
+    var at: Double
+}
+
+@System
+func count(caught: Received<Caught>, tally: ResMut<Tally>, world: World!) {
+    caught.forEach { each ->
+        tally.edit().caught++
+        println("${world.getName(each.car)} caught in step ${world.tick}, at ${round(each.at)} m")
+    }
+}
+```
+
+An event stays for the frame it was sent in and the next, so a reader sees it wherever it stands in the frame. A resource is a value the world has one of: `insertResource(world, Tally())`, `resource<Tally>(world)`, `editResource<Tally>(world)`, `takeResource<Tally>(world)`.
+
+## How it stores things
+
+Each component type has a [storage](src/storage.az) of its own: its values side by side, the entities they belong to, and a table from entity to place. Beside it stands a [set](src/presence.az) of who has it, one bit each. A query is the `and` of such sets, sixty-four entities at a time, so nothing has to be kept for each query and giving or taking a component moves no other.
+
+A storage keeps the order things came in, which costs a pass over what follows when one leaves. Where the order means nothing, `ensureStorage<Burning>(world).unordered()` puts the last value in the gap.
+
+| File | What is in it |
+| --- | --- |
+| [world.az](src/world.az) · [entity.az](src/entity.az) | Entities, names, parents, the clock, the commit of commands |
+| [storage.az](src/storage.az) · [component.az](src/component.az) · [presence.az](src/presence.az) · [rows.az](src/rows.az) | Where components live, and who has them |
+| [query.az](src/query.az) · [filter.az](src/filter.az) | Queries, `Single`, and what narrows them |
+| [relation.az](src/relation.az) · [link.az](src/link.az) · [copy.az](src/copy.az) | Links both ways, and copies that keep them |
+| [schedule.az](src/schedule.az) · [access.az](src/access.az) | The plan, its order, and who may run beside whom |
+| [command.az](src/command.az) · [log.az](src/log.az) | What is asked for now and done later |
+| [events.az](src/events.az) · [channel.az](src/channel.az) · [removals.az](src/removals.az) · [resource.az](src/resource.az) | Events, what was removed, resources |
+
+## What it costs
+
+Nanoseconds for one entity, the middle of nine runs: Apple M1 Max, macOS, release build, 23 December 2026.
+
+| Operation | 10,000 entities | 100,000 entities |
+| --- | --- | --- |
+| Walk two components, `unpack` | 5.2 | 5.2 |
+| Walk two components, `for row in` | 12.1 | 11.9 |
+| Walk where one in a hundred matches | 12.8 | 9.6 |
+| Read by entity, in no order | 9.0 | 32.9 |
+| Spawn with two components | 192 | 211 |
+| Add and remove a component | 63 | 86 |
+| The same through `Commands` | 131 | 144 |
+| Link and unlink two entities | 105 | 153 |
+| Spawn and despawn through `Commands` | 216 | 285 |
+
+Run it on your machine with `bash tools/build.sh tests/ecs-benchmark release` and then `tests/ecs-benchmark/.azora-build/ecs-benchmark`. A component is a heap block of its own today, which is most of what a walk, a spawn and a command cost. The [plan](../../ROADMAPs/0.1/ecs/README.md) says what comes next.
+
+## Verification
+
+- [x] Unit tests beside the code of the modules.
+- [x] The [guide program](../../tests/ecs_guide.az), [query filters](../../tests/query_filters.az) and the [ECS integration projects](../../tests/) print the same interpreted and natively: `bash tests/run.sh`.
+- [x] The Engine's templates and Studio run on it.
+- [ ] WebAssembly: the ECS does not build for it yet.
+- [ ] Systems of one batch on several threads.

@@ -36,11 +36,13 @@ module engine.animation.d3
 import std.traits
 
 import std.container.array
+import std.math::radians
 import engine.core
 import engine.math.vec
 import engine.math.mat
 import engine.math.quat
 import engine.animation.core
+import engine.math::{mat4CopyInto, mat4Identity, mat4Mul, mat4MulInto, mat4Scale, mat4Translation, vec3Zero}
 
 /** A bone index that names no bone. */
 inline fin noBone = -1
@@ -162,20 +164,19 @@ pack Bone {
 pack Skeleton {
     var name: String
     var bones: Array<Bone>
-    var count: Int
 }
 
-/** An empty skeleton with room for [capacity] bones. */
-func skeletonNew(name: String, capacity: Int): Skeleton {
-    var bones: Array<Bone> = Array::fill<Bone>(animIntMax(capacity, 0))
-    return .(name, bones, 0)
-}
+/** A skeleton with no bones yet; see [skeletonAddBone]. */
+func skeletonNew(name: String): Skeleton = .(name, [])
 
 func animIntMax(a: Int, b: Int): Int = if a > b then a else b
 
 func animIntMin(a: Int, b: Int): Int = if a < b then a else b
 
 impl Skeleton {
+    /** How many bones there are. */
+    prop &.count: Int = self.bones.size
+
     /** The bone at [index], or a detached identity bone. */
     func &.at(index: Int): Bone {
         if index < 0 || index >= self.count then return .("", noBone, boneTransformIdentity(), mat4Identity())
@@ -201,7 +202,7 @@ impl Skeleton {
             depth++
             walk = self.bones[walk].parent
         }
-        var chain: Array<Int> = Array::fill<Int>(depth)
+        var chain: Array<Int> = .() * depth
         var cursor = 0
         walk = index
         while self.has(walk) {
@@ -221,18 +222,12 @@ impl Skeleton {
  * cannot be expressed at all.
  */
 func skeletonAddBone(
-    skeleton: Skeleton
+    skeleton: Skeleton!
     name: String
     parent: Int
     bindLocal: BoneTransform
 ): Int ?! SkeletonFault {
     if parent != noBone && (parent < 0 || parent >= skeleton.count) then return .BadHierarchy
-    if skeleton.count >= skeleton.bones.size {
-        fin room = animIntMax(skeleton.bones.size * 2, 8)
-        var grown: Array<Bone> = Array::fill<Bone>(room)
-        for i in 0..(skeleton.count - 1) then grown[i] = skeleton.bones[i]
-        skeleton.bones = grown
-    }
 
     // The bind pose's world transform is known now, so its inverse is computed
     // once here rather than per frame.
@@ -241,14 +236,12 @@ func skeletonAddBone(
     } else {
         skeletonBindWorld(skeleton, parent).compose(bindLocal)
     }
-    fin index = skeleton.count
-    skeleton.bones[index] = Bone(name, parent, bindLocal, inverseOfRigid(world))
-    skeleton.count = index + 1
-    return index
+    skeleton.bones.add(.(name, parent, bindLocal, inverseOfRigid(world)))
+    return skeleton.count - 1
 }
 
 /** The bind-pose world transform of [index], by walking up its parents. */
-func skeletonBindWorld(skeleton: Skeleton, index: Int): BoneTransform {
+func skeletonBindWorld(skeleton: Skeleton&, index: Int): BoneTransform {
     if !skeleton.has(index) then return boneTransformIdentity()
     fin bone = skeleton.bones[index]
     return if bone.parent == noBone then bone.bindLocal else skeletonBindWorld(skeleton, bone.parent).compose(bone.bindLocal)
@@ -296,24 +289,26 @@ func safeReciprocal(value: Double): Double = if animAbs(value) < 0.000001 then 0
 @Component
 pack Pose {
     var locals: Array<BoneTransform>
-    var count: Int
 }
 
 /** A pose sized for [skeleton], holding its bind transforms. */
-func poseFromBind(skeleton: Skeleton): Pose {
-    var locals: Array<BoneTransform> = Array::fill<BoneTransform>(animIntMax(skeleton.count, 0))
+func poseFromBind(skeleton: Skeleton&): Pose {
+    var locals: Array<BoneTransform> = .() * animIntMax(skeleton.count, 0)
     for i in 0..(skeleton.count - 1) then locals[i] = skeleton.bones[i].bindLocal
-    return .(locals, skeleton.count)
+    return .(take locals)
 }
 
 /** A pose of [count] identity transforms. */
 func poseIdentity(count: Int): Pose {
-    var locals: Array<BoneTransform> = Array::fill<BoneTransform>(animIntMax(count, 0))
+    var locals: Array<BoneTransform> = .() * animIntMax(count, 0)
     for i in 0..(count - 1) then locals[i] = boneTransformIdentity()
-    return .(locals, count)
+    return .(take locals)
 }
 
 impl Pose {
+    /** How many bones it holds. */
+    prop &.count: Int = self.locals.size
+
     /** The local transform of [bone], or identity when out of range. */
     func &.at(bone: Int): BoneTransform = if bone < 0 || bone >= self.count then boneTransformIdentity() else self.locals[bone]
 
@@ -325,9 +320,9 @@ impl Pose {
 
     /** An independent copy. */
     func &.clone(): Pose {
-        var locals: Array<BoneTransform> = Array::fill<BoneTransform>(self.count)
+        var locals: Array<BoneTransform> = .() * self.count
         for i in 0..(self.count - 1) then locals[i] = self.locals[i]
-        return .(locals, self.count)
+        return .(take locals)
     }
 }
 
@@ -338,7 +333,7 @@ impl Pose {
  * local: blending world transforms would bend the bones rather than rotate the
  * joints.
  */
-func blendPose(a: Pose, b: Pose, weight: Double, into: Pose): Unit ?! SkeletonFault {
+func blendPose(a: Pose&, b: Pose&, weight: Double, into: Pose!): Unit ?! SkeletonFault {
     if a.count != b.count || into.count != a.count then return .BoneCountMismatch
     fin t = animClamp01(weight)
     for i in 0..(a.count - 1) then into.locals[i] = blendTransform(a.locals[i], b.locals[i], t)
@@ -352,12 +347,12 @@ func blendPose(a: Pose, b: Pose, weight: Double, into: Pose): Unit ?! SkeletonFa
  * that is what "from this joint down" means and it needs no per-bone flags.
  */
 func blendPoseMasked(
-    skeleton: Skeleton
-    a: Pose
-    b: Pose
+    skeleton: Skeleton&
+    a: Pose&
+    b: Pose&
     weight: Double
     root: Int
-    into: Pose
+    into: Pose!
 ): Unit ?! SkeletonFault {
     if a.count != b.count || into.count != a.count then return .BoneCountMismatch
     if !skeleton.has(root) then return .UnknownBone
@@ -373,7 +368,7 @@ func blendPoseMasked(
 }
 
 /** True when [bone] is [root] or lies beneath it. */
-func boneDescendsFrom(skeleton: Skeleton, bone: Int, root: Int): Bool {
+func boneDescendsFrom(skeleton: Skeleton&, bone: Int, root: Int): Bool {
     var walk = bone
     while skeleton.has(walk) {
         if walk == root then return true
@@ -388,8 +383,8 @@ func boneDescendsFrom(skeleton: Skeleton, bone: Int, root: Int): Bool {
  * One forward pass: a parent always precedes its children, so its world
  * transform is already final by the time a child reads it.
  */
-func poseToWorld(skeleton: Skeleton, pose: Pose): Array<BoneTransform> {
-    var world: Array<BoneTransform> = Array::fill<BoneTransform>(animIntMax(skeleton.count, 0))
+func poseToWorld(skeleton: Skeleton&, pose: Pose&): Array<BoneTransform> {
+    var world: Array<BoneTransform> = .() * animIntMax(skeleton.count, 0)
     for i in 0..(skeleton.count - 1) {
         fin bone = skeleton.bones[i]
         fin local = pose.at(i)
@@ -406,9 +401,9 @@ func poseToWorld(skeleton: Skeleton, pose: Pose): Array<BoneTransform> {
  * world matrix becomes its skinning matrix: the product is worked out in one
  * matrix shared by every bone and copied back, so a bone makes one matrix.
  */
-func poseToSkinning(skeleton: Skeleton, pose: Pose): Array<Mat4> {
+func poseToSkinning(skeleton: Skeleton&, pose: Pose&): Array<Mat4> {
     fin world = poseToWorld(skeleton, pose)
-    var matrices: Array<Mat4> = Array::fill<Mat4>(animIntMax(skeleton.count, 0))
+    var matrices: Array<Mat4> = .() * animIntMax(skeleton.count, 0)
     var product = mat4Identity()
     for i in 0..(skeleton.count - 1) {
         var bone = world[i].matrix()
@@ -446,14 +441,14 @@ func transform3dTrack(bone: Int, capacity: Int): Transform3DTrack {
 }
 
 /** Adds a fully specified key at [time]. */
-func transform3dKey(track: Transform3DTrack, time: Double, value: BoneTransform, mode: Interpolation) {
+func transform3dKey(track: Transform3DTrack!, time: Double, value: BoneTransform, mode: Interpolation) {
     trackInsert<Vec3>(track.position, .(time, value.position, mode))
     trackInsert<Quat>(track.rotation, .(time, value.rotation, mode))
     trackInsert<Vec3>(track.scale, .(time, value.scale, mode))
 }
 
 /** The 3D vector a `Track<Vec3>` holds at [time]. */
-func sampleVec3(track: Track<Vec3>, time: Double): Vec3 {
+func sampleVec3(track: Track<Vec3>&, time: Double): Vec3 {
     fin span = trackSpanAt<Vec3>(track, time)
     if !span.valid then return vec3Zero()
     fin fromKey: Keyframe<Vec3> = trackAt<Vec3>(track, span.fromIndex)
@@ -468,7 +463,7 @@ func sampleVec3(track: Track<Vec3>, time: Double): Vec3 {
 }
 
 /** The rotation a `Track<Quat>` holds at [time]. */
-func sampleQuat(track: Track<Quat>, time: Double): Quat {
+func sampleQuat(track: Track<Quat>&, time: Double): Quat {
     fin span = trackSpanAt<Quat>(track, time)
     if !span.valid then return quatIdentity()
     fin fromKey: Keyframe<Quat> = trackAt<Quat>(track, span.fromIndex)
@@ -479,7 +474,7 @@ func sampleQuat(track: Track<Quat>, time: Double): Quat {
 }
 
 /** The transform a bone curve holds at [time]. */
-func sampleTransform3d(track: Transform3DTrack, time: Double): BoneTransform {
+func sampleTransform3d(track: Transform3DTrack&, time: Double): BoneTransform {
     fin scale = if trackIsEmpty<Vec3>(track.scale) {
         Vec3(1.0, 1.0, 1.0)
     } else {
@@ -500,26 +495,18 @@ func sampleTransform3d(track: Transform3DTrack, time: Double): BoneTransform {
 pack SkeletalAnimation {
     var clip: AnimationClip
     var tracks: Array<Transform3DTrack>
-    var count: Int
 }
 
-/** An animation over [clip] with room for [capacity] bone curves. */
-func skeletalAnimation(clip: AnimationClip, capacity: Int): SkeletalAnimation {
-    var tracks: Array<Transform3DTrack> = Array::fill<Transform3DTrack>(animIntMax(capacity, 0))
-    return .(clip, tracks, 0)
-}
+/** An animation over [clip] that moves no bone yet; see [SkeletalAnimation.add]. */
+func skeletalAnimation(clip: AnimationClip): SkeletalAnimation = .(take clip, [])
 
 impl SkeletalAnimation {
+    /** How many bones it moves. */
+    prop &.count: Int = self.tracks.size
+
     /** Appends a bone curve and returns its index. */
     func !.add(track: Transform3DTrack): Int {
-        if self.count >= self.tracks.size {
-            fin room = animIntMax(self.tracks.size * 2, 4)
-            var grown: Array<Transform3DTrack> = Array::fill<Transform3DTrack>(room)
-            for i in 0..(self.count - 1) then grown[i] = self.tracks[i]
-            self.tracks = grown
-        }
-        self.tracks[self.count] = track
-        self.count++
+        self.tracks.add(take track)
         return self.count - 1
     }
 
@@ -538,10 +525,10 @@ impl SkeletalAnimation {
  * Bones the animation does not touch keep whatever the pose already held, so
  * sampling a partial animation over a base pose composes without a mask.
  */
-func samplePose(animation: SkeletalAnimation, localTime: Double, into: Pose): Int {
+func samplePose(animation: SkeletalAnimation&, localTime: Double, into: Pose!): Int {
     var written = 0
     for i in 0..(animation.count - 1) {
-        fin track = animation.tracks[i]
+        fin track = animation.tracks[i].&
         if track.bone >= 0 && track.bone < into.count {
             into.locals[track.bone] = sampleTransform3d(track, localTime)
             written++
@@ -563,34 +550,19 @@ pack MorphTargetAnimation {
     var clip: AnimationClip
     var names: Array<String>
     var weights: Array<RealTrack>
-    var count: Int
 }
 
-/** An empty morph animation over [clip], with room for [capacity] targets. */
-func morphTargetAnimation(clip: AnimationClip, capacity: Int): MorphTargetAnimation {
-    fin room = animIntMax(capacity, 0)
-    var names: Array<String> = Array::fill<String>(room)
-    var weights: Array<RealTrack> = Array::fill<RealTrack>(room)
-    return .(clip, names, weights, 0)
-}
+/** A morph animation over [clip] with no target yet; see [MorphTargetAnimation.add]. */
+func morphTargetAnimation(clip: AnimationClip): MorphTargetAnimation = .(take clip, [], [])
 
 impl MorphTargetAnimation {
+    /** How many targets it has. */
+    prop &.count: Int = self.names.size
+
     /** Adds a target curve and returns its index. */
     func !.add(name: String, track: RealTrack): Int {
-        if self.count >= self.names.size {
-            fin room = animIntMax(self.names.size * 2, 4)
-            var grownNames: Array<String> = Array::fill<String>(room)
-            var grownWeights: Array<RealTrack> = Array::fill<RealTrack>(room)
-            for i in 0..(self.count - 1) {
-                grownNames[i] = self.names[i]
-                grownWeights[i] = self.weights[i]
-            }
-            self.names = grownNames
-            self.weights = grownWeights
-        }
-        self.names[self.count] = name
-        self.weights[self.count] = track
-        self.count++
+        self.names.add(name)
+        self.weights.add(take track)
         return self.count - 1
     }
 
@@ -609,7 +581,7 @@ impl MorphTargetAnimation {
 }
 
 /** Samples every target weight into [into] at [localTime]. */
-func sampleMorphWeights(animation: MorphTargetAnimation, localTime: Double, into: Array<Double>): Int {
+func sampleMorphWeights(animation: MorphTargetAnimation&, localTime: Double, into: Array<Double>!): Int {
     fin written = animIntMin(animation.count, into.size)
     for i in 0..(written - 1) then into[i] = animation.weightAt(i, localTime)
     return written
@@ -633,12 +605,9 @@ pack AnimationRig {
 
 /** A rig on [skeleton], resting in its bind pose. */
 func animationRig(skeleton: Skeleton, animation: SkeletalAnimation): AnimationRig {
-    return AnimationRig(
-        skeleton
-        poseFromBind(skeleton)
-        animationPlayer(animation.clip)
-        animation
-    )
+    fin pose = poseFromBind(skeleton)
+    fin player = animationPlayer(animation.clip.clone())
+    return .(take skeleton, take pose, take player, take animation)
 }
 
 impl AnimationRig {
@@ -682,8 +651,8 @@ enum BlendKind {
  */
 pack BlendNode {
     var kind: BlendKind
-    /** For [BlendKind.Clip], the animation; otherwise ignored. */
-    var animation: SkeletalAnimation
+    /** For [BlendKind.Clip], where the animation stands in the tree's own; `-1` otherwise. */
+    var animation: Int
     var left: Int
     var right: Int
     var weight: Double
@@ -694,46 +663,36 @@ pack BlendNode {
 /** A tree of blend nodes; the last one added is the root. */
 pack AnimationBlendTree {
     var nodes: Array<BlendNode>
-    var count: Int
-    var root: Int
+    /** What the leaves sample. */
+    var animations: Array<SkeletalAnimation>
 }
 
-/** An empty tree with room for [capacity] nodes. */
-func blendTreeNew(capacity: Int): AnimationBlendTree {
-    var nodes: Array<BlendNode> = Array::fill<BlendNode>(animIntMax(capacity, 0))
-    return .(nodes, 0, -1)
-}
+/** A tree with no node yet. */
+func blendTreeNew(): AnimationBlendTree = .([], [])
 
 impl AnimationBlendTree {
+    /** How many nodes there are. */
+    prop &.count: Int = self.nodes.size
+
+    /** The node added last, or `-1` in an empty tree. */
+    prop &.root: Int = self.count - 1
+
     func !.add(node: BlendNode): Int {
-        if self.count >= self.nodes.size {
-            fin room = animIntMax(self.nodes.size * 2, 4)
-            var grown: Array<BlendNode> = Array::fill<BlendNode>(room)
-            for i in 0..(self.count - 1) then grown[i] = self.nodes[i]
-            self.nodes = grown
-        }
-        self.nodes[self.count] = node
-        self.count++
-        self.root = self.count - 1
+        self.nodes.add(node)
         return self.root
     }
 
     /** Adds a leaf sampling [animation]. */
-    func !.addClip(animation: SkeletalAnimation): Int = self.add(.(.Clip, animation, -1, -1, 1.0, noBone))
+    func !.addClip(animation: SkeletalAnimation): Int {
+        self.animations.add(take animation)
+        return self.add(.(.Clip, self.animations.size - 1, -1, -1, 1.0, noBone))
+    }
 
     /** Adds a node mixing [left] and [right] by [weight]. */
-    func !.addMix(left: Int, right: Int, weight: Double): Int {
-        return self.add(
-            BlendNode(.Mix, self.nodes[animIntMax(left, 0)].animation, left, right, weight, noBone)
-        )
-    }
+    func !.addMix(left: Int, right: Int, weight: Double): Int = self.add(.(.Mix, -1, left, right, weight, noBone))
 
     /** Adds a node mixing [right] over [left] beneath [maskRoot]. */
-    func !.addLayer(left: Int, right: Int, weight: Double, maskRoot: Int): Int {
-        return self.add(
-            BlendNode(.Layer, self.nodes[animIntMax(left, 0)].animation, left, right, weight, maskRoot)
-        )
-    }
+    func !.addLayer(left: Int, right: Int, weight: Double, maskRoot: Int): Int = self.add(.(.Layer, -1, left, right, weight, maskRoot))
 
     /** Sets the weight of node [index]. */
     func !.setWeight(index: Int, weight: Double): Unit ?! SkeletonFault {
@@ -749,17 +708,17 @@ impl AnimationBlendTree {
  * pose, and the mix is a per-bone blend of two of them.
  */
 func evaluateBlendTree(
-    tree: AnimationBlendTree
-    skeleton: Skeleton
+    tree: AnimationBlendTree&
+    skeleton: Skeleton&
     node: Int
     localTime: Double
-    into: Pose
+    into: Pose!
 ): Unit ?! SkeletonFault {
     if node < 0 || node >= tree.count then return .UnknownBone
     fin current = tree.nodes[node]
     when current.kind {
         .Clip -> {
-            samplePose(current.animation, localTime, into)
+            samplePose(tree.animations[current.animation], localTime, into)
         }
         else -> {
             var left = poseIdentity(into.count)
@@ -804,10 +763,10 @@ func inverseKinematics(root: Int, mid: Int, end: Int, poleDirection: Vec3): Inve
  * reach is what the animation wants, not an error.
  */
 func solveIk(
-    skeleton: Skeleton
-    chain: InverseKinematics
+    skeleton: Skeleton&
+    chain: InverseKinematics&
     target: Vec3
-    pose: Pose
+    pose: Pose!
 ): Unit ?! SkeletonFault {
     if !skeleton.has(chain.root) || !skeleton.has(chain.mid) || !skeleton.has(chain.end) then return .UnknownBone
     if skeleton.bones[chain.mid].parent != chain.root || skeleton.bones[chain.end].parent != chain.mid then return .ChainTooShort
@@ -817,15 +776,15 @@ func solveIk(
     fin midPos = world[chain.mid].position
     fin endPos = world[chain.end].position
 
-    fin upper = midPos.minus(rootPos).size()
-    fin lower = endPos.minus(midPos).size()
+    fin upper = (midPos - rootPos).length
+    fin lower = (endPos - midPos).length
     if upper < 0.000001 || lower < 0.000001 then return .ChainTooShort
 
-    fin toTarget = target.minus(rootPos)
+    fin toTarget = target - rootPos
     // A target out of reach straightens the limb instead of failing: an arm
     // stretched toward something too far away is what the animation wants.
-    fin distance = realClampTo(toTarget.size(), 0.0001, upper + lower - 0.0001)
-    fin aim = toTarget.normalized
+    fin distance = realClampTo(toTarget.length, 0.0001, upper + lower - 0.0001)
+    fin aim = directionOf(toTarget)
 
     // Law of cosines: the angle between the upper bone and the line to the
     // target, from the three side lengths alone.
@@ -840,25 +799,25 @@ func solveIk(
     // The pole makes the solution unique — two bones can reach a target through
     // a whole circle of poses, and this picks which way the joint points. The
     // bend plane contains the aim and the pole, so its normal is the axis.
-    var bendAxis = aim.cross(chain.poleDirection.normalized)
-    if bendAxis.size() < 0.000001 {
+    var bendAxis = aim.cross(directionOf(chain.poleDirection))
+    if bendAxis.length < 0.000001 {
         // Aim and pole are parallel; any perpendicular will do.
         bendAxis = aim.cross(.(0.0, 0.0, 1.0))
-        if bendAxis.size() < 0.000001 then bendAxis = aim.cross(.(0.0, 1.0, 0.0))
+        if bendAxis.length < 0.000001 then bendAxis = aim.cross(.(0.0, 1.0, 0.0))
     }
-    fin axis = bendAxis.normalized
+    fin axis = directionOf(bendAxis)
 
     // Work in deltas from the current pose rather than from an assumed bind
     // orientation, so the solver does not care which way the bones were modelled.
     fin upperDirection = quatAxisAngle(axis, rootAngle).rotate(aim)
-    fin currentUpper = midPos.minus(rootPos).normalized
+    fin currentUpper = directionOf(midPos - rootPos)
     fin rootDelta = rotationBetween(currentUpper, upperDirection)
     fin rootWorld = rootDelta.times(world[chain.root].rotation).normalized
 
     // With the upper bone placed, the lower one simply points at the target.
-    fin newMidPos = rootPos + upperDirection.scale(upper)
-    fin lowerDirection = target.minus(newMidPos).normalized
-    fin currentLower = endPos.minus(midPos).normalized
+    fin newMidPos = rootPos + upperDirection * upper
+    fin lowerDirection = directionOf(target - newMidPos)
+    fin currentLower = directionOf(endPos - midPos)
     fin midDelta = rotationBetween(rootDelta.rotate(currentLower), lowerDirection)
     fin midWorld = midDelta.times(rootDelta.times(world[chain.mid].rotation)).normalized
 
@@ -886,17 +845,20 @@ func solveIk(
     )
 }
 
+/** Where [along] points: a unit vector, or zero for one that points nowhere. */
+func directionOf(along: Vec3): Vec3 = along.normalized catch vec3Zero()
+
 /** The shortest rotation taking [from] to [to]. */
 func rotationBetween(from: Vec3, to: Vec3): Quat {
-    fin a = from.normalized
-    fin b = to.normalized
+    fin a = directionOf(from)
+    fin b = directionOf(to)
     fin cosine = a.dot(b)
     if cosine > 0.99999 then return quatIdentity()
     // Opposite directions have no unique axis; any perpendicular will do.
     if cosine < -0.99999 {
         var axis = Vec3(1.0, 0.0, 0.0).cross(a)
-        if axis.size() < 0.000001 then axis = Vec3(0.0, 1.0, 0.0).cross(a)
-        return quatAxisAngle(axis.normalized, radians(180.0))
+        if axis.length < 0.000001 then axis = Vec3(0.0, 1.0, 0.0).cross(a)
+        return quatAxisAngle(directionOf(axis), radians(180.0))
     }
     fin axis = a.cross(b)
     return Quat(axis.x, axis.y, axis.z, 1.0 + cosine).normalized
@@ -932,11 +894,11 @@ func rootMotion(bone: Int): RootMotion = .(bone, vec3Zero(), quatIdentity(), vec
  * transform, and the pose is left with the root at the origin so the mesh does
  * not travel twice.
  */
-func extractRootMotion(motion: RootMotion, pose: Pose): Unit ?! SkeletonFault {
+func extractRootMotion(motion: RootMotion!, pose: Pose!): Unit ?! SkeletonFault {
     if !motion.enabled then return
     if motion.bone < 0 || motion.bone >= pose.count then return .UnknownBone
     fin current = pose.locals[motion.bone]
-    motion.deltaPosition = current.position.minus(motion.previousPosition)
+    motion.deltaPosition = current.position - motion.previousPosition
     motion.deltaRotation = motion.previousRotation.conjugate().times(current.rotation).normalized
     motion.previousPosition = current.position
     motion.previousRotation = current.rotation
@@ -944,7 +906,7 @@ func extractRootMotion(motion: RootMotion, pose: Pose): Unit ?! SkeletonFault {
 }
 
 /** Forgets the previous sample, so the next delta starts from [pose]. */
-func resyncRootMotion(motion: RootMotion, pose: Pose) {
+func resyncRootMotion(motion: RootMotion!, pose: Pose&) {
     fin current = pose.at(motion.bone)
     motion.previousPosition = current.position
     motion.previousRotation = current.rotation
@@ -977,13 +939,13 @@ pack Skin {
 /** A skin over [vertexCount] vertices, every vertex unweighted. */
 func skinNew(name: String, vertexCount: Int): Skin {
     fin slots = animIntMax(vertexCount, 0) * maxBoneInfluences
-    var indices: Array<Int> = Array::fill<Int>(slots)
-    var weights: Array<Double> = Array::fill<Double>(slots)
+    var indices: Array<Int> = .() * slots
+    var weights: Array<Double> = .() * slots
     for i in 0..(slots - 1) {
         indices[i] = 0
         weights[i] = 0.0
     }
-    return .(name, indices, weights, animIntMax(vertexCount, 0))
+    return .(name, take indices, take weights, animIntMax(vertexCount, 0))
 }
 
 impl Skin {
@@ -1017,7 +979,7 @@ impl Skin {
      */
     func !.normalize() {
         for vertex in 0..(self.vertexCount - 1) {
-            var total = 0.0
+            var total: Double = 0
             for influence in 0..(maxBoneInfluences - 1) then total += self.weightOf(vertex, influence)
             if total > 0.000001 {
                 for influence in 0..(maxBoneInfluences - 1) {
@@ -1029,7 +991,7 @@ impl Skin {
     }
 
     /** True when [bone] is within [skeleton] for every influence. */
-    func &.fits(skeleton: Skeleton): Bool {
+    func &.fits(skeleton: Skeleton&): Bool {
         for i in 0..(self.boneIndices.size - 1) {
             if self.weights[i] > 0.0 && !skeleton.has(self.boneIndices[i]) then return false
         }
@@ -1045,29 +1007,20 @@ impl Skin {
  * this on the GPU; having it here is what lets collision, attachment points and
  * tests ask the same question without one.
  */
-func skinVertex(skin: Skin, vertex: Int, position: Vec3, matrices: Array<Mat4>): Vec3 {
+func skinVertex(skin: Skin&, vertex: Int, position: Vec3, matrices: Array<Mat4>&): Vec3 {
     var result = vec3Zero()
-    var total = 0.0
+    var total: Double = 0
     for influence in 0..(maxBoneInfluences - 1) {
         fin weight = skin.weightOf(vertex, influence)
         if weight > 0.0 {
             fin bone = skin.boneOf(vertex, influence)
             if bone >= 0 && bone < matrices.size {
-                result += transformPoint(matrices[bone], position).scale(weight)
+                result += matrices[bone].transformPoint(position) * weight
                 total += weight
             }
         }
     }
-    return if total <= 0.000001 then position else result.scale(1.0 / total)
-}
-
-/** [point] through the row-major matrix [m], with a implied w of 1. */
-func transformPoint(m: Mat4, point: Vec3): Vec3 {
-    return Vec3(
-        m.m00 * point.x + m.m01 * point.y + m.m02 * point.z + m.m03
-        m.m10 * point.x + m.m11 * point.y + m.m12 * point.z + m.m13
-        m.m20 * point.x + m.m21 * point.y + m.m22 * point.z + m.m23
-    )
+    return if total <= 0.000001 then position else result * (1.0 / total)
 }
 
 func realClampTo(value: Double, low: Double, high: Double): Double {
@@ -1075,7 +1028,7 @@ func realClampTo(value: Double, low: Double, high: Double): Double {
 }
 
 test "a skeleton keeps parents before children and rejects the reverse" {
-    var skeleton = skeletonNew("rig", 4)
+    var skeleton = skeletonNew("rig")
     fin root = skeletonAddBone(skeleton, "root", noBone, boneTransformIdentity()) catch -1
     fin hip = skeletonAddBone(
         skeleton
@@ -1098,7 +1051,7 @@ test "a skeleton keeps parents before children and rejects the reverse" {
 }
 
 test "the bind pose composes down the hierarchy" {
-    var skeleton = skeletonNew("rig", 4)
+    var skeleton = skeletonNew("rig")
     fin root = skeletonAddBone(skeleton, "root", noBone, boneTransformIdentity()) catch -1
     skeletonAddBone(
         skeleton
@@ -1114,7 +1067,7 @@ test "the bind pose composes down the hierarchy" {
 }
 
 test "a bind pose skins a vertex back to where it started" {
-    var skeleton = skeletonNew("rig", 2)
+    var skeleton = skeletonNew("rig")
     skeletonAddBone(
         skeleton
         "root"
@@ -1140,7 +1093,7 @@ test "weights are rescaled to sum to one" {
 }
 
 test "blending mixes poses per bone, and a mask limits it to a subtree" {
-    var skeleton = skeletonNew("rig", 4)
+    var skeleton = skeletonNew("rig")
     fin root = skeletonAddBone(skeleton, "root", noBone, boneTransformIdentity()) catch -1
     fin arm = skeletonAddBone(skeleton, "arm", root, boneTransformIdentity()) catch -1
     skeletonAddBone(skeleton, "hand", arm, boneTransformIdentity()) catch -1
@@ -1190,10 +1143,10 @@ test "a bone curve samples position and rotation" {
 }
 
 test "an animation only writes the bones it has curves for" {
-    var animation = skeletalAnimation(animationClip("wave", 1.0, .Repeat), 2)
+    var animation = skeletalAnimation(animationClip("wave", 1.0, .Repeat))
     var track = transform3dTrack(1, 2)
     transform3dKey(track, 0.0, boneTransform(.(0.0, 7.0, 0.0), quatIdentity(), .(1.0, 1.0, 1.0)), .Linear)
-    animation.add(track)
+    animation.add(take track)
 
     var pose = poseIdentity(3)
     pose.locals[0] = boneTransform(.(99.0, 0.0, 0.0), quatIdentity(), .(1.0, 1.0, 1.0))
@@ -1206,18 +1159,18 @@ test "an animation only writes the bones it has curves for" {
 }
 
 test "a blend tree mixes two clips" {
-    var still = skeletalAnimation(animationClip("still", 1.0, .Repeat), 1)
-    var raised = skeletalAnimation(animationClip("raised", 1.0, .Repeat), 1)
+    var still = skeletalAnimation(animationClip("still", 1.0, .Repeat))
+    var raised = skeletalAnimation(animationClip("raised", 1.0, .Repeat))
     var track = transform3dTrack(0, 1)
     transform3dKey(track, 0.0, boneTransform(.(0.0, 10.0, 0.0), quatIdentity(), .(1.0, 1.0, 1.0)), .Linear)
-    raised.add(track)
+    raised.add(take track)
 
-    var tree = blendTreeNew(4)
-    fin a = tree.addClip(still)
-    fin b = tree.addClip(raised)
+    var tree = blendTreeNew()
+    fin a = tree.addClip(take still)
+    fin b = tree.addClip(take raised)
     fin mix = tree.addMix(a, b, 0.5)
 
-    var skeleton = skeletonNew("rig", 2)
+    var skeleton = skeletonNew("rig")
     skeletonAddBone(skeleton, "root", noBone, boneTransformIdentity()) catch -1
 
     var result = poseIdentity(1)
@@ -1241,11 +1194,11 @@ test "root motion is handed to the caller and taken out of the pose" {
 }
 
 test "a morph animation clamps its weights" {
-    var morph = morphTargetAnimation(animationClip("face", 1.0, .Once), 2)
+    var morph = morphTargetAnimation(animationClip("face", 1.0, .Once))
     var smile = realTrackNew("smile", 2)
     realTrackKey(smile, 0.0, 0.0, .Linear)
     realTrackKey(smile, 1.0, 1.0, .Linear)
-    morph.add("smile", smile)
+    morph.add("smile", take smile)
 
     assert animAbs(morph.weightAt(0, 0.5) - 0.5) < 0.001 panic "a weight must interpolate"
     assert morph.indexOf("smile") == 0 panic "a target must be findable by name"
@@ -1254,7 +1207,7 @@ test "a morph animation clamps its weights" {
 }
 
 test "two-bone IK reaches a target it can reach" {
-    var skeleton = skeletonNew("arm", 4)
+    var skeleton = skeletonNew("arm")
     fin shoulder = skeletonAddBone(skeleton, "shoulder", noBone, boneTransformIdentity()) catch -1
     fin elbow = skeletonAddBone(
         skeleton
@@ -1274,12 +1227,12 @@ test "two-bone IK reaches a target it can reach" {
     solveIk(skeleton, chain, .(1.0, 1.0, 0.0), pose) catch { }
 
     fin reached = poseToWorld(skeleton, pose)[wrist].position
-    fin deviation = reached.minus(.(1.0, 1.0, 0.0)).size()
+    fin deviation = reached.distanceTo(.(1.0, 1.0, 0.0))
     assert deviation < 0.05 panic "the end effector must land on a reachable target"
 }
 
 test "an IK chain that is not a chain is refused" {
-    var skeleton = skeletonNew("rig", 4)
+    var skeleton = skeletonNew("rig")
     fin a = skeletonAddBone(skeleton, "a", noBone, boneTransformIdentity()) catch -1
     fin b = skeletonAddBone(skeleton, "b", a, boneTransformIdentity()) catch -1
     fin c = skeletonAddBone(skeleton, "c", a, boneTransformIdentity()) catch -1
@@ -1296,16 +1249,16 @@ test "an IK chain that is not a chain is refused" {
 }
 
 test "a rig advances its clock and produces skinning matrices" {
-    var skeleton = skeletonNew("rig", 2)
+    var skeleton = skeletonNew("rig")
     skeletonAddBone(skeleton, "root", noBone, boneTransformIdentity()) catch -1
 
-    var animation = skeletalAnimation(animationClip("bob", 1.0, .Repeat), 1)
+    var animation = skeletalAnimation(animationClip("bob", 1.0, .Repeat))
     var track = transform3dTrack(0, 2)
     transform3dKey(track, 0.0, boneTransformIdentity(), .Linear)
     transform3dKey(track, 1.0, boneTransform(.(0.0, 4.0, 0.0), quatIdentity(), .(1.0, 1.0, 1.0)), .Linear)
-    animation.add(track)
+    animation.add(take track)
 
-    var rig = animationRig(skeleton, animation)
+    var rig = animationRig(take skeleton, take animation)
     rig.player.play()
     rig.advance(0.5)
     assert animAbs(rig.pose.at(0).position.y - 2.0) < 0.001 panic "the rig must sample its pose as it advances"

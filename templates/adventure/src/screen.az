@@ -1,0 +1,142 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/** What is on the screen over the world: what is left to do, what is in reach, the menu. */
+module adventure.screen
+
+import std.math
+import engine.core
+import engine.ecs
+import engine.game
+import engine.gameplay
+import engine.math::formatDecimal
+import engine.platform
+import engine.ui.compose
+import engine.ui.node
+import adventure.level
+
+/** What the buttons of the menu do. */
+enum MenuAction: Int { Resume(1) Save(2) Load(3) StartOver(4) Quit(5) }
+
+/** The scene's camera, where the follow camera put it. */
+@System(phase: .PostUpdate)
+func lookThroughCamera(frame: Game!) {
+    frameSceneCamera(frame.world, frame.camera)
+}
+
+/** Holds everything still while the session is not played, and does what the menu was asked. */
+@System(phase: .PreUpdate, runAfter: "PauseSession")
+func runMenu(frame: Game!, message: ResMut<Message>) {
+    let world: World! = frame.world
+    fin state = borrowResource<Session>(world).state
+    if state == .Paused || state == .Completed {
+        when frame.action {
+            MenuAction.Resume.value -> togglePause(world)
+            MenuAction.Save.value -> message.edit().say(if saveGame(world, savePath) then "Saved" else "Could not save")
+            MenuAction.Load.value -> message.edit().say(loadRun(world))
+            MenuAction.StartOver.value -> startOver(world)
+            MenuAction.Quit.value -> frame.window.quit()
+        }
+        editResource<Actions>(world).closeLayer(.Menu)
+        if borrowResource<Session>(world).state == .Paused then editResource<Actions>(world).openLayer(.Menu)
+    }
+    frame.paused = !inPlay(world)
+}
+
+impl pack MenuButton {
+    react ctor (anchor: Anchor!).(label: String, action: MenuAction, primary: Bool = false): Entity {
+        fin base = Modifier::fillMaxWidth().height(38.0).rounded(8.0)
+        fin look = if primary then base.background(0.13, 0.38, 0.31).hover(0.18, 0.47, 0.38)
+            else base.background(0.15, 0.20, 0.21).hover(0.21, 0.28, 0.29)
+        return Button(modifier: look, action: action.value, key: label) {
+            Text(label, modifier: ::fontSize(14.0).semibold())
+        }
+    }
+}
+
+impl pack Menu {
+    react ctor (anchor: Anchor!).(title: String, below: String, paused: Bool): Entity {
+        return Column(modifier: ::fillMaxSize().background(0.025, 0.04, 0.045, 0.55),
+            verticalArrangement: .Center, horizontalAlignment: .Center, key: "menu") {
+            Column(modifier: ::width(300.0).rounded(14.0).padding(all: 20.0).background(0.075, 0.10, 0.11),
+                spacing: 8.0, key: "choices") {
+                Text(title, modifier: ::height(34.0).fontSize(26.0).semibold().textAlign(.Start))
+                Text(below, modifier: ::height(20.0).fontSize(12.0).textColor(0.74, 0.81, 0.80).textAlign(.Start))
+                if paused {
+                    MenuButton("Resume", .Resume, primary: true)
+                    MenuButton("Save", .Save)
+                    MenuButton("Load", .Load)
+                }
+                MenuButton("Start over", .StartOver, primary: !paused)
+                MenuButton("Quit", .Quit)
+            }
+        }
+    }
+}
+
+/** What an objective has come to: a sign, its title, and how much of it is done. */
+func lineOf(goal: Objective&): String {
+    fin sign = if goal.state == .Done then "✓" else if goal.state == .Active then "•" else " "
+    return if goal.goal > 1 then "${sign}  ${goal.title}   ${goal.count} / ${goal.goal}" else "${sign}  ${goal.title}"
+}
+
+impl pack Status {
+    react ctor (anchor: Anchor!).(world: World!, prompt: String): Entity {
+        fin panel = Modifier::rounded(9.0).background(0.045, 0.07, 0.075, 0.8).padding(all: 12.0)
+        fin goals = objectives(world)
+        return Column(modifier: ::fillMaxSize().padding(all: 16.0), verticalArrangement: .SpaceBetween, key: "status") {
+            Column(modifier: panel.width(270.0).height(24.0 + goals.size * 20.0), key: "goals") {
+                for goal in goals {
+                    fin line = lineOf(world.get<Objective>(goal))
+                    Text(line, modifier: ::height(20.0).fontSize(13.0).textAlign(.Start), key: "${goal.id}")
+                }
+            }
+            Row(modifier: ::fillMaxWidth().height(40.0), horizontalArrangement: .Center, key: "prompt") {
+                if prompt != "" {
+                    Text(prompt, modifier: panel.height(40.0).width(260.0).fontSize(14.0).semibold().textAlign(.Center))
+                }
+            }
+        }
+    }
+}
+
+/** What to tell the player just now: a message, how to get out, or what is in reach. */
+func promptFor(world: World!, message: Message&): String {
+    if message.left > 0.0 then return message.text
+    fin player = playerAt(world, 0)
+    if !player.isValid then return ""
+    fin body = world.get<Player>(player).body
+    if controlledBy(world, player) != body then return "E   Get out"
+    fin thing = noticedBy(world, body)
+    return if thing.isValid then "E   ${world.get<Interactable>(thing).prompt}" else ""
+}
+
+@System(phase: .Render)
+react func drawScreen(frame: Game!, ui: Anchor, message: Res<Message>) {
+    let world: World! = frame.world
+    fin session = borrowResource<Session>(world).clone()
+    using ui {
+        when session.state {
+            .Paused -> Menu(
+                "Paused"
+                if message.value.left > 0.0 then message.value.text else "WASD move · Shift run · Space jump"
+                true
+            )
+            .Completed -> Menu("Well driven!", "In ${formatDecimal(session.played, 1)} seconds", false)
+            else -> Status(world, promptFor(world, message.value))
+        }
+    }
+}

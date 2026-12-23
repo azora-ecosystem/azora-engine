@@ -1,0 +1,309 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * Resources: what the world has one of, asked for by type.
+ *
+ * The clock, the score, the wind. A resource is made by putting it in and read
+ * by naming its type; a system asks for one as `Res<Score>`. Putting in a second
+ * of a type destroys the first.
+ *
+ * @since 0.0.1
+ */
+module engine.ecs.resource
+
+import std.container.array
+import std.reflection
+import std.traits::{Copy, Clone}
+import engine.ecs.access
+import engine.ecs.key
+import engine.ecs.world
+
+/** Puts [value] in the world as the resource of its type, answering whether there was one. */
+@Experimental(since: "0.1")
+inline func<T> insertResource(world: World!, value: T): Bool
+scope return storeResource<T>(world, keyOf(T.typeName), T.typeName, ResourceSlot<T>(take value))
+
+/** Puts [value] under [name], for a type the world has more than one of. See [insertResource]. */
+@Experimental(since: "0.1")
+inline func<T> insertResourceNamed(world: World!, name: String, value: T): Bool
+scope return storeResource<T>(world, keyOf(name), name, ResourceSlot<T>(take value))
+
+func<T> storeResource(world: World!, key: Long, name: String, slot: ResourceSlot<T>): Bool {
+    world.resourceWrites++
+    fin known = world.resourceNames.find(key)
+    if known < 0 {
+        world.resourceNames.place(key, name)
+        world.resources.add(take slot)
+        world.resourceStamps.add(world.resourceWrites)
+        return false
+    }
+    world.resources[known] = take slot
+    world.resourceStamps[known] = world.resourceWrites
+    return true
+}
+
+/** Takes the resource of type `T` out and destroys it, answering whether there was one. */
+@Experimental(since: "0.1")
+inline func<T> removeResource(world: World!): Bool = removeResourceNamed(world, T.typeName)
+
+/** Takes out and destroys the resource under [name]. See [removeResource]. */
+@Experimental(since: "0.1")
+func removeResourceNamed(world: World!, name: String): Bool {
+    fin place = world.resourceNames.find(keyOf(name))
+    if place < 0 then return false
+    world.resourceWrites++
+    world.resources.remove(place)
+    world.resourceStamps.remove(place)
+    world.resourceNames.remove(place)
+    return true
+}
+
+/**
+ * Takes the resource of type `T` out of the world, for whoever asks.
+ *
+ * It is how a resource is worked on together with the world it is in: taken out,
+ * brought up to date, and put in again.
+ *
+ * ```azora
+ * var ground = takeResource<Ground>(world)
+ * ground.follow(world)
+ * insertResource(world, take ground)
+ * ```
+ */
+@Experimental(since: "0.1")
+inline func<T> takeResource(world: World!): T = resourceTaken<T>(world, keyOf(T.typeName), T.typeName)
+
+func<T> resourceTaken(world: World!, key: Long, name: String): T {
+    fin place = resourcePlace(world, key, name)
+    world.resourceWrites++
+    world.resourceStamps.remove(place)
+    world.resourceNames.remove(place)
+    var slot = (take world.resources[place]) as ResourceSlot<T>
+    world.resources.remove(place)
+    return take slot.value
+}
+
+/** Whether the world has a resource of type `T`. */
+@Experimental(since: "0.1")
+inline func<T> hasResource(world: World&): Bool = world.resourceNames.find(keyOf(T.typeName)) >= 0
+
+/** Whether the world has a resource under [name]. */
+@Experimental(since: "0.1")
+func hasResourceNamed(world: World&, name: String): Bool = world.resourceNames.find(keyOf(name)) >= 0
+
+/**
+ * Which write put the resource under [name] there; -1 where there is none. It
+ * moves when the resource is written and never otherwise, which is all a reader
+ * needs to tell "the same as last time" from "different".
+ */
+@Experimental(since: "0.1")
+func resourceStamp(world: World&, name: String): Int {
+    fin place = world.resourceNames.find(keyOf(name))
+    return if place < 0 then -1 else world.resourceStamps[place]
+}
+
+/**
+ * The world's resource of type `T`, as a copy of its own.
+ *
+ * Asking for one the world does not have is a mistake in how the program is put
+ * together, not something to handle: nothing sensible stands in its place, and
+ * going on would hide where it was to be put in. [resourceOr] is for what may
+ * well be missing.
+ */
+@Experimental(since: "0.1")
+@SignatureOnly
+inline func<T> resource(world: World&): T
+scope return resourceKeyed<T>(world, keyOf(T.typeName), T.typeName).value.clone()
+
+/** The world's resource of type `T`, where it is. */
+inline func<T> borrowResource(world: World&): T&|world|
+scope return resourceKeyed<T>(world, keyOf(T.typeName), T.typeName).value
+
+/** The world's resource of type `T`, where it is, to be changed: its stamp moves. */
+inline func<T> editResource(world: World!): T! = resourceToEdit<T>(world, keyOf(T.typeName), T.typeName)
+
+/** The resource under [name], as a copy. See [resource]. */
+@Experimental(since: "0.1")
+inline func<T> resourceNamed(world: World&, name: String): T
+scope return resourceKeyed<T>(world, keyOf(name), name).value.clone()
+
+/** The world's resource of type `T` as a copy, or [fallback] where there is none. */
+@Experimental(since: "0.1")
+@SignatureOnly
+inline func<T> resourceOr(world: World&, fallback: T): T {
+    // Parenthesized: `return if …` is the statement form, and an inline body
+    // must be one returned expression to expand where `T` is known.
+    return (if hasResourceNamed(world, T.typeName) then resourceNamed<T>(world, T.typeName) else take fallback)
+}
+
+/** The resource under [name] as a copy, or [fallback]. See [resourceOr]. */
+@Experimental(since: "0.1")
+inline func<T> resourceNamedOr(world: World&, name: String, fallback: T): T {
+    return (if hasResourceNamed(world, name) then resourceNamed<T>(world, name) else take fallback)
+}
+
+func<T> resourceKeyed(world: World&, key: Long, name: String): ResourceSlot<T>&|world| {
+    return world.resources[resourcePlace(world, key, name)] as ResourceSlot<T>&
+}
+
+func<T> resourceToEdit(world: World!, key: Long, name: String): T!
+scope return resourceWritten<T>(world, resourcePlace(world, key, name))
+
+/** Where the resource called [name] is among the world's. */
+func resourcePlace(world: World&, key: Long, name: String): Int {
+    fin place = world.resourceNames.find(key)
+    if place < 0 then panic "no resource '${name}' in this world - insert it before the systems that ask for it"
+    return place
+}
+
+/** The resource at [place], to be changed: its stamp moves. */
+func<T> resourceWritten(world: World!, place: Int): T! {
+    world.resourceWrites++
+    world.resourceStamps[place] = world.resourceWrites
+    let slot: ResourceSlot<T>! = world.resources[place] as ResourceSlot<T>!
+    return slot.value
+}
+
+/**
+ * A resource, as a system asks for it: `score: Res<Score>`.
+ *
+ * What it gets is a copy of its own, which stays as it is whatever happens to the
+ * resource meanwhile. A system that changes one asks for a [ResMut].
+ */
+@Experimental(since: "0.1")
+pack Res<T> {
+    var value: T
+}
+
+impl Res<T> {
+    /** Which write this resource comes from: see [resourceStamp]. */
+    @ProvidesAccess
+    inline func stamp(world: World&): Int = resourceStamp(world, T.typeName)
+
+    @ProvidesAccess
+    inline func fromWorld(world: World!): Res<T> = Res(resource<T>(world))
+}
+
+impl SystemParam for Res<T> {
+    inline func declareAccess(access: SystemAccess!) { access.term().read("resource ${T.typeName}") }
+}
+
+/**
+ * A resource to be changed where it is, as a system asks for it: `score: ResMut<Score>`.
+ *
+ * ```azora
+ * @System
+ * func award(hits: Received<Hit>, score: ResMut<Score>) {
+ *     if !hits.isEmpty then score.edit().points += hits.size
+ * }
+ * ```
+ *
+ * Looking at it is not writing it: only [edit] moves the resource's stamp, so who
+ * waits for a change hears of one only when there may have been one.
+ */
+@Experimental(since: "0.1")
+pack ResMut<T> {
+    var world: World!
+    var place: Int
+}
+
+impl ResMut<T> {
+    @ProvidesAccess
+    inline func stamp(world: World&): Int = resourceStamp(world, T.typeName)
+
+    @ProvidesAccess
+    inline func fromWorld(world: World!): ResMut<T>
+    scope return ResMut<T>(world, resourcePlace(world, keyOf(T.typeName), T.typeName))
+
+    /** The resource, to be read. */
+    prop &.value: T& = (self.world.resources[self.place] as ResourceSlot<T>&).value
+
+    /** The resource, to be changed. */
+    func !.edit(): T! = resourceWritten<T>(self.world, self.place)
+}
+
+impl SystemParam for ResMut<T> {
+    inline func declareAccess(access: SystemAccess!) { access.term().write("resource ${T.typeName}") }
+}
+
+test scope {
+    pack TestScore derives (Copy, Clone) { var points: Int = 0 }
+
+    pack TestTitle derives Clone { var text: String = "" }
+}
+
+test "a resource is one of its type" {
+    var world: World = .()
+    assert !insertResource(world, TestScore(3)) &&
+        insertResource(world, TestScore(4)) panic "the second replaces the first"
+    assert resource<TestScore>(world).points == 4 &&
+        borrowResource<TestScore>(world).points == 4 panic "and is read by type"
+    fin stamp = resourceStamp(world, "TestScore")
+    editResource<TestScore>(world).points += 1
+    assert Res<TestScore>::fromWorld(world).value.points == 5 &&
+        Res<TestScore>::stamp(world) > stamp panic "a change is told"
+}
+
+test "a resource may be missing" {
+    var world: World = .()
+    assert !hasResource<TestTitle>(world) && resourceStamp(world, "TestTitle") == -1 panic "nobody put it in"
+    assert resourceOr<TestTitle>(world, .("none")).text == "none" panic "what stands in for it"
+    insertResource(world, TestScore(1))
+    insertResource(world, TestTitle("found"))
+    assert resourceOr<TestTitle>(world, .("none")).text == "found" panic "is not used once it is there"
+    assert removeResource<TestScore>(world) && !removeResource<TestScore>(world) panic "one leaves"
+    assert resource<TestTitle>(world).text == "found" && !hasResource<TestScore>(world) panic "and the other stays"
+}
+
+test "a resource is taken out, worked on, and put in again" {
+    var world: World = .()
+    insertResource(world, TestScore(1))
+    insertResource(world, TestTitle("before"))
+    var title = takeResource<TestTitle>(world)
+    assert !hasResource<TestTitle>(world) && resource<TestScore>(world).points == 1 panic "out of the world"
+    title.text = "after"
+    insertResource(world, take title)
+    assert resource<TestTitle>(world).text == "after" panic "and in it"
+}
+
+test "a type has more than one resource under names" {
+    var world: World = .()
+    insertResourceNamed(world, "left", TestScore(1))
+    insertResourceNamed(world, "right", TestScore(2))
+    assert resourceNamed<TestScore>(world, "right").points == 2 &&
+        !hasResource<TestScore>(world) panic "each under its own"
+}
+
+test "a resource is changed where it is" {
+    var world: World = .()
+    insertResource(world, TestScore(3))
+    fin before = resourceStamp(world, "TestScore")
+    var score = ResMut<TestScore>::fromWorld(world)
+    assert score.value.points == 3 panic "it is the world's"
+    assert resourceStamp(world, "TestScore") == before panic "reading is no change"
+    score.edit().points += 4
+    assert resource<TestScore>(world).points == 7 panic "what is written is in the world"
+    assert resourceStamp(world, "TestScore") != before panic "writing is a change"
+    insertResource(world, TestScore(9))
+    assert score.value.points == 9 panic "one put in anew is seen too"
+
+    var access: SystemAccess = .()
+    ResMut<TestScore>::declareAccess(access)
+    var reading: SystemAccess = .()
+    Res<TestScore>::declareAccess(reading)
+    assert access.conflicts(reading) && access.writes panic "it is in the way of who reads the resource"
+}

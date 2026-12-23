@@ -6,7 +6,7 @@
 
 **Baseline.** Generated human, animal and creature bodies, custom joint hierarchies, keyed poses, two-bone IK, skin corrections, wardrobe, secondary motion and speech provide a starting point. The existing native editor can preview and key rig controls.
 
-**Related work** · [Full ECS with Relations](../ecs-relations/README.md) · [Movie Maker](../movie-maker/README.md) · [Sky Atmosphere and Weather](../sky-weather/README.md) · [Procedural Audio](../procedural-audio/README.md)
+**Related work** · [Full ECS with Relations](../ecs/README.md) · [Movie Maker](../movie-maker/README.md) · [Sky Atmosphere and Weather](../sky-weather/README.md) · [Procedural Audio](../procedural-audio/README.md)
 
 **Studio starting point** — `azora-studio/native/src/forge.az` in the sibling workspace.
 

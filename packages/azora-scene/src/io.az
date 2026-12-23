@@ -160,7 +160,6 @@ func componentsAzon(world: World!, entity: Entity): String {
     return "{${members}}"
 }
 
-/** Whether [id] is a live entity a scene file should hold. */
 /** Whether entity [id] is written into the scene: alive, not a resource, not streamed in. */
 func sceneEntity(world: World!, id: Int): Bool =
     world.alive[id] && !world.resourceMarks[id] && !storageHas<Streamed>(ensureStorage(world), world.entityAt(id))
@@ -182,8 +181,8 @@ func writeScene(world: World!): String {
     while id < world.entityCount {
         if sceneEntity(world, id) {
             fin entity = world.entityAt(id)
-            fin parentId = world.parents[id]
-            fin parent = if parentId >= 0 && parentId < world.entityCount then positions[parentId] else -1
+            fin above = world.getParent(entity)
+            fin parent = if above.isValid then positions[above.id] else -1
             fin record = "{\"parent\": ${parent}, \"components\": ${componentsAzon(world, entity)}}"
             entities = if stringLength(entities) == 0 then record else { "${entities},\n    ${record}" }
         }

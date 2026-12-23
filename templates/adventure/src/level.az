@@ -1,0 +1,104 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/** How a run begins, is saved and gone on with. */
+module adventure.level
+
+import engine.core
+import engine.ecs
+import engine.game
+import engine.gameplay
+import engine.scene
+
+/** Where the run is saved. */
+fin savePath: String = "Saves/run.azon"
+
+/** Turns about the up axis, this many degrees a second. */
+@Component
+@Inspectable(title: "Turning", icon: "rotate-3d", category: "Adventure")
+pack Turning {
+    var speed: Double = 90.0
+}
+
+@System(phase: .Update)
+func turnAround(time: Time&, things: @query [Turning&, Transform!]) {
+    things.unpack { _, turning, pose -> pose.rotation.y += turning.speed * time.deltaSecs }
+}
+
+/** Gives the player the hero of the scene, and the keys their meaning. */
+@System(phase: .Startup)
+func begin(world: World!, players: @query [Player&], heroes: @query [Interactor&]) {
+    var actions = footActions()
+    actions.define("save", [::key(.F5)])
+    actions.define("load", [::key(.F9)])
+    insertResource(world, take actions)
+    insertResource(world, Session("courtyard", .Playing))
+    for player in players.entities() {
+        for hero in heroes.entities() then possess(world, player, hero)
+    }
+    startObjectives(world)
+}
+
+/** The run is won once every objective is done. */
+@System(phase: .FixedUpdate, runAfter: "MakeProgress")
+func finish(world: World!) {
+    if inPlay(world) && objectivesDone(world) then goTo(world, .Completed)
+}
+
+/** Saves and loads on their keys, and says how it went. */
+@System(phase: .PreUpdate, runAfter: "ReadActions")
+func keepRun(world: World!, message: ResMut<Message>) {
+    let actions = borrowResource<Actions>(world)
+    if actions.pressed("save") then message.edit().say(if saveGame(world, savePath) then "Saved" else "Could not save")
+    if actions.pressed("load") then message.edit().say(loadRun(world))
+}
+
+/** Goes on from the save, and answers what to tell the player. */
+func loadRun(world: World!): String = when loadGame(world, savePath) {
+    .Loaded, .Waiting -> "Loaded"
+    .Missing -> "Nothing is saved yet"
+    .Damaged -> "The save is damaged"
+    else -> "The save is from another version"
+}
+
+/** Starts the whole run over. */
+func startOver(world: World!) {
+    goTo(world, .Ready)
+    goTo(world, .Playing)
+}
+
+/** What is said on the screen for a moment; a resource of the world. */
+pack Message {
+    var text: String = ""
+    var left: Double = 0.0
+}
+
+impl Message {
+    func !.say(text: String) {
+        self.text = text
+        self.left = 2.5
+    }
+}
+
+@System(phase: .Startup, runBefore: "begin")
+func readyMessage(world: World!) {
+    insertResource(world, Message())
+}
+
+@System(phase: .Update)
+func fadeMessage(time: Time&, message: ResMut<Message>) {
+    if message.value.left > 0.0 then message.edit().left -= time.deltaSecs
+}

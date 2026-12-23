@@ -1,0 +1,215 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * From what a player means to what they control.
+ *
+ * The systems here know a handful of actions by name, those of [footActions], and
+ * leave alone what a game does not define: walking and running, jumping, looking
+ * around, using what is noticed, getting in and out of seats, pausing. A game that
+ * wants it another way sets [Player.steered] to false and writes intents itself.
+ *
+ * @since 0.1.0
+ */
+module engine.gameplay.steering
+
+import std.container.array
+import std.traits::{Copy, Clone}
+import engine.core
+import engine.ecs
+import engine.gameplay.actions
+import engine.gameplay.camera
+import engine.gameplay.character
+import engine.gameplay.interaction
+import engine.gameplay.possession
+import engine.gameplay.session
+import engine.gameplay.sitting
+import engine.input::{GamepadAxis, GamepadButton, KeyCode, MouseButton}
+import engine.math.vec
+import engine.scene
+
+/** The actions of somebody on foot, on a keyboard with a mouse and on a gamepad. */
+@Experimental(since: "0.1")
+func footActions(): Actions {
+    var actions: Actions = .()
+    actions.define("forward", [::key(.W), ::key(.Up), ::key(.S, -1.0), ::key(.Down, -1.0), ::stick(.LeftY, -1.0)])
+    actions.define("right", [::key(.D), ::key(.Right), ::key(.A, -1.0), ::key(.Left, -1.0), ::stick(.LeftX)])
+    actions.define("run", [::key(.Shift), ::button(.LeftStick)])
+    actions.define("jump", [::key(.Space), ::button(.South)])
+    actions.define("use", [::key(.E), ::button(.West)])
+    // A mouse says how far it moved, and a stick how fast to turn.
+    actions.define("orbit", [::mouse(.Right)])
+    actions.define("look right", [::pointer(true)])
+    actions.define("look up", [::pointer(false, -1.0)])
+    actions.define("turn right", [::stick(.RightX)])
+    actions.define("turn up", [::stick(.RightY, -1.0)])
+    actions.define("pause", [::key(.Escape), ::button(.Start)])
+    actions.define("resume", [::key(.Escape), ::button(.Start)], .Menu)
+    return actions
+}
+
+/** How many degrees a point of the pointer's way turns a camera. */
+fin degreesPerPoint: Double = 0.2
+/** How many degrees a second a stick held all the way turns one. */
+fin degreesPerSecond: Double = 150.0
+
+impl Actions {
+    /** [value] of an action that may not be defined. */
+    func &.valueIf(name: String): Double = if self.indexOf(name) < 0 then 0.0 else self.value(name)
+    /** [held] of an action that may not be defined. */
+    func &.heldIf(name: String): Bool = self.indexOf(name) >= 0 && self.held(name)
+    /** [pressed] of an action that may not be defined. */
+    func &.pressedIf(name: String): Bool = self.indexOf(name) >= 0 && self.pressed(name)
+}
+
+/** Pauses and goes on, and opens the menu's layer meanwhile. */
+@System(phase: .PreUpdate, inSet: "PauseSession", runAfter: "ReadActions")
+func pauseSession(world: World!) {
+    if !hasResource<Actions>(world) || !hasResource<Session>(world) then return
+    fin asked = borrowResource<Actions>(world).pressedIf("pause") || borrowResource<Actions>(world).pressedIf("resume")
+    if !asked || !togglePause(world) then return
+    fin paused = borrowResource<Session>(world).state == .Paused
+    let actions = editResource<Actions>(world)
+    if paused then actions.openLayer(.Menu) else actions.closeLayer(.Menu)
+}
+
+/** Turns the players' cameras. */
+@System(phase: .PreUpdate, inSet: "TurnCameras", runAfter: "PauseSession")
+func turnCameras(world: World!, cameras: @query [FollowCamera!]) {
+    if !hasResource<Actions>(world) || !inPlay(world) then return
+    let actions = borrowResource<Actions>(world)
+    // Where nothing is bound to "orbit", the pointer always turns.
+    fin free = actions.indexOf("orbit") < 0 || actions.held("orbit")
+    fin points = if free then degreesPerPoint else 0.0
+    fin turned = degreesPerSecond * world.deltaTime
+    fin across = -actions.valueIf("look right") * points - actions.valueIf("turn right") * turned
+    fin up = actions.valueIf("look up") * points + actions.valueIf("turn up") * turned
+    cameras.unpack { _, camera -> camera.turn(across, up) }
+}
+
+/** Tells what each player controls what they mean by the keys they hold. */
+@System(phase: .PreUpdate, inSet: "SteerPlayers", runAfter: "TurnCameras", runBefore: "RecoverPlayers")
+func steerPlayers(world: World!, players: @query [Player&]) {
+    if !hasResource<Actions>(world) || !inPlay(world) then return
+    for player in players.entities() {
+        if !world.get<Player>(player).steered then continue
+        fin what = controlledBy(world, player)
+        if !what.isValid then continue
+        fin body = world.get<Player>(player).body
+        let actions = borrowResource<Actions>(world)
+        if what != body {
+            if actions.pressedIf("use") && sitsSomewhere(world, body) then leaveSeat(world, body)
+            continue
+        }
+        fin yaw = yawOf(world, world.get<Player>(player).index)
+        fin way = groundWay(yaw, actions.valueIf("right"), actions.valueIf("forward"))
+        fin running = actions.heldIf("run")
+        fin jumps = actions.pressedIf("jump")
+        fin wants = actions.heldIf("use")
+        if world.has<CharacterIntent>(what) {
+            let intent = world.edit<CharacterIntent>(what)
+            intent.move = way
+            intent.run = running
+            // Stays asked for until a fixed step has taken it.
+            intent.jump = intent.jump || jumps
+        }
+        if world.has<Interactor>(what) then world.edit<Interactor>(what).wants = wants
+    }
+}
+
+/** Which way the camera of the player of [index] looks, in degrees around the up axis. */
+@Experimental(since: "0.1")
+func yawOf(world: World!, index: Int): Double {
+    for camera in QueryOf<FollowCamera&>::provide(world).entities() {
+        if world.get<FollowCamera>(camera).player == index then return world.get<FollowCamera>(camera).yaw
+    }
+    return 0.0
+}
+
+/** Sits down whoever used a seat. */
+@System(phase: .FixedUpdate, runAfter: "UseNoticed")
+func takeSeats(world: World!, uses: Received<Interacted>) {
+    uses.forEach { use ->
+        if world.isAlive(use.what) && world.has<Seat>(use.what) then enterSeat(world, use.who, use.what)
+    }
+}
+
+test scope {
+    /** Keys as a test holds them. */
+    pack TestHands { var keys: Array<KeyCode> = [] }
+
+    impl ActionSource for TestHands {
+        func &.strength(binding: Binding&): Double
+        scope return if binding.control != .Key then 0.0
+            else for key in self.keys { if key.value == binding.code then break 1.0 } else 0.0
+    }
+
+    /** One frame in which [keys] are held. */
+    func testSteer(world: World!, keys: Array<KeyCode>) {
+        editResource<Actions>(world).read(TestHands(take keys))
+        pauseSession(world)
+        steerPlayers(world, QueryOf<Player&>::provide(world))
+    }
+}
+
+test "keys walk where the camera looks, and a pause hears only the menu" {
+    var world: World = .()
+    insertResource(world, footActions())
+    insertResource(world, Session("street", .Playing))
+    fin hero = world.spawn()
+    world.insert(hero, Character())
+    world.insert(hero, CharacterIntent())
+    world.insert(hero, Interactor())
+    fin player = world.spawn()
+    world.insert(player, Player())
+    fin camera = world.spawn()
+    world.insert(camera, FollowCamera(yaw: 90.0))
+    possess(world, player, hero)
+    testSteer(world, [.W, .Shift, .Space, .E])
+    let intent = world.edit<CharacterIntent>(hero)
+    assert intent.move.distanceTo(.(-1.0, 0.0, 0.0)) < 0.000001 && intent.run && intent.jump panic "ahead is -X"
+    assert world.get<Interactor>(hero).wants panic "and it reaches for the door"
+    testSteer(world, [])
+    fin waiting = world.get<CharacterIntent>(hero).&
+    assert waiting.move == Vec3::zero && waiting.jump panic "a jump waits"
+    testSteer(world, [.Escape])
+    assert borrowResource<Session>(world).state == .Paused panic "paused"
+    testSteer(world, [.W])
+    assert world.get<CharacterIntent>(hero).move == Vec3::zero panic "nobody walks"
+    testSteer(world, [.Escape])
+    assert borrowResource<Session>(world).playing panic "and on"
+    testSteer(world, [.Escape, .W])
+    assert borrowResource<Session>(world).playing panic "the key that closed the menu opens nothing"
+}
+
+test "the key that got in gets out when it is pressed again" {
+    var world: World = .()
+    insertResource(world, footActions())
+    fin (hero, car, seat, player) = testStreet(world, [])
+    world.insert(hero, Interactor())
+    world.insert(seat, Interactable(prompt: "Drive"))
+    world.edit<Transform>(hero).translation = .(5.0, 0.0, 1.2)
+    testSteer(world, [.E])
+    notice(world, QueryOf<Interactor&>::provide(world), QueryOf<Interactable&, Transform&>::provide(world))
+    use(world, QueryOf<Interactor!>::provide(world))
+    takeSeats(world, Received<Interacted>::fromWorld(world))
+    assert controlledBy(world, player) == car panic "in"
+    testSteer(world, [.E])
+    assert controlledBy(world, player) == car panic "still held"
+    testSteer(world, [])
+    testSteer(world, [.E])
+    assert controlledBy(world, player) == hero panic "out"
+}

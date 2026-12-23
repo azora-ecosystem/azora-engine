@@ -1,7 +1,17 @@
 /*
  * Copyright 2026 AzoraLabs
  *
- * Licensed under the Apache License, Version 2.0.
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
  */
 
 /**
@@ -51,21 +61,8 @@ pack Engine {
 }
 
 /** Creates an engine host with an empty world and schedule. */
-func engine(title: String, width: Int, height: Int): Engine {
-    return Engine(
-        title
-        width
-        height
-        0.06
-        0.07
-        0.09
-        World()
-        timeInit()
-        systemPlan()
-        Array<GameSystem>()
-        Array<GameSystem>()
-    )
-}
+func engine(title: String, width: Int, height: Int): Engine
+scope return .(title, width, height, 0.06, 0.07, 0.09, .(), timeInit(), systemPlan(), [], [])
 
 impl Engine {
     func !.setClearColor(r: Double, g: Double, b: Double): Engine! {
@@ -87,24 +84,24 @@ impl Engine {
         return self
     }
 
-    /**
-     * Opens the window and runs the complete phase schedule until it closes.
-     *
-     * `.FixedUpdate` drains the world's fixed-step accumulator, so simulation
-     * stays deterministic regardless of frame rate; every other phase runs
-     * exactly once per rendered frame.
-     */
-    func !.run() {
-        self.runFrames(0)
-    }
+    /** Opens the window and runs every phase, frame after frame, until it closes. See [runFrames]. */
+    func !.run() scope self.runFrames(0)
 
-    /** Runs a bounded frame loop for native integration and lifecycle probes. Zero runs until quit. */
+    /**
+     * Runs [frameLimit] frames, or until the window closes where it is 0, and
+     * answers whether it got that far.
+     *
+     * `.FixedUpdate` runs once for each step the time that passed holds, so a
+     * simulation does not depend on the frame rate; every other phase runs once a
+     * frame. Systems find the clock as a resource: `clock: Res<Time>`.
+     */
     func !.runFrames(frameLimit: Int): Bool {
         var app = appInit(self.title, self.width, self.height)
         if !app.ok then return false
         app.setClearColor(self.clearR, self.clearG, self.clearB)
 
-        runPhase(self.plan, .Startup, self.world)
+        self.time.setFixedDelta(self.world.fixedTimestep)
+        self.runPhase(.Startup)
         for system in self.startup then system.run(app)
 
         var frames = 0
@@ -112,24 +109,30 @@ impl Engine {
             self.time.advance(app.deltaTime())
             self.world.progress(self.time.deltaSecs)
 
-            runPhase(self.plan, .PreUpdate, self.world)
-            runPhase(self.plan, .Update, self.world)
-            for system in self.update then system.run(app)
-            runPhase(self.plan, .PostUpdate, self.world)
-
+            self.runPhase(.PreUpdate)
             while self.world.consumeFixedStep() {
                 self.time.beginFixedStep()
-                runPhase(self.plan, .FixedUpdate, self.world)
+                self.runPhase(.FixedUpdate)
             }
-
-            runPhase(self.plan, .Render, self.world)
+            self.runPhase(.Update)
+            for system in self.update then system.run(app)
+            self.runPhase(.PostUpdate)
+            self.runPhase(.Render)
             app.present()
-            runPhase(self.plan, .Last, self.world)
+            self.runPhase(.Audio)
+            self.runPhase(.Last)
             frames++
         }
         for system in self.update then system.shutdown(app)
         for system in self.startup then system.shutdown(app)
         app.shutdown()
         return frameLimit <= 0 || frames == frameLimit
+    }
+
+    /** Runs [phase]'s systems, the clock as it now stands put where they find it. */
+    func !.runPhase(phase: SystemPhase) {
+        if !self.plan.uses(phase) then return
+        insertResource(self.world, self.time.clone())
+        runPhase(self.plan, phase, self.world)
     }
 }

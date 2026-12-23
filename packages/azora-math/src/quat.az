@@ -14,9 +14,15 @@
  * limitations under the License.
  */
 
+/**
+ * Rotations as unit quaternions, and the conversions between them, matrices and
+ * the Euler angles a Transform stores.
+ */
 module engine.math.quat
 
 import std.math
+import std.reflection
+import engine.math.angle
 import engine.math.vec
 import engine.math.mat
 
@@ -37,13 +43,13 @@ pack Quat {
 }
 
 /** The rotation that does nothing. */
-func quatIdentity(): Quat = .(0.0, 0.0, 0.0, 1.0)
+func quatIdentity(): Quat = .(0, 0, 0, 1)
 
 func quat(x: Double, y: Double, z: Double, w: Double): Quat = .(x, y, z, w)
 
 /** The rotation of [radians] about [axis], which need not be normalised. */
-func quatAxisAngle(axis: Vec3, radians: Double): Quat {
-    fin unit = axis.normalized catch vec3Zero()
+func quatAxisAngle(axis: Vec3&, radians: Double): Quat {
+    fin unit = axis.normalized catch Vec3::zero
     fin half = radians * 0.5
     fin s = sin(half)
     return .(unit.x * s, unit.y * s, unit.z * s, cos(half))
@@ -57,7 +63,7 @@ func quatEuler(pitch: Double, yaw: Double, roll: Double): Quat {
     fin sy = sin(yaw * 0.5)
     fin cr = cos(roll * 0.5)
     fin sr = sin(roll * 0.5)
-    return Quat(
+    return .(
         sp * cy * cr - cp * sy * sr
         cp * sy * cr + sp * cy * sr
         cp * cy * sr - sp * sy * cr
@@ -66,38 +72,42 @@ func quatEuler(pitch: Double, yaw: Double, roll: Double): Quat {
 }
 
 impl Quat {
-    func &.dot(o: Quat): Double = self.x * o.x + self.y * o.y + self.z * o.z + self.w * o.w
+    oper+ &.(rhs: Self&): Self = .(inline for f in reflect<Self>.fields then self.${f.name} + rhs.${f.name})
+
+    oper* &.(factor: Double): Self = .(inline for f in reflect<Self>.fields then self.${f.name} * factor)
+
+    /** `a * b` turns by [rhs] first and then by this, as matrices compose. */
+    oper* &.(rhs: Self&): Self = .(
+        self.w * rhs.x + self.x * rhs.w + self.y * rhs.z - self.z * rhs.y
+        self.w * rhs.y - self.x * rhs.z + self.y * rhs.w + self.z * rhs.x
+        self.w * rhs.z + self.x * rhs.y - self.y * rhs.x + self.z * rhs.w
+        self.w * rhs.w - self.x * rhs.x - self.y * rhs.y - self.z * rhs.z
+    )
+
+    func &.dot(o: Self&): Double = self.x * o.x + self.y * o.y + self.z * o.z + self.w * o.w
 
     func &.length(): Double = sqrt(self.dot(self))
 
-    func &.scale(k: Double): Quat = .(self.x * k, self.y * k, self.z * k, self.w * k)
+    func &.scale(k: Double): Self = self * k
 
-    func &.plus(o: Quat): Quat = .(self.x + o.x, self.y + o.y, self.z + o.z, self.w + o.w)
+    func &.plus(o: Self&): Self = self + o
+
+    /** The composition `self * o`: [o] first, then this. */
+    func &.times(o: Self&): Self = self * o
 
     /** The inverse rotation, for a unit quaternion. */
-    func &.conjugate(): Quat = .(-self.x, -self.y, -self.z, self.w)
+    func &.conjugate(): Self = .(-self.x, -self.y, -self.z, self.w)
 
-    prop &.normalized: Quat {
+    prop &.normalized: Self {
         fin len = self.length()
-        return if len < 0.000001 then quatIdentity() else self.scale(1.0 / len)
-    }
-
-    /** `self` then [o] — the composition, applied right to left as usual. */
-    func &.times(o: Quat): Quat {
-        return Quat(
-            self.w * o.x + self.x * o.w + self.y * o.z - self.z * o.y
-            self.w * o.y - self.x * o.z + self.y * o.w + self.z * o.x
-            self.w * o.z + self.x * o.y - self.y * o.x + self.z * o.w
-            self.w * o.w - self.x * o.x - self.y * o.y - self.z * o.z
-        )
+        return if len < 0.000001 then quatIdentity() else self * (1 / len)
     }
 
     /** [point] rotated by this quaternion. */
-    func &.rotate(point: Vec3): Vec3 {
-        fin u: Vec3 = .(self.x, self.y, self.z)
-        fin uv = u.cross(point)
-        fin uuv = u.cross(uv)
-        return point.add(uv.scale(2.0 * self.w)).add(uuv.scale(2.0))
+    func &.rotate(point: Vec3&): Vec3 {
+        fin axis: Vec3 = .(self.x, self.y, self.z)
+        fin across = axis.cross(point)
+        return point + across * (2 * self.w) + axis.cross(across) * 2
     }
 
     /** The equivalent rotation matrix. */
@@ -111,11 +121,11 @@ impl Quat {
         fin wx = self.w * self.x
         fin wy = self.w * self.y
         fin wz = self.w * self.z
-        return Mat4(
-            1.0 - 2.0 * (yy + zz), 2.0 * (xy - wz), 2.0 * (xz + wy), 0.0
-            2.0 * (xy + wz), 1.0 - 2.0 * (xx + zz), 2.0 * (yz - wx), 0.0
-            2.0 * (xz - wy), 2.0 * (yz + wx), 1.0 - 2.0 * (xx + yy), 0.0
-            0.0, 0.0, 0.0, 1.0
+        return .(
+            1 - 2 * (yy + zz), 2 * (xy - wz), 2 * (xz + wy), 0
+            2 * (xy + wz), 1 - 2 * (xx + zz), 2 * (yz - wx), 0
+            2 * (xz - wy), 2 * (yz + wx), 1 - 2 * (xx + yy), 0
+            0, 0, 0, 1
         )
     }
 }
@@ -125,43 +135,42 @@ impl Quat {
  *
  * Cheaper than [quatSlerp] and visually identical for the small angles between
  * adjacent keyframes, which is what an animation track actually interpolates.
- * The sign fix picks the shorter arc: `q` and `-q` are the same rotation, so
- * without it a blend can take the long way round.
+ * The shorter arc is taken: `q` and `-q` are the same rotation, so without the
+ * sign a blend can take the long way round.
  */
-func quatNlerp(a: Quat, b: Quat, t: Double): Quat {
-    fin target = if a.dot(b) < 0.0 then b.scale(-1.0) else b
-    return a.scale(1.0 - t).plus(target.scale(t)).normalized
+func quatNlerp(a: Quat&, b: Quat&, t: Double): Quat {
+    fin toward = if a.dot(b) < 0 then -t else t
+    return (a * (1 - t) + b * toward).normalized
 }
 
 /**
  * Spherical interpolation between two rotations.
  *
- * Constant angular velocity, which matters when the two poses are far apart —
+ * Constant angular velocity, which matters when the two poses are far apart:
  * a blend between two whole animations rather than between neighbouring keys.
  * Falls back to [quatNlerp] when the rotations are nearly equal, where the
  * division would lose precision.
  */
-func quatSlerp(a: Quat, b: Quat, t: Double): Quat {
-    var cosine = a.dot(b)
-    var target = b
-    if cosine < 0.0 {
-        target = b.scale(-1.0)
-        cosine = -cosine
-    }
-    if cosine > 0.9995 then return quatNlerp(a, target, t)
-    fin angle = acos(cosine)
+func quatSlerp(a: Quat&, b: Quat&, t: Double): Quat {
+    fin cosine = a.dot(b)
+    fin near = if cosine < 0 then -cosine else cosine
+    if near > 0.9995 then return quatNlerp(a, b, t)
+    fin angle = acos(near)
     fin s = sin(angle)
-    fin fromWeight = sin((1.0 - t) * angle) / s
-    fin to = sin(t * angle) / s
-    return a.scale(fromWeight).plus(target.scale(to)).normalized
+    fin toward = sin(t * angle) / s
+    return (a * (sin((1 - t) * angle) / s) + b * (if cosine < 0 then -toward else toward)).normalized
 }
+
 /**
  * A vessel's attitude as a rotation: headed [yaw] about Y, then its bow
  * pitched up [pitch] about its own X, then heeled [roll] about its own Z
  * (radians). Boats and aircraft are steered in these terms.
  */
 func quatHeading(yaw: Double, pitch: Double, roll: Double): Quat =
-    quatAxisAngle(.(0.0, 1.0, 0.0), yaw).times(quatAxisAngle(.(1.0, 0.0, 0.0), pitch)).times(quatAxisAngle(.(0.0, 0.0, 1.0), roll))
+    quatAxisAngle(Vec3::up, yaw) * quatAxisAngle(Vec3::right, pitch) * quatAxisAngle(Vec3::forward, roll)
+
+/** The sine an angle was read from, kept within what a sine can be. */
+func sineOf(value: Double): Double = if value > 1 then 1 else if value < -1 then -1 else value
 
 /**
  * The Euler triple, in degrees, a Transform's rotation takes to turn as [q]
@@ -169,30 +178,26 @@ func quatHeading(yaw: Double, pitch: Double, roll: Double): Quat =
  * roll written there directly turn as intended only while the heading is 0.
  */
 func transformDegrees(q: Quat&): Vec3 {
-    fin m00 = 1.0 - 2.0 * (q.y * q.y + q.z * q.z)
-    fin m10 = 2.0 * (q.x * q.y + q.w * q.z)
-    fin m20 = 2.0 * (q.x * q.z - q.w * q.y)
-    fin m21 = 2.0 * (q.y * q.z + q.w * q.x)
-    fin m22 = 1.0 - 2.0 * (q.x * q.x + q.y * q.y)
-    fin sine = if -m20 > 1.0 then 1.0 else if -m20 < -1.0 then -1.0 else -m20
-    fin toDegrees = 57.29577951308232
-    return .(atan2(m21, m22) * toDegrees, asin(sine) * toDegrees, atan2(m10, m00) * toDegrees)
+    fin m00 = 1 - 2 * (q.y * q.y + q.z * q.z)
+    fin m10 = 2 * (q.x * q.y + q.w * q.z)
+    fin m20 = 2 * (q.x * q.z - q.w * q.y)
+    fin m21 = 2 * (q.y * q.z + q.w * q.x)
+    fin m22 = 1 - 2 * (q.x * q.x + q.y * q.y)
+    return .(atan2(m21, m22), asin(sineOf(-m20)), atan2(m10, m00)) * radiansToDegrees
 }
 
 /** The rotation a Transform's Euler [degrees] (about X, then Y, then Z) stands for. */
-func transformQuat(degrees: Vec3&): Quat {
-    fin toRadians = 0.017453292519943295
-    return quatAxisAngle(.(0.0, 0.0, 1.0), degrees.z * toRadians).times(quatAxisAngle(.(0.0, 1.0, 0.0), degrees.y * toRadians))
-        .times(quatAxisAngle(.(1.0, 0.0, 0.0), degrees.x * toRadians))
-}
+func transformQuat(degrees: Vec3&): Quat =
+    quatAxisAngle(Vec3::forward, degrees.z * degreesToRadians) *
+        quatAxisAngle(Vec3::up, degrees.y * degreesToRadians) *
+        quatAxisAngle(Vec3::right, degrees.x * degreesToRadians)
 
 /** [q]'s heading, pitch and roll (radians, as [quatHeading] takes them) in x, y and z. */
 func headingAngles(q: Quat&): Vec3 {
-    fin m02 = 2.0 * (q.x * q.z + q.w * q.y)
-    fin m10 = 2.0 * (q.x * q.y + q.w * q.z)
-    fin m11 = 1.0 - 2.0 * (q.x * q.x + q.z * q.z)
-    fin m12 = 2.0 * (q.y * q.z - q.w * q.x)
-    fin m22 = 1.0 - 2.0 * (q.x * q.x + q.y * q.y)
-    fin sine = if -m12 > 1.0 then 1.0 else if -m12 < -1.0 then -1.0 else -m12
-    return .(atan2(m02, m22), asin(sine), atan2(m10, m11))
+    fin m02 = 2 * (q.x * q.z + q.w * q.y)
+    fin m10 = 2 * (q.x * q.y + q.w * q.z)
+    fin m11 = 1 - 2 * (q.x * q.x + q.z * q.z)
+    fin m12 = 2 * (q.y * q.z - q.w * q.x)
+    fin m22 = 1 - 2 * (q.x * q.x + q.y * q.y)
+    return .(atan2(m02, m22), asin(sineOf(-m12)), atan2(m10, m11))
 }

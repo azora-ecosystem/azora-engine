@@ -1,0 +1,324 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * Who controls what, and getting in and out of it.
+ *
+ * ```azora
+ * fin player = world.spawn()
+ * world.insert(player, Player())
+ * possess(world, player, hero)
+ *
+ * enterSeat(world, hero, seat)     // and the player drives the car
+ * leaveSeat(world, hero)           // and is on foot again, where there is room
+ * ```
+ *
+ * A [Player] is an entity that outlives whatever it controls, linked to it by
+ * [Controls]: a player controls one thing, and one thing obeys one player. Every
+ * function here either does all it says or changes nothing and answers why, so
+ * that two who reach for one door in one frame do not both get in.
+ *
+ * @since 0.1.0
+ */
+module engine.gameplay.possession
+
+import std.container.array
+import std.math
+import std.serializer::SerialIgnore
+import std.traits::{Copy, Clone}
+import engine.core
+import engine.ecs
+import engine.gameplay.character
+import engine.gameplay.ground
+import engine.gameplay.sitting
+import engine.gameplay.solids
+import engine.math
+import engine.math.vec
+import engine.scene
+import engine.scene.transforms
+
+/** Someone who plays. */
+@Experimental(since: "0.1")
+@Component
+@Inspectable(title: "Player", icon: "gamepad-2", category: "Gameplay", order: 21)
+pack Player derives Clone {
+    /** Which of the players it is, counting from zero. */
+    @Range(min: 0.0, max: 15.0, step: 1.0)
+    var index: Int = 0
+    /** Whether the actions of `engine.gameplay.steering` steer what the player controls. */
+    var steered: Bool = true
+    /** Who the player is when nothing else is controlled: what a lost vehicle gives back. */
+    @SerialIgnore
+    var body: Entity = ::invalid
+}
+
+/** A player controls something. */
+@Experimental(since: "0.1")
+@Relation(exclusive: true)
+pack Controls
+
+/** A player went from controlling one thing to controlling another, or nothing. */
+@Experimental(since: "0.1")
+pack Possessed {
+    var player: Entity
+    var before: Entity
+    var now: Entity
+}
+
+/** What came of getting in or out. */
+@Experimental(since: "0.1")
+enum SeatAnswer: Int {
+    Done(0)
+    /** The seat, or who was to use it, is not there any more. */
+    Gone(1)
+    /** Somebody else sits there. */
+    Taken(2)
+    /** Who was to sit down sits already, or who was to get out does not. */
+    NotSo(3)
+    /** There is no room to get out. */
+    Blocked(4)
+}
+
+/** What [player] controls; nothing where that is nothing. */
+@Experimental(since: "0.1")
+func controlledBy(world: World&, player: Entity): Entity = world.targetOf<Controls>(player)
+
+/** The player who controls [what]; nobody where it is left alone. */
+@Experimental(since: "0.1")
+func playerOf(world: World&, what: Entity): Entity
+scope return for player in world.sourcesOf<Controls>(what) { break player } else ::invalid
+
+/** The player of [index]; nobody where there is none. */
+@Experimental(since: "0.1")
+func playerAt(world: World!, index: Int): Entity {
+    fin players = QueryOf<Player&>::provide(world).entities()
+    return for player in players { if world.get<Player>(player).index == index then break player } else ::invalid
+}
+
+/** Gives [player] control of [what], answering whether they have it: not where another player does. */
+@Experimental(since: "0.1")
+func possess(world: World!, player: Entity, what: Entity): Bool {
+    if !world.isAlive(player) || !world.isAlive(what) then return false
+    fin owner = playerOf(world, what)
+    if owner == player then return true
+    if owner.isValid then return false
+    fin before = controlledBy(world, player)
+    letGo(world, before)
+    world.relate<Controls>(player, what)
+    if world.has<Player>(player) && world.has<Character>(what) then world.edit<Player>(player).body = what
+    world.send(Possessed(player, before, what))
+    return true
+}
+
+/** Takes from [player] whatever they control, their own body too, answering whether there was anything. */
+@Experimental(since: "0.1")
+func release(world: World!, player: Entity): Bool {
+    fin before = controlledBy(world, player)
+    if !before.isValid then return false
+    letGo(world, before)
+    if world.has<Player>(player) then world.edit<Player>(player).body = ::invalid
+    world.unrelate<Controls>(player, before)
+    world.send(Possessed(player, before, ::invalid))
+    return true
+}
+
+/** Nobody means anything for [what] any more: held keys do not go on walking it. */
+func letGo(world: World!, what: Entity) {
+    if world.isAlive(what) && world.has<CharacterIntent>(what) then world.insert(what, CharacterIntent())
+}
+
+/**
+ * Sits [who] down in [seat]. A player who controls them controls what the seat is
+ * a part of from then on, where the seat [drives][Seat.drives] and nobody else does.
+ */
+@Experimental(since: "0.1")
+func enterSeat(world: World!, who: Entity, seat: Entity): SeatAnswer {
+    if !world.isAlive(who) || !world.isAlive(seat) || !world.has<Seat>(seat) then return .Gone
+    if sitsSomewhere(world, who) then return .NotSo
+    if sitterIn(world, seat).isValid then return .Taken
+    fin player = playerOf(world, who)
+    fin vehicle = vehicleOf(world, seat)
+    fin takes = player.isValid && world.get<Seat>(seat).drives
+    if takes && playerOf(world, vehicle).isValid then return .Taken
+    letGo(world, who)
+    world.relate<SitsIn>(who, seat)
+    if takes then possess(world, player, vehicle)
+    return .Done
+}
+
+/**
+ * Gets [who] out of their seat, to the first of its exits with ground to stand on
+ * and room to stand up, and gives the player who drove control of them again.
+ */
+@Experimental(since: "0.1")
+func leaveSeat(world: World!, who: Entity): SeatAnswer {
+    if !world.isAlive(who) then return .Gone
+    fin seat = seatOf(world, who)
+    if !seat.isValid then return .NotSo
+    fin vehicle = vehicleOf(world, seat)
+    fin at = worldMatrix(world, seat)
+    fin from: Vec3 = .(at.m03, at.m13, at.m23)
+    fin back: Vec3 = .(at.m02, at.m12, at.m22)
+    fin config = if world.has<Character>(who) then world.get<Character>(who).clone() else Character()
+    let doors = world.get<Seat>(seat)
+    fin exits = [doors.door.clone(), doors.otherDoor.clone(), doors.hatch.clone()]
+    for exit in exits {
+        fin there = from + Vec3(at.m00, at.m10, at.m20) * exit.x + Vec3(at.m01, at.m11, at.m21) * exit.y + back * exit.z
+        fin feet = standingPlace(world, from, there, config, vehicle)
+        if feet != null {
+            placeCharacter(world, who, feet, atan2(back.x, back.z) / degreesToRadians)
+            world.unrelate<SitsIn>(who, seat)
+            fin player = playerOf(world, vehicle)
+            if player.isValid && world.get<Seat>(seat).drives then possess(world, player, who)
+            return .Done
+        }
+    }
+    return .Blocked
+}
+
+/**
+ * Where [config]'s character can stand at [there], coming from [from]; nothing where
+ * it cannot: no ground, no room, or something in between other than [besides].
+ */
+@Experimental(since: "0.1")
+func standingPlace(world: World!, from: Vec3&, there: Vec3&, config: Character&, besides: Entity = ::invalid): Vec3? {
+    fin chest = Vec3(0.0, config.height * 0.5, 0.0)
+    if !inSight(world, from + chest, there + chest, besides) then return null
+    fin drop = config.height * 2.0
+    fin floor = rayGround(world, there + chest, .(0.0, -drop, 0.0), besides: besides)
+    if !floor.met || floor.normal.y < cos(config.slopeLimit * degreesToRadians) then return null
+    fin feet: Vec3 = .(there.x, there.y + chest.y - floor.part * drop, there.z)
+    if hasResource<Solids>(world) {
+        fin low = feet.y + config.radius + config.stepHeight
+        fin high = max(low, feet.y + config.height - config.radius)
+        for solid in borrowResource<Solids>(world).list {
+            if solid.entity == besides then continue
+            if solid.touchCapsule(feet, low, high, config.radius).depth > 0.001 then return null
+        }
+    }
+    return feet
+}
+
+/** Keeps whoever sits where their seat is, after everything has moved. */
+@System(phase: .FixedUpdate, runAfter: "MoveCharacters")
+func keepSeated(world: World!, sitters: @query [CharacterMotion&]) {
+    for who in sitters.entities() {
+        fin seat = seatOf(world, who)
+        if !seat.isValid then continue
+        fin at = worldMatrix(world, seat)
+        placeCharacter(world, who, .(at.m03, at.m13, at.m23), atan2(at.m02, at.m22) / degreesToRadians)
+    }
+}
+
+/**
+ * Gives a player whose vehicle is gone their own body back: out of the seat first,
+ * where that was left behind, as soon as there is room.
+ */
+@System(phase: .PreUpdate, inSet: "RecoverPlayers")
+func recoverPlayers(world: World!, players: @query [Player&]) {
+    for player in players.entities() {
+        fin body = world.get<Player>(player).body
+        if controlledBy(world, player).isValid || !world.isAlive(body) then continue
+        if sitsSomewhere(world, body) && leaveSeat(world, body) != .Done then continue
+        possess(world, player, body)
+    }
+}
+
+exposed test scope {
+    /** A hero on a floor, a car with a seat beside them, and a player who controls the hero. */
+    func testStreet(world: World!, blocked: Array<Solid>): Tuple<Entity, Entity, Entity, Entity> {
+        var solids: Solids = .([testBox(.(0.0, -0.5, 0.0), .(50.0, 0.5, 50.0))])
+        for solid in blocked then solids.list.add(solid.clone())
+        insertResource(world, take solids)
+        fin hero = world.spawnNamed("hero")
+        world.insert(hero, Character())
+        world.insert(hero, CharacterIntent(.(1.0, 0.0, 0.0), true))
+        world.insert(hero, Transform())
+        fin car = world.spawnNamed("car")
+        world.insert(car, Transform(.(5.0, 0.0, 0.0), .(0.0, 90.0, 0.0), .(1.0, 1.0, 1.0)))
+        fin seat = world.spawnNamed("seat")
+        world.setParent(seat, car)
+        world.insert(seat, Transform(.(0.0, 0.5, 0.0)))
+        world.insert(seat, Seat())
+        fin player = world.spawnNamed("player")
+        world.insert(player, Player())
+        possess(world, player, hero)
+        return (hero, car, seat, player)
+    }
+}
+
+test "getting in hands the player the car, and getting out hands them back" {
+    var world: World = .()
+    fin (hero, car, seat, player) = testStreet(world, [])
+    assert enterSeat(world, hero, seat) == .Done && controlledBy(world, player) == car panic "drives"
+    fin idle = world.get<CharacterIntent>(hero).&
+    assert idle.move == Vec3::zero && !idle.run panic "let go of the keys"
+    assert enterSeat(world, hero, seat) == .NotSo panic "sits already"
+    assert leaveSeat(world, hero) == .Done && controlledBy(world, player) == hero panic "on foot"
+    // The seat's left is behind the car's place, which is turned a quarter.
+    fin at = world.get<Transform>(hero).translation.clone()
+    assert at.distanceTo(.(5.0, 0.0, 1.2)) < 0.001 panic "beside it, on the ground: ${at.x}, ${at.y}, ${at.z}"
+    assert leaveSeat(world, hero) == .NotSo panic "once"
+    assert world.get<Player>(player).body == hero panic "is who the player is"
+}
+
+test "a seat is for one, and so is a car" {
+    var world: World = .()
+    fin (hero, car, seat, player) = testStreet(world, [])
+    fin other = world.spawn()
+    world.insert(other, Character())
+    fin second = world.spawn()
+    world.insert(second, Player(1))
+    possess(world, second, other)
+    assert enterSeat(world, other, seat) == .Done panic "first"
+    assert enterSeat(world, hero, seat) == .Taken && controlledBy(world, player) == hero panic "and nothing changed"
+    assert !possess(world, player, car) && playerOf(world, car) == second panic "nor by force"
+    assert playerAt(world, 1) == second && !playerAt(world, 2).isValid panic "found by index"
+}
+
+test "nobody gets out into a wall" {
+    var world: World = .()
+    fin wall = testBox(.(5.0, 1.0, 1.2), .(1.0, 1.0, 0.3), id: 90)
+    fin (hero, car, seat, player) = testStreet(world, [wall.clone()])
+    enterSeat(world, hero, seat)
+    assert leaveSeat(world, hero) == .Done && world.get<Transform>(hero).translation.z < -1.0 panic "the other side"
+    enterSeat(world, hero, seat)
+    editResource<Solids>(world).list.add(testBox(.(5.0, 1.0, 0.0), .(9.0, 1.0, 9.0), id: 91))
+    assert leaveSeat(world, hero) == .Blocked panic "walled in"
+    assert seatOf(world, hero) == seat && controlledBy(world, player) == car panic "and still drives"
+}
+
+test "a car that is gone gives the player back" {
+    var world: World = .()
+    fin (hero, car, seat, player) = testStreet(world, [])
+    enterSeat(world, hero, seat)
+    world.despawnTree(car)
+    recoverPlayers(world, QueryOf<Player&>::provide(world))
+    assert controlledBy(world, player) == hero && !sitsSomewhere(world, hero) panic "on foot"
+    assert enterSeat(world, hero, seat) == .Gone panic "and there is no seat"
+    assert release(world, player) && !controlledBy(world, player).isValid panic "let go of"
+    recoverPlayers(world, QueryOf<Player&>::provide(world))
+    assert !controlledBy(world, player).isValid panic "is not a loss to make good"
+}
+
+test "a seat left behind is got out of" {
+    var world: World = .()
+    fin (hero, car, seat, player) = testStreet(world, [])
+    enterSeat(world, hero, seat)
+    world.despawn(car)
+    recoverPlayers(world, QueryOf<Player&>::provide(world))
+    assert controlledBy(world, player) == hero && !sitterIn(world, seat).isValid panic "stands beside it"
+}

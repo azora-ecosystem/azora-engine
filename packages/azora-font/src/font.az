@@ -184,7 +184,7 @@ func loadBitmapFont(app: App, directory: String, manifestFile: String): BitmapFo
     image.applyPalette()
 
     fin texture = app.newTexture(image.width, image.height, image.pixels)
-    var offsets: Array<Int> = Array::fill<Int>(charCodes)
+    var offsets: Array<Int> = .() * charCodes
     for code: Int in 0..<charCodes then offsets[code] = -1
 
     // The original manifests are byte-oriented and may contain legacy
@@ -209,7 +209,7 @@ func loadBitmapFont(app: App, directory: String, manifestFile: String): BitmapFo
     manifestBlob.release()
 
     return BitmapFont(
-        image, texture, cellWidth, cellHeight, imageY, offsets, texture != 0
+        image, texture, cellWidth, cellHeight, imageY, take offsets, texture != 0
     )
 }
 
@@ -224,7 +224,7 @@ impl BitmapFont {
      * Characters with no glyph advance the cursor without drawing, so spaces
      * and unsupported punctuation keep the layout aligned.
      */
-    func &.draw(app: App, text: String, x: Double, y: Double, scale: Double) {
+    func &.draw(app: App!, text: String, x: Double, y: Double, scale: Double) {
         if !self.ready then return
         fin width = (self.cellWidth as Double) * scale
         fin height = (self.cellHeight as Double) * scale
@@ -253,14 +253,14 @@ impl BitmapFont {
     }
 
     /** Draws [text] horizontally centred on [centerX]. */
-    func &.drawCentered(app: App, text: String, centerX: Double, y: Double, scale: Double) {
+    func &.drawCentered(app: App!, text: String, centerX: Double, y: Double, scale: Double) {
         fin width = (self.measure(text) as Double) * scale
         self.draw(app, text, centerX - width * 0.5, y, scale)
     }
 
     /** Releases the font's GPU texture and pixels. */
-    func !.release(app: App) {
-        app.releaseTexture(self.texture)
+    func !.release() {
+        App::releaseTexture(self.texture)
         self.image.release()
         self.texture = 0
         self.ready = false

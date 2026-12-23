@@ -153,9 +153,9 @@ pack VideoFrameQueue {
 func videoFrameQueue(capacity: Int, policy: VideoQueuePolicy): VideoFrameQueue {
     var room = capacity
     if room < 1 then room = 1
-    var frames: Array<VideoFrame> = Array::fill<VideoFrame>(room)
+    var frames: Array<VideoFrame> = .() * room
     for i: Int in 0..<room then frames[i] = videoFrameEmpty()
-    return .(frames, room, 0, 0, 1, 0, policy)
+    return .(take frames, room, 0, 0, 1, 0, policy)
 }
 
 impl VideoFrameQueue {
@@ -242,11 +242,12 @@ func videoSession(info: MediaInfo, options: VideoOpenOptions): VideoSession ?! V
     fin subtitle = videoFirstStream(info, .Subtitle)
     var rate = options.playbackRate
     if rate <= 0.0 then rate = 1.0
+    fin duration = info.duration
     return VideoSession(
         VideoState.Ready
-        info
+        take info
         mediaTimeZero()
-        MediaTime(info.duration.ticks, info.duration.timeBaseNum, info.duration.timeBaseDen)
+        duration
         video
         audio
         subtitle
@@ -266,7 +267,7 @@ func videoSessionEmpty(): VideoSession {
     fin info = mediaInfoEmpty()
     return VideoSession(
         VideoState.Closed
-        info
+        take info
         mediaTimeZero()
         mediaTimeZero()
         StreamId(-1)

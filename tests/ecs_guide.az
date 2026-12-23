@@ -1,0 +1,139 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * The program `packages/azora-ecs/README.md` explains, whole: a few seconds of a
+ * chase, without a window. It prints the same interpreted and as a native build.
+ */
+
+import std.container.array
+import std.io
+import std.math
+import std.traits::Clone
+import engine.core
+import engine.ecs
+
+/** Where something is along the road, in metres. */
+@Component
+pack Position derives Clone { var x: Double = 0 }
+
+/** How fast it goes, in metres a second. */
+@Component
+pack Speed derives Clone { var x: Double = 0 }
+
+/** Has been stopped, and stays where it is. */
+@Component
+pack Stopped derives Clone
+
+/** Whose car it is: one car each, and a driver outlives the car. */
+@Relation(exclusive: true)
+pack Drives derives Clone
+
+/** Who is after whom, and how close is close enough, in metres. */
+@Relation
+pack Chases derives Clone { var reach: Double = 5 }
+
+/** A car's wheel, which goes when the car does. */
+@Relation(exclusive: true, onTargetGone: .Despawn)
+pack WheelOf derives Clone
+
+@Event
+pack Caught {
+    var car: Entity
+    var at: Double
+}
+
+@Resource
+pack Tally derives Clone { var caught: Int = 0 }
+
+@System(phase: .Startup)
+func setUp(world: World!) {
+    insertResource(world, Tally())
+    fin thief = world.spawnNamed("thief")
+    world.insert(thief, Position(20))
+    world.insert(thief, Speed(30))
+    for i: Int in 0..<4 then world.relate<WheelOf>(world.spawnNamed("wheel ${i}"), thief)
+    fin driver = world.spawnNamed("driver")
+    world.relate<Drives>(driver, thief)
+
+    for i: Int in 0..<2 {
+        fin police = world.spawnNamed("police ${i}")
+        world.insert(police, Position(-10.0 * i))
+        world.insert(police, Speed(40))
+        world.relate(police, thief, Chases(reach: 5.0 + i))
+    }
+}
+
+@System(phase: .FixedUpdate)
+func drive(cars: @query [Position!, Speed&] without Stopped, world: World!) {
+    cars.unpack { _, position, speed -> position.x += speed.x * world.fixedTimestep }
+}
+
+@System(phase: .FixedUpdate, runAfter: "drive")
+func catchUp(chasers: QueryWhere<Related<Chases>, Position&>, commands: Commands, world: World!) {
+    chasers.unpack { police, position ->
+        linksOf<Chases>(world).eachTarget(police) { id, chase ->
+            fin car = world.holder(id)
+            fin at = world.get<Position>(car).x
+            if at - position.x <= chase.reach && !world.has<Stopped>(car) {
+                commands.insert(car, Stopped())
+                commands.insert(police, Stopped())
+                world.send(Caught(car, at))
+            }
+        }
+    }
+}
+
+@System
+func count(caught: Received<Caught>, tally: ResMut<Tally>, world: World!) {
+    caught.forEach { each ->
+        tally.edit().caught++
+        println("${world.getName(each.car)} caught in step ${world.tick}, at ${round(each.at)} m")
+    }
+}
+
+@System(phase: .PostUpdate)
+func report(stopped: QueryWhere<Added<Stopped>, Position&>, world: World!) {
+    stopped.unpack { who, position -> println("${world.getName(who)} stopped at ${round(position.x)} m") }
+}
+
+@System(phase: .Last)
+func mourn(gone: Removals<Position>, world: World!) {
+    gone.forEach { who -> println("somebody is gone, alive: ${world.isAlive(who)}") }
+}
+
+func main() {
+    var world: World = .()
+    fin plan = systemPlan()
+    println("${plan.orderOf(.FixedUpdate)}")
+    for frame: Int in 0..<150 {
+        world.progress(1.0 / 60.0)
+        runSystems(plan, world)
+    }
+
+    fin thief = world.lookup("thief")
+    fin driver = world.sourcesOf<Drives>(thief)[0]
+    fin copy = world.cloneTree(thief)
+    world.edit<Position>(copy).x = 0
+    println("${world.getName(copy)} at ${world.get<Position>(copy).x}, chased by ${world.countTo<Chases>(copy)}")
+    println("${world.countTo<WheelOf>(thief)} wheels, ${world.countTo<Chases>(thief)} after it")
+
+    world.despawn(thief)
+    println("driver alive: ${world.isAlive(driver)}, drives: ${world.targetOf<Drives>(driver).isValid}")
+    println("wheel 0 alive: ${world.lookup("wheel 0").isValid}, caught ${resource<Tally>(world).caught}")
+    world.progress(1.0 / 60.0)
+    runSystems(plan, world)
+}

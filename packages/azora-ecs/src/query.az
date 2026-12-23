@@ -1,0 +1,468 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * Queries: every entity that has what a system reads.
+ *
+ * ```azora
+ * @System
+ * func move(bodies: @query [Position!, Velocity&] without Frozen, time: Res<Time>) {
+ *     bodies.unpack { entity, position, velocity -> position.x += velocity.x * time.*.delta }
+ * }
+ * ```
+ *
+ * What a query reads and what it may write is its type. `Velocity&` is read;
+ * `Position!` is written, and everybody the query walks over counts as written:
+ * `Changed<Position>` finds them. Who is let through is its type too, see
+ * `engine.ecs.filter`.
+ *
+ * ## Who is found
+ *
+ * The entities are found when the query is made, sixty-four at a time, starting
+ * from the component fewest entities have. Those spawned or given a component
+ * while a query is walked are not among them; one that loses a component, or is
+ * despawned, before its turn is passed over. They come in the order of their
+ * ids, whatever the storages were through, so a run is repeated by the same run.
+ *
+ * @since 0.0.1
+ */
+module engine.ecs.query
+
+import std.container.array
+import std.traits.core::Iterator
+import std.math::trailingZeros
+import std.reflection
+import engine.ecs.access
+import engine.ecs.component
+import engine.ecs.entity
+import engine.ecs.filter
+import engine.ecs.key
+import engine.ecs.rows
+import engine.ecs.storage
+import engine.ecs.world
+
+/** The entities that have every one of `T`, and that `F` lets through. */
+@Experimental(since: "0.1")
+pack QueryWhere<F, ...T> {
+    var world: World!
+    var rows: Rows
+    /** The clock as the query was made: when what it writes is written. */
+    var now: Long
+    /** The word of rows after the one being walked, and who of that one is left. */
+    var at: Int
+    var left: Long
+    /** The next to be answered, once looked for, or -1. */
+    var upcoming: Int
+    /** Where each component's storage is among the world's. */
+    inline for Ty in ...T with index {
+        inline "place$index: Int"
+    }
+    /** Where in that storage the next to be answered is. */
+    inline for Ty in ...T with index {
+        inline "row$index: Int"
+    }
+}
+
+/** The entities that have every one of `T`. */
+@Experimental(since: "0.1")
+typealias QueryOf<...T> = QueryWhere<Everyone, ...T>
+
+/**
+ * How a system asks for the entities it wants.
+ *
+ * ```azora
+ * func recolour(shapes: @query [Paint!])
+ * func moving(bodies: @query [Position!, Velocity&] without Frozen)
+ * func fleeing(prey: @query [Position&, Fear&] with [Prey, Changed<Fear>] without [Asleep, Caught])
+ * ```
+ */
+@Experimental(since: "0.1")
+macro @query {
+    $Q => QueryWhere<Everyone, $Q>
+    $Q with $T => QueryWhere<With<$T>, $Q>
+    $Q with [...$T] => QueryWhere<With<...$T>, $Q>
+    $Q without $T => QueryWhere<Without<$T>, $Q>
+    $Q without [...$T] => QueryWhere<Without<...$T>, $Q>
+    $Q with $T without $S => QueryWhere<With<$T, Without<$S>>, $Q>
+    $Q with [...$T] without $S => QueryWhere<With<...$T, Without<$S>>, $Q>
+    $Q with $T without [...$S] => QueryWhere<With<$T, Without<...$S>>, $Q>
+    $Q with [...$T] without [...$S] => QueryWhere<With<...$T, Without<...$S>>, $Q>
+    [...$Q] => QueryWhere<Everyone, ...$Q>
+    [...$Q] with $T => QueryWhere<With<$T>, ...$Q>
+    [...$Q] with [...$T] => QueryWhere<With<...$T>, ...$Q>
+    [...$Q] without $T => QueryWhere<Without<$T>, ...$Q>
+    [...$Q] without [...$T] => QueryWhere<Without<...$T>, ...$Q>
+    [...$Q] with $T without $S => QueryWhere<With<$T, Without<$S>>, ...$Q>
+    [...$Q] with [...$T] without $S => QueryWhere<With<...$T, Without<$S>>, ...$Q>
+    [...$Q] with $T without [...$S] => QueryWhere<With<$T, Without<...$S>>, ...$Q>
+    [...$Q] with [...$T] without [...$S] => QueryWhere<With<...$T, Without<...$S>>, ...$Q>
+}
+
+impl QueryWhere<F, ...T> {
+    /** Finds the entities. Which are looked for is in the type; only the world is given. */
+    @ProvidesAccess
+    func provide(world: World!): QueryWhere<F, ...T> {
+        var fewest = -1
+        var least = world.scene.count
+        inline for Ty in ...T with index {
+            fin place$index = storagePlace<Ty>(world)
+            fin size$index = world.storages[place$index].size
+            if size$index < least {
+                fewest = place$index
+                least = size$index
+            }
+        }
+        var rows = Rows::common(world.scene, if fewest < 0 then world.scene else world.storages[fewest].present)
+        inline for Ty in ...T with index {
+            if place$index != fewest then rows.keep(world.storages[place$index].present)
+        }
+        F::narrow(world, rows)
+        return QueryWhere(
+            world
+            take rows
+            world.clock
+            0
+            0
+            -1
+            inline for Ty in ...T with index then place$index
+            inline for Ty in ...T then -1
+        )
+    }
+
+    @ProvidesAccess
+    func fromWorld(world: World!): QueryWhere<F, ...T> = ::provide(world)
+
+    /**
+     * How far the storages this query reads have moved: the same number means the
+     * same entities with the same components, whatever was written in them.
+     */
+    @ProvidesAccess
+    func stamp(world: World&): Int {
+        var total = 0
+        inline for Ty in ...T then total += storageOf<Ty>(world).revision as Int
+        return total
+    }
+
+    /** Finds where what [id] has of each of `T` is. Who was found may have left since, or lost a part. */
+    func !.finds(id: Int): Bool {
+        var whole = true
+        inline for Ty in ...T with index {
+            self.row$index = self.world.storages[self.place$index].sparse[id] - 1
+            whole = whole && self.row$index >= 0
+        }
+        return whole
+    }
+
+    /** Runs [body] for each entity, with what it has of each of `T`, in their order. */
+    func !.unpack(body: inline (Entity, ...T) -> Unit) {
+        inline for Ty in ...T with index then let store$index: Storage<Ty>! = storageIn<Ty>(self.world, self.place$index)
+        for i: Int in 0..<self.rows.words.size {
+            var bits = self.rows.bits[i]
+            fin first = self.rows.words[i] << 6
+            while bits != 0 {
+                fin id = first + trailingZeros(bits)
+                bits &= bits - 1
+                // Everyone found was in every storage, so there is a place to read for each,
+                // or 0 for who has left since.
+                inline for Ty in ...T with index then fin row$index = store$index.sparse[id] - 1
+                var whole = true
+                inline for Ty in ...T with index then whole = whole && row$index >= 0
+                if !whole then continue
+                inline for Ty in ...T with index {
+                    inline if reflect<Ty>.mutability == ParamMutability.Exclusive {
+                        store$index.changedAt[row$index] = self.now
+                    }
+                    let value$index: Ty = store$index.values[row$index]
+                }
+                body(
+                    self.world.holder(id)
+                    inline for Ty in ...T with index then value$index
+                )
+            }
+        }
+    }
+
+    /** Everyone found, in order, whatever became of them since. */
+    func &.entities(): Array<Entity> {
+        var found: Array<Entity> = []
+        for i: Int in 0..<self.rows.words.size {
+            var bits = self.rows.bits[i]
+            while bits != 0 {
+                found.add(self.world.entityAt((self.rows.words[i] << 6) + trailingZeros(bits)))
+                bits &= bits - 1
+            }
+        }
+        return found
+    }
+
+    /** How many were found. */
+    prop &.count: Int = self.rows.count
+
+    prop &.isEmpty: Bool = self.rows.count == 0
+
+    /** The next entity, where only who it is is wanted; [hasNext] says whether there is one. */
+    func !.nextEntity(): Entity {
+        fin id = self.nextId()
+        self.mark()
+        return self.world.holder(id)
+    }
+
+    /** The id of the next, which is not met again. */
+    func !.nextId(): Int {
+        if self.upcoming < 0 && !self.hasNext() then panic "the query is at its end"
+        fin id = self.upcoming
+        self.upcoming = -1
+        return id
+    }
+
+    /** Has what is written in the one found last counted as written. */
+    func !.mark() {
+        inline for Ty in ...T with index {
+            inline if reflect<Ty>.mutability == ParamMutability.Exclusive {
+                self.world.storages[self.place$index].changedAt[self.row$index] = self.now
+            }
+        }
+    }
+}
+
+/** A query uses the components it reads and writes, of those its filter lets through. */
+impl SystemParam for QueryWhere<F, ...T> {
+    func declareAccess(access: SystemAccess!) {
+        let term: AccessTerm! = access.term()
+        inline for Ty in ...T {
+            // Who has none of it is not met.
+            term.having.add(accessName<Ty>())
+            inline if reflect<Ty>.mutability == ParamMutability.Exclusive {
+                term.write(accessName<Ty>())
+            } else {
+                term.read(accessName<Ty>())
+            }
+        }
+        F::declare(term)
+    }
+}
+
+/** A query is what `for` walks: `for row in bodies { … }`. */
+impl Iterator for QueryWhere<F, ...T> assoc Item = Tuple<Entity, ...T> {
+    /** Goes back to the first. */
+    func !.reset() {
+        self.at = 0
+        self.left = 0
+        self.upcoming = -1
+    }
+
+    func !.hasNext(): Bool {
+        while self.upcoming < 0 {
+            if self.left == 0 {
+                if self.at >= self.rows.words.size then return false
+                self.left = self.rows.bits[self.at]
+                self.at++
+            } else {
+                fin id = (self.rows.words[self.at - 1] << 6) + trailingZeros(self.left)
+                self.left &= self.left - 1
+                if self.finds(id) then self.upcoming = id
+            }
+        }
+        return true
+    }
+
+    /** The next entity, and what it has of each of `T`. */
+    @ProvidesAccess
+    func !.next(): Tuple<Entity, ...T> {
+        fin id = self.nextId()
+        self.mark()
+        return Tuple(
+            self.world.holder(id)
+            inline for Ty in ...T with index then valueIn<Ty>(self.world, self.place$index, self.row$index)
+        )
+    }
+
+    /** Runs [body] for each entity, given with what it has as one value: `{ row -> row.1.x += 1 }`. */
+    func !.forEach(body: inline (Tuple<Entity, ...T>) -> Unit) {
+        self.reset()
+        while self.hasNext() then body(self.next())
+    }
+}
+
+/** The value at [row] of the storage at [place]. */
+func<T> valueIn(world: World!, place: Int, row: Int): T! = (world.storages[place] as Storage<T>!).values[row]
+
+/** What the entity with [id] has in [store], which it has. */
+func<T> storageAt(store: Storage<T>&, id: Int): T& = store.values[store.sparse[id] - 1]
+
+/**
+ * The one entity that has every one of `T`: a player, a camera, a course.
+ *
+ * ```azora
+ * @System
+ * func follow(camera: Single<Camera!>, player: Single<Player&, Transform&>) {
+ *     player.unpack { entity, player, at -> camera.value0.target = at.position }
+ * }
+ * ```
+ *
+ * A system that asks for one stops with an error where there is none, or more
+ * than one.
+ */
+@Experimental(since: "0.1")
+pack Single<...T> where (...T).size >= 1 {
+    var entity: Entity
+    // A name for each, `value0`, `value1` and so on, made of its place.
+    inline for Ty in ...T with index {
+        inline "value$index: $Ty"
+    }
+}
+
+impl Single<...T> {
+    /** Runs [body] with who it is and what it has of each of `T`, in their order. */
+    func !.unpack(body: inline (Entity, ...T) -> Unit)
+    scope body(
+        self.entity
+        inline for Ty in ...T with index then self.value$index
+    )
+
+    @ProvidesAccess
+    func provide(world: World!): Single<...T> {
+        var query = QueryWhere<Everyone, ...T>::provide(world)
+        if query.count != 1 then panic "one entity was asked for and ${query.count} have what it should"
+        fin entity = query.nextEntity()
+        return Single(
+            entity
+            inline for Ty in ...T then storageAt<Ty>(storageOf<Ty>(world), entity.id)
+        )
+    }
+
+    @ProvidesAccess
+    func fromWorld(world: World!): Single<...T> = ::provide(world)
+
+    @ProvidesAccess
+    func stamp(world: World&): Int = QueryWhere<Everyone, ...T>::stamp(world)
+}
+
+impl SystemParam for Single<...T> {
+    func declareAccess(access: SystemAccess!) { QueryWhere<Everyone, ...T>::declareAccess(access) }
+}
+
+test scope {
+    pack TestAt {
+        var x: Double = 0
+    }
+
+    pack TestSpeed {
+        var x: Double = 0
+    }
+
+    pack TestStill
+}
+
+test "a query walks those who have what it reads" {
+    var world: World = .()
+    for i: Int in 0..<200 {
+        fin entity = world.spawn()
+        world.insert(entity, TestAt(i as Double))
+        if i % 2 == 0 then world.insert(entity, TestSpeed(1))
+        if i % 10 == 0 then world.insert(entity, TestStill())
+    }
+    var moving = QueryWhere<Without<TestStill>, TestAt!, TestSpeed&>::provide(world)
+    assert moving.count == 80 panic "found ${moving.count}"
+    var order = -1
+    moving.unpack { entity, at, speed ->
+        assert entity.id > order panic "in the order of their ids"
+        order = entity.id
+        at.x += speed.x
+    }
+    assert world.get<TestAt>(world.entityAt(2)).x == 3 &&
+        world.get<TestAt>(world.entityAt(10)).x == 10 panic "only they moved"
+    var walked = 0
+    for row in moving {
+        assert row.0.id % 2 == 0 && row.1.x == (row.0.id + 1) as Double panic "a row is who and what"
+        walked++
+    }
+    assert walked == 80 panic "walked again, there are as many"
+}
+
+test "a query over nobody walks nobody" {
+    var world: World = .()
+    world.spawn()
+    var query = QueryOf<TestAt&>::provide(world)
+    assert query.isEmpty && !query.hasNext() panic "nobody has any"
+    query.unpack { entity, at -> panic "there is nobody" }
+}
+
+test "what a query walks over may change meanwhile" {
+    var world: World = .()
+    fin outer = world.beginSystem(0)
+    var all: Array<Entity> = []
+    for i: Int in 0..<100 {
+        fin entity = world.spawn()
+        world.insert(entity, TestAt(i as Double))
+        all.add(entity)
+    }
+    var query = QueryOf<TestAt!>::provide(world)
+    var seen = 0
+    query.unpack { entity, at ->
+        seen++
+        if entity.id % 2 == 0 then world.despawn(all[entity.id + 1])
+        world.insert(world.spawn(), TestAt(-1))
+    }
+    assert seen == 50 panic "those gone before their turn are passed over, and newcomers not met: ${seen}"
+    world.endSystem(outer)
+    assert world.leavingIds.size == 0 && world.freeIds.size == 50 panic "and then their ids are free"
+}
+
+test "what a query may write is written" {
+    var world: World = .()
+    fin entity = world.spawn()
+    world.insert(entity, TestAt(1))
+    var outer = world.beginSystem(0)
+    world.endSystem(outer)
+    outer = world.beginSystem(0)
+    var reading = QueryOf<TestAt&>::provide(world)
+    reading.unpack { _, at -> assert at.x == 1 panic "only read" }
+    assert QueryWhere<Changed<TestAt>, TestAt&>::provide(world).isEmpty panic "nothing is written by reading"
+    world.endSystem(outer)
+    outer = world.beginSystem(1)
+    var writing = QueryOf<TestAt!>::provide(world)
+    writing.unpack { _, at -> at.x = 2 }
+    world.endSystem(outer)
+    outer = world.beginSystem(0)
+    assert QueryWhere<Changed<TestAt>, TestAt&>::provide(world).count == 1 panic "writing is seen"
+    assert QueryWhere<Added<TestAt>, TestAt&>::provide(world).isEmpty panic "and is not adding"
+    world.endSystem(outer)
+}
+
+test "a single is the only one" {
+    var world: World = .()
+    world.spawn()
+    fin player = world.spawn()
+    world.insert(player, TestAt(5))
+    world.insert(player, TestSpeed(2))
+    var single = Single<TestAt!, TestSpeed&>::provide(world)
+    single.unpack { _, at, speed -> at.x += speed.x }
+    assert single.entity == player && world.get<TestAt>(player).x == 7 panic "found and written"
+}
+
+test "a query says what it uses, and of whom" {
+    var steer: SystemAccess = .()
+    QueryWhere<With<TestStill>, TestAt!, TestSpeed&>::declareAccess(steer)
+    var think: SystemAccess = .()
+    QueryWhere<Without<TestStill, Changed<TestSpeed>>, TestAt!>::declareAccess(think)
+    var draw: SystemAccess = .()
+    QueryOf<TestAt&>::declareAccess(draw)
+    let used: AccessTerm& = steer.terms[0]
+    assert used.writes.size == 1 && used.writes[0] == "TestAt" && used.reads[0] == "TestSpeed" panic "by its borrows"
+    assert think.terms[0].reads[0] == "TestSpeed" panic "a filter looks too"
+    assert !steer.conflicts(think) && steer.conflicts(draw) && think.conflicts(draw) panic "only drawing meets both"
+}

@@ -1,0 +1,557 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * The schedule: which systems run in a frame, in what order, and how often.
+ *
+ * There is nothing to register. A function with `@System` above it is in the
+ * frame, and what the decorator says is where:
+ *
+ * ```azora
+ * @System(phase: .PostUpdate, runAfter: "moveBodies", interval: .EveryFrames(4))
+ * func findNeighbours(bodies: @query [Transform&, Neighbours!]) { … }
+ * ```
+ *
+ * A phase runs whole before the next one starts. Inside a phase, [SystemPlan]
+ * orders the systems by what they ask of each other (`runBefore`, `runAfter`,
+ * by a system's name or the name of a set of them), then by `order`, then as
+ * they are declared: the same every time the program runs.
+ *
+ * Systems run one after another. What a system asked for through `Commands` is
+ * done when it ends, so the next one sees it.
+ *
+ * @since 0.0.1
+ */
+module engine.ecs.schedule
+
+import std.container.array
+import std.reflection
+import std.string
+import std.time
+import engine.core
+import engine.ecs.access
+import engine.ecs.world
+
+/**
+ * One `@System` function, as its decorator describes it.
+ *
+ * The decorator is the only place that says where a system stands in the frame,
+ * so there are no two places to disagree.
+ */
+@Experimental(since: "0.1")
+pack ScheduledSystem {
+    /** The function's own name, as `runBefore` and `runAfter` spell it. */
+    fin name: String
+    fin phase: SystemPhase
+    fin order: Int
+    /** The systems and sets this one runs before, with commas between them. */
+    fin runBefore: String
+    /** The systems and sets this one runs after, with commas between them. */
+    fin runAfter: String
+    fin inSet: String
+    fin interval: SystemInterval
+    /** What it reads and writes, by what it asks for. */
+    fin access: SystemAccess = .()
+    /** Whether an editor runs it on the scene it edits, and whether it does so while that scene is held still. */
+    fin editor: Bool = false
+    fin editorWhilePaused: Bool = false
+    /** Cleared to leave the system out while its decorator stays. */
+    var enabled: Bool = true
+}
+
+impl ScheduledSystem {
+    /** Whether [name] means this system: it is its own, or its set's. */
+    func &.answersTo(name: String): Bool = name == self.name || (self.inSet != "" && name == self.inSet)
+}
+
+/** A duration in seconds, as the world counts time. */
+func secondsOf(period: Duration&): Double
+scope return (period.seconds as Double) + (period.nanosecondAdjustment as Double) / 1000000000
+
+/**
+ * The frame's systems and the order they run in.
+ *
+ * A system's number is its place in [systems], which is its place among the
+ * program's `@System` functions as the compiler lists them: that is how a plan,
+ * which holds numbers, has [runPhase] call functions.
+ */
+@Experimental(since: "0.1")
+pack SystemPlan {
+    var systems: Array<ScheduledSystem> = []
+    /** The systems' numbers in the order they run. */
+    var resolved: Array<Int> = []
+    /** Whether some systems wait for each other, so that no order suits them all; [cycleReport] names them. */
+    var cyclic: Bool = false
+    var cycleReport: String = ""
+    /** What `runBefore` and `runAfter` name that is in no such phase: a slip of the pen, most likely. */
+    var strangers: Array<String> = []
+    /** Whether the world is to note what each system takes (`SystemRun.cost`): for whoever looks for what is slow. */
+    var measured: Bool = false
+}
+
+impl SystemPlan {
+    prop &.count: Int = self.systems.size
+
+    /** The number of the system called [name], or -1. */
+    func &.indexOf(name: String): Int
+    scope return for i: Int in 0..<self.count {
+        if self.systems[i].name == name then break i
+    } else -1
+
+    /** Has the system called [name] run or not from now on, answering whether there is one. */
+    func !.setEnabled(name: String, enabled: Bool): Bool {
+        fin found = self.indexOf(name)
+        if found < 0 then return false
+        self.systems[found].enabled = enabled
+        return true
+    }
+
+    /** Whether any system runs in [phase]: a stage nobody uses costs nothing. */
+    func &.uses(phase: SystemPhase): Bool {
+        for i: Int in 0..<self.count then if self.systems[i].phase == phase && self.takesPart(i) then return true
+        return false
+    }
+
+    /**
+     * Whether system [slot] is one of those that run. Where an editor runs the plan,
+     * [editing] the scene it shows, those are the ones meant for that, and while it
+     * holds the scene still, [paused], the ones meant for that too.
+     */
+    func &.takesPart(slot: Int, editing: Bool = false, paused: Bool = false): Bool {
+        let system: ScheduledSystem& = self.systems[slot]
+        return system.enabled && (!editing || (system.editor && (!paused || system.editorWhilePaused)))
+    }
+
+    /**
+     * [phase]'s systems in groups, each as early as it can be: those in one group
+     * are in nobody's way there, and wait for nobody there. What [SystemAccess]
+     * says, for an inspector to show; the plan runs them one after another.
+     */
+    func &.batches(phase: SystemPhase): Array<Array<Int>> {
+        var groups: Array<Array<Int>> = []
+        // Which group each system is in, by its number.
+        var place: Array<Int> = .() * self.count
+        for later: Int in 0..<self.resolved.size {
+            fin slot = self.resolved[later]
+            if self.systems[slot].phase != phase then continue
+            var group = 0
+            for earlier: Int in 0..<later {
+                fin other = self.resolved[earlier]
+                if self.systems[other].phase != phase || place[other] < group then continue
+                if self.waits(slot, other) then group = place[other] + 1
+            }
+            place[slot] = group
+            if group == groups.size then groups.add([])
+            groups[group].add(slot)
+        }
+        return groups
+    }
+
+    /** Whether system [slot] has to run after [other], which the order puts before it. */
+    func &.waits(slot: Int, other: Int): Bool {
+        for name in namesListed(self.systems[slot].runAfter)
+        then if self.systems[other].answersTo(name) then return true
+        for name in namesListed(self.systems[other].runBefore)
+        then if self.systems[slot].answersTo(name) then return true
+        return self.systems[slot].access.conflicts(self.systems[other].access)
+    }
+
+    /** The names of [phase]'s systems, in the order they run. */
+    func &.orderOf(phase: SystemPhase): Array<String> {
+        var names: Array<String> = []
+        for slot in self.resolved then if self.systems[slot].phase == phase then names.add(self.systems[slot].name)
+        return names
+    }
+
+    /**
+     * Runs [call] with the number of each system of [phase] whose turn it is, in
+     * order. Each has a clock of its own, so that `Changed` is changed since it
+     * last ran, and what it asked for through `Commands` is done before the next.
+     *
+     * How they have run is [world]'s to remember, so one plan may run many worlds,
+     * and one that is new starts up whenever it comes. See [takesPart] for
+     * [editing] and [paused].
+     */
+    func &.run(
+        phase: SystemPhase
+        world: World!
+        editing: Bool = false
+        paused: Bool = false
+        call: inline (Int) -> Unit
+    ) {
+        for step: Int in 0..<self.resolved.size {
+            fin slot = self.resolved[step]
+            if self.systems[slot].phase != phase || !self.takesPart(slot, editing, paused) then continue
+            for turn: Int in 0..<self.turns(slot, world) then self.runOne(slot, world, call)
+        }
+    }
+
+    /** What [run] does, whatever the intervals say, for a runner that knows by other means that it is time. */
+    func &.runAll(phase: SystemPhase, world: World!, call: inline (Int) -> Unit) {
+        for step: Int in 0..<self.resolved.size {
+            fin slot = self.resolved[step]
+            if self.systems[slot].phase == phase && self.takesPart(slot) then self.runOne(slot, world, call)
+        }
+    }
+
+    /** Runs [call] with [slot] as that system, between its beginning and its end. */
+    func &.runOne(slot: Int, world: World!, call: inline (Int) -> Unit) {
+        fin began = self.reading()
+        fin outer = world.beginSystem(slot)
+        call(slot)
+        world.endSystem(outer)
+        world.runs[slot].times++
+        if self.measured then world.runs[slot].cost = ((self.reading() - began) as Double) / 1000000
+    }
+
+    /** How many times system [slot] is to run in the frame [world] is in, by its interval. */
+    func &.turns(slot: Int, world: World!): Int {
+        world.expectSystem(slot)
+        fin fresh = world.runs[slot].times == 0
+        // Startup is once, whatever the interval says: there is nothing for one to count there.
+        if self.systems[slot].phase == .Startup then return if fresh then 1 else 0
+        if !world.runs[slot].counting {
+            world.runs[slot].counting = true
+            world.runs[slot].countedTime = world.totalTime - world.deltaTime
+            world.runs[slot].countedTick = world.tick - 1
+        }
+        fin waited = world.totalTime - world.runs[slot].countedTime
+        fin frames = world.tick - world.runs[slot].countedTick
+        return when self.systems[slot].interval {
+            .EveryFrame -> 1
+            .Every(period) -> {
+                // A frame longer than the interval runs the system once, not once for each it missed.
+                if waited < secondsOf(period) then return 0
+                world.runs[slot].countedTime = world.totalTime
+                1
+            }
+            .EveryFrames(count) -> {
+                if frames < count then return 0
+                world.runs[slot].countedTick = world.tick
+                1
+            }
+            .Once -> if fresh then 1 else 0
+            .After(pause) -> if fresh && waited >= secondsOf(pause) then 1 else 0
+            .AfterFrames(count) -> if fresh && frames >= count then 1 else 0
+            .Fixed(period) -> {
+                // As many as fit the time that has passed: nothing is dropped, and the rest is kept.
+                fin seconds = secondsOf(period)
+                fin steps = if seconds <= 0 then 1 else (waited / seconds) as Int
+                world.runs[slot].countedTime += (steps as Double) * seconds
+                steps
+            }
+        }
+    }
+
+    /** Now, in nanoseconds, or 0 where nobody is to know. */
+    func &.reading(): Long
+    scope return if self.measured then SystemClock().monotonicNow().readingNanoseconds else 0
+
+    /**
+     * Works out the order: by phase, then by what systems ask of each other, then
+     * by `order`, then as declared.
+     *
+     * Where systems wait for each other there is no order to find. Those are
+     * left as they are declared, and [cycleReport] names them: the frame still
+     * runs, and what is wrong with it can be read.
+     */
+    func !.resolve() {
+        self.cyclic = false
+        self.cycleReport = ""
+        self.resolved = []
+        self.strangers = []
+        var edges: SystemEdges = .()
+        edges.waits = .() * self.count
+        for i: Int in 0..<self.count {
+            for name in namesListed(self.systems[i].runBefore) then self.connect(edges, i, name, true)
+            for name in namesListed(self.systems[i].runAfter) then self.connect(edges, i, name, false)
+        }
+        var placed: Array<Bool> = .() * self.count
+        for step: Int in 0..<self.count {
+            var next = -1
+            for i: Int in 0..<self.count {
+                if !placed[i] && edges.waits[i] == 0 && (next < 0 || self.goesFirst(i, next)) then next = i
+            }
+            if next < 0 then break
+            placed[next] = true
+            self.resolved.add(next)
+            for i: Int in 0..<edges.from.size then if edges.from[i] == next then edges.waits[edges.to[i]]--
+        }
+        if self.resolved.size == self.count then return
+        self.cyclic = true
+        for i: Int in 0..<self.count {
+            if placed[i] then continue
+            self.cycleReport += if self.cycleReport == "" then self.systems[i].name else ", ${self.systems[i].name}"
+            self.resolved.add(i)
+        }
+        self.cycleReport += " wait for each other"
+    }
+
+    /** Whether system [one] goes before [other] where neither waits. */
+    func &.goesFirst(one: Int, other: Int): Bool {
+        fin here = phaseRank(self.systems[one].phase)
+        fin there = phaseRank(self.systems[other].phase)
+        return here < there || (here == there && self.systems[one].order < self.systems[other].order)
+    }
+
+    /** Has system [slot] go before whoever [name] means in its phase, or after them. */
+    func !.connect(edges: SystemEdges!, slot: Int, name: String, before: Bool) {
+        var known = false
+        for i: Int in 0..<self.count {
+            fin together = i != slot && self.systems[i].phase == self.systems[slot].phase
+            if !together || !self.systems[i].answersTo(name) then continue
+            known = true
+            if before then edges.add(slot, i) else edges.add(i, slot)
+        }
+        if !known then self.strangers.add("${self.systems[slot].name}: ${name}")
+    }
+}
+
+/** Who goes before whom, while a plan is worked out. */
+pack SystemEdges {
+    var from: Array<Int> = []
+    var to: Array<Int> = []
+    /** How many are still to go before each system. */
+    var waits: Array<Int> = []
+}
+
+impl SystemEdges {
+    func !.add(earlier: Int, later: Int) {
+        self.from.add(earlier)
+        self.to.add(later)
+        self.waits[later]++
+    }
+}
+
+/** The names in [list], which has commas between them, and spaces wherever they read well. */
+func namesListed(list: String): Array<String> {
+    var names: Array<String> = []
+    if list == "" then return names
+    for part in strSplit(list, ",") {
+        fin name = strTrim(part)
+        if name != "" then names.add(name)
+    }
+    return names
+}
+
+/** Where [phase] stands in the frame. What systems ask of each other moves none to another phase. */
+func phaseRank(phase: SystemPhase): Int
+scope return when phase {
+    .Startup -> 0
+    .PreUpdate -> 1
+    .FixedUpdate -> 2
+    .Update -> 3
+    .PostUpdate -> 4
+    .RenderSky -> 5
+    .RenderShadow -> 6
+    .RenderOpaque -> 7
+    .RenderVolumes -> 8
+    .RenderTransparent -> 9
+    .Render -> 10
+    .Audio -> 11
+    .Last -> 12
+}
+
+/** Whether any system of [plan] runs in [phase]. */
+func phaseHasSystems(plan: SystemPlan&, phase: SystemPhase): Bool = plan.uses(phase)
+
+/** Adds a system to a [plan] made by hand; [SystemPlan.resolve] then orders it. */
+func systemPlanDeclare(
+    plan: SystemPlan!
+    name: String
+    phase: SystemPhase
+    order: Int = 0
+    runBefore: String = ""
+    runAfter: String = ""
+    inSet: String = ""
+    interval: SystemInterval = .EveryFrame
+    access: SystemAccess = .()
+    editor: Bool = false
+    editorWhilePaused: Bool = false
+)
+scope plan.systems.add(
+    ScheduledSystem(
+        name, phase, order, runBefore, runAfter, inSet, take interval, take access, editor, editorWhilePaused
+    )
+)
+
+/**
+ * The plan of every `@System` function in the program.
+ *
+ * Make it once and keep it: what decorators say does not change while the
+ * program runs. Whoever runs systems goes over the same functions, in the same
+ * order, as [runPhase] does.
+ */
+@Experimental(since: "0.1")
+func systemPlan(): SystemPlan {
+    var plan: SystemPlan = .()
+    inline for S in reflect<*>.withAnnot<System> {
+        var access: SystemAccess = .()
+        inline for P in reflect<S>.params {
+            inline if P is SystemParam then P::declareAccess(access) else access.untold.add(P.typeName)
+        }
+        systemPlanDeclare(
+            plan
+            reflect<S>.declName
+            reflect<S>.annotMeta<System>.phase
+            reflect<S>.annotMeta<System>.order
+            reflect<S>.annotMeta<System>.runBefore
+            reflect<S>.annotMeta<System>.runAfter
+            reflect<S>.annotMeta<System>.inSet
+            reflect<S>.annotMeta<System>.interval
+            take access
+            reflect<S>.annotMeta<System>.editor
+            reflect<S>.annotMeta<System>.editorWhilePaused
+        )
+    }
+    plan.resolve()
+    return take plan
+}
+
+/** A plan of nothing, for whoever makes one by hand. */
+func systemPlanEmpty(): SystemPlan = .()
+
+/**
+ * Runs [phase]'s systems, each given what its parameters ask for.
+ *
+ * A system may ask for whatever is a [SystemParam]. A runner that has more to give
+ * than a world, such as a window or a frame, has a function like this one of its
+ * own, and gives what is no `SystemParam` itself:
+ *
+ * ```azora
+ * S(inline for P in reflect<S>.params {
+ *     if P is SystemParam then P::fromWorld(frame.world) else P::fromGame(frame)
+ * })
+ * ```
+ */
+@Experimental(since: "0.1")
+func runPhase(plan: SystemPlan&, phase: SystemPhase, world: World!) {
+    plan.run(phase, world) { slot ->
+        inline for S in reflect<*>.withAnnot<System> with index {
+            if index == slot then S(inline for P in reflect<S>.params { P::fromWorld(world) })
+        }
+    }
+}
+
+/**
+ * Runs one frame: every phase, in order, and `.FixedUpdate` as many times as the
+ * time given to `World.progress` holds steps.
+ */
+@Experimental(since: "0.1")
+func runSystems(plan: SystemPlan&, world: World!) {
+    runPhase(plan, .Startup, world)
+    runPhase(plan, .PreUpdate, world)
+    while world.consumeFixedStep() then runPhase(plan, .FixedUpdate, world)
+    runPhase(plan, .Update, world)
+    runPhase(plan, .PostUpdate, world)
+    runPhase(plan, .Render, world)
+    runPhase(plan, .Audio, world)
+    runPhase(plan, .Last, world)
+}
+
+test "systems run in the order they ask for, however they are declared" {
+    var plan = systemPlanEmpty()
+    systemPlanDeclare(plan, "draw", .Update, runAfter: "move")
+    systemPlanDeclare(plan, "collide", .Update, runBefore: "draw", runAfter: "move")
+    systemPlanDeclare(plan, "move", .Update)
+    systemPlanDeclare(plan, "read", .PreUpdate, order: 9)
+    plan.resolve()
+    assert !plan.cyclic && plan.strangers.size == 0 panic "nothing is wrong: ${plan.cycleReport}"
+    fin names = plan.orderOf(.Update)
+    assert names[0] == "move" && names[1] == "collide" &&
+        names[2] == "draw" panic "found ${names[0]}, ${names[1]}, ${names[2]}"
+    assert plan.resolved[0] == 3 panic "an earlier phase is earlier, whatever the order says"
+}
+
+test "a set is all of its systems" {
+    var plan = systemPlanEmpty()
+    systemPlanDeclare(plan, "draw", .Update, order: -5, runAfter: "physics, input")
+    systemPlanDeclare(plan, "push", .Update, inSet: "physics")
+    systemPlanDeclare(plan, "pull", .Update, inSet: "physics", order: -1)
+    systemPlanDeclare(plan, "listen", .Update, order: 7, inSet: "input")
+    plan.resolve()
+    assert plan.resolved[0] == 2 && plan.resolved[1] == 1 &&
+        plan.resolved[2] == 3 && plan.resolved[3] == 0 panic "drawing is last"
+}
+
+test "systems that wait for each other run as declared, and are named" {
+    var plan = systemPlanEmpty()
+    systemPlanDeclare(plan, "a", .Update, runAfter: "b")
+    systemPlanDeclare(plan, "b", .Update, runAfter: "a")
+    systemPlanDeclare(plan, "c", .Update, runBefore: "nobody")
+    plan.resolve()
+    assert plan.cyclic && plan.cycleReport == "a, b wait for each other" panic "found ${plan.cycleReport}"
+    assert plan.resolved[0] == 2 && plan.resolved[1] == 0 && plan.resolved[2] == 1 panic "and all of them run"
+    assert plan.strangers.size == 1 && plan.strangers[0] == "c: nobody" panic "a name nobody has is told too"
+}
+
+test "an interval says how often a system runs" {
+    var world: World = .()
+    var plan = systemPlanEmpty()
+    systemPlanDeclare(plan, "always", .Update)
+    systemPlanDeclare(plan, "third", .Update, interval: .EveryFrames(3))
+    systemPlanDeclare(plan, "once", .Update, interval: .Once)
+    systemPlanDeclare(plan, "later", .Update, interval: .AfterFrames(4))
+    systemPlanDeclare(plan, "steps", .Update, interval: .Fixed(Duration(0, 250000000)))
+    systemPlanDeclare(plan, "seconds", .Update, interval: .Every(Duration(2)))
+    systemPlanDeclare(plan, "start", .Startup, interval: .EveryFrame)
+    plan.resolve()
+    for frame: Int in 0..<10 {
+        world.progress(0.5)
+        plan.run(.Startup, world) { _ -> }
+        plan.run(.Update, world) { _ -> }
+    }
+    var runs = ""
+    for run in world.runs then runs += "${run.times} "
+    assert runs == "10 3 1 1 20 2 1 " panic "found ${runs}"
+    systemPlanDeclare(plan, "sky", .Update, editor: true)
+    systemPlanDeclare(plan, "fog", .Update, editor: true, editorWhilePaused: true)
+    plan.resolve()
+    var edited: World = .()
+    var ran = ""
+    plan.run(.Update, edited, editing: true) { slot -> ran += plan.systems[slot].name + " " }
+    plan.run(.Update, edited, editing: true, paused: true) { slot -> ran += plan.systems[slot].name }
+    assert ran == "sky fog fog" panic "an editor runs its own systems: ${ran}"
+    var other: World = .()
+    plan.run(.Startup, other) { _ -> }
+    assert other.runs[6].times == 1 panic "another world starts up on its own"
+    world.restartSystems()
+    plan.run(.Startup, world) { _ -> }
+    assert world.runs[6].times == 1 panic "and so does one that starts over"
+}
+
+test "systems in nobody's way stand side by side" {
+    fin writes = { name: String ->
+        var access: SystemAccess = .()
+        access.term().write(name)
+        access
+    }
+    var plan = systemPlanEmpty()
+    systemPlanDeclare(plan, "move", .Update, access: writes("Position"))
+    systemPlanDeclare(plan, "cool", .Update, access: writes("Heat"))
+    systemPlanDeclare(plan, "push", .Update, access: writes("Position"))
+    systemPlanDeclare(plan, "glow", .Update, runAfter: "push", access: writes("Light"))
+    plan.resolve()
+    fin groups = plan.batches(.Update)
+    assert groups.size == 3 && groups[0].size == 2 panic "moving and cooling, then pushing, then glowing"
+    assert groups[1][0] == 2 && groups[2][0] == 3 panic "each after what it waits for"
+}
+
+test "the names of a list are read whole" {
+    fin names = namesListed("input, input_debug,")
+    assert names.size == 2 && names[0] == "input" && names[1] == "input_debug" panic "two names"
+    assert namesListed("").size == 0 panic "none"
+}

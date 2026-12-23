@@ -150,19 +150,19 @@ func parseModule(blob: Blob): TrackerModule {
     if channels <= 0 || headerSize <= 0 then return moduleEmpty()
 
     // Pattern order table, clamped to what the file declares.
-    var order: Array<Int> = Array::fill<Int>(xmMaxOrder)
+    var order: Array<Int> = .() * xmMaxOrder
     for i: Int in 0..<xmMaxOrder {
         order[i] = if i < songLength then blob.u8(80 + i) else 0
     }
 
     var cursor = xmHeaderStart + headerSize
-    var patterns: Array<TrackerPattern> = Array::fill<TrackerPattern>(patternCount)
+    var patterns: Array<TrackerPattern> = .() * patternCount
     for p: Int in 0..<patternCount {
         patterns[p] = readPattern(blob, cursor, channels)
         cursor += patternByteLength(blob, cursor)
     }
 
-    var instruments: Array<TrackerInstrument> = Array::fill<TrackerInstrument>(instrumentCount)
+    var instruments: Array<TrackerInstrument> = .() * instrumentCount
     for n: Int in 0..<instrumentCount {
         instruments[n] = readInstrument(blob, cursor)
         cursor += instrumentByteLength(blob, cursor)
@@ -171,7 +171,7 @@ func parseModule(blob: Blob): TrackerModule {
     return TrackerModule(
         name, channels, songLength, restart, tempo, bpm
         (flags % 2) == 1
-        order, patterns, instruments, true
+        take order, take patterns, take instruments, true
     )
 }
 
@@ -193,7 +193,7 @@ func readPattern(blob: Blob, at: Int, channels: Int): TrackerPattern {
     fin headerLength = blob.i32(at)
     fin rows = blob.u16(at + 5)
     fin packedSize = blob.u16(at + 7)
-    var notes: Array<TrackerNote> = Array::fill<TrackerNote>(rows * channels)
+    var notes: Array<TrackerNote> = .() * (rows * channels)
 
     var index = 0
     fin total = rows * channels
@@ -201,7 +201,7 @@ func readPattern(blob: Blob, at: Int, channels: Int): TrackerPattern {
         notes[index] = noteEmpty()
         index++
     }
-    if packedSize == 0 || rows <= 0 then return .(rows, channels, notes)
+    if packedSize == 0 || rows <= 0 then return .(rows, channels, take notes)
 
     var cursor = at + headerLength
     fin end = cursor + packedSize
@@ -249,7 +249,7 @@ func readPattern(blob: Blob, at: Int, channels: Int): TrackerPattern {
         cell++
     }
 
-    return .(rows, channels, notes)
+    return .(rows, channels, take notes)
 }
 
 /** Total bytes an instrument occupies, including all of its samples. */
@@ -269,15 +269,15 @@ func readInstrument(blob: Blob, at: Int): TrackerInstrument {
     fin name = strTrim(blob.text(at + 4, 22))
     fin sampleCount = blob.u16(at + 27)
 
-    var sampleForNote: Array<Int> = Array::fill<Int>(96)
+    var sampleForNote: Array<Int> = .() * 96
     for n: Int in 0..<96 {
         sampleForNote[n] = if sampleCount > 0 then blob.u8(at + 33 + n) else 0
     }
 
-    if sampleCount <= 0 then return .(name, Array<TrackerSample>(), sampleForNote)
+    if sampleCount <= 0 then return .(name, Array<TrackerSample>(), take sampleForNote)
 
     fin sampleHeaderSize = blob.i32(at + 29)
-    var samples: Array<TrackerSample> = Array::fill<TrackerSample>(sampleCount)
+    var samples: Array<TrackerSample> = .() * sampleCount
 
     // Sample headers come first, then all of their waveform data in order.
     var dataCursor = at + headerLength + sampleCount * sampleHeaderSize
@@ -306,7 +306,7 @@ func readInstrument(blob: Blob, at: Int): TrackerInstrument {
         dataCursor += byteLength
     }
 
-    return .(name, samples, sampleForNote)
+    return .(name, take samples, take sampleForNote)
 }
 
 /**
@@ -346,7 +346,7 @@ impl TrackerModule {
         if position < 0 || position >= self.songLength then return .(0, self.channels, Array<TrackerNote>())
         fin index = self.order[position]
         if index < 0 || index >= self.patterns.size then return .(0, self.channels, Array<TrackerNote>())
-        return self.patterns[index]
+        return self.patterns[index].clone()
     }
 }
 
@@ -381,8 +381,8 @@ func exp2Of(x: Double): Double {
     }
 
     fin y = frac * 0.6931471805599453
-    var term = 1.0
-    var sum = 1.0
+    var term: Double = 1
+    var sum: Double = 1
     for k: Int in 1..<16 {
         term = term * y / (k as Double)
         sum += term
@@ -478,9 +478,6 @@ func sampleFrame(data: Long, index: Int): Int {
  */
 /**
  * A rendered buffer and its byte length.
- *
- * Returned as a value rather than through an out-parameter: `T!` parameters do
- * not write back to the caller, so a length returned that way is silently zero.
  */
 @Experimental(since: "0.1")
 pack RenderedAudio {
@@ -510,25 +507,9 @@ func renderModule(song: TrackerModule&): RenderedAudio {
     if buffer == 0 then return .(0, 0)
     pokeWav(buffer, totalFrames, renderRate)
 
-    // Per-channel voice state, held as parallel arrays.
     fin channels = song.channels
-    var voiceSample: Array<Int> = Array::fill<Int>(channels)
-    var voiceInstrument: Array<Int> = Array::fill<Int>(channels)
-    var voicePos: Array<Double> = Array::fill<Double>(channels)
-    var voiceStep: Array<Double> = Array::fill<Double>(channels)
-    var voiceVolume: Array<Double> = Array::fill<Double>(channels)
-    var voiceActive: Array<Int> = Array::fill<Int>(channels)
-
-    var c = 0
-    while c < channels {
-        voiceSample[c] = -1
-        voiceInstrument[c] = -1
-        voicePos[c] = 0.0
-        voiceStep[c] = 0.0
-        voiceVolume[c] = 0.0
-        voiceActive[c] = 0
-        c++
-    }
+    var voices: Array<TrackerVoice> = []
+    for c: Int in 0..<channels then voices.add(.())
 
     var writeFrame = 0
     position = 0
@@ -536,30 +517,13 @@ func renderModule(song: TrackerModule&): RenderedAudio {
         fin pattern = song.patternAt(position)
         for row: Int in 0..<pattern.rows {
             // Trigger this row's notes before any audio for the row is mixed.
-            c = 0
-            while c < channels {
-                fin event = pattern.notes[row * pattern.channels + c]
-                applyEvent(
-                    song, event, c
-                    voiceSample, voiceInstrument, voicePos, voiceStep, voiceVolume, voiceActive
-                )
-                c++
-            }
+            for c: Int in 0..<channels then applyEvent(song, pattern.notes[row * pattern.channels + c], voices[c])
 
             var frame = 0
             fin rowFrames = ticksPerRow * framesPerTick
             while frame < rowFrames && writeFrame < totalFrames {
-                var mixed = 0.0
-                c = 0
-                while c < channels {
-                    if voiceActive[c] == 1 {
-                        mixed += advanceVoice(
-                            song, c, voiceSample, voiceInstrument
-                            voicePos, voiceStep, voiceVolume, voiceActive
-                        )
-                    }
-                    c++
-                }
+                var mixed: Double = 0
+                for c: Int in 0..<channels then mixed += advanceVoice(song, voices[c])
 
                 // Headroom so a dense row cannot clip the mix.
                 var value = (mixed * 0.25) as Int
@@ -577,103 +541,79 @@ func renderModule(song: TrackerModule&): RenderedAudio {
     return .(buffer, wavHeaderBytes + totalFrames * 2)
 }
 
-/** Starts, retunes or stops a voice according to one note event. */
-func applyEvent(    song: TrackerModule&,
-    event: TrackerNote
-    channel: Int
-    voiceSample: Array<Int>
-    voiceInstrument: Array<Int>
-    voicePos: Array<Double>
-    voiceStep: Array<Double>
-    voiceVolume: Array<Double>
-    voiceActive: Array<Int>
-) {
+/** What one channel of the song is sounding. */
+pack TrackerVoice {
+    var instrument: Int = -1
+    /** The waveform within the instrument. */
+    var sample: Int = -1
+    /** Where it is in the waveform, in frames, and how far one output frame moves it. */
+    var position: Double = 0
+    var step: Double = 0
+    var volume: Double = 0
+    var active: Bool = false
+}
+
+/** Starts, retunes or stops [voice] according to one note event. */
+func applyEvent(song: TrackerModule&, event: TrackerNote&, voice: TrackerVoice!) {
     // 97 is note-off; it silences the channel without retriggering.
     if event.note == 97 {
-        voiceActive[channel] = 0
+        voice.active = false
         return
     }
 
-    if event.instrument > 0 && event.instrument <= song.instruments.size then voiceInstrument[channel] = event.instrument - 1
-    fin instrumentIndex = voiceInstrument[channel]
-    if instrumentIndex < 0 || instrumentIndex >= song.instruments.size then return
-    fin instrument = song.instruments[instrumentIndex]
+    if event.instrument > 0 && event.instrument <= song.instruments.size then voice.instrument = event.instrument - 1
+    if voice.instrument < 0 || voice.instrument >= song.instruments.size then return
+    fin instrument = song.instruments[voice.instrument].&
     if instrument.samples.size == 0 then return
 
     if event.note > 0 && event.note < 97 {
         var mapped = 0
         if event.note - 1 < instrument.sampleForNote.size then mapped = instrument.sampleForNote[event.note - 1]
         if mapped >= instrument.samples.size then mapped = 0
-        fin sample = instrument.samples[mapped]
-        if sample.size <= 0 then return
-        voiceSample[channel] = mapped
-        voicePos[channel] = 0.0
-        voiceStep[channel] =
-            noteFrequency(event.note, sample.relativeNote, sample.fineTune) / (renderRate as Double)
-        voiceVolume[channel] = (sample.volume as Double) / 64.0
-        voiceActive[channel] = 1
+        fin sample = instrument.samples[mapped].&
+        if sample.length <= 0 then return
+        voice.sample = mapped
+        voice.position = 0
+        voice.step = noteFrequency(event.note, sample.relativeNote, sample.fineTune) / renderRate
+        voice.volume = (sample.volume as Double) / 64
+        voice.active = true
     }
 
     // Volume column values 0x10..0x50 set the channel volume directly.
-    if event.volume >= 16 && event.volume <= 80 then voiceVolume[channel] = ((event.volume - 16) as Double) / 64.0
+    if event.volume in 16..80 then voice.volume = ((event.volume - 16) as Double) / 64
 }
 
-/** Advances one voice by a frame and returns its contribution to the mix. */
-func advanceVoice(
-    song: TrackerModule&
-    channel: Int
-    voiceSample: Array<Int>
-    voiceInstrument: Array<Int>
-    voicePos: Array<Double>
-    voiceStep: Array<Double>
-    voiceVolume: Array<Double>
-    voiceActive: Array<Int>
-): Double {
-    fin instrumentIndex = voiceInstrument[channel]
-    if instrumentIndex < 0 || instrumentIndex >= song.instruments.size {
-        voiceActive[channel] = 0
-        return 0.0
-    }
-    fin instrument = song.instruments[instrumentIndex]
-    fin sampleIndex = voiceSample[channel]
-    if sampleIndex < 0 || sampleIndex >= instrument.samples.size {
-        voiceActive[channel] = 0
-        return 0.0
-    }
-    fin sample = instrument.samples[sampleIndex]
-    if sample.data == 0 || sample.size <= 0 {
-        voiceActive[channel] = 0
-        return 0.0
-    }
+/** Moves [voice] on by a frame and answers what it adds to the mix. */
+func advanceVoice(song: TrackerModule&, voice: TrackerVoice!): Double {
+    if !voice.active then return 0
+    // Everything that ends the note leaves through here; a note that goes on turns itself back on.
+    voice.active = false
+    if voice.instrument < 0 || voice.instrument >= song.instruments.size then return 0
+    fin instrument = song.instruments[voice.instrument].&
+    if voice.sample < 0 || voice.sample >= instrument.samples.size then return 0
+    fin sample = instrument.samples[voice.sample].&
+    if sample.data == 0 || sample.length <= 0 then return 0
 
-    var position = voicePos[channel]
-    var index = position as Int
-    if index >= sample.size {
+    var index = voice.position as Int
+    if index >= sample.length {
         // Loop modes 1 and 2 repeat; anything else ends the note.
-        if sample.loopMode > 0 && sample.loopLength > 0 {
-            position = (sample.loopStart as Double)
-            index = sample.loopStart
-        } else {
-            voiceActive[channel] = 0
-            return 0.0
-        }
+        if sample.loopMode <= 0 || sample.loopLength <= 0 then return 0
+        voice.position = sample.loopStart as Double
+        index = sample.loopStart
     }
-    if index < 0 || index >= sample.size {
-        voiceActive[channel] = 0
-        return 0.0
-    }
+    if index < 0 || index >= sample.length then return 0
 
-    fin value = (sampleFrame(sample.data, index) as Double) * voiceVolume[channel]
-    voicePos[channel] = position + voiceStep[channel]
-    return value
+    voice.active = true
+    voice.position += voice.step
+    return (sampleFrame(sample.data, index) as Double) * voice.volume
 }
 
 /** Renders [module] and hands the PCM to the platform audio player. */
 @Experimental(since: "0.1")
 func moduleToSound(song: TrackerModule&): Sound {
     fin rendered = renderModule(song)
-    if rendered.data == 0 || rendered.size <= 0 then return soundEmpty()
-    fin sound = soundFromBytes(rendered.data, rendered.size)
+    if rendered.data == 0 || rendered.length <= 0 then return soundEmpty()
+    fin sound = soundFromBytes(rendered.data, rendered.length)
     azFree(rendered.data)
     return sound
 }

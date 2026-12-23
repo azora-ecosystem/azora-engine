@@ -1,0 +1,274 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * Which entities a query answers, beyond those that have what it reads.
+ *
+ * A filter is a type, and so is a sum of filters: what a system asks for is
+ * written in its signature and nowhere else.
+ *
+ * ```azora
+ * QueryWhere<With<Enemy>, Position&>                    // of enemies
+ * QueryWhere<Without<Frozen, Asleep>, Position!>        // neither frozen nor asleep
+ * QueryWhere<AnyOf<Changed<Position>, Added<Mesh>>, …>  // moved, or new
+ * ```
+ *
+ * [With], [Without] and [AnyOf] take components and filters alike, so they nest:
+ * `With<Enemy, Without<Frozen>, AnyOf<Armed, Angry>>`. The `@query` macro writes
+ * the common ones: `@query [Position!] with Enemy without [Frozen, Asleep]`.
+ *
+ * @since 0.1.0
+ */
+module engine.ecs.filter
+
+import std.container.array
+import std.math::trailingZeros
+import std.reflection
+import engine.core::Relation
+import engine.ecs.access
+import engine.ecs.component
+import engine.ecs.entity
+import engine.ecs.link
+import engine.ecs.presence
+import engine.ecs.relation
+import engine.ecs.rows
+import engine.ecs.storage
+import engine.ecs.world
+
+/**
+ * What a query may be narrowed by. A type of yours is one too:
+ *
+ * ```azora
+ * pack Selected
+ * impl Filter for Selected {
+ *     func narrow(world: World&, rows: Rows!) scope rows.keep(borrowResource<Selection>(world).who)
+ * }
+ * ```
+ */
+@Experimental(since: "0.1")
+spec Filter {
+    /** Leaves in [rows] only those the filter lets through. */
+    func narrow(world: World&, rows: Rows!)
+
+    /**
+     * Adds to [term] what the filter looks at, and what those it lets through are
+     * known to have or not to have. One that says nothing is not wrong: nobody is
+     * then known to be let through by one query and not by another.
+     */
+    func declare(term: AccessTerm!) {}
+}
+
+/** Everybody: what a query without a filter has. */
+pack Everyone
+
+impl Filter for Everyone {
+    func narrow(world: World&, rows: Rows!) {}
+}
+
+/** Those who have every one of `T`: the components among them, and what the filters among them say. */
+@Experimental(since: "0.1")
+pack With<...T>
+
+/** Those who have none of `T`. */
+@Experimental(since: "0.1")
+pack Without<...T>
+
+/** Those who have at least one of `T`. */
+@Experimental(since: "0.1")
+pack AnyOf<...T>
+
+/** Those who were given their `T` since the system that asks last ran. */
+@Experimental(since: "0.1")
+pack Added<T>
+
+/**
+ * Those whose `T` was written since the system that asks last ran; being given
+ * one is being written too. A query that reads `T!` writes the `T` of everybody
+ * it walks over.
+ */
+@Experimental(since: "0.1")
+pack Changed<T>
+
+/** Those who are linked to somebody by relation `R`. */
+@Experimental(since: "0.1")
+pack Related<R>
+
+impl Filter for With<...T> {
+    func narrow(world: World&, rows: Rows!) {
+        inline for Ty in ...T {
+            inline if Ty is Filter then Ty::narrow(world, rows) else rows.keep(storageOf<Ty>(world).present)
+        }
+    }
+
+    func declare(term: AccessTerm!) {
+        inline for Ty in ...T {
+            inline if Ty is Filter then Ty::declare(term) else term.having.add(accessName<Ty>())
+        }
+    }
+}
+
+impl Filter for Without<...T> {
+    func narrow(world: World&, rows: Rows!) {
+        inline for Ty in ...T {
+            inline if Ty is Filter {
+                rows.dropThose { those -> Ty::narrow(world, those) }
+            } else {
+                rows.drop(storageOf<Ty>(world).present)
+            }
+        }
+    }
+
+    func declare(term: AccessTerm!) {
+        inline for Ty in ...T {
+            inline if Ty is Filter {
+                term.looksAt { those -> Ty::declare(those) }
+            } else {
+                term.lacking.add(accessName<Ty>())
+            }
+        }
+    }
+}
+
+impl Filter for AnyOf<...T> {
+    func narrow(world: World&, rows: Rows!) {
+        var found = rows.nobody()
+        inline for Ty in ...T {
+            inline if Ty is Filter {
+                found.addThose(rows) { those -> Ty::narrow(world, those) }
+            } else {
+                found.addCommon(rows, storageOf<Ty>(world).present)
+            }
+        }
+        rows.bits = take found.bits
+    }
+
+    func declare(term: AccessTerm!) {
+        inline for Ty in ...T {
+            inline if Ty is Filter then term.looksAt { those -> Ty::declare(those) }
+        }
+    }
+}
+
+impl Filter for Added<T> {
+    inline func narrow(world: World&, rows: Rows!) { keepSince<T>(storageOf<T>(world), rows, world.since, false) }
+
+    inline func declare(term: AccessTerm!) { term.read(T.typeName) }
+}
+
+impl Filter for Changed<T> {
+    inline func narrow(world: World&, rows: Rows!) { keepSince<T>(storageOf<T>(world), rows, world.since, true) }
+
+    inline func declare(term: AccessTerm!) { term.read(T.typeName) }
+}
+
+impl Filter for Related<R> {
+    inline func narrow(world: World&, rows: Rows!) { keepLinked(linksIn<R>(world).index, rows) }
+}
+
+/** Leaves those whose value was added, or [written], after [since]. */
+func<T> keepSince(store: Storage<T>&, rows: Rows!, since: Long, written: Bool) {
+    rows.keep(store.present)
+    for i: Int in 0..<rows.words.size {
+        var bits = rows.bits[i]
+        while bits != 0 {
+            fin bit = bits & -bits
+            bits ^= bit
+            fin place = store.sparse[(rows.words[i] << 6) + trailingZeros(bit)] - 1
+            if (if written then store.changedAt[place] else store.addedAt[place]) <= since then rows.bits[i] ^= bit
+        }
+    }
+}
+
+func keepLinked(index: RelationIndex&, rows: Rows!)
+scope for i: Int in 0..<rows.words.size {
+    var bits = rows.bits[i]
+    while bits != 0 {
+        fin bit = bits & -bits
+        bits ^= bit
+        if index.firstLinkOf((rows.words[i] << 6) + trailingZeros(bit)) < 0 then rows.bits[i] ^= bit
+    }
+}
+
+test scope {
+    pack TestTall
+
+    pack TestFast
+
+    pack TestOld
+
+    @Relation
+    pack TestFriend
+
+    /** The names of whoever is left. */
+    func testNames(world: World&, rows: Rows&): String {
+        var names = ""
+        for id: Int in 0..<world.entityCount then if rows.has(id) then names += world.names[id]
+        return names
+    }
+}
+
+test "a filter is a type, and so is a sum of them" {
+    var world: World = .()
+    fin a = world.spawnNamed("a")
+    fin b = world.spawnNamed("b")
+    fin c = world.spawnNamed("c")
+    fin d = world.spawnNamed("d")
+    for each in [a, b, c] then world.insert(each, TestTall())
+    for each in [b, c] then world.insert(each, TestFast())
+    for each in [c, d] then world.insert(each, TestOld())
+    world.relate<TestFriend>(a, d)
+    fin everybody = Rows::common(world.scene, world.scene)
+    var rows = everybody.copied()
+    With<TestTall, TestFast>::narrow(world, rows)
+    assert testNames(world, rows) == "bc" panic "both of the two"
+    rows = everybody.copied()
+    Without<TestTall, TestFast>::narrow(world, rows)
+    assert testNames(world, rows) == "d" panic "neither of the two"
+    rows = everybody.copied()
+    AnyOf<TestFast, TestOld>::narrow(world, rows)
+    assert testNames(world, rows) == "bcd" panic "one of the two"
+    rows = everybody.copied()
+    With<TestTall, Without<TestOld>, AnyOf<TestFast, Related<TestFriend>>>::narrow(world, rows)
+    assert testNames(world, rows) == "ab" panic "and one inside another"
+    rows = everybody.copied()
+    Without<With<TestTall, TestFast>>::narrow(world, rows)
+    assert testNames(world, rows) == "ad" panic "not both"
+}
+
+test "what is new is new to who asks" {
+    var world: World = .()
+    fin a = world.spawnNamed("a")
+    fin b = world.spawnNamed("b")
+    world.insert(a, TestTall())
+    fin everybody = Rows::common(world.scene, world.scene)
+    var outer = world.beginSystem(0)
+    var rows = everybody.copied()
+    With<Added<TestTall>>::narrow(world, rows)
+    assert testNames(world, rows) == "a" panic "one is new"
+    world.endSystem(outer)
+    world.insert(b, TestTall())
+    outer = world.beginSystem(0)
+    rows = everybody.copied()
+    With<Added<TestTall>>::narrow(world, rows)
+    assert testNames(world, rows) == "b" panic "then the other"
+    world.endSystem(outer)
+    world.insert(a, TestTall())
+    outer = world.beginSystem(0)
+    rows = everybody.copied()
+    With<Changed<TestTall>, Without<Added<TestTall>>>::narrow(world, rows)
+    assert testNames(world, rows) == "a" panic "given again, it is written and not new"
+    world.endSystem(outer)
+}

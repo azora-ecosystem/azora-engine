@@ -1,0 +1,730 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * Saving a run, and going on from it.
+ *
+ * What is saved is every entity with a [PersistentId], by that id: its components,
+ * who controls what and sits where, the session, the checkpoint, the awards and the
+ * seed. An id is the same in every run of a level; an entity's own number is not.
+ *
+ * ```azora
+ * saveGame(world, "Saves/slot-1.azon")
+ * when loadGame(world, "Saves/slot-1.azon") {
+ *     .Loaded, .Waiting -> …
+ *     .Damaged -> …
+ * }
+ * ```
+ *
+ * A file is read whole and checked before anything in the world changes, so one
+ * that is damaged, or from a newer game, leaves the run as it was. A new save keeps
+ * the one before it beside it, and that one is read where the new one is damaged.
+ *
+ * Part of a level may still be streaming in when a save is loaded. The player gets
+ * control when everything that is needed to go on is there: whom they control and
+ * the checkpoint. Everything else gets its saved state as it comes, and what has not
+ * come when the game is saved again is saved as it was.
+ *
+ * @since 0.1.0
+ */
+module engine.gameplay.saves
+
+import std.container.array
+import std.container.list
+import std.container.map
+import std.serializer
+import std.string
+import std.traits::{Copy, Clone}
+import engine.core
+import engine.ecs
+import engine.gameplay.character
+import engine.gameplay.possession
+import engine.gameplay.progress
+import engine.gameplay.session
+import engine.gameplay.sitting
+import engine.gameplay.triggers::forgetWay
+import engine.io::{makeFolders, readFile, writeTextFile}
+import engine.math::formatDecimal
+import engine.math.vec
+import engine.scene
+import engine.scene.io
+
+/** A name an entity has in every run of its level: what a save finds it by. */
+@Experimental(since: "0.1")
+@Component
+@Inspectable(title: "Persistent id", icon: "fingerprint", category: "Gameplay", order: 33)
+pack PersistentId derives Clone {
+    var id: String = ""
+}
+
+/** What came of loading a save. */
+@Experimental(since: "0.1")
+enum LoadAnswer: Int {
+    /** The run goes on from the save. */
+    Loaded(0)
+    /** It will, once what it needs has streamed in; [RunRestored] tells when. */
+    Waiting(1)
+    /** There is no such file. */
+    Missing(2)
+    /** Neither the file nor the one before it is whole. */
+    Damaged(3)
+    /** The game that wrote it is newer than this one. */
+    TooNew(4)
+    /** It is of another level: load that first. */
+    OtherLevel(5)
+}
+
+/** A loaded save took effect, and the player has control. */
+@Experimental(since: "0.1")
+pack RunRestored {
+    fin seconds: Double
+}
+
+/** A loaded save needs what did not come in time; the player was not given control. */
+@Experimental(since: "0.1")
+pack RestoreFailed {
+    /** The ids that are missing, with commas between. */
+    fin missing: String
+}
+
+/**
+ * How a save that an older version of the game wrote becomes one of today's.
+ *
+ * ```azora
+ * impl SaveMigration for MyMigration {
+ *     func &.migrate(fields: ArrayList<SerialField>!, version: Int) {
+ *         if version == 1 then fields.add(SerialField("seed", .Number("7")))
+ *     }
+ * }
+ * ```
+ */
+@Experimental(since: "0.1")
+spec SaveMigration {
+    /** Changes [fields], written by [version], into what the version after the last wrote. */
+    func &.migrate(fields: ArrayList<SerialField>!, version: Int)
+}
+
+/** For a game whose saves have always looked as they do. */
+@Experimental(since: "0.1")
+pack NoMigration
+
+impl SaveMigration for NoMigration {
+    func &.migrate(fields: ArrayList<SerialField>!, version: Int) {}
+}
+
+/** The state of something, as a save has it. */
+pack SavedThing derives Clone {
+    fin id: String
+    /** Its components, as the text a save holds. */
+    fin text: String
+}
+
+/** What the world knows of saves; a resource of it. */
+@Experimental(since: "0.1")
+pack Saves derives Clone {
+    /** What the game's own chances are drawn from, for a run to go on as it would have. */
+    var seed: Long = 1
+    /** What was saved, and is not in the world yet. */
+    var later: Array<SavedThing> = []
+    /** The ids of what the run did away with. */
+    var gone: Array<String> = []
+    /** How long a restore may wait for what it needs, in seconds. */
+    var patience: Double = 20.0
+    /** The revision of the ids [later] and [gone] were last looked up among. */
+    var lookedAt: Long = -1
+}
+
+/** Whom a player controls in a save, by id; empty where that is nobody. */
+pack SavedPlayer derives Clone {
+    fin index: Int
+    fin body: String
+    fin controls: String
+    fin seat: String
+}
+
+/** A save that is read, and not in effect yet; a resource of the world. */
+pack PendingRestore derives Clone {
+    fin attempt: Int
+    fin played: Double
+    fin checkpoint: String
+    fin players: Array<SavedPlayer>
+    var waited: Double = 0.0
+}
+
+/** What the world knows of saves, made where there is nothing yet. */
+@Experimental(since: "0.1")
+func savesOf(world: World!): Saves!|world| {
+    if !hasResource<Saves>(world) then insertResource(world, Saves())
+    return editResource<Saves>(world)
+}
+
+/** The id of [entity]; empty where it has none. */
+@Experimental(since: "0.1")
+func persistentIdOf(world: World&, entity: Entity): String
+scope return if world.isAlive(entity) && world.has<PersistentId>(entity) then world.get<PersistentId>(entity).id else ""
+
+/** The entity whose id is [id]; nothing where it is not in the world. */
+@Experimental(since: "0.1")
+func persistentNamed(world: World!, id: String): Entity {
+    if id == "" then return ::invalid
+    fin all = QueryOf<PersistentId&>::provide(world).entities()
+    return for each in all { if world.get<PersistentId>(each).id == id then break each } else ::invalid
+}
+
+/** Every entity that has an id, by it. */
+func persistentEntities(world: World!): HashMap<String, Entity> {
+    var named: HashMap<String, Entity> = .()
+    for each in QueryOf<PersistentId&>::provide(world).entities() {
+        named.put(world.get<PersistentId>(each).id, each)
+    }
+    return named
+}
+
+/** Does away with [entity] for the whole run: a save remembers it, and loading does not bring it back. */
+@Experimental(since: "0.1")
+func despawnForGood(world: World!, entity: Entity) {
+    fin id = persistentIdOf(world, entity)
+    if id != "" && !savesOf(world).gone.contains(id) then savesOf(world).gone.add(id)
+    world.despawnTree(entity)
+}
+
+/** The run in [world] as a save's text; [schema] is the version of the game's own data. */
+@Experimental(since: "0.1")
+func saveText(world: World!, schema: Int = 1): String {
+    fin saves = savesOf(world).clone()
+    fin checkpoint = persistentIdOf(world, progressOf(world).checkpoint)
+    fin awards = progressOf(world).awards.clone()
+    var body = azonMember("", "schema", "${schema}")
+    fin session = if hasResource<Session>(world) then borrowResource<Session>(world).clone() else Session()
+    body = azonMember(body, "level", azonText(session.level))
+    body = azonMember(body, "attempt", "${session.attempt}")
+    body = azonMember(body, "played", formatDecimal(session.played, 6))
+    body = azonMember(body, "seed", "${saves.seed}")
+    body = azonMember(body, "checkpoint", azonText(checkpoint))
+    body = azonMember(body, "awards", textsAzon(awards))
+    body = azonMember(body, "gone", textsAzon(saves.gone))
+    body = azonMember(body, "players", playersAzon(world))
+    fin here = persistentEntities(world)
+    var things: StringBuilder = .()
+    for entity in QueryOf<PersistentId&>::provide(world).entities() {
+        fin id = persistentIdOf(world, entity)
+        if id != "" then addLine(things, thingAzon(id, componentsAzon(world, entity)))
+    }
+    for thing in saves.later {
+        if !here.containsKey(thing.id) then addLine(things, thingAzon(thing.id, thing.text))
+    }
+    fin text = "{${body},\n\"things\": [\n${things.build()}\n]}\n"
+    return "azora-save 1 ${checksumOf(text)} ${text.size}\n${text}"
+}
+
+/** The folder [path] is in; empty where it names none. */
+func folderOf(path: String): String {
+    var end = 0
+    for i: Int in 0..<stringLength(path) then if charAt(path, i) == '/' then end = i
+    return substring(path, 0, end)
+}
+
+/**
+ * Writes the run to [path], keeping the save that was there as `<path>.previous`;
+ * answers whether it is written. A folder that is missing is made.
+ */
+@Experimental(since: "0.1")
+func saveGame(world: World!, path: String, schema: Int = 1): Bool {
+    fin folder = folderOf(path)
+    if folder != "" then makeFolders(folder)
+    fin before = fileText(path)
+    // One that is damaged is not worth keeping in place of one that may be whole.
+    if saveBody(before) != "" && !writeTextFile("${path}.previous", before) then return false
+    return writeTextFile(path, saveText(world, schema))
+}
+
+/** Reads the save at [path], or the one before it where that is damaged, and goes on from it. */
+@Experimental(since: "0.1")
+func loadGame(world: World!, path: String, schema: Int = 1): LoadAnswer = loadOlder(world, path, schema, NoMigration())
+
+/** [loadGame] for a game whose data is at version [schema], where [migration] brings older saves up to it. */
+@Experimental(since: "0.1")
+func<M> loadOlder(world: World!, path: String, schema: Int, migration: M&): LoadAnswer where M: SaveMigration {
+    fin text = fileText(path)
+    fin previous = fileText("${path}.previous")
+    if text == "" && previous == "" then return .Missing
+    fin answer = restoreOlder(world, text, schema, migration)
+    return if answer == .Damaged && previous != "" then restoreOlder(world, previous, schema, migration) else answer
+}
+
+/**
+ * Goes on from a save's [text]; see [loadGame]. Nothing changes where the answer is
+ * neither [LoadAnswer.Loaded] nor [LoadAnswer.Waiting].
+ */
+@Experimental(since: "0.1")
+func restoreText(world: World!, text: String, schema: Int = 1): LoadAnswer =
+    restoreOlder(world, text, schema, NoMigration())
+
+/** [restoreText] with a [migration]; see [loadOlder]. */
+@Experimental(since: "0.1")
+func<M> restoreOlder(world: World!, text: String, schema: Int, migration: M&): LoadAnswer where M: SaveMigration {
+    var fields = membersOf(saveBody(text))
+    if fields.size == 0 then return .Damaged
+    fin version = intOf(fields, "schema", 1)
+    if version > schema then return .TooNew
+    for older: Int in version..<schema then migration.migrate(fields, older)
+    fin level = textOf(fields, "level")
+    fin inLevel = level != "" && hasResource<Session>(world)
+    if inLevel && borrowResource<Session>(world).level != level then return .OtherLevel
+    fin things = thingsIn(fields)
+    if things == null then return .Damaged
+    adopt(world, fields, take things)
+    return if finishRestore(world) then .Loaded else .Waiting
+}
+
+/** The members of the object written in [body]; none where it is no object. */
+func membersOf(body: String): ArrayList<SerialField> {
+    var fields: ArrayList<SerialField> = .()
+    if body == "" then return fields
+    fin document = decodeSerialValue(body, saveOptions()) catch SerialValue.Null
+    when document {
+        .Object(read) -> { for each in read then fields.add(each.clone()) }
+        else -> {}
+    }
+    return fields
+}
+
+/** Keeps what a save says until it can take effect, and stops the play meanwhile. */
+func adopt(world: World!, fields: List<SerialField>&, things: Array<SavedThing>) {
+    if hasResource<Session>(world) && borrowResource<Session>(world).state != .Ready then goTo(world, .Ready)
+    resetProgress(world)
+    let saves = savesOf(world)
+    saves.seed = longOf(fields, "seed", 1)
+    saves.gone = textsOf(fields, "gone")
+    saves.later = take things
+    saves.lookedAt = -1
+    progressOf(world).awards = textsOf(fields, "awards")
+    insertResource(world, PendingRestore(
+        attempt: intOf(fields, "attempt", 1)
+        played: realOf(fields, "played")
+        checkpoint: textOf(fields, "checkpoint")
+        players: playersIn(fields)
+    ))
+}
+
+/** Gives what came into the world since the state a save tells of, and takes away what the run did away with. */
+func applySaved(world: World!) {
+    if !hasResource<Saves>(world) then return
+    let saves = borrowResource<Saves>(world)
+    if saves.later.size == 0 && saves.gone.size == 0 then return
+    if saves.lookedAt == ensureStorage<PersistentId>(world).revision then return
+    fin here = persistentEntities(world)
+    var later: Array<SavedThing> = []
+    for thing in savesOf(world).later.clone() {
+        if here.containsKey(thing.id) then restoreThing(world, here[thing.id], thing.text) else later.add(thing.clone())
+    }
+    for id in savesOf(world).gone.clone() then if here.containsKey(id) then world.despawnTree(here[id])
+    savesOf(world).later = take later
+    savesOf(world).lookedAt = ensureStorage<PersistentId>(world).revision
+}
+
+/** Gives [entity] the components a save has for it. */
+func restoreThing(world: World!, entity: Entity, text: String) {
+    fin components = decodeSerialValue(text, saveOptions()) catch SerialValue.Null
+    when components {
+        .Object(fields) -> readComponents(world, entity, fields)
+        else -> return
+    }
+    // It was put where it is, not moved there.
+    forgetWay(world, entity)
+    if world.has<CharacterMotion>(entity) then world.edit<CharacterMotion>(entity).placed = false
+    if world.has<Pickup>(entity) then world.insert(entity, Visibility(visible: !world.get<Pickup>(entity).taken))
+}
+
+/** What [pending] needs before the player can go on, and is not in the world, with commas between. */
+func missingFor(world: World!, pending: PendingRestore&): String {
+    var needed = [pending.checkpoint]
+    for player in pending.players {
+        needed.add(player.body)
+        needed.add(player.controls)
+        needed.add(player.seat)
+    }
+    var missing = ""
+    for id in needed {
+        if id == "" || persistentNamed(world, id).isValid then continue
+        missing = if missing == "" then id else "${missing}, ${id}"
+    }
+    return missing
+}
+
+/** Lets a loaded save take effect where all it needs is there, answering whether it did. */
+func finishRestore(world: World!): Bool {
+    applySaved(world)
+    var pending = takeResource<PendingRestore>(world)
+    if missingFor(world, pending) != "" {
+        insertResource(world, take pending)
+        return false
+    }
+    progressOf(world).checkpoint = persistentNamed(world, pending.checkpoint)
+    for saved in pending.players then restorePlayer(world, saved)
+    if hasResource<Session>(world) {
+        goTo(world, .Playing)
+        editResource<Session>(world).attempt = pending.attempt
+        editResource<Session>(world).played = pending.played
+    }
+    world.send(RunRestored(pending.played))
+    return true
+}
+
+/** Gives a player what they controlled, in the seat they sat in. */
+func restorePlayer(world: World!, saved: SavedPlayer&) {
+    fin player = playerAt(world, saved.index)
+    if !player.isValid then return
+    release(world, player)
+    fin body = persistentNamed(world, saved.body)
+    if body.isValid {
+        fin seat = seatOf(world, body)
+        if seat.isValid then world.unrelate<SitsIn>(body, seat)
+        possess(world, player, body)
+        enterSeat(world, body, persistentNamed(world, saved.seat))
+    }
+    fin controls = persistentNamed(world, saved.controls)
+    if controls.isValid && controlledBy(world, player) != controls then possess(world, player, controls)
+}
+
+/** Goes on with a restore that waits, and gives what streams in later its saved state. */
+@System(phase: .PreUpdate, runAfter: "RecoverPlayers")
+func continueRestore(world: World!) {
+    if !hasResource<PendingRestore>(world) {
+        applySaved(world)
+        return
+    }
+    if finishRestore(world) then return
+    let pending = editResource<PendingRestore>(world)
+    pending.waited += world.deltaTime
+    if pending.waited < savesOf(world).patience then return
+    fin missing = missingFor(world, takeResource<PendingRestore>(world))
+    world.send(RestoreFailed(missing))
+}
+
+/** Reading and writing a save's text. */
+
+/** The FNV-1a hash of [text]'s characters. */
+func checksumOf(text: String): Long {
+    var hash: Long = -3750763034362895579
+    for each in toChars(text) then hash = (hash ^ (each as Int as Long)) * 1099511628211
+    return hash
+}
+
+/** What a save's [text] holds after its first line; empty where that line does not vouch for it. */
+func saveBody(text: String): String {
+    fin end = strIndexOf(text, "\n")
+    if end < 0 || !startsWith(text, "azora-save 1 ") then return ""
+    fin head = split(substring(text, 0, end), " ")
+    fin body = substring(text, end + 1, text.size)
+    return if head.size == 4 && head[2] == "${checksumOf(body)}" && head[3] == "${body.size}" then body else ""
+}
+
+func fileText(path: String): String {
+    var blob = readFile(path)
+    if !blob.ok() then return ""
+    fin text = blob.text(0, blob.size)
+    blob.release()
+    return text
+}
+
+func saveOptions(): SerializerOptions {
+    var options = serializerOptions()
+    options.maxInputLength = 268435456
+    return options
+}
+
+func addLine(lines: StringBuilder!, line: String) {
+    if lines.length > 0 then lines.append(",\n")
+    lines.append(line)
+}
+
+func thingAzon(id: String, components: String): String = "{\"id\": ${azonText(id)}, \"components\": ${components}}"
+
+func textsAzon(texts: Array<String>&): String {
+    var list = ""
+    for text in texts then list = if list == "" then azonText(text) else "${list}, ${azonText(text)}"
+    return "[${list}]"
+}
+
+func playersAzon(world: World!): String {
+    var list = ""
+    for player in QueryOf<Player&>::provide(world).entities() {
+        fin body = world.get<Player>(player).body
+        var fields = azonMember("", "index", "${world.get<Player>(player).index}")
+        fields = azonMember(fields, "body", azonText(persistentIdOf(world, body)))
+        fields = azonMember(fields, "controls", azonText(persistentIdOf(world, controlledBy(world, player))))
+        fields = azonMember(fields, "seat", azonText(persistentIdOf(world, seatOf(world, body))))
+        list = if list == "" then "{${fields}}" else "${list}, {${fields}}"
+    }
+    return "[${list}]"
+}
+
+/** The member [name] of [fields] as text; empty where it is not there. */
+@Experimental(since: "0.1")
+func textOf(fields: List<SerialField>&, name: String): String {
+    fin at = memberIndex(fields, name)
+    return if at < 0 then "" else serialAsText(fields[at].value) catch ""
+}
+
+/** The member [name] of [fields] as a whole number, or [fallback]. */
+@Experimental(since: "0.1")
+func longOf(fields: List<SerialField>&, name: String, fallback: Long): Long {
+    fin at = memberIndex(fields, name)
+    return if at < 0 then fallback else serialAsLong(fields[at].value) catch fallback
+}
+
+func intOf(fields: List<SerialField>&, name: String, fallback: Int): Int = longOf(fields, name, fallback as Long) as Int
+
+func realOf(fields: List<SerialField>&, name: String): Double {
+    fin at = memberIndex(fields, name)
+    return if at < 0 then 0.0 else serialAsReal(fields[at].value) catch 0.0
+}
+
+func textsOf(fields: List<SerialField>&, name: String): Array<String> {
+    var found: Array<String> = []
+    fin at = memberIndex(fields, name)
+    if at < 0 then return found
+    when fields[at].value {
+        .Array(elements) -> { for each in elements then found.add(serialAsText(each) catch "") }
+        else -> {}
+    }
+    return found
+}
+
+func playersIn(fields: List<SerialField>&): Array<SavedPlayer> {
+    var found: Array<SavedPlayer> = []
+    fin at = memberIndex(fields, "players")
+    if at < 0 then return found
+    when fields[at].value {
+        .Array(elements) -> { for each in elements then found.add(playerIn(each)) }
+        else -> {}
+    }
+    return found
+}
+
+func playerIn(value: SerialValue&): SavedPlayer {
+    when value {
+        .Object(player) -> {
+            fin index = intOf(player, "index", 0)
+            return .(index, textOf(player, "body"), textOf(player, "controls"), textOf(player, "seat"))
+        }
+        else -> return .(-1, "", "", "")
+    }
+}
+
+/** Everything a save tells of; nothing where one has no id, or an id is there twice. */
+func thingsIn(fields: List<SerialField>&): Array<SavedThing>? {
+    var found: Array<SavedThing> = []
+    fin at = memberIndex(fields, "things")
+    if at < 0 then return null
+    when fields[at].value {
+        .Array(elements) -> {
+            for each in elements {
+                fin thing = thingIn(each)
+                for known in found then if known.id == thing.id then return null
+                if thing.id == "" then return null
+                found.add(thing.clone())
+            }
+        }
+        else -> return null
+    }
+    return found
+}
+
+/** One thing a save tells of; without an id where it is none. */
+func thingIn(value: SerialValue&): SavedThing {
+    when value {
+        .Object(thing) -> {
+            fin components = memberIndex(thing, "components")
+            if components < 0 then return .("", "")
+            return .(textOf(thing, "id"), encodeSerialValue(thing[components].value, saveOptions()) catch "{}")
+        }
+        else -> return .("", "")
+    }
+}
+
+test scope {
+    /** A hero, a car with a seat, a coin and a checkpoint, all with ids, and a player. */
+    func testLevel(world: World!): Array<Entity> {
+        insertResource(world, Session("harbour", .Playing))
+        var made: Array<Entity> = []
+        for id in ["hero", "car", "seat", "coin", "pier"] with i {
+            made.add(world.spawnNamed(id))
+            world.insert(made[i], PersistentId(id))
+            world.insert(made[i], Transform(.(i as Double, 0.0, 0.0)))
+        }
+        world.insert(made[0], Character())
+        world.insert(made[2], Seat())
+        world.setParent(made[2], made[1])
+        world.insert(made[3], Pickup(kind: "coin"))
+        world.insert(made[4], Checkpoint())
+        made.add(world.spawnNamed("player"))
+        world.insert(made[5], Player())
+        possess(world, made[5], made[0])
+        return made
+    }
+
+    /** Counts a version up by writing a seed that says how many steps it went. */
+    pack TestMigration
+
+    impl SaveMigration for TestMigration {
+        func &.migrate(fields: ArrayList<SerialField>!, version: Int) {
+            fin at = memberIndex(fields, "seed")
+            fin seed = longOf(fields, "seed", 0)
+            fields[at] = SerialField("seed", SerialValue.Number("${seed * 10 + version}"))
+        }
+    }
+}
+
+test "a run goes on where it was saved" {
+    var first: World = .()
+    fin all = testLevel(first)
+    enterSeat(first, all[0], all[2])
+    first.edit<Transform>(all[1]).translation = .(12.5, 0.0, -3.25)
+    first.edit<Pickup>(all[3]).taken = true
+    first.insert(all[3], Visibility(visible: false))
+    first.edit<Checkpoint>(all[4]).reached = true
+    progressOf(first).checkpoint = all[4]
+    awardOnce(first, "gate")
+    savesOf(first).seed = 99
+    editResource<Session>(first).played = 42.5
+    fin text = saveText(first)
+
+    var second: World = .()
+    fin there = testLevel(second)
+    assert restoreText(second, text) == .Loaded panic "all is there"
+    assert controlledBy(second, there[5]) == there[1] && seatOf(second, there[0]) == there[2] panic "at the wheel"
+    assert second.get<Transform>(there[1]).translation == Vec3(12.5, 0.0, -3.25) panic "where it stood"
+    assert second.get<Pickup>(there[3]).taken && !second.get<Visibility>(there[3]).visible panic "the coin is gone"
+    assert progressOf(second).checkpoint == there[4] && !awardOnce(second, "gate") panic "and the gate was passed"
+    assert savesOf(second).seed == 99 && borrowResource<Session>(second).played == 42.5 &&
+        borrowResource<Session>(second).playing panic "on it goes"
+    assert saveText(second) == text panic "saved again, it is the same"
+}
+
+test "a run that was loaded is not started over by what came before" {
+    var first: World = .()
+    fin all = testLevel(first)
+    first.edit<Checkpoint>(all[4]).reached = true
+    progressOf(first).checkpoint = all[4]
+    fin text = saveText(first)
+
+    // Back to the title, and from there to the save, in one step.
+    var second: World = .()
+    fin there = testLevel(second)
+    goTo(second, .Ready)
+    assert restoreText(second, text) == .Loaded panic "loaded"
+    followSession(second, Received<SessionChanged>::fromWorld(second))
+    assert second.get<Checkpoint>(there[4]).reached && progressOf(second).checkpoint == there[4] panic "it goes on"
+    goTo(second, .Ready)
+    followSession(second, Received<SessionChanged>::fromWorld(second))
+    assert !second.get<Checkpoint>(there[4]).reached panic "until it starts over"
+    assert !progressOf(second).checkpoint.isValid panic "with no checkpoint"
+}
+
+test "the folder of a save" {
+    assert folderOf("Saves/slot-1.azon") == "Saves" && folderOf("a/b/c.azon") == "a/b" panic "all but the name"
+    assert folderOf("slot-1.azon") == "" && folderOf("/slot-1.azon") == "" panic "none to make"
+}
+
+test "a damaged save changes nothing" {
+    var world: World = .()
+    fin all = testLevel(world)
+    fin text = saveText(world)
+    world.edit<Transform>(all[0]).translation.x = 7.0
+    fin cut = substring(text, 0, text.size - 9)
+    for bad in ["", "hello", cut, replace(text, "coin", "Coin"), replace(text, "azora-save 1", "azora-save 2")] {
+        assert restoreText(world, bad) == .Damaged panic "not whole: ${bad.size}"
+    }
+    assert restoreText(world, saveText(world, 3), 2) == .TooNew panic "from a newer game"
+    assert world.get<Transform>(all[0]).translation.x == 7.0 && borrowResource<Session>(world).playing panic "as it was"
+    insertResource(world, Session("mountain"))
+    assert restoreText(world, text) == .OtherLevel panic "another place"
+}
+
+test "what streams in later finds its state, and control waits for what it needs" {
+    var first: World = .()
+    fin all = testLevel(first)
+    enterSeat(first, all[0], all[2])
+    first.edit<Pickup>(all[3]).taken = true
+    fin text = saveText(first)
+
+    var second: World = .()
+    insertResource(second, Session("harbour", .Playing))
+    fin player = second.spawn()
+    second.insert(player, Player())
+    assert restoreText(second, text) == .Waiting && !inPlay(second) panic "nobody is there"
+    continueRestore(second)
+    fin hero = second.spawn()
+    second.insert(hero, PersistentId("hero"))
+    second.insert(hero, Character())
+    fin seat = second.spawn()
+    second.insert(seat, PersistentId("seat"))
+    continueRestore(second)
+    assert !inPlay(second) panic "no car yet"
+    fin car = second.spawn()
+    second.insert(car, PersistentId("car"))
+    second.setParent(seat, car)
+    continueRestore(second)
+    assert inPlay(second) && controlledBy(second, player) == car panic "the car came, with its seat"
+    assert strIndexOf(saveText(second), "\"id\": \"coin\"") > 0 panic "the coin is not forgotten"
+    fin coin = second.spawn()
+    second.insert(coin, PersistentId("coin"))
+    second.insert(coin, Pickup())
+    continueRestore(second)
+    assert second.get<Pickup>(coin).taken panic "and is taken when it comes"
+}
+
+test "a restore that waits in vain says for what" {
+    var world: World = .()
+    fin all = testLevel(world)
+    fin text = saveText(world)
+    var empty: World = .()
+    insertResource(empty, Session("harbour"))
+    fin player = empty.spawn()
+    empty.insert(player, Player())
+    savesOf(empty).patience = 0.5
+    restoreText(empty, text)
+    empty.deltaTime = 0.3
+    continueRestore(empty)
+    assert Received<RestoreFailed>::fromWorld(empty).isEmpty panic "still hoping"
+    continueRestore(empty)
+    var missing = ""
+    Received<RestoreFailed>::fromWorld(empty).forEach { each -> missing = each.missing }
+    assert missing == "hero, hero" panic "for: ${missing}"
+    assert !hasResource<PendingRestore>(empty) && !inPlay(empty) panic "and nobody plays"
+}
+
+test "what was done away with stays away" {
+    var first: World = .()
+    fin all = testLevel(first)
+    despawnForGood(first, all[3])
+    fin text = saveText(first)
+    var second: World = .()
+    fin there = testLevel(second)
+    restoreText(second, text)
+    assert !second.isAlive(there[3]) && second.isAlive(there[4]) panic "the coin, and only that"
+}
+
+test "an old save is brought up to date, a version at a time" {
+    var world: World = .()
+    testLevel(world)
+    savesOf(world).seed = 5
+    fin text = saveText(world, 1)
+    assert restoreOlder(world, text, 4, TestMigration()) == .Loaded panic "read"
+    assert savesOf(world).seed == 5123 panic "through each: ${savesOf(world).seed}"
+}

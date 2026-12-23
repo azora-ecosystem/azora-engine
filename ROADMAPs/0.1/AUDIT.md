@@ -21,7 +21,7 @@ Counts refer only to the 21 feature READMEs. They include verified sub-capabilit
 
 | System and detailed checklist | Engine | Native Studio | Checked | Partial | Open | Primary remaining work |
 |---|---|---|---:|---:|---:|---|
-| [01 · Full ECS with Relations](ecs-relations/README.md) | Partial | Partial | 3 | 17 | 10 | Typed relations, inverse indices and parallel graph scheduling |
+| [01 · Full ECS with Relations](ecs/README.md) | Partial | Partial | 7 | 20 | 6 | Systems on threads, relation joins, packs inside their arrays, Studio inspector |
 | [02 · Non-Heightfield Terrain](terrain/README.md) | Partial | Partial | 2 | 11 | 11 | Sparse volumes, editable layer stack and collision parity |
 | [03 · Road System](roads/README.md) | Partial | Partial | 3 | 18 | 15 | Lane graph, tunnel excavation and reversible local updates |
 | [04 · Vehicle System](vehicles/README.md) | Partial | Partial | 4 | 18 | 10 | Editable physical assemblies, curves and instrumentation |
@@ -31,7 +31,7 @@ Counts refer only to the 21 feature READMEs. They include verified sub-capabilit
 | [08 · Destructions](destructions/README.md) | Partial | Missing | 1 | 7 | 11 | Bonded fracture collections, support solving and editor tools |
 | [09 · Strata Materials](strata-materials/README.md) | Foundation | Foundation | 1 | 15 | 6 | Public layered shader API, migration and profile parity |
 | [10 · Movie Maker](movie-maker/README.md) | Foundation | Foundation | 2 | 9 | 9 | Master sequence editor, player and offline film export |
-| [11 · Gameplay](gameplay/README.md) | Partial | Partial | 2 | 13 | 6 | Reusable session rules, action mapping and checkpoint restore |
+| [11 · Gameplay](gameplay/README.md) | Partial | Partial | 10 | 11 | 2 | Studio editors, gamepads on macOS, a run through a streamed world |
 | [12 · Sky Atmosphere and Weather](sky-weather/README.md) | Partial | Partial | 2 | 13 | 5 | Regional blending and shelter-aware wetness and snow |
 | [13 · Procedural Generation](procedural-generation/README.md) | Partial | Foundation | 1 | 9 | 10 | Typed project generator graphs and editable output provenance |
 | [14 · AI Driven Agent Workflow](ai-agent-workflow/README.md) | Partial | Partial | 2 | 16 | 6 | Three-provider interface and reviewable file changes |

@@ -6,7 +6,7 @@
 
 **Baseline.** The native ChatGPT panel uses Codex CLI, selection context, structured proposals and separate application of validated actions. The release target extends this into a common project-aware workflow with three independently qualified providers.
 
-**Related work** · [Full ECS with Relations](../ecs-relations/README.md) · [Strata Materials](../strata-materials/README.md) · [Reactive UI Builder](../reactive-ui-builder/README.md)
+**Related work** · [Full ECS with Relations](../ecs/README.md) · [Strata Materials](../strata-materials/README.md) · [Reactive UI Builder](../reactive-ui-builder/README.md)
 
 **Studio starting point** — `azora-studio/native/src/assistant.az` in the sibling workspace.
 

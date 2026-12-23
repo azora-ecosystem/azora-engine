@@ -287,7 +287,7 @@ impl FrameAnimation {
  */
 func frameAnimationClip(animation: FrameAnimation): AnimationClip {
     var events: Array<AnimationEvent> = []
-    return .(animation.name, animation.duration(), animation.loopMode, events, 0)
+    return .(animation.name, animation.duration(), animation.loopMode, take events, 0)
 }
 
 // ── Flipbooks ───────────────────────────────────────────────────────────
@@ -295,9 +295,9 @@ func frameAnimationClip(animation: FrameAnimation): AnimationClip {
 /** An empty flipbook with room for [capacity] frames. */
 func flipbookNew(name: String, capacity: Int, loopMode: LoopMode): Flipbook {
     fin room = animIntMax(capacity, 0)
-    var frames: Array<Int> = Array::fill<Int>(room)
-    var holds: Array<Double> = Array::fill<Double>(room)
-    return .(name, frames, holds, 0, loopMode)
+    var frames: Array<Int> = .() * room
+    var holds: Array<Double> = .() * room
+    return .(name, take frames, take holds, 0, loopMode)
 }
 
 impl Flipbook {
@@ -305,14 +305,14 @@ impl Flipbook {
     func !.add(frame: Int, hold: Double): Int {
         if self.count >= self.frames.size {
             fin room = if self.frames.size * 2 > 4 then self.frames.size * 2 else 4
-            var grownFrames: Array<Int> = Array::fill<Int>(room)
-            var grownHolds: Array<Double> = Array::fill<Double>(room)
+            var grownFrames: Array<Int> = .() * room
+            var grownHolds: Array<Double> = .() * room
             for i: Int in 0..<self.count {
                 grownFrames[i] = self.frames[i]
                 grownHolds[i] = self.holds[i]
             }
-            self.frames = grownFrames
-            self.holds = grownHolds
+            self.frames = take grownFrames
+            self.holds = take grownHolds
         }
         self.frames[self.count] = frame
         self.holds[self.count] = animMax(hold, 0.0)
@@ -322,7 +322,7 @@ impl Flipbook {
 
     /** The total length of one pass. */
     func &.duration(): Double {
-        var total = 0.0
+        var total: Double = 0
         for i in 0..(self.count - 1) then total += self.holds[i]
         return total
     }
@@ -347,15 +347,15 @@ impl Flipbook {
 /** The clip a flipbook's timing is expressed as. See [frameAnimationClip]. */
 func flipbookClip(book: Flipbook): AnimationClip {
     var events: Array<AnimationEvent> = []
-    return .(book.name, book.duration(), book.loopMode, events, 0)
+    return .(book.name, book.duration(), book.loopMode, take events, 0)
 }
 
 // ── Sprite animation sets ───────────────────────────────────────────────
 
 /** An empty set of animations over [sheet]. */
 func spriteAnimation(sheet: SpriteSheet, capacity: Int): SpriteAnimation {
-    var animations: Array<FrameAnimation> = Array::fill<FrameAnimation>(animIntMax(capacity, 0))
-    return .(sheet, animations, 0)
+    var animations: Array<FrameAnimation> = .() * animIntMax(capacity, 0)
+    return .(sheet, take animations, 0)
 }
 
 impl SpriteAnimation {
@@ -363,9 +363,9 @@ impl SpriteAnimation {
     func !.add(animation: FrameAnimation): Int {
         if self.count >= self.animations.size {
             fin room = if self.animations.size * 2 > 4 then self.animations.size * 2 else 4
-            var grown: Array<FrameAnimation> = Array::fill<FrameAnimation>(room)
+            var grown: Array<FrameAnimation> = .() * room
             for i: Int in 0..<self.count then grown[i] = self.animations[i]
-            self.animations = grown
+            self.animations = take grown
         }
         self.animations[self.count] = animation
         self.count++
@@ -398,8 +398,8 @@ func spriteMirror(x: Bool, y: Bool): SpriteMirror = .(x, y)
 func animatedSprite(animation: SpriteAnimation, index: Int): AnimatedSprite {
     fin chosen = animation.at(index)
     fin clip = frameAnimationClip(chosen)
-    fin player: AnimationPlayer = .(clip, 0.0, 1.0, .Playing, BlendWeight(1.0), 0.0)
-    return .(animation, index, player, spriteMirror(false, false), tintWhite())
+    fin player: AnimationPlayer = .(take clip, 0.0, 1.0, .Playing, BlendWeight(1.0), 0.0)
+    return .(take animation, index, take player, spriteMirror(false, false), tintWhite())
 }
 
 impl AnimatedSprite {
@@ -415,7 +415,7 @@ impl AnimatedSprite {
         self.current = index
         fin chosen = self.animation.at(index)
         fin clip = frameAnimationClip(chosen)
-        self.player = AnimationPlayer(clip, 0.0, 1.0, .Playing, .(1.0), 0.0)
+        self.player = AnimationPlayer(take clip, 0.0, 1.0, .Playing, .(1.0), 0.0)
     }
 
     /** Switches to the animation called [name], if there is one. */
@@ -471,7 +471,7 @@ func transform2dTrack(name: String, capacity: Int): Transform2DTrack {
 
 /** Adds a fully specified transform key. */
 func transform2dKey(
-    track: Transform2DTrack
+    track: Transform2DTrack!
     time: Double
     position: Vec2
     scale: Vec2
@@ -484,9 +484,9 @@ func transform2dKey(
 }
 
 /** The 2D vector a `Track<Vec2>` holds at [time]. */
-func sampleVec2(track: Track<Vec2>, time: Double): Vec2 {
+func sampleVec2(track: Track<Vec2>&, time: Double): Vec2 {
     fin span = trackSpanAt<Vec2>(track, time)
-    if !span.valid then return vec2Zero()
+    if !span.valid then return ::zero
     fin fromKey: Keyframe<Vec2> = trackAt<Vec2>(track, span.fromIndex)
     fin toKey: Keyframe<Vec2> = trackAt<Vec2>(track, span.toIndex)
     fin a: Vec2 = fromKey.value
@@ -498,7 +498,7 @@ func sampleVec2(track: Track<Vec2>, time: Double): Vec2 {
 }
 
 /** The transform a curve holds at [time]. */
-func sampleTransform2d(track: Transform2DTrack, time: Double): Transform2DPose {
+func sampleTransform2d(track: Transform2DTrack&, time: Double): Transform2DPose {
     return Transform2DPose(
         sampleVec2(track.position, time)
         sampleVec2(track.scale, time)
@@ -525,7 +525,7 @@ func colorTrack(name: String, capacity: Int): ColorTrack {
 }
 
 /** Adds a colour key at [time]. */
-func colorKey(track: ColorTrack, time: Double, color: TintColor, mode: Interpolation) {
+func colorKey(track: ColorTrack!, time: Double, color: TintColor, mode: Interpolation) {
     realTrackKey(track.red, time, color.r, mode)
     realTrackKey(track.green, time, color.g, mode)
     realTrackKey(track.blue, time, color.b, mode)
@@ -533,7 +533,7 @@ func colorKey(track: ColorTrack, time: Double, color: TintColor, mode: Interpola
 }
 
 /** The colour a curve holds at [time]. */
-func sampleColor(track: ColorTrack, time: Double): TintColor {
+func sampleColor(track: ColorTrack&, time: Double): TintColor {
     return TintColor(
         sampleReal(track.red, time)
         sampleReal(track.green, time)
@@ -556,10 +556,10 @@ func layerAnimation(name: String, capacity: Int): LayerAnimation {
 }
 
 /** The layer's transform at [time], scaled by nothing — the weight is the caller's. */
-func layerTransformAt(layer: LayerAnimation, time: Double): Transform2DPose = sampleTransform2d(layer.transform, time)
+func layerTransformAt(layer: LayerAnimation&, time: Double): Transform2DPose = sampleTransform2d(layer.transform, time)
 
 /** The layer's colour at [time], with its weight folded into the alpha. */
-func layerColorAt(layer: LayerAnimation, time: Double): TintColor {
+func layerColorAt(layer: LayerAnimation&, time: Double): TintColor {
     fin sampled = sampleColor(layer.color, time)
     if !layer.visible then return .(sampled.r, sampled.g, sampled.b, 0.0)
     return .(sampled.r, sampled.g, sampled.b, sampled.a * layer.weight.value)
@@ -629,7 +629,7 @@ test "an animated sprite switches without restarting itself" {
     fin idle = set.add(frameAnimation("idle", 0, 1, 4.0, .Repeat))
     fin run = set.add(frameAnimation("run", 4, 7, 8.0, .Repeat))
 
-    var sprite = animatedSprite(set, idle)
+    var sprite = animatedSprite(take set, idle)
     assert sprite.frame() == 0 panic "a new sprite shows its first frame"
     sprite.advance(0.3)
     assert sprite.frame() == 1 panic "the sprite must advance through its run"
@@ -650,7 +650,7 @@ test "an animated sprite switches without restarting itself" {
 test "a sprite using no usable sheet draws nothing rather than garbage" {
     var set = spriteAnimation(spriteSheetEmpty(), 1)
     set.add(frameAnimation("idle", 0, 1, 4.0, .Repeat))
-    fin sprite = animatedSprite(set, 0)
+    var sprite = animatedSprite(take set, 0)
     assert !spriteFrameVisible(sprite.currentFrame()) panic "a sprite with no texture must report nothing to draw"
 }
 

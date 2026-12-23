@@ -1,0 +1,112 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * Removals: who has lost a component, for those who keep something beside it.
+ *
+ * ```azora
+ * @System
+ * func forgetBodies(gone: Removals<Collider>, physics: Res<Physics>) {
+ *     gone.forEach { entity -> … }
+ * }
+ * ```
+ *
+ * A component goes when it is taken, and when its entity ends; either way the
+ * system is told once, the next time it runs. The entity may be gone by then:
+ * its handle is good for looking up what was kept under it, and
+ * `World.isAlive` says the rest.
+ *
+ * A world remembers for whom somebody asks: nothing from before the first time a
+ * system asked for `Removals<T>` is told, and what is told is kept for the frame
+ * it happened in and the one after.
+ *
+ * @since 0.1.0
+ */
+module engine.ecs.removals
+
+import std.container.array
+import std.reflection
+import std.traits::{Copy, Clone}
+import engine.ecs.access
+import engine.ecs.component
+import engine.ecs.entity
+import engine.ecs.storage
+import engine.ecs.world
+
+/** The entities that lost their `T` since the system that asks last ran. */
+@Experimental(since: "0.1")
+pack Removals<T> {
+    var store: Storage<T>&
+    /** Where the first of them is, counting from the oldest kept. */
+    var from: Int
+}
+
+impl Removals<T> {
+    @ProvidesAccess
+    inline func fromWorld(world: World!): Removals<T> = removedSince<T>(ensureStorage<T>(world), world.since)
+
+    @ProvidesAccess
+    inline func stamp(world: World&): Int = storageOf<T>(world).revision as Int
+
+    prop &.size: Int = self.store.removed.size - self.from
+
+    prop &.isEmpty: Bool = self.size == 0
+
+    /** The entity at [index], in the order they lost it. */
+    oper[] &.(index: Int): Entity = self.store.removed[self.from + index]
+
+    func !.forEach(body: inline (Entity) -> Unit)
+    scope for i: Int in self.from..<self.store.removed.size then body(self.store.removed[i])
+}
+
+impl SystemParam for Removals<T> {
+    inline func declareAccess(access: SystemAccess!) { access.term().read(T.typeName) }
+}
+
+func<T> removedSince(store: Storage<T>!, time: Long): Removals<T> {
+    store.watched = true
+    fin from = for i: Int in store.removedAt.size>..0 { if store.removedAt[i] <= time then break i + 1 } else 0
+    return Removals(store, from)
+}
+
+test scope {
+    pack TestBody derives (Copy, Clone) { var mass: Int = 1 }
+}
+
+test "each system is told once who lost it" {
+    var world: World = .()
+    fin first = world.spawn()
+    fin second = world.spawn()
+    fin third = world.spawn()
+    for entity in [first, second, third] then world.insert(entity, TestBody())
+    var outer = world.beginSystem(0)
+    assert Removals<TestBody>::fromWorld(world).isEmpty panic "nobody yet"
+    world.endSystem(outer)
+    world.remove<TestBody>(first)
+    world.despawn(second)
+    outer = world.beginSystem(0)
+    fin gone = Removals<TestBody>::fromWorld(world)
+    assert gone.size == 2 && gone[0] == first && gone[1] == second panic "one lost it, the other went with it"
+    world.endSystem(outer)
+    outer = world.beginSystem(0)
+    assert Removals<TestBody>::fromWorld(world).isEmpty panic "and is not told again"
+    world.endSystem(outer)
+    outer = world.beginSystem(1)
+    assert Removals<TestBody>::fromWorld(world).size == 2 panic "another is told too"
+    world.endSystem(outer)
+    for frame: Int in 0..<3 then world.progress(0.1)
+    assert ensureStorage<TestBody>(world).removed.size == 0 panic "and it is forgotten"
+}

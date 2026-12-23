@@ -498,7 +498,7 @@ impl App {
         else gpuEndFrame(self)
         // About two seconds at 60 Hz: long enough that text which blinks or
         // alternates stays cached, short enough that churn cannot accumulate.
-        self.releaseStaleText(120)
+        releaseStaleText(120)
     }
 
     /// True while the window is minimized or the application hidden: out of sight, not closed.
@@ -531,7 +531,7 @@ impl App {
             self.gpu.hasEncoder = false
         }
         // Every cached text texture belongs to this device.
-        self.releaseStaleText(-1)
+        releaseStaleText(-1)
         if self.embed.link.region != 0 then self.closeEmbedded()
         gpuShutdown(self.gpu)
         send0(self.win.handle, sel("close"))

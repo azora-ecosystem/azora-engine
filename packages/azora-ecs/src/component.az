@@ -1,0 +1,276 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * Components: what an entity has, asked for by type.
+ *
+ * ```azora
+ * fin ball = world.spawn()
+ * world.insert(ball, Position(0, 10))
+ * world.edit<Position>(ball).y -= 1
+ * if world.has<Frozen>(ball) then world.remove<Frozen>(ball)
+ * ```
+ *
+ * Nothing is registered first: a type's storage is made when somebody first
+ * needs it. Code that touches many entities takes the storage once,
+ * `ensureStorage<Position>(world)`, or better, writes a query.
+ *
+ * @since 0.1.0
+ */
+module engine.ecs.component
+
+import std.container.array
+import std.reflection
+import std.traits::Clone
+import engine.ecs.entity
+import engine.ecs.key
+import engine.ecs.storage
+import engine.ecs.world
+
+/**
+ * What stands for the storage of a component nobody has: it holds nothing, so
+ * what type it would hold does not matter, and nobody may write to it.
+ */
+fin emptyStorage: Storage<Any> = .()
+
+/**
+ * The world's storage for component `T`, or an empty one where nobody ever had
+ * one: a query for it finds nobody.
+ */
+@Experimental(since: "0.1")
+@SignatureOnly
+inline func<T> storageOf(world: World&): Storage<T>& = storageKeyed<T>(world, keyOf(T.typeName))
+
+/** The world's storage for component `T`, to be written; made where there is none. The world owns it. */
+@Experimental(since: "0.1")
+inline func<T> ensureStorage(world: World!): Storage<T>! = ensureStorageKeyed<T>(world, keyOf(T.typeName), T.typeName)
+
+/** The storage kept under [name]. See [storageOf]. */
+func<T> storageNamed(world: World&, name: String): Storage<T>& = storageKeyed<T>(world, keyOf(name))
+
+/** The storage kept under [name], to be written. See [ensureStorage]. */
+func<T> ensureStorageNamed(world: World!, name: String): Storage<T>! = ensureStorageKeyed<T>(world, keyOf(name), name)
+
+/**
+ * Where the storage for component `T` is among the world's, for who asks for it again and again.
+ * One is made where there is none.
+ */
+inline func<T> storagePlace(world: World!): Int = placeKeyed<T>(world, keyOf(T.typeName), T.typeName)
+
+/** The storage at [place], which [storagePlace] answered. */
+func<T> storageIn(world: World!, place: Int): Storage<T>! = world.storages[place] as Storage<T>!
+
+func<T> placeKeyed(world: World!, key: Long, name: String): Int {
+    var place = world.components.find(key)
+    if place < 0 {
+        place = world.components.place(key, name)
+        var made = Storage<T>()
+        world.storages.add(take made)
+    }
+    return place
+}
+
+func<T> storageKeyed(world: World&, key: Long): Storage<T>& {
+    fin place = world.components.find(key)
+    return if place < 0 then emptyStorage as Storage<T>& else world.storages[place] as Storage<T>&
+}
+
+func<T> ensureStorageKeyed(world: World!, key: Long, name: String): Storage<T>! {
+    let store: Storage<T>! = storageIn<T>(world, placeKeyed<T>(world, key, name))
+    store.now = world.clock
+    return store
+}
+
+/**
+ * Makes [store] the world's storage for component `T`, answering whether there
+ * was one, which is destroyed with what it held.
+ */
+@Experimental(since: "0.1")
+@SignatureOnly
+inline func<T> registerStorage(world: World!, store: Storage<T>): Bool
+scope return registerStorageNamed<T>(world, T.typeName, take store)
+
+/** Keeps [store] under [name]. See [registerStorage]. */
+func<T> registerStorageNamed(world: World!, name: String, store: Storage<T>): Bool {
+    fin known = world.components.find(keyOf(name))
+    fin place = world.components.place(keyOf(name), name)
+    // What it came with was put there just now.
+    store.now = world.clock
+    for i: Int in 0..<store.size {
+        store.addedAt[i] = store.now
+        store.changedAt[i] = store.now
+    }
+    if known < 0 then world.storages.add(take store) else world.storages[place] = take store
+    return known >= 0
+}
+
+impl World {
+    /** The storage of component `T`: what [ensureStorage] answers. */
+    inline func<T> !.storage(): Storage<T>! = ensureStorageKeyed<T>(self, keyOf(T.typeName), T.typeName)
+
+    /** Gives [entity] the component [value], in place of the one it has; false where the entity is gone. */
+    inline func<T> !.insert(entity: Entity, value: T): Bool
+    scope return insertComponent<T>(self, keyOf(T.typeName), T.typeName, entity, take value)
+
+    /** Takes component `T` from [entity], answering whether it had one. */
+    inline func<T> !.remove(entity: Entity): Bool = removeComponent<T>(self, keyOf(T.typeName), entity)
+
+    inline func<T> &.has(entity: Entity): Bool = storageHas<T>(storageKeyed<T>(self, keyOf(T.typeName)), entity)
+
+    /** [entity]'s component `T`, which it has: [has] says. */
+    inline func<T> &.get(entity: Entity): T& = componentOf<T>(self, keyOf(T.typeName), T.typeName, entity)
+
+    /** [entity]'s component `T`, to be changed. Asking is taken for changing: `Changed<T>` sees it. */
+    inline func<T> !.edit(entity: Entity): T! = componentToEdit<T>(self, keyOf(T.typeName), T.typeName, entity)
+
+    /** [entity]'s component `T`, or null where it has none. */
+    inline func<T> &.find(entity: Entity): T&? = componentIfAny<T>(self, keyOf(T.typeName), entity)
+}
+
+func<T> insertComponent(world: World!, key: Long, name: String, entity: Entity, value: T): Bool {
+    if !world.isAlive(entity) then return false
+    storageInsert<T>(ensureStorageKeyed<T>(world, key, name), entity, take value)
+    return true
+}
+
+func<T> removeComponent(world: World!, key: Long, entity: Entity): Bool {
+    fin place = world.components.find(key)
+    if place < 0 then return false
+    let store: Storage<T>! = world.storages[place] as Storage<T>!
+    store.now = world.clock
+    return storageRemove<T>(store, entity)
+}
+
+func<T> componentOf(world: World&, key: Long, name: String, entity: Entity): T& {
+    let store: Storage<T>& = storageKeyed<T>(world, key)
+    fin index = storageIndexOf<T>(store, entity)
+    if index < 0 then panic "entity ${entity.id} has no '${name}'"
+    return store.values[index]
+}
+
+func<T> componentToEdit(world: World!, key: Long, name: String, entity: Entity): T! {
+    let store: Storage<T>! = ensureStorageKeyed<T>(world, key, name)
+    fin index = storageIndexOf<T>(store, entity)
+    if index < 0 then panic "entity ${entity.id} has no '${name}'"
+    store.changedAt[index] = store.now
+    store.revision++
+    return store.values[index]
+}
+
+func<T> componentIfAny(world: World&, key: Long, entity: Entity): T&? {
+    let store: Storage<T>& = storageKeyed<T>(world, key)
+    fin index = storageIndexOf<T>(store, entity)
+    return if index < 0 then null else store.values[index]
+}
+
+/** An entity with nothing yet: `World.spawn`, for code that only passes a world through. */
+@Experimental(since: "0.1")
+func spawnEntity(world: World!): Entity = world.spawn()
+
+/** Ends [entity]: `World.despawn`, as above. */
+@Experimental(since: "0.1")
+func despawnEntity(world: World!, entity: Entity) scope world.despawn(entity)
+
+/** An entity whose one component is [value], in [store]. */
+func<T> spawnWith(world: World!, store: Storage<T>!, value: T): Entity {
+    fin entity = world.spawn()
+    storageInsert<T>(store, entity, take value)
+    return entity
+}
+
+/** Gives [target] a copy of [source]'s component, where it has one. */
+func<T: Clone> copyComponent(store: Storage<T>!, source: Entity, target: Entity)
+scope if storageHas<T>(store, source) then storageInsert<T>(store, target, storageGetClone<T>(store, source))
+
+/** An entity for something the program keeps, with [value] in [store]. See `World.spawnResource`. */
+func<T> spawnResourceWith(world: World!, store: Storage<T>!, name: String, value: T): Entity {
+    fin entity = world.spawnResource(name)
+    storageInsert<T>(store, entity, take value)
+    return entity
+}
+
+/** Takes from [entity] every component it has, whatever they are, answering how many. */
+@Experimental(since: "0.1")
+func removeFromEveryStorage(world: World!, entity: Entity): Int {
+    var dropped = 0
+    for store in world.storages {
+        store.now = world.clock
+        if storageRemove<Any>(store, entity) then dropped++
+    }
+    return dropped
+}
+
+test scope {
+    pack TestSpot {
+        var x: Double = 0
+        var y: Double = 0
+    }
+
+    pack TestLabel { var text: String = "" }
+}
+
+test "an entity has what it is given, by type" {
+    var world: World = .()
+    fin ball = world.spawn()
+    assert world.insert(ball, TestSpot(1, 2)) && world.insert<TestLabel>(ball, .("ball")) panic "two components"
+    world.edit<TestSpot>(ball).x += 5
+    assert world.get<TestSpot>(ball).x == 6 && world.get<TestLabel>(ball).text == "ball" panic "each kept as it is"
+    assert world.has<TestSpot>(ball) && world.remove<TestSpot>(ball) && !world.has<TestSpot>(ball) panic "until taken"
+    assert world.find<TestSpot>(ball) == null && !world.remove<TestSpot>(ball) panic "once"
+}
+
+test "nobody gone has anything" {
+    var world: World = .()
+    fin first = world.spawn()
+    world.insert(first, TestLabel("first"))
+    world.despawn(first)
+    assert !world.has<TestLabel>(first) && !world.insert(first, TestLabel("late")) panic "what is gone stays without"
+    // Written behind the world's back, for a handle that names nobody.
+    storageInsert(ensureStorage<TestLabel>(world), first, .("ghost"))
+    fin second = world.spawn()
+    assert second.id == first.id && !world.has<TestLabel>(second) &&
+        ensureStorage<TestLabel>(world).size == 0 panic "nor its heir"
+}
+
+test "a component nobody has is in an empty storage" {
+    var world: World = .()
+    assert storageOf<TestSpot>(world).size == 0 && world.storages.size == 0 panic "asking makes nothing"
+    ensureStorage<TestSpot>(world)
+    assert world.storages.size == 1 && world.components.names[0] == "TestSpot" panic "writing does"
+}
+
+test "a storage registered again takes the place of the first" {
+    var world: World = .()
+    fin entity = world.spawn()
+    assert !registerStorage<TestLabel>(world, Storage<TestLabel>([entity], [.("one")])) panic "there was none"
+    assert registerStorage<TestLabel>(world, Storage<TestLabel>([entity], [.("two")])) panic "there was one"
+    assert world.get<TestLabel>(entity).text == "two" && world.storages.size == 1 panic "and it is gone"
+}
+
+test "an entity leaves every storage at once" {
+    var world: World = .()
+    var spawned: Array<Entity> = []
+    for i: Int in 0..<50 {
+        fin entity = world.spawn()
+        spawned.add(entity)
+        world.insert(entity, TestSpot(i as Double, 0))
+        if i % 2 == 0 then world.insert(entity, TestLabel("${i}"))
+    }
+    world.despawn(spawned[10])
+    assert ensureStorage<TestSpot>(world).size == 49 && ensureStorage<TestLabel>(world).size == 24 panic "both lose one"
+    assert world.get<TestLabel>(spawned[12]).text == "12" &&
+        world.get<TestSpot>(spawned[49]).x == 49 panic "the others keep theirs"
+}

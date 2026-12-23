@@ -14,236 +14,100 @@
  * limitations under the License.
  */
 
-// __AZORA_PROJECT_NAME__ — ECS + decorators.
+// __AZORA_PROJECT_NAME__ — the entity component system.
 //
-// A modular Azora Engine scene: components and systems are plain Azora data,
-// marked with @Component / @System / @Query, simulation lives in ECS data,
-// rendering is submitted through a queue, and background work uses Azora tasks.
+// Entities have components, and systems are functions that say in their
+// parameters what they need: a query, a resource, what was sent, what to do
+// next. The engine gives each what it asks for and puts them in order. Drawing
+// is a system like any other: it fills a queue, and only `main` knows there is
+// a window.
 
 module game
 
-import engine.app
 import engine.core
 import engine.ecs
 import engine.gpu
 import engine.gpu.draw
 import engine.input
-import engine.io
 import engine.math
 import engine.platform
 import engine.render
 import engine.ui
-import engine.jobs
+import std.container.array
 import std.traits
 
+/** Where something is, how it is turned, and how large it is. */
 @Component
-pack LocalTransform {
-    var position: Vec3
-    var rotation: Vec3
-    var scale: Vec3
+pack Pose {
+    var position: Vec3 = ::zero
+    var rotation: Vec3 = ::zero
+    var scale: Vec3 = ::one
 }
 
+/** Turns about its own axis, this many radians a second. */
 @Component
 pack Spin {
     var speed: Double
 }
 
+/** Does not turn for now, whatever its [Spin]. */
 @Component
-pack Renderable {
+pack Still
+
+/** What is drawn where the entity is. */
+@Component
+pack Shape {
     var mesh: Mesh
     var color: Color
 }
 
-pack TransformStore {
-    var entities: Array<Entity>
-    var values: Array<LocalTransform>
-}
+/** Somebody asked for everything to stop, or to go on. */
+pack PauseAsked
 
-pack SpinStore {
-    var entities: Array<Entity>
-    var values: Array<Spin>
-}
-
-pack RenderableStore {
-    var entities: Array<Entity>
-    var values: Array<Renderable>
-}
-
-@Resource
-pack GameConfig {
-    fin spinSpeed: Double = 1.0
-    fin cameraSpeed: Double = 4.5
-}
-
-func defaultLocalTransform(): LocalTransform = .(Vec3(0.0, 0.0, 0.0), Vec3(0.0, 0.0, 0.0), Vec3(1.0, 1.0, 1.0))
-
-func defaultRenderable(): Renderable = .(Mesh(0, 0), colorRgb(0.0, 0.0, 0.0))
-
-func sameEntity(left: Entity, right: Entity): Bool {
-    return left.isValid && right.isValid && left.id == right.id && left.generation == right.generation
-}
-
-func transformStoreInit(): TransformStore = .([Entity::invalid], [defaultLocalTransform()])
-
-func spinStoreInit(): SpinStore = .([Entity::invalid], [Spin(0.0)])
-
-func renderableStoreInit(): RenderableStore = .([Entity::invalid], [defaultRenderable()])
-
-func buildSpinQuery(world: World&, transforms: TransformStore&, spins: SpinStore&): QueryCursor {
-    var query = queryEmpty()
-    var i = 1
-    while i < transforms.entities.size {
-        fin entity = transforms.entities[i]
-        if entity.isValid && world.isAlive(entity) && spins.has(entity) then query.add(entity)
-        i++
-    }
-    return query
-}
-
-func buildRenderQuery(world: World&, transforms: TransformStore&, renderables: RenderableStore&): QueryCursor {
-    var query = queryEmpty()
-    var i = 1
-    while i < transforms.entities.size {
-        fin entity = transforms.entities[i]
-        if entity.isValid && world.isAlive(entity) && renderables.has(entity) then query.add(entity)
-        i++
-    }
-    return query
-}
-
-impl TransformStore {
-    func &.indexOf(entity: Entity): Int {
-        var i = 1
-        while i < self.entities.size {
-            if sameEntity(self.entities[i], entity) then return i
-            i++
-        }
-        return -1
-    }
-
-    func &.has(entity: Entity): Bool = self.indexOf(entity) >= 0
-
-    func !.insert(entity: Entity, value: LocalTransform) {
-        fin index = self.indexOf(entity)
-        if index >= 0 {
-            self.values[index] = take value
-            return
-        }
-        self.entities.add(entity)
-        self.values.add(take value)
-    }
-
-    func &.get(entity: Entity): LocalTransform = self.values[self.indexOf(entity)]
-}
-
-impl SpinStore {
-    func &.indexOf(entity: Entity): Int {
-        var i = 1
-        while i < self.entities.size {
-            if sameEntity(self.entities[i], entity) then return i
-            i++
-        }
-        return -1
-    }
-
-    func &.has(entity: Entity): Bool = self.indexOf(entity) >= 0
-
-    func !.insert(entity: Entity, value: Spin) {
-        fin index = self.indexOf(entity)
-        if index >= 0 {
-            self.values[index] = value
-            return
-        }
-        self.entities.add(entity)
-        self.values.add(value)
-    }
-
-    func &.get(entity: Entity): Spin = self.values[self.indexOf(entity)]
-}
-
-impl RenderableStore {
-    func &.indexOf(entity: Entity): Int {
-        var i = 1
-        while i < self.entities.size {
-            if sameEntity(self.entities[i], entity) then return i
-            i++
-        }
-        return -1
-    }
-
-    func &.has(entity: Entity): Bool = self.indexOf(entity) >= 0
-
-    func !.insert(entity: Entity, value: Renderable) {
-        fin index = self.indexOf(entity)
-        if index >= 0 {
-            self.values[index] = value
-            return
-        }
-        self.entities.add(entity)
-        self.values.add(value)
-    }
-
-    func &.get(entity: Entity): Renderable = self.values[self.indexOf(entity)]
-}
-
-func spinSystem(
-    world: World&
-    query: QueryCursor!
-    transforms: TransformStore!
-    spins: SpinStore&
-    dt: Double
-    speedScale: Double
-) {
-    query.reset()
-    while query.hasNext() {
-        fin entity = query.next()
-        fin index = transforms.indexOf(entity)
-        if index >= 0 && entity.isValid && world.isAlive(entity) && spins.has(entity) {
-            // A copy: `insert` below changes the store this one is read from.
-            fin transform = transforms.values[index].clone()
-            fin spin = spins.get(entity)
-            transforms.insert(entity, .(transform.position, transform.rotation + Vec3(0.0, spin.speed * speedScale * dt, 0.0), transform.scale))
-        }
+/** Stops what turns, and lets go of what stands still. */
+@System(phase: .PreUpdate)
+func pause(asked: Received<PauseAsked>, spinning: @query [Spin&], still: @query [Still&], commands: Commands) {
+    if asked.size % 2 == 0 then return
+    fin stopping = still.isEmpty
+    for entity in spinning.entities() {
+        if stopping then commands.insert(entity, Still()) else commands.remove<Still>(entity)
     }
 }
 
-func renderSystem(
-    app: App!
-    world: World&
-    query: QueryCursor!
-    transforms: TransformStore&
-    renderables: RenderableStore&
-    queue: RenderQueue!
-) {
-    query.reset()
-    while query.hasNext() {
-        fin entity = query.next()
-        fin index = transforms.indexOf(entity)
-        if index >= 0 && entity.isValid && world.isAlive(entity) && renderables.has(entity) {
-            let transform: LocalTransform& = transforms.values[index].&
-            fin renderable = renderables.get(entity)
-            queue.add(
-                renderable.mesh
-                Transform3d(transform.position, transform.rotation, transform.scale)
-                materialColor(renderable.color)
-            )
-        }
-    }
-    app.drawRenderQueue(queue)
+/** Turns all that spins and is not [Still]. */
+@System
+func turn(clock: Res<Time>, turning: @query [Pose!, Spin&] without Still) {
+    turning.unpack { _, pose, spin -> pose.rotation.y += spin.speed * clock.value.deltaSecs }
 }
 
-async func main() {
-    var frameIndex: Long = 0
-    var config: GameConfig = .(1.0, 4.5)
+/** Puts every shape in the frame's queue. */
+@System(phase: .Render)
+func show(queue: ResMut<RenderQueue>, shapes: @query [Pose&, Shape&]) {
+    let drawn = queue.edit()
+    drawn.clear()
+    shapes.unpack { _, pose, shape ->
+        drawn.add(shape.mesh, Transform3d(pose.position, pose.rotation, pose.scale), materialColor(shape.color))
+    }
+}
 
-    fin cubeCount = await azIntJob(5)
+/** The ground, and [cubes] cubes in a row on it. */
+func build(world: World!, ground: Mesh&, cube: Mesh&, cubes: Int) {
+    fin floor = world.spawnNamed("Ground")
+    world.insert(floor, Pose())
+    world.insert(floor, Shape(ground, colorRgb(0.18, 0.22, 0.28)))
+    for i: Int in 0..<cubes {
+        fin at = i as Double
+        fin entity = world.spawnNamed("Cube ${i + 1}")
+        world.insert(entity, Pose(.((at - 2) * 1.7, 0.65 + ((i % 2) as Double) * 0.35, 0), .(0, at * 0.4, 0), .(0.8)))
+        world.insert(entity, Spin(0.7 + at * 0.18))
+        world.insert(entity, Shape(cube, colorRgb(0.30 + at * 0.10, 0.70, 0.95 - at * 0.08)))
+    }
+}
 
+func main() {
     var app = appInit("__AZORA_PROJECT_NAME__ — ECS", 1280, 720)
     if !app.ok then return
-    defer {
-        app.shutdown()
-    }
-
+    defer { app.shutdown() }
     app.setClearColor(0.06, 0.07, 0.09)
     app.setLightDirection(-0.35, 0.85, 0.45)
     app.setAmbientLight(0.28)
@@ -256,57 +120,29 @@ async func main() {
     }
 
     var world: World = .()
-    var transforms = transformStoreInit()
-    var spins = spinStoreInit()
-    var renderables = renderableStoreInit()
-    var queue = renderQueueInit()
-    var cam = cameraDefault()
-    cam.pos = Vec3(0.0, 3.0, 9.0)
-    cam.pitch = -0.32
+    build(world, grid, cube, 5)
+    insertResource(world, renderQueueInit())
 
-    fin ground = world.spawnNamed("Ground")
-    transforms.insert(ground, .(.(0.0, 0.0, 0.0), .(0.0, 0.0, 0.0), .(1.0, 1.0, 1.0)))
-    renderables.insert(ground, .(grid, colorRgb(0.18, 0.22, 0.28)))
-
-    var i = 0
-    while i < cubeCount {
-        fin entity = world.spawnNamed("Cube")
-        fin x = ((i as Double) - 2.0) * 1.7
-        fin y: Double = 0.65 + ((i % 2) as Double) * 0.35
-        transforms.insert(entity, .(.(x, y, 0.0), .(0.0, (i as Double) * 0.4, 0.0), .(0.8, 0.8, 0.8)))
-        spins.insert(entity, .(0.7 + (i as Double) * 0.18))
-        renderables.insert(entity, .(cube, colorRgb(0.30 + (i as Double) * 0.10, 0.70, 0.95 - (i as Double) * 0.08)))
-        i++
-    }
-
-    var paused: Bool = false
+    fin plan = systemPlan()
+    var clock = timeInit()
+    var camera = cameraDefault()
+    camera.pos = .(0, 3, 9)
+    camera.pitch = -0.32
 
     while app.frame() {
-        fin dt = app.deltaTime()
-        if app.keyJustPressed(.Space) then paused = !paused
-        if !paused {
-            world.progress(dt)
-            frameIndex += 1
-        }
-
-        var speedScale = config.spinSpeed
-        if paused then speedScale = 0.0
-
-        var spinQuery = buildSpinQuery(world, transforms, spins)
-        spinSystem(world, spinQuery, transforms, spins, dt, speedScale)
-        cam.update(app, dt, config.cameraSpeed, 1.5)
-        app.applyCamera(cam)
-
-        queue.clear()
-        var renderQuery = buildRenderQuery(world, transforms, renderables)
-        renderSystem(app, world, renderQuery, transforms, renderables, queue)
-
-        var label = "Pause systems"
-        if paused then label = "Resume systems"
-        if app.button(label, 16.0, 16.0, 142.0, 34.0) then paused = !paused
-        app.uiText("Entities ${world.count}   Frame ${frameIndex}   Space pause   ESC quit", 16.0, 62.0, 14.0)
-
+        clock.advance(app.deltaTime())
+        insertResource(world, clock.clone())
+        world.progress(clock.deltaSecs)
+        if app.keyJustPressed(.Space) then world.send(PauseAsked())
         if app.keyPressed(.Escape) then app.quit()
+
+        camera.update(app, clock.deltaSecs, 4.5, 1.5)
+        app.applyCamera(camera)
+        runSystems(plan, world)
+        app.drawRenderQueue(editResource<RenderQueue>(world))
+
+        if app.button("Pause / resume", 16.0, 16.0, 142.0, 34.0) then world.send(PauseAsked())
+        app.uiText("Entities ${world.count}   Frame ${clock.frame}   Space pause   ESC quit", 16.0, 62.0, 14.0)
         app.present()
     }
 }

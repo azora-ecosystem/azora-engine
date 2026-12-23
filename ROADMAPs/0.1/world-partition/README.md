@@ -6,7 +6,7 @@
 
 **Baseline.** The engine has authored and generated cells, layer folders, occupancy indices, load/unload radii, per-update limits and cooked render/collision references. A landscape can outlive streamed objects.
 
-**Related work** · [Full ECS with Relations](../ecs-relations/README.md) · [Road System](../roads/README.md) · [Procedural Generation](../procedural-generation/README.md) · [AutoLOD](../autolod/README.md)
+**Related work** · [Full ECS with Relations](../ecs/README.md) · [Road System](../roads/README.md) · [Procedural Generation](../procedural-generation/README.md) · [AutoLOD](../autolod/README.md)
 
 **Studio starting point** — `azora-studio/native/src/worldtools.az` in the sibling workspace.
 

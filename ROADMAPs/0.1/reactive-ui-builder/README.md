@@ -6,7 +6,7 @@
 
 **Baseline.** Azora has keyed UI updates, ECS UI components, revision observers, layout, paint and a declarative UI template. The release goal is a visual Studio builder that shares the runtime model with declarative `.az` UI.
 
-**Related work** · [Platforms and Renderers](../platforms/README.md) · [Full ECS with Relations](../ecs-relations/README.md) · [Gameplay](../gameplay/README.md) · [AI Driven Agent Workflow](../ai-agent-workflow/README.md)
+**Related work** · [Platforms and Renderers](../platforms/README.md) · [Full ECS with Relations](../ecs/README.md) · [Gameplay](../gameplay/README.md) · [AI Driven Agent Workflow](../ai-agent-workflow/README.md)
 
 **Studio starting point** — `azora-studio/native/src/ui.az` in the sibling workspace.
 

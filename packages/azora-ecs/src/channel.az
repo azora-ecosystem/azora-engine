@@ -1,0 +1,151 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * Events of a world, asked for by type.
+ *
+ * ```azora
+ * pack Hit { var by: Entity
+ *     var damage: Int }
+ *
+ * @System
+ * func strike(world: World!) { world.send(Hit(sword, 3)) }
+ * @System
+ * func bleed(hits: Received<Hit>) { hits.forEach { hit -> … } }
+ * ```
+ *
+ * Each system that asks for `Received<Hit>` is shown the hits sent since it last
+ * ran, so none takes another's; a hit is kept for the frame it was sent in and
+ * the one after. See `engine.ecs.events`.
+ *
+ * @since 0.1.0
+ */
+module engine.ecs.channel
+
+import std.container.array
+import std.reflection
+import engine.ecs.access
+import engine.ecs.events
+import engine.ecs.key
+import engine.ecs.world
+
+/** The world's events of type `T`, to be sent or read; made where there are none yet. */
+@Experimental(since: "0.1")
+inline func<T> eventsOf(world: World!): Events<T>! = eventsKeyed<T>(world, keyOf(T.typeName), T.typeName)
+
+func<T> eventsKeyed(world: World!, key: Long, name: String): Events<T>! {
+    var place = world.eventNames.find(key)
+    if place < 0 {
+        place = world.eventNames.place(key, name)
+        var made = Events<T>()
+        world.events.add(take made)
+    }
+    let events: Events<T>! = world.events[place] as Events<T>!
+    events.now = world.clock
+    return events
+}
+
+impl World {
+    /** Tells whoever asks for `Received<T>` that [event] happened. */
+    inline func<T> !.send(event: T) { eventsOf<T>(self).send(take event) }
+}
+
+impl Events<T> {
+    /** The queue itself, as a system that only sends asks for it: `hits: Events<Hit>!`. */
+    @ProvidesAccess
+    inline func fromWorld(world: World!): Events<T>! = eventsOf<T>(world)
+
+    /** Who only sends has nothing to run again for. */
+    @ProvidesAccess
+    func stamp(world: World&): Int = 0
+}
+
+/** The events of type `T` sent since the system that asks for them last ran. */
+@Experimental(since: "0.1")
+pack Received<T> {
+    var events: Events<T>&
+    /** Where the first of them is, counting from the oldest kept. */
+    var from: Int
+}
+
+impl Received<T> {
+    @ProvidesAccess
+    inline func fromWorld(world: World!): Received<T> = receivedSince<T>(eventsOf<T>(world), world.since)
+
+    /** How many were ever sent. */
+    @ProvidesAccess
+    inline func stamp(world: World&): Int = sentUnder(world, keyOf(T.typeName))
+
+    prop &.size: Int = self.events.size - self.from
+
+    prop &.isEmpty: Bool = self.size == 0
+
+    /** The event at [index], oldest first. */
+    oper[] &.(index: Int): T& = self.events.at(self.from + index)
+
+    func !.forEach(body: inline (T&) -> Unit)
+    scope for i: Int in self.from..<self.events.size then body(self.events.at(i))
+}
+
+impl SystemParam for Received<T> {
+    inline func declareAccess(access: SystemAccess!) { access.term().read("events ${T.typeName}") }
+}
+
+impl SystemParam for Events<T> {
+    inline func declareAccess(access: SystemAccess!) { access.term().write("events ${T.typeName}") }
+}
+
+/** How many events were ever sent to the queue under [key], whether kept or not. */
+func sentUnder(world: World&, key: Long): Int {
+    fin place = world.eventNames.find(key)
+    return if place < 0 then 0 else world.events[place].sent as Int
+}
+
+func<T> receivedSince(events: Events<T>&, time: Long): Received<T> = Received(events, events.since(time))
+
+test scope {
+    pack TestHit { var damage: Int = 0 }
+}
+
+test "each system is told once, whenever it runs" {
+    var world: World = .()
+    world.send(TestHit(1))
+    var outer = world.beginSystem(0)
+    assert Received<TestHit>::fromWorld(world).size == 1 panic "what was sent before it first ran"
+    world.send(TestHit(2))
+    world.endSystem(outer)
+    outer = world.beginSystem(1)
+    var both = Received<TestHit>::fromWorld(world)
+    var damage = 0
+    both.forEach { hit -> damage += hit.damage }
+    assert both.size == 2 && damage == 3 && both[1].damage == 2 panic "another is told of both"
+    world.endSystem(outer)
+    world.progress(0.1)
+    world.send(TestHit(5))
+    outer = world.beginSystem(0)
+    assert Received<TestHit>::fromWorld(world).size == 1 &&
+        Received<TestHit>::fromWorld(world)[0].damage == 5 panic "then only of the new"
+    world.endSystem(outer)
+}
+
+test "events nobody reads do not pile up" {
+    var world: World = .()
+    for i: Int in 0..<10 {
+        world.send(TestHit(i))
+        world.progress(0.1)
+    }
+    assert eventsOf<TestHit>(world).size == 1 panic "only last frame's are left"
+}

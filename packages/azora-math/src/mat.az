@@ -14,52 +14,55 @@
  * limitations under the License.
  */
 
-// Azora Engine — 3D math library.
-//
-// Vec3 and Mat4 are value types in spirit: every operation returns a new
-// instance (packs are reference types at runtime, so shared mutation is
-// avoided by convention here).
-//
-// Mat4 is row-major with translation in m03/m13/m23; the native runtime
-// converts to the GPU layout when a matrix crosses the FFI boundary.
-
+/**
+ * Matrices of two to four rows and columns: `Mat<T, R, C>`, and its square
+ * names `Mat2` to `Mat4` for `Double`, with the endings `f`, `i` and `u` for
+ * `Float`, `Int` and `UInt`.
+ *
+ * A matrix is a value in spirit: every operator answers a new one and only the
+ * compound ones (`a += b`) change the matrix they are written on. `m12` is row
+ * 1, column 2, whichever order the numbers are stored in, and a transform keeps
+ * its translation in `m03`, `m13` and `m23`.
+ *
+ * ```azora
+ * fin model = mat4Translation(0, 2, 0) * mat4RotationY(angle)
+ * fin tip = model.transformPoint(.(0, 1, 0))
+ * ```
+ */
 module engine.math.mat
 
 import std.math
 import std.reflection
+import engine.math.vec
 
+/** Which neighbours in memory are neighbours in the matrix. */
 enum MatrixOrder {
+    /** A row at a time: `m00 m01 m02 …`. */
     RowMajor
+    /** A column at a time: `m00 m10 m20 …`, as GPU languages lay matrices out. */
     ColumnMajor
 }
 
+/** [R] rows and [C] columns of numbers of type [T], stored in the order [O]. */
 @Experimental(since: "0.1")
 pack Mat<T, R: Int, C: Int, O: MatrixOrder = .RowMajor>
 where T is Number && R in 2..4 && C in 2..4 {
     inline when O {
-        .RowMajor => {
-            inline for r in 0..<R {
-                inline for c in 0..<C {
-                    var m$r$c: T = 0
-                }
-            }
-        }
-        .ColumnMajor => {
-            inline for c in 0..<C {
-                inline for r in 0..<R {
-                    var m$r$c: T = 0
-                }
-            }
-        }
+        .RowMajor => inline for r in 0..<R then inline for c in 0..<C then var m$r$c: T = 0
+        .ColumnMajor => inline for c in 0..<C then inline for r in 0..<R then var m$r$c: T = 0
     }
 }
 
 impl Mat<T, R, C, O> {
-    ctor .(all: T) {
-        inline for f in reflect<Self>.fields {
-            self.${f.name} = all
-        }
-    }
+    /** [all] in every place. */
+    ctor .(all: T)
+    scope inline for f in reflect<Self>.fields then self.${f.name} = all
+
+    prop zero: Self = .(0 as T)
+
+    /** Ones down the diagonal, zeroes elsewhere: the transform that changes nothing. */
+    prop identity: Self
+    where R == C = .(inline for r in 0..<R then inline for c in 0..<C then m$r$c: if r == c then 1 as T else 0 as T)
 
     /**
      * Element-wise arithmetic against another matrix of the same shape.
@@ -67,130 +70,91 @@ impl Mat<T, R, C, O> {
     inline for op in ["+", "-"] {
         inline fin assignOp = "${op}="
 
-        oper$op &.(rhs: Self&): Self {
-            var result: Self = .(0 as T)
-            inline for r in 0..<R {
-                inline for c in 0..<C {
-                    result.m$r$c = self.m$r$c $op rhs.m$r$c
-                }
-            }
-            return result
-        }
+        oper$op &.(rhs: Self&): Self = .(inline for f in reflect<Self>.fields then self.${f.name} $op rhs.${f.name})
 
-        oper$assignOp !.(rhs: Self&) {
-            inline for r in 0..<R {
-                inline for c in 0..<C {
-                    self.m$r$c $assignOp rhs.m$r$c
-                }
-            }
-        }
+        oper$assignOp !.(rhs: Self&): Unit
+        scope inline for f in reflect<Self>.fields then self.${f.name} $assignOp rhs.${f.name}
     }
 
     /**
-     * Element-wise arithmetic against a scalar.
+     * Every element against a number. Integers divided by zero fail, and then a
+     * compound division leaves the matrix as it was.
      */
-    inline for op in ["*", "/"] {
-        inline fin assignOp = "${op}="
+    oper* &.(rhs: T&): Self = .(inline for f in reflect<Self>.fields then self.${f.name} * rhs)
 
-        oper$op &.(rhs: T&): Self {
-            var result: Self = .(0 as T)
-            inline for r in 0..<R {
-                inline for c in 0..<C {
-                    result.m$r$c = self.m$r$c $op rhs
-                }
-            }
-            return result
-        }
+    oper*= !.(rhs: T&): Unit
+    scope inline for f in reflect<Self>.fields then self.${f.name} *= rhs
 
-        oper$assignOp !.(rhs: T&) {
-            inline for r in 0..<R {
-                inline for c in 0..<C {
-                    self.m$r$c $assignOp rhs
-                }
-            }
-        }
+    oper/ &.(rhs: T&): Self
+    inline if T is Integer { inline "?! MathError" } {
+        inline if T is Integer then if rhs == 0 then return .DivisionByZero
+        return .(inline for f in reflect<Self>.fields then self.${f.name} / rhs)
+    }
+
+    oper/= !.(rhs: T&): Unit
+    inline if T is Integer { inline "?! MathError" } {
+        inline if T is Integer then if rhs == 0 then return .DivisionByZero
+        inline for f in reflect<Self>.fields then self.${f.name} /= rhs
     }
 
     oper+ &.(): Self = self
 
-    oper- &.(): Self where T is SignedNumber {
-        var result: Self = .(0 as T)
-        inline for r in 0..<R {
-            inline for c in 0..<C {
-                result.m$r$c = -self.m$r$c
-            }
-        }
-        return result
-    }
+    oper- &.(): Self where T is SignedNumber = .(inline for f in reflect<Self>.fields then -self.${f.name})
 
     oper== &.(rhs: Self&): Bool {
-        inline for r in 0..<R {
-            inline for c in 0..<C {
-                if self.m$r$c != rhs.m$r$c then return false
-            }
-        }
+        inline for f in reflect<Self>.fields then if self.${f.name} != rhs.${f.name} then return false
         return true
     }
 
     /**
-     * Matrix product. Square only: the shape is what makes `a * b` a matrix of the
-     * same type, which is what an operator has to return.
+     * The matrix product: [rhs] has as many rows as this has columns. As
+     * transforms, `a * b` applies [rhs] first.
      */
-    oper* &.(rhs: Self&): Self where R == C {
-        var result: Self = .(0 as T)
-        inline for r in 0..<R {
-            inline for c in 0..<C {
-                var sum: T = 0 as T
-                inline for k in 0..<C {
-                    sum += self.m$r$k * rhs.m$k$c
-                }
-                result.m$r$c = sum
-            }
+    oper*<K: Int> &.(rhs: Mat<T, C, K, O>&): Mat<T, R, K, O> where K in 2..4 {
+        var product: Mat<T, R, K, O> = .(0 as T)
+        inline for r in 0..<R then inline for c in 0..<K then inline for k in 0..<C {
+            product.m$r$c += self.m$r$k * rhs.m$k$c
         }
-        return result
+        return product
+    }
+
+    /** The product with [rhs] as a column of numbers. */
+    oper* &.(rhs: Vec<T, C>&): Vec<T, R> {
+        var product: Vec<T, R> = .(0 as T)
+        inline for f in reflect<Vec<T, R>>.fields with r {
+            inline for g in reflect<Vec<T, C>>.fields with c then product.${f.name} += self.m$r$c * rhs.${g.name}
+        }
+        return product
     }
 
     /**
      * This matrix with rows and columns exchanged.
      */
-    prop &.transposed: Mat<T, C, R, O> {
-        var result = Mat<T, C, R, O>(0 as T)
-        inline for r in 0..<R {
-            inline for c in 0..<C {
-                result.m$c$r = self.m$r$c
-            }
-        }
-        return result
-    }
+    prop &.transposed: Mat<T, C, R, O> =
+        .(inline for r in 0..<R then inline for c in 0..<C then m$c$r: self.m$r$c)
 
     /**
      * The sum of the diagonal.
      */
     prop &.diagonalSum: T where R == C {
-        var total: T = 0 as T
-        inline for i in 0..<R {
-            total += self.m$i$i
-        }
+        var total: T = 0
+        inline for i in 0..<R then total += self.m$i$i
         return total
     }
 
-}
+    /** [point] moved, turned and scaled by this transform. The last row is taken to be `0 0 0 1`. */
+    func &.transformPoint(point: Vec<T, 3>&): Vec<T, 3> where R == 4 && C == 4 = .(
+        self.m00 * point.x + self.m01 * point.y + self.m02 * point.z + self.m03
+        self.m10 * point.x + self.m11 * point.y + self.m12 * point.z + self.m13
+        self.m20 * point.x + self.m21 * point.y + self.m22 * point.z + self.m23
+    )
 
-impl Mat<T, R, C, O> {
-    fin zero = Mat<T, R, C, O>(0 as T)
-}
-
-impl Mat<T, R, C, O> {
-    /**
-     * The identity: ones down the diagonal, zeroes elsewhere.
-     */
-    func identity(): Mat<T, R, C, O> where R == C {
-        var result = Mat<T, R, C, O>(0 as T)
-        inline for i in 0..<R {
-            result.m$i$i = 1 as T
-        }
-        return result
-    }
+    /** [direction] turned and scaled by this transform, which does not move it. */
+    func &.transformDirection(direction: Vec<T, 3>&): Vec<T, 3> where R == 4 && C == 4 = .(
+        self.m00 * direction.x + self.m01 * direction.y + self.m02 * direction.z
+        self.m10 * direction.x + self.m11 * direction.y + self.m12 * direction.z
+        self.m20 * direction.x + self.m21 * direction.y + self.m22 * direction.z
+    )
 }
 
 inline for [t, Ty] in [["i", "u", "f", ""], [Int, UInt, Float, Double]] {
@@ -218,10 +182,10 @@ func mat4Inverse(m: Mat4&): Mat4 {
     fin c2 = m.m20 * m.m33 - m.m30 * m.m23
     fin c1 = m.m20 * m.m32 - m.m30 * m.m22
     fin c0 = m.m20 * m.m31 - m.m30 * m.m21
-    fin det = s0 * c5 - s1 * c4 + s2 * c3 + s3 * c2 - s4 * c1 + s5 * c0
-    if det > -1.0e-12 && det < 1.0e-12 then return Mat4(1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0)
-    fin k = 1.0 / det
-    return Mat4(
+    fin determinant = s0 * c5 - s1 * c4 + s2 * c3 + s3 * c2 - s4 * c1 + s5 * c0
+    if determinant > -1.0e-12 && determinant < 1.0e-12 then return Mat4::identity
+    fin k = 1 / determinant
+    return .(
         (m.m11 * c5 - m.m12 * c4 + m.m13 * c3) * k
         (-m.m01 * c5 + m.m02 * c4 - m.m03 * c3) * k
         (m.m31 * s5 - m.m32 * s4 + m.m33 * s3) * k

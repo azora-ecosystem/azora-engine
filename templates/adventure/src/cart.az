@@ -1,0 +1,66 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/** A cart to drive: a character that turns as a cart does, with a seat on it. */
+module adventure.cart
+
+import std.math
+import engine.core
+import engine.ecs
+import engine.gameplay
+import engine.math
+import engine.math.vec
+import engine.scene
+
+@Component
+@Inspectable(title: "Cart", icon: "car", category: "Adventure")
+pack Cart {
+    /** How fast it turns at full speed, in degrees a second. */
+    @Range(min: 0.0, max: 360.0, step: 1.0)
+    var steering: Double = 95.0
+    /** How much slower it goes backwards. */
+    @Range(min: 0.0, max: 1.0, step: 0.05)
+    var reverse: Double = 0.4
+}
+
+/** Tells the cart what its driver means: the way it faces, and how much gas. */
+@System(phase: .FixedUpdate, runBefore: "MoveCharacters")
+func driveCarts(world: World!, carts: @query [Cart&, Character&, CharacterMotion!, CharacterIntent!]) {
+    if !inPlay(world) then return
+    let actions = borrowResource<Actions>(world)
+    carts.unpack { cart, config, body, motion, intent ->
+        fin driven = playerOf(world, cart).isValid
+        fin gas = if driven then actions.value("forward") else 0.0
+        fin wheel = if driven then actions.value("right") else 0.0
+        fin ahead = groundWay(motion.facing, 0.0, 1.0)
+        fin speed = motion.velocity.dot(ahead)
+        motion.facing -= wheel * config.steering * clamp(speed / body.walkSpeed * 2.0, -1.0, 1.0) * world.fixedTimestep
+        intent.move = groundWay(motion.facing, 0.0, if gas < 0.0 then gas * config.reverse else gas)
+    }
+}
+
+/** Behind the wheel the camera comes round to look ahead, unless the player turns it. */
+@System(phase: .PreUpdate, runAfter: "TurnCameras")
+func lookAhead(world: World!, cameras: @query [FollowCamera!]) {
+    if !inPlay(world) || borrowResource<Actions>(world).held("orbit") then return
+    cameras.unpack { _, camera ->
+        fin what = controlledBy(world, playerAt(world, camera.player))
+        if what.isValid && world.has<Cart>(what) && world.has<CharacterMotion>(what) {
+            fin away = (world.get<CharacterMotion>(what).facing - camera.yaw) * degreesToRadians
+            camera.yaw += atan2(sin(away), cos(away)) / degreesToRadians * (1.0 - exp(-3.0 * world.deltaTime))
+        }
+    }
+}

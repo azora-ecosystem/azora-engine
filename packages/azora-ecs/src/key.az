@@ -1,0 +1,144 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * How a type is found in a world: by a number made from its name.
+ *
+ * `storageOf<Position>(world)` names a type the compiler knows, and the world
+ * keeps its storages in a table made while the program runs. What joins the two
+ * is [keyOf]: the compiler works it out where the type is written, so asking for
+ * a storage costs a look in a [KeyTable] and compares no text.
+ *
+ * Two types with one simple name, in two modules, have one key and share what is
+ * kept under it, so a component's name is its own across the whole program.
+ *
+ * @since 0.1.0
+ */
+module engine.ecs.key
+
+import std.container.array
+
+/** The FNV-1a hash of [name], in 64 bits. */
+inline func keyOf(name: String): Long {
+    var hash: Long = -3750763034362895579
+    for i: Int in 0..<name.size then hash = (hash ^ (name[i] as Int as Long)) * 1099511628211
+    return hash
+}
+
+/** The key of a type, as `storageOf` and `resource` look it up. */
+inline func<T> typeKey(): Long = keyOf(T.typeName)
+
+/** Where each key's value is, for a table that only grows. */
+pack KeyTable {
+    /** The keys, each at the first free place from the one its bits name. */
+    var keys: Array<Long> = []
+    /** What each place's key was given, plus one: 0 where there is no key. */
+    var places: Array<Int> = []
+    var count: Int = 0
+}
+
+impl KeyTable {
+    /** What [key] was given, or -1. */
+    func &.find(key: Long): Int {
+        if self.count == 0 then return -1
+        fin mask = self.keys.size - 1
+        var at = ((key ^ (key >>> 32)) & mask) as Int
+        while self.places[at] > 0 && self.keys[at] != key then at = (at + 1) & mask
+        return self.places[at] - 1
+    }
+
+    /** Gives [key] the place [place], in place of the one it had. */
+    func !.put(key: Long, place: Int) {
+        // Never more than half full, so that a search is short and always ends.
+        if self.count * 2 >= self.keys.size then self.grow()
+        fin mask = self.keys.size - 1
+        var at = ((key ^ (key >>> 32)) & mask) as Int
+        while self.places[at] > 0 && self.keys[at] != key then at = (at + 1) & mask
+        if self.places[at] == 0 then self.count++
+        self.keys[at] = key
+        self.places[at] = place + 1
+    }
+
+    func !.grow() {
+        fin keys = take self.keys
+        fin places = take self.places
+        fin size = if keys.size == 0 then 16 else keys.size * 2
+        self.keys = .() * size
+        self.places = .() * size
+        self.count = 0
+        for i: Int in 0..<keys.size then if places[i] > 0 then self.put(keys[i], places[i] - 1)
+    }
+}
+
+/** Things found by the name of their type: the place each has, in the order they came. */
+pack NameTable {
+    var names: Array<String> = []
+    var keys: KeyTable = .()
+}
+
+impl NameTable {
+    prop &.size: Int = self.names.size
+
+    /** The place of what [key] names, or -1. */
+    func &.find(key: Long): Int = self.keys.find(key)
+
+    /** The place of [name], whose key is [key]; the next one where it is new. */
+    func !.place(key: Long, name: String): Int {
+        fin known = self.keys.find(key)
+        if known < 0 {
+            self.keys.put(key, self.names.size)
+            self.names.add(name)
+            return self.names.size - 1
+        }
+        if self.names[known] != name then panic "'${name}' and '${self.names[known]}' have one key: rename one of them"
+        return known
+    }
+    /** Forgets the name at [place]; those after it move down one. */
+    func !.remove(place: Int) {
+        self.names.remove(place)
+        self.keys = .()
+        for i: Int in 0..<self.names.size then self.keys.put(keyOf(self.names[i]), i)
+    }
+}
+
+test "a key is found after the table has grown" {
+    var table: KeyTable = .()
+    assert table.find(7) == -1 panic "an empty table knows nothing"
+    for i: Int in 0..<200 then table.put((i as Long) * 4294967296, i)
+    assert table.count == 200 panic "every key is held once"
+    for i: Int in 0..<200 then assert table.find((i as Long) * 4294967296) == i panic "key ${i} is lost"
+    table.put(0, 900)
+    assert table.find(0) == 900 && table.count == 200 panic "a key given again has its new place"
+}
+
+test "a name's key is the same made by the compiler and by the program" {
+    var name = "Posi"
+    name += "tion"
+    var hash: Long = -3750763034362895579
+    for i: Int in 0..<name.size then hash = (hash ^ (name[i] as Int as Long)) * 1099511628211
+    assert hash == keyOf("Position") panic "expected ${hash}"
+    assert keyOf("Position") != keyOf("Rotation") panic "two names have two keys"
+}
+
+test "a name keeps the place it was given" {
+    var table: NameTable = .()
+    assert table.place(keyOf("Position"), "Position") == 0 &&
+        table.place(keyOf("Velocity"), "Velocity") == 1 panic "in order"
+    assert table.place(keyOf("Position"), "Position") == 0 && table.size == 2 panic "once"
+    assert table.find(keyOf("Velocity")) == 1 && table.find(keyOf("Mass")) == -1 panic "and is found by its key"
+    table.remove(0)
+    assert table.find(keyOf("Velocity")) == 0 && table.find(keyOf("Position")) == -1 panic "until it is forgotten"
+}

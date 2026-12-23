@@ -1,0 +1,331 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * Links between entities, kept from both ends.
+ *
+ * "Whose child am I" and "who are my children" are one question asked from two
+ * sides, and an answer stored on one side only makes the other a search through
+ * the world. A [RelationIndex] keeps every link in two lists, one through the
+ * links of its source and one through those of its target, so either end is
+ * walked without looking at anything else, and an entity that goes takes its
+ * links with it in as many steps as it has links.
+ *
+ * @since 0.1.0
+ */
+module engine.ecs.relation
+
+import std.container.array
+import engine.core::RelationPolicy
+import engine.ecs.presence
+
+/** What a relation may hold; the same for every link in it. */
+pack RelationRules {
+    /** A source has one target at most, and a new link takes the place of the old. */
+    fin exclusive: Bool = false
+    /** No entity may be reached from itself: what makes parents a tree. */
+    fin acyclic: Bool = false
+    fin onTargetGone: RelationPolicy = .Detach
+}
+
+/** Every link of one relation. */
+pack RelationIndex {
+    fin name: String = ""
+    fin rules: RelationRules = .()
+    /** The two ends of each link, by the link's number; -1 where the number is free. */
+    var sources: Array<Int> = []
+    var targets: Array<Int> = []
+    /** The links after and before each one among those of its source. */
+    var sourceNext: Array<Int> = []
+    var sourcePrevious: Array<Int> = []
+    /** The links after and before each one among those of its target. */
+    var targetNext: Array<Int> = []
+    var targetPrevious: Array<Int> = []
+    var free: Array<Int> = []
+    /** Each entity's first and last link as a source, by its id; -1 for none. */
+    var firstTo: Array<Int> = []
+    var lastTo: Array<Int> = []
+    /** Each entity's first and last link as a target. */
+    var firstFrom: Array<Int> = []
+    var lastFrom: Array<Int> = []
+    /** How many links lead to each entity. */
+    var fromCounts: Array<Int> = []
+    /** Which entities are the source of a link. */
+    var linked: Presence = .()
+    /** Moves whenever a link is made or broken. */
+    var revision: Long = 0
+}
+
+impl RelationIndex {
+    /** How many links there are. */
+    prop &.count: Int = self.sources.size - self.free.size
+
+    /** Makes room for [id] in the tables kept by entity. */
+    func !.reach(id: Int) {
+        for i: Int in self.firstTo.size..id {
+            self.firstTo.add(-1)
+            self.lastTo.add(-1)
+            self.firstFrom.add(-1)
+            self.lastFrom.add(-1)
+            self.fromCounts.add(0)
+        }
+    }
+
+    /**
+     * Links [source] to [target], after the links either already has, answering
+     * the link's number: the one there was where the two were linked already,
+     * and -1 where the relation's rules forbid it.
+     */
+    func !.link(source: Int, target: Int): Int {
+        if source < 0 || target < 0 then return -1
+        fin known = self.linkBetween(source, target)
+        if known >= 0 then return known
+        if self.rules.acyclic && self.reaches(target, source) then return -1
+        if self.rules.exclusive then self.unlinkSource(source)
+        self.reach(source)
+        self.reach(target)
+        var link = self.sources.size
+        if self.free.size > 0 {
+            link = self.free.removeAt(self.free.size - 1)
+            self.sources[link] = source
+            self.targets[link] = target
+        } else {
+            self.sources.add(source)
+            self.targets.add(target)
+            self.sourceNext.add(-1)
+            self.sourcePrevious.add(-1)
+            self.targetNext.add(-1)
+            self.targetPrevious.add(-1)
+        }
+        fin sibling = self.lastTo[source]
+        self.sourceNext[link] = -1
+        self.sourcePrevious[link] = sibling
+        if sibling >= 0 then self.sourceNext[sibling] = link else self.firstTo[source] = link
+        self.lastTo[source] = link
+        self.joinTarget(link, -1)
+        self.fromCounts[target]++
+        self.linked.add(source)
+        self.revision++
+        return link
+    }
+
+    /** Puts [link] among its target's links, before the link [next] or at the end (-1). */
+    func !.joinTarget(link: Int, next: Int) {
+        fin target = self.targets[link]
+        fin before = if next < 0 then self.lastFrom[target] else self.targetPrevious[next]
+        self.targetNext[link] = next
+        self.targetPrevious[link] = before
+        if before >= 0 then self.targetNext[before] = link else self.firstFrom[target] = link
+        if next >= 0 then self.targetPrevious[next] = link else self.lastFrom[target] = link
+    }
+
+    /** Takes [link] out from among its target's links. */
+    func !.leaveTarget(link: Int) {
+        fin target = self.targets[link]
+        fin above = self.targetPrevious[link]
+        fin below = self.targetNext[link]
+        if above >= 0 then self.targetNext[above] = below else self.firstFrom[target] = below
+        if below >= 0 then self.targetPrevious[below] = above else self.lastFrom[target] = above
+    }
+
+    /**
+     * Moves [link] before [next] among the links to their target, or to the end
+     * where [next] is -1: a child put elsewhere among its siblings. Answers
+     * false where the two do not share a target.
+     */
+    func !.reorder(link: Int, next: Int): Bool {
+        if link == next || link < 0 || self.sources[link] < 0 then return false
+        if next >= 0 && self.targets[next] != self.targets[link] then return false
+        self.leaveTarget(link)
+        self.joinTarget(link, next)
+        self.revision++
+        return true
+    }
+
+    /** Breaks the link numbered [link]. */
+    func !.unlink(link: Int) {
+        if link < 0 || link >= self.sources.size || self.sources[link] < 0 then return
+        fin source = self.sources[link]
+        fin target = self.targets[link]
+        fin earlier = self.sourcePrevious[link]
+        fin later = self.sourceNext[link]
+        if earlier >= 0 then self.sourceNext[earlier] = later else self.firstTo[source] = later
+        if later >= 0 then self.sourcePrevious[later] = earlier else self.lastTo[source] = earlier
+        self.leaveTarget(link)
+        self.fromCounts[target]--
+        self.sources[link] = -1
+        self.targets[link] = -1
+        self.free.add(link)
+        if self.firstTo[source] < 0 then self.linked.remove(source)
+        self.revision++
+    }
+
+    /** Breaks every link of [source], answering how many. */
+    func !.unlinkSource(source: Int): Int {
+        var broken = 0
+        while self.firstLinkOf(source) >= 0 {
+            self.unlink(self.firstTo[source])
+            broken++
+        }
+        return broken
+    }
+
+    /** Breaks every link to [target], answering how many. */
+    func !.unlinkTarget(target: Int): Int {
+        var broken = 0
+        while self.firstLinkTo(target) >= 0 {
+            self.unlink(self.firstFrom[target])
+            broken++
+        }
+        return broken
+    }
+
+    /** The first link of [source], or -1; [sourceNext] leads to the others. */
+    func &.firstLinkOf(source: Int): Int
+    scope return if source < 0 || source >= self.firstTo.size then -1 else self.firstTo[source]
+
+    /** The first link to [target], or -1; [targetNext] leads to the others. */
+    func &.firstLinkTo(target: Int): Int
+    scope return if target < 0 || target >= self.firstFrom.size then -1 else self.firstFrom[target]
+
+    /** The number of the link from [source] to [target], or -1. */
+    func &.linkBetween(source: Int, target: Int): Int {
+        var link = self.firstLinkOf(source)
+        while link >= 0 && self.targets[link] != target then link = self.sourceNext[link]
+        return link
+    }
+
+    /** The (first) target of [source], or -1. */
+    func &.targetOf(source: Int): Int {
+        fin link = self.firstLinkOf(source)
+        return if link < 0 then -1 else self.targets[link]
+    }
+
+    /** How many links lead to [target]. */
+    func &.countTo(target: Int): Int
+    scope return if target < 0 || target >= self.fromCounts.size then 0 else self.fromCounts[target]
+
+    /** Whether the links lead from [source] to [target], through any number of others. */
+    func &.reaches(source: Int, target: Int): Bool {
+        if source == target then return true
+        if self.rules.exclusive && self.rules.acyclic {
+            // One way up, and it ends.
+            var at = self.targetOf(source)
+            while at >= 0 && at != target then at = self.targetOf(at)
+            return at == target
+        }
+        var seen: Presence = .()
+        var pending: Array<Int> = [source]
+        while pending.size > 0 {
+            fin at = pending.removeAt(pending.size - 1)
+            var link = self.firstLinkOf(at)
+            while link >= 0 {
+                fin next = self.targets[link]
+                if next == target then return true
+                if seen.add(next) then pending.add(next)
+                link = self.sourceNext[link]
+            }
+        }
+        return false
+    }
+}
+
+/** A relation and what each of its links carries, by the link's number. */
+pack Links<R> {
+    var index: RelationIndex = .()
+    var values: Array<R> = []
+}
+
+/**
+ * Links [source] to [target], the link carrying [value]; where the two are
+ * linked already, [value] takes the place of what it carried. Answers false
+ * where the relation's rules forbid the link.
+ */
+func<R> linkWith(links: Links<R>!, source: Int, target: Int, value: R): Bool {
+    fin link = links.index.link(source, target)
+    if link < 0 then return false
+    if link == links.values.size then links.values.add(take value) else links.values[link] = take value
+    return true
+}
+
+test "both ends of a relation are walked in the order it was made" {
+    var children: RelationIndex = .()
+    assert children.link(5, 1) == 0 && children.link(3, 1) == 1 && children.link(9, 1) == 2 panic "three links are made"
+    assert children.link(3, 1) == 1 && children.count == 3 panic "two entities are linked once"
+    var found: Array<Int> = []
+    var link = children.firstLinkTo(1)
+    while link >= 0 {
+        found.add(children.sources[link])
+        link = children.targetNext[link]
+    }
+    assert found.size == 3 && found[0] == 5 && found[1] == 3 && found[2] == 9 panic "children come in order"
+    assert children.countTo(1) == 3 && children.targetOf(3) == 1 && children.linked.has(9) panic "both ends agree"
+}
+
+test "a link is moved among the others of its target" {
+    var children: RelationIndex = .()
+    for child: Int in 2..5 then children.link(child, 1)
+    fin last = children.linkBetween(5, 1)
+    assert children.reorder(last, children.linkBetween(3, 1)) panic "the last goes second"
+    assert children.reorder(children.linkBetween(2, 1), -1) panic "and the first goes last"
+    var order = ""
+    var link = children.firstLinkTo(1)
+    while link >= 0 {
+        order += "${children.sources[link]} "
+        link = children.targetNext[link]
+    }
+    assert order == "5 3 4 2 " panic "found ${order}"
+    children.link(9, 8)
+    assert !children.reorder(last, children.linkBetween(9, 8)) panic "only among its own siblings"
+}
+
+test "an exclusive relation has one target" {
+    var parent: RelationIndex = .("parent", .(exclusive: true))
+    parent.link(2, 1)
+    parent.link(2, 7)
+    assert parent.targetOf(2) == 7 && parent.countTo(1) == 0 && parent.count == 1 panic "a new parent replaces the old"
+    parent.unlinkSource(2)
+    assert parent.count == 0 && !parent.linked.has(2) && parent.targetOf(2) == -1 panic "and may be left without"
+}
+
+test "a relation of many keeps every target, and a number is used again" {
+    var wires: RelationIndex = .()
+    for target: Int in 10..<20 then wires.link(1, target)
+    wires.unlink(wires.linkBetween(1, 13))
+    assert wires.count == 9 && wires.linkBetween(1, 13) == -1 &&
+        wires.linkBetween(1, 14) >= 0 panic "one link of ten goes"
+    wires.link(4, 13)
+    assert wires.sources.size == 10 panic "the free number is used again"
+    assert wires.unlinkTarget(13) == 1 && wires.unlinkSource(1) == 9 && wires.count == 0 panic "nothing is left"
+}
+
+test "an acyclic relation refuses a loop" {
+    var tree: RelationIndex = .("tree", .(acyclic: true))
+    assert tree.link(2, 1) >= 0 && tree.link(3, 2) >= 0 panic "a chain is no loop"
+    assert tree.link(1, 3) == -1 && tree.link(1, 1) == -1 panic "closing it is refused"
+    assert tree.count == 2 && tree.targetOf(1) == -1 panic "and changes nothing"
+}
+
+test "a link carries a value of its own" {
+    var roads: Links<String> = .()
+    assert linkWith(roads, 1, 2, "gravel") && linkWith(roads, 2, 3, "tar") panic "two roads are made"
+    linkWith(roads, 1, 2, "stone")
+    assert roads.values[roads.index.linkBetween(1, 2)] == "stone" && roads.index.count == 2 panic "a road is relaid"
+    roads.index.unlink(roads.index.linkBetween(2, 3))
+    linkWith(roads, 7, 1, "sand")
+    assert roads.values.size == 2 &&
+        roads.values[roads.index.linkBetween(7, 1)] == "sand" panic "and its number used again"
+}

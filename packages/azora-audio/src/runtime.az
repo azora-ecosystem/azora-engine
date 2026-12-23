@@ -129,11 +129,11 @@ func audioBufferPool(
 ): AudioBufferPool ?! AudioError {
     if format.sampleRate <= 0 || format.channels <= 0 || blockFrames <= 0 || blocks <= 0 then return .InvalidFormat
     fin sampleCount = blockFrames * blocks * format.channels
-    var samples: Array<Double> = Array::fill<Double>(sampleCount)
-    var states: Array<AudioBufferState> = Array::fill<AudioBufferState>(blocks)
-    var generations: Array<Long> = Array::fill<Long>(blocks)
-    var frameCounts: Array<Int> = Array::fill<Int>(blocks)
-    var timestamps: Array<MediaTime> = Array::fill<MediaTime>(blocks)
+    var samples: Array<Double> = .() * sampleCount
+    var states: Array<AudioBufferState> = .() * blocks
+    var generations: Array<Long> = .() * blocks
+    var frameCounts: Array<Int> = .() * blocks
+    var timestamps: Array<MediaTime> = .() * blocks
     for sampleIndex: Int in 0..<sampleCount then samples[sampleIndex] = 0.0
     for i: Int in 0..<blocks {
         states[i] = AudioBufferState.Free
@@ -145,11 +145,11 @@ func audioBufferPool(
         format
         blockFrames
         blocks
-        samples
-        states
-        generations
-        frameCounts
-        timestamps
+        take samples
+        take states
+        take generations
+        take frameCounts
+        take timestamps
         blocks
         0
         0
@@ -326,7 +326,7 @@ pack AudioMixer {
 func audioMixer(capacity: Int): AudioMixer {
     var room = capacity
     if room < 6 then room = 6
-    var buses: Array<AudioBus> = Array::fill<AudioBus>(room)
+    var buses: Array<AudioBus> = .() * room
     for i: Int in 0..<room then buses[i] = audioBusEmpty()
     buses[0] = AudioBus(audioMasterBus(), "Master", .(-1), 1.0, 0.0, false, false)
     buses[1] = AudioBus(audioMediaBus(), "Media", audioMasterBus(), 1.0, 0.0, false, false)
@@ -334,7 +334,7 @@ func audioMixer(capacity: Int): AudioMixer {
     buses[3] = AudioBus(audioEffectsBus(), "Effects", audioMasterBus(), 1.0, 0.0, false, false)
     buses[4] = AudioBus(audioVoiceBus(), "Voice", audioMasterBus(), 1.0, 0.0, false, false)
     buses[5] = AudioBus(audioUiBus(), "UI", audioMasterBus(), 1.0, 0.0, false, false)
-    return .(buses, 6, 6)
+    return .(take buses, 6, 6)
 }
 
 /** Resolves a bus by stable id rather than by its editable display name. */
@@ -392,7 +392,7 @@ impl AudioMixer {
     /** Gain inherited through the bus graph, including mute state. */
     func &.effectiveGain(id: AudioBusId&): Double ?! AudioError {
         var current: AudioBusId = .(id.value)
-        var gain = 1.0
+        var gain: Double = 1
         var depth = 0
         while current.value >= 0 && depth <= self.count {
             fin index = audioBusIndex(self, current)

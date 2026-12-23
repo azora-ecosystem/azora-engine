@@ -26,34 +26,23 @@
 module app
 
 import std.io
-import std.container.tuple
 import engine.core
 import engine.ecs
 
-@Component pack Marker { var group: std::Int }
-@Component pack Paint { var r: std::Double }
+@Component
+pack Marker { var group: std::Int }
+@Component
+pack Paint { var r: std::Double }
 
 func main() {
     var world: World = .()
 
-    // The rows go into storages the test owns, handed to the world below.
-    var tags: Storage<Marker> = .([], [], [], [], 0)
-    var paints: Storage<Paint> = .([], [], [], [], 0)
-
     fin a = world.spawn()
     fin b = world.spawn()
-    storageInsert<Marker>(tags, a, .(1))
-    storageInsert<Marker>(tags, b, .(2))
-    storageInsert<Paint>(paints, a, .(0.0))
-    storageInsert<Paint>(paints, b, .(0.0))
-
-    // Asking for a writable storage is what creates one, so registering the
-    // filled ones replaces the empty storages made here.
-    ensureStorage<Marker>(world)
-    ensureStorage<Paint>(world)
-    fin t = registerStorage<Marker>(world, take tags)
-    fin p = registerStorage<Paint>(world, take paints)
-    println("replacedAnything=${t || p}")
+    world.insert(a, Marker(1))
+    world.insert(b, Marker(2))
+    world.insert(a, Paint(0.0))
+    world.insert(b, Paint(0.0))
 
     // `for row in q` - the row is a tuple, entity first.
     var byFor = QueryOf<Marker&, Paint!>::provide(world)

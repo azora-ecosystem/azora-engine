@@ -1,0 +1,77 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * Actions heard from the window: its keys, buttons, wheel, pointer and touches.
+ *
+ * A game with a window imports this module along with the actions, and defines
+ * what they are at Startup; a test imports the actions alone, and plays them
+ * from a recording.
+ *
+ * @since 0.1.0
+ */
+module engine.gameplay.devices
+
+import std.traits::{Copy, Clone}
+import engine.core
+import engine.ecs
+import engine.gameplay.actions
+import engine.input::{KeyCode, MouseButton}
+import engine.platform
+
+/** Where the pointer was the frame before, to tell how far it moved; a resource of the world. */
+pack PointerTrail derives (Copy, Clone) {
+    var x: Double = 0.0
+    var y: Double = 0.0
+}
+
+/** The window as it is this frame. */
+pack WindowHands {
+    var window: App!
+    var movedX: Double = 0.0
+    var movedY: Double = 0.0
+}
+
+impl ActionSource for WindowHands {
+    func &.strength(binding: Binding&): Double = when binding.control {
+        .Key -> fully(self.window.keyDown(binding.code as? KeyCode ?? .Escape))
+        .Mouse -> fully(self.window.mouseDown(binding.code as? MouseButton ?? .Left))
+        .Wheel -> if binding.code == 0 then self.window.scrollX() else self.window.scrollY()
+        .Pointer -> if binding.code == 0 then self.movedX else self.movedY
+        .Touch -> fully(self.window.touchIn(
+            binding.x * self.window.width()
+            binding.y * self.window.height()
+            binding.width * self.window.width()
+            binding.height * self.window.height()
+        ))
+        // The window reads no gamepads yet.
+        .Button, .Stick -> 0.0
+    }
+}
+
+func fully(held: Bool): Double = if held then 1.0 else 0.0
+
+/** Reads the player's actions before anything asks for them, in a world that has [Actions]. */
+@System(phase: .PreUpdate, inSet: "ReadActions")
+func readActions(window: App!, world: World!) {
+    if !hasResource<Actions>(world) then return
+    if !hasResource<PointerTrail>(world) then insertResource(world, PointerTrail(window.mouseX(), window.mouseY()))
+    let trail = editResource<PointerTrail>(world)
+    fin hands: WindowHands = .(window, window.mouseX() - trail.x, window.mouseY() - trail.y)
+    trail.x = window.mouseX()
+    trail.y = window.mouseY()
+    editResource<Actions>(world).read(hands)
+}

@@ -6,7 +6,7 @@
 
 **Baseline.** Flex Landscape stores a narrow-band signed distance field (SDF) on a regular grid, negative inside solid ground. Surface nets extract chunks of 16³ cells. The current field has a sample limit. Native Studio already has sculpting, flattening and cave strokes. Heightmaps remain useful for large open areas.
 
-**Related work** · [Full ECS with Relations](../ecs-relations/README.md) · [Road System](../roads/README.md) · [Water Dynamics](../water/README.md) · [World Partition](../world-partition/README.md)
+**Related work** · [Full ECS with Relations](../ecs/README.md) · [Road System](../roads/README.md) · [Water Dynamics](../water/README.md) · [World Partition](../world-partition/README.md)
 
 **Studio starting point** — `azora-studio/native/src/landscape.az` in the sibling workspace.
 

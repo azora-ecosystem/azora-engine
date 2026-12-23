@@ -110,10 +110,10 @@ pack Game {
 }
 
 // What a system may ask for, by its parameters' types: the frame's world,
-// clock, window and GPU (App), 3D view, sound, camera and queries. A package's
+// clock, window and GPU (App), 3D view, sound and camera; and whatever the world
+// itself gives, such as queries (see `SystemParam` in engine.ecs). A package's
 // systems name these types, never `Game`, so they need not depend on the game.
 impl Game { func fromGame(frame: Game!): Game! = frame }
-impl World { func fromGame(frame: Game!): World! = frame.world }
 impl Time { func fromGame(frame: Game!): Time& = frame.time }
 impl App { func fromGame(frame: Game!): App! = frame.window }
 impl SceneView { func fromGame(frame: Game!): SceneView& = frame.view }
@@ -143,27 +143,15 @@ impl ParticlePipelines {
         return frame.particles
     }
 }
-impl QueryOf<...T> {
-    func fromGame(frame: Game!): QueryOf<...T> = QueryOf::provide(frame.world)
-}
-impl QueryWith<Q, ...T> {
-    func fromGame(frame: Game!): QueryWith<Q, ...T> = QueryWith::provide(frame.world)
-}
-impl QueryWithout<Q, ...T> {
-    func fromGame(frame: Game!): QueryWithout<Q, ...T> = QueryWithout::provide(frame.world)
-}
 
-/** Resolve each declared parameter at the point its system runs. */
+/** Runs [phase]'s systems in [plan]'s order, each given what it asks for as its turn comes. */
 react func dispatchGame(plan: SystemPlan&, phase: SystemPhase, frame: Game!) {
-    for step: Int in 0..<plan.resolvedCount {
-        fin due = plan.resolved[step]
-        if plan.systems[due].phase == phase && plan.systems[due].enabled {
-            var index = 0
-            inline for S in reflect<*>.withAnnot<System> {
-                if index == due {
-                    S(inline for P in reflect<S>.params { P::fromGame(frame) })
-                }
-                index++
+    plan.run(phase, frame.world) { slot ->
+        inline for S in reflect<*>.withAnnot<System> with index {
+            if index == slot {
+                S(inline for P in reflect<S>.params {
+                    if P is SystemParam then P::fromWorld(frame.world) else P::fromGame(frame)
+                })
             }
         }
     }
@@ -175,16 +163,14 @@ react func dispatchGame(plan: SystemPlan&, phase: SystemPhase, frame: Game!) {
  * editor can call it from its drawing; gameplay systems are not run.
  */
 func dispatchEditor(plan: SystemPlan&, phase: SystemPhase, frame: Game!, paused: Bool = false) {
-    for step: Int in 0..<plan.resolvedCount {
-        fin due = plan.resolved[step]
-        if plan.systems[due].phase == phase && plan.systems[due].enabled {
-            var index = 0
-            inline for S in reflect<*>.withAnnot<System> {
-                inline if reflect<S>.annotMeta<System>.editor {
-                    if index == due && (!paused || reflect<S>.annotMeta<System>.editorWhilePaused) then
-                        S(inline for P in reflect<S>.params { P::fromGame(frame) })
+    plan.run(phase, frame.world, editing: true, paused: paused) { slot ->
+        inline for S in reflect<*>.withAnnot<System> with index {
+            inline if reflect<S>.annotMeta<System>.editor {
+                if index == slot {
+                    S(inline for P in reflect<S>.params {
+                        if P is SystemParam then P::fromWorld(frame.world) else P::fromGame(frame)
+                    })
                 }
-                index++
             }
         }
     }
@@ -432,7 +418,7 @@ react func runSceneGame(
 )
 in assert config.physicsRate > 0 && config.maxFrameSeconds > 0.0 panic "invalid game clock"
 scope {
-    fin plan = systemPlan()
+    var plan = systemPlan()
     assert !plan.cyclic panic plan.cycleReport
     enterWorkingDirectory()
     var world: World = .()
@@ -492,6 +478,9 @@ scope {
             frame.interpolation = world.fixedAccumulator / world.fixedTimestep
             dispatchGame(plan, .Update, frame)
             dispatchGame(plan, .PostUpdate, frame)
+        } else {
+            // Held still, a frame is a frame: what it is told is told, and what is drawn keeps its rhythm.
+            world.beginFrame(0.0)
         }
 
         fin rect: ViewRect = .(0.0, 0.0, window.width() as Double, window.height() as Double)
@@ -499,12 +488,10 @@ scope {
         overlay.begin()
         dispatchGame(plan, .Render, frame)
         overlay.commit()
-        var child = 0
-        while child < overlay.childCount(overlay.root) {
+        for child: Int in 0..<overlay.childCount(overlay.root) {
             fin node = overlay.childAt(overlay.root, child)
             overlay.arrange(node, 0.0, 0.0, rect.width, rect.height)
             paintTree(window, overlay, node, 0.0, rect.height)
-            child++
         }
         window.present()
         // Sound for the frame just shown, heard from the camera; paused games still mix (a fade, a menu click).

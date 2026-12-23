@@ -49,6 +49,7 @@ Press **R** to reset the camera or **Esc** to quit.
 | [App](templates/app/) | Window, text, controls and interaction |
 | [Game](templates/game/) | A camera, meshes and a per-frame callback |
 | [ECS game](templates/game-ecs/) | Components, systems, queries and render submission |
+| [Adventure](templates/adventure/) | A small whole game: a hero, a cart to drive, objectives, saving, made of [gameplay](packages/azora-gameplay/README.md) components |
 | [Third person](templates/third-person/) | Scene configuration, character assets and gameplay systems |
 | [Dolomites Drive](templates/dolomites-drive/) | Terrain, roads, vegetation, vehicles, weather and world partition |
 
@@ -129,11 +130,14 @@ systems run in scheduled phases. `GameSystem` callbacks receive the platform
 `App` and can keep state between frames.
 
 1. Open the window, set the clear color, run `.Startup` and call systems registered with `addStartupSystem`.
-2. On each frame, advance the clock and world, then run `.PreUpdate` and `.Update`.
-3. Call the systems registered with `addUpdateSystem` in order, then run `.PostUpdate`.
-4. Drain accumulated fixed steps. `.FixedUpdate` may run zero or more times per frame.
-5. Run `.Render`, present the frame, then run `.Last`.
+2. On each frame, advance the clock and world, then run `.PreUpdate`.
+3. Drain accumulated fixed steps. `.FixedUpdate` may run zero or more times per frame.
+4. Run `.Update`, call the systems registered with `addUpdateSystem` in order, then run `.PostUpdate`.
+5. Run `.Render`, present the frame, then run `.Audio` and `.Last`.
 6. On exit, call `shutdown` on update callbacks, then startup callbacks, and finally shut down the app.
+
+What a system asks for, how systems are ordered and how they share a world is
+in the [ECS guide](packages/azora-ecs/README.md).
 
 Use `game.run()` for an interactive session. For a bounded integration test,
 `game.runFrames(6)` returns true when all six frames complete. See the
@@ -203,7 +207,8 @@ bash tools/build.sh templates/third-person run
 
 | Area | Where to start |
 | --- | --- |
-| Application and scheduling | [Host](packages/azora-app/src/app.az), [ECS](packages/azora-ecs/src/), [jobs](packages/azora-jobs/src/), [scene runtime](packages/azora-game/src/) |
+| Application and scheduling | [Host](packages/azora-app/src/app.az), [ECS](packages/azora-ecs/README.md), [jobs](packages/azora-jobs/src/), [scene runtime](packages/azora-game/src/) |
+| Playing | [Gameplay](packages/azora-gameplay/README.md): actions, character, seats, camera, interaction, objectives, saves |
 | Window and interaction | [Platform](packages/azora-platform/), [input](packages/azora-input/), [UI](packages/azora-ui/src/) |
 | Rendering | [GPU resources and drawing](packages/azora-gpu/src/), [rendering](packages/azora-render/src/), [materials](packages/azora-material-fusion/README.md), [Photon Field](packages/azora-photon-field/README.md) |
 | Animation and 2D | [Animation Core](packages/azora-animation-core/README.md), [sprite animation](packages/azora-animation-2d/src/), [TileMap](packages/azora-tilemap/README.md), [2D physics](packages/azora-physics-2d/src/) |
@@ -319,6 +324,8 @@ scripts accept `AZORA_COMPILER_BIN`.
 | `bash tests/run.sh` | Interpreted and native language integration tests |
 | `bash tests/qualify-tilemap-animation.sh` | TileMap, Animation Core and Physics 2D source checks, unit tests and a headless ECS and sprite playback project |
 | `bash tests/qualify-native.sh headless` | Native ECS project |
+| `bash tools/build.sh tests/gameplay run` | A whole run played without a window, at three frame rates; compare with its `expected.txt` |
+| `bash tools/build.sh tests/ecs-benchmark release` | What the ECS costs; run the executable it builds |
 | `bash tests/qualify-native.sh foundation` | Ownership, scheduling, UI, scene I/O, materials and lighting |
 | `bash tests/qualify-vulkan.sh` | Vulkan render stages, particles, game loop and frame readback |
 

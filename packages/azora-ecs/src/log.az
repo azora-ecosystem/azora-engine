@@ -1,0 +1,62 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * What systems asked for while they ran, in the order they asked: see `Commands`
+ * in `engine.ecs.command`, which writes it, and `World.commit`, which reads it.
+ *
+ * @since 0.1.0
+ */
+module engine.ecs.log
+
+import std.container.array
+import std.traits::{Copy, Clone}
+import engine.ecs.entity
+
+/** What one entry asks for. */
+enum CommandKind {
+    /** The entity gets the next value staged in storage `place`. */
+    Insert
+    /** The entity loses its value in storage `place`. */
+    Remove
+    /** The entity goes. */
+    Despawn
+    /** The entity becomes a child of the one at `place` in `parents`, or nobody's where that is invalid. */
+    Attach
+}
+
+/** What was asked for and is still to be done. */
+pack CommandLog {
+    var kinds: Array<CommandKind> = []
+    var entities: EntityList = .()
+    var places: Array<Int> = []
+    var parents: EntityList = .()
+}
+
+impl CommandLog {
+    prop &.size: Int = self.kinds.size
+
+    func !.add(kind: CommandKind, entity: Entity, place: Int = -1) {
+        self.kinds.add(kind)
+        self.entities.add(entity)
+        self.places.add(place)
+    }
+
+    func !.attach(child: Entity, parent: Entity) {
+        self.add(.Attach, child, self.parents.size)
+        self.parents.add(parent)
+    }
+}

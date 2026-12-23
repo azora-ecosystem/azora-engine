@@ -1,0 +1,143 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * Commands: what a system wants done once it has finished.
+ *
+ * A query goes over storages, and giving or taking components while it does
+ * moves what it goes over. A system that changes who has what asks for
+ * [Commands], and the world does what was asked when the system ends:
+ *
+ * ```azora
+ * @System
+ * func explode(commands: Commands, bombs: @query [Fuse&, Transform&]) {
+ *     bombs.unpack { bomb, fuse, at ->
+ *         if fuse.left > 0 then return
+ *         fin blast = commands.spawn()
+ *         commands.insert(blast, at.clone())
+ *         commands.insert(blast, Blast(radius: 4))
+ *         commands.despawn(bomb)
+ *     }
+ * }
+ * ```
+ *
+ * An entity is spawned at once, so that it can be given things and linked to
+ * others; no query under way meets it. Everything else waits, and is done in the
+ * order it was asked.
+ *
+ * @since 0.1.0
+ */
+module engine.ecs.command
+
+import std.container.array
+import std.traits::{Copy, Clone}
+import engine.ecs.access
+import engine.ecs.component
+import engine.ecs.entity
+import engine.ecs.key
+import engine.ecs.log
+import engine.ecs.storage
+import engine.ecs.world
+
+/** What a system asks the world to do after it. See the module. */
+@Experimental(since: "0.1")
+pack Commands {
+    var world: World!
+}
+
+impl Commands {
+    @ProvidesAccess
+    func fromWorld(world: World!): Commands = .(world)
+
+    /** Who only asks for changes has nothing to run again for. */
+    @ProvidesAccess
+    func stamp(world: World&): Int = 0
+
+    /** A new entity, with nothing yet. */
+    func !.spawn(): Entity = self.world.spawn()
+
+    func !.spawnNamed(name: String): Entity = self.world.spawnNamed(name)
+
+    /** Gives [entity] the component [value]. */
+    inline func<T> !.insert(entity: Entity, value: T)
+    scope askInsert<T>(self.world, storagePlace<T>(self.world), entity, take value)
+
+    /** Takes component `T` from [entity]. */
+    inline func<T> !.remove(entity: Entity)
+    scope self.world.pending.add(.Remove, entity, storagePlace<T>(self.world))
+
+    /** Ends [entity] and everything it has. */
+    func !.despawn(entity: Entity) scope self.world.pending.add(.Despawn, entity)
+
+    /** Makes [child] a child of [parent], or nobody's where [parent] is invalid. */
+    func !.setParent(child: Entity, parent: Entity) scope self.world.pending.attach(child, parent)
+}
+
+/**
+ * What is asked for is done once the system has ended, and an entity spawned at
+ * once is nobody else's yet: commands are in nobody's way.
+ */
+impl SystemParam for Commands {
+    func declareAccess(access: SystemAccess!) {}
+}
+
+func<T> askInsert(world: World!, place: Int, entity: Entity, value: T) {
+    storageStage<T>(storageIn<T>(world, place), take value)
+    world.pending.add(.Insert, entity, place)
+}
+
+test scope {
+    pack Fuse derives (Copy, Clone) { var left: Int = 3 }
+
+    pack Smoke derives (Copy, Clone) { var size: Int }
+}
+
+test "commands are done when the system ends, in order" {
+    var world: World = .()
+    fin bomb = world.spawn()
+    world.insert(bomb, Fuse(1))
+    fin outer = world.beginSystem(0)
+    var commands = Commands::fromWorld(world)
+    fin blast = commands.spawn()
+    commands.insert(blast, Smoke(1))
+    commands.insert(blast, Smoke(2))
+    commands.insert(bomb, Smoke(3))
+    commands.setParent(blast, bomb)
+    commands.remove<Fuse>(bomb)
+    assert world.isAlive(blast) && !world.has<Smoke>(blast) &&
+        world.has<Fuse>(bomb) panic "an entity comes at once, the rest waits"
+    world.endSystem(outer)
+    assert world.get<Smoke>(blast).size == 2 && world.get<Smoke>(bomb).size == 3 panic "the last value given is the one"
+    assert !world.has<Fuse>(bomb) && world.getParent(blast) == bomb panic "and the rest is done"
+}
+
+test "what is asked of somebody who has gone is passed over" {
+    var world: World = .()
+    fin first = world.spawn()
+    fin second = world.spawn()
+    var commands = Commands::fromWorld(world)
+    commands.despawn(first)
+    commands.despawn(second)
+    commands.despawn(first)
+    commands.insert(first, Smoke(1))
+    commands.setParent(second, first)
+    commands.insert(commands.spawn(), Smoke(5))
+    world.commit()
+    assert !world.isAlive(first) && !world.isAlive(second) && world.count == 1 panic "both went"
+    assert storageOf<Smoke>(world).size == 1 &&
+        storageOf<Smoke>(world).staged.size == 0 panic "and the value given went with them"
+    assert storageOf<Smoke>(world).values[0].size == 5 panic "the next value is its own"
+}

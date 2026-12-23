@@ -1,0 +1,489 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * Where one kind of component lives.
+ *
+ * Every value sits in one packed array, with the entity it belongs to beside
+ * it, and a table from entity id to place in that array: reaching an entity's
+ * component is two reads, adding one is an append, and walking them all is a
+ * walk over the array. That is what a sparse set is. Beside it the storage keeps
+ * a [Presence], so a query over several kinds of component decides sixty-four
+ * entities at a time.
+ *
+ * ## Order
+ *
+ * A storage keeps its values in the order they were added - a composition's
+ * children and a scene's sprites are read in that order - so taking one out
+ * closes the gap behind it. That costs a move of everything after it. Many taken
+ * out together (a [Commands] commit, a despawn of several) cost one such move
+ * between them; and a storage nobody reads in order may be told so with
+ * [Storage.unordered], after which taking one out moves only the last into its
+ * place.
+ *
+ * ## Change
+ *
+ * Every value carries when it was added and last written, on the world's clock.
+ * A system sees what changed since it last ran, whatever ran in between: see
+ * `Added` and `Changed` in `engine.ecs.filter`. A write made straight through
+ * [Storage.values] is not seen; `storageTouch` reports it.
+ *
+ * @since 0.0.1
+ */
+module engine.ecs.storage
+
+import std.container.array
+import std.math::min
+import std.traits::Clone
+import engine.ecs.entity
+import engine.ecs.presence
+
+/** One component's values, packed, with the entity each belongs to. */
+pack Storage<T> {
+    var values: Array<T>
+    /** The entity of each value. */
+    var entities: EntityList
+    /** When each value was added, on the world's clock. */
+    var addedAt: Array<Long>
+    /** When each value was last written through the storage or a mutable query. */
+    var changedAt: Array<Long>
+    /** Where an id's value is: its place plus one, or zero. */
+    var sparse: Array<Int>
+    /** Which ids have a value. */
+    var present: Presence
+    /** Moves whenever a value is added, replaced or removed. */
+    var revision: Long
+    /** The world's clock as the storage was last handed out; zero for a storage no world has. */
+    var now: Long
+    /** Whether taking a value out keeps the others in the order they came. */
+    var ordered: Bool
+    /** Whether anybody asks who lost their value: see `Removals`. */
+    var watched: Bool
+    /** Who lost their value lately, and when, while [watched]; the world forgets them after two frames. */
+    var removed: EntityList
+    var removedAt: Array<Long>
+    /** Values handed to `Commands`, waiting for the commit that gives them to their entities. */
+    var staged: Array<T>
+    /** How many of [staged] have been given already. */
+    var given: Int
+    /** Who the commands being carried out take their value from: they all leave together. */
+    var leaving: Presence
+}
+
+impl Storage<T> {
+    /**
+     * An empty storage, or one holding [values], each belonging to the entity at
+     * the same place in [entities].
+     */
+    ctor .(
+        entities: Array<Entity> = []
+        values: Array<T> = []
+        added: Array<Bool> = []
+        changed: Array<Bool> = []
+        revision: Long = 0
+    )
+    in assert entities.size == values.size panic "a storage needs an entity for every value"
+    {
+        self.values = take values
+        self.entities = .()
+        self.addedAt = []
+        self.changedAt = []
+        self.sparse = []
+        self.present = .()
+        self.revision = revision
+        self.now = 0
+        self.ordered = true
+        self.watched = false
+        self.removed = .()
+        self.removedAt = []
+        self.staged = []
+        self.given = 0
+        self.leaving = .()
+        for i: Int in 0..<entities.size {
+            fin entity = entities[i]
+            self.entities.add(entity)
+            self.addedAt.add(if i < added.size && added[i] then 1 else 0)
+            self.changedAt.add(if i < changed.size && changed[i] then 1 else 0)
+            storageMark(self, entity.id, i)
+            self.present.add(entity.id)
+        }
+    }
+
+    /** How many places there are for values, those of who is leaving still among them. */
+    prop &.size: Int = self.entities.ids.size
+    /** How many values belong to an entity. */
+    prop &.count: Int = self.present.count
+
+    /**
+     * Gives up the order of the values, so that taking one out costs the same
+     * however many there are. For what comes and goes by the thousand and is
+     * never read in order: bullets, sparks, passing states.
+     */
+    func !.unordered() scope self.ordered = false
+}
+
+/** A storage that starts with one value, belonging to nobody, at place zero. */
+func<T> storageInit(defaultValue: T): Storage<T> {
+    var values: Array<T> = [take defaultValue]
+    return Storage<T>([Entity::invalid.clone()], take values, [false], [false], 0)
+}
+
+/** Where [entity]'s value is, or -1. */
+func<T> storageIndexOf(store: Storage<T>&, entity: Entity): Int {
+    fin index = storageRow<T>(store, entity.id)
+    return if index < 0 || store.entities.generations[index] != entity.generation then -1 else index
+}
+
+/** Where the value of whichever entity has [id] now is, or -1. */
+func<T> storageRow(store: Storage<T>&, id: Int): Int
+scope return if id < 0 || id >= store.sparse.size then -1 else store.sparse[id] - 1
+
+/** Points [id] at place [index] (-1: it has no value). */
+func<T> storageMark(store: Storage<T>!, id: Int, index: Int) {
+    if id < 0 then return
+    for i: Int in store.sparse.size..id then store.sparse.add(0)
+    store.sparse[id] = index + 1
+}
+
+func<T> storageHas(store: Storage<T>&, entity: Entity): Bool
+scope return storageIndexOf<T>(store, entity) >= 0
+
+/** Gives [entity] the component [value], in place of the one it has. */
+func<T> storageInsert(store: Storage<T>!, entity: Entity, value: T) {
+    fin index = storageRow<T>(store, entity.id)
+    if index >= 0 {
+        if store.entities.generations[index] == entity.generation {
+            store.values[index] = take value
+            store.changedAt[index] = store.now
+            store.revision++
+            return
+        }
+        // Left behind by an entity that had this id before.
+        storageRemoveRow<T>(store, index)
+    }
+    store.values.add(take value)
+    store.entities.add(entity)
+    store.addedAt.add(store.now)
+    store.changedAt.add(store.now)
+    storageMark<T>(store, entity.id, store.size - 1)
+    store.present.add(entity.id)
+    store.revision++
+}
+
+/** Keeps [value] for whoever `World.commit` gives it to: values are given in the order they came. */
+func<T> storageStage(store: Storage<T>!, value: T) scope store.staged.add(take value)
+
+/** Gives the next value kept to [entity], or destroys it where [entity] is not [alive]. */
+func<T> storageGive(store: Storage<T>!, entity: Entity, alive: Bool) {
+    var value = take store.staged[store.given]
+    store.given++
+    if alive then storageInsert<T>(store, entity, take value)
+    if store.given < store.staged.size then return
+    store.staged.clear()
+    store.given = 0
+}
+
+/** [entity]'s component. */
+func<T> storageGet(store: Storage<T>&, entity: Entity): T& {
+    fin index = storageIndexOf<T>(store, entity)
+    return store.values[index]
+}
+
+/** [entity]'s component, to be changed: what asks for it through here is taken to change it. */
+func<T> storageEdit(store: Storage<T>!, entity: Entity): T! {
+    fin index = storageIndexOf<T>(store, entity)
+    store.changedAt[index] = store.now
+    store.revision++
+    return store.values[index]
+}
+
+/**
+ * [entity]'s component, or a copy of [defaultValue] when it has none.
+ *
+ * The default is borrowed, not taken: an erased body cannot free a value it
+ * was handed but did not keep, so a default it only sometimes returned would
+ * leak every time it was not.
+ */
+func<T: Clone> storageGetOrDefault(store: Storage<T>&, entity: Entity, defaultValue: T&): T {
+    fin index = storageIndexOf<T>(store, entity)
+    return if index < 0 then defaultValue.clone() else store.values[index].clone()
+}
+
+/** An owned snapshot for callers that need a component beyond the storage borrow. */
+func<T: Clone> storageGetClone(store: Storage<T>&, entity: Entity): T
+scope return storageGet<T>(store, entity).clone()
+
+/** Reports a write made straight through [Storage.values], so that `Changed` sees it. */
+func<T> storageTouch(store: Storage<T>!, entity: Entity): Bool {
+    fin index = storageIndexOf<T>(store, entity)
+    if index < 0 then return false
+    store.changedAt[index] = store.now
+    store.revision++
+    return true
+}
+
+/** Whether [entity] was given its component after [since], on the world's clock. */
+func<T> storageWasAdded(store: Storage<T>&, entity: Entity, since: Long = 0): Bool {
+    fin index = storageIndexOf<T>(store, entity)
+    return index >= 0 && store.addedAt[index] > since
+}
+
+/** Whether [entity]'s component was given or written after [since]. */
+func<T> storageWasChanged(store: Storage<T>&, entity: Entity, since: Long = 0): Bool {
+    fin index = storageIndexOf<T>(store, entity)
+    return index >= 0 && store.changedAt[index] > since
+}
+
+/** Makes every value one that was neither added nor changed. */
+func<T> storageClearTracking(store: Storage<T>!) {
+    for i: Int in 0..<store.size {
+        store.addedAt[i] = 0
+        store.changedAt[i] = 0
+    }
+}
+
+/** Takes [entity]'s component away and destroys it, answering whether it had one. */
+func<T> storageRemove(store: Storage<T>!, entity: Entity): Bool {
+    fin index = storageIndexOf<T>(store, entity)
+    if index < 0 then return false
+    storageRemoveRow<T>(store, index)
+    return true
+}
+
+/** Takes out the value at [index]. */
+func<T> storageRemoveRow(store: Storage<T>!, index: Int) {
+    storageForget<T>(store, index)
+    fin last = store.size - 1
+    if store.ordered || index == last {
+        // `remove` destroys an owned value; `removeAt` would hand it over.
+        store.values.remove(index)
+        store.entities.remove(index)
+        store.addedAt.remove(index)
+        store.changedAt.remove(index)
+        // The tail moved down one place.
+        for i: Int in index..<store.size then storageMark<T>(store, store.entities.ids[i], i)
+    } else {
+        store.values[index] = store.values.removeAt(last)
+        store.entities.copyRow(last, index)
+        store.addedAt[index] = store.addedAt[last]
+        store.changedAt[index] = store.changedAt[last]
+        store.entities.remove(last)
+        store.addedAt.remove(last)
+        store.changedAt.remove(last)
+        storageMark<T>(store, store.entities.ids[index], index)
+    }
+    store.revision++
+}
+
+/** Leaves the entity at [index] without a value, before the value itself goes. */
+func<T> storageForget(store: Storage<T>!, index: Int) {
+    fin id = store.entities.ids[index]
+    storageMark<T>(store, id, -1)
+    store.present.remove(id)
+    if store.watched && id >= 0 {
+        store.removed.add(store.entities[index])
+        store.removedAt.add(store.now)
+    }
+}
+
+/**
+ * Takes out the value of every entity [leaving] holds, answering how many there
+ * were. It costs what those leaving cost, and where the storage keeps its order,
+ * or many of it leave, one pass over what comes after the first of them.
+ */
+func<T> storageRemoveAll(store: Storage<T>!, leaving: Presence&): Int {
+    if store.size == 0 then return 0
+    fin size = store.size
+    fin few = leaving.count * 8 < size
+    // The first to leave; everything before it stays where it is.
+    fin first = if few then storageFirstOf<T>(store, leaving)
+    else for i: Int in 0..<size { if leaving.has(store.entities.ids[i]) then break i } else size
+    if first == size then return 0
+    if few && !store.ordered then return storageRemoveEach<T>(store, leaving)
+    var kept = first
+    for i: Int in first..<size {
+        if leaving.has(store.entities.ids[i]) {
+            storageForget<T>(store, i)
+        } else {
+            swapRows<T>(store, kept, i)
+            storageMark<T>(store, store.entities.ids[kept], kept)
+            kept++
+        }
+    }
+    fin gone = size - kept
+    // Those leaving are all at the end now.
+    for i: Int in 0..<gone {
+        fin last = size - 1 - i
+        store.values.remove(last)
+        store.entities.remove(last)
+        store.addedAt.remove(last)
+        store.changedAt.remove(last)
+    }
+    store.revision++
+    return gone
+}
+
+/** The first place in [store] held by one of [leaving], or its size. */
+func<T> storageFirstOf(store: Storage<T>&, leaving: Presence&): Int {
+    var first = store.size
+    var id = leaving.next(0)
+    while id >= 0 {
+        if store.present.has(id) then first = min(first, storageRow<T>(store, id))
+        id = leaving.next(id + 1)
+    }
+    return first
+}
+
+/** Takes out the values of [leaving] one by one, the last value filling each gap. */
+func<T> storageRemoveEach(store: Storage<T>!, leaving: Presence&): Int {
+    fin size = store.size
+    var id = leaving.next(0)
+    while id >= 0 {
+        if store.present.has(id) then storageRemoveRow<T>(store, storageRow<T>(store, id))
+        id = leaving.next(id + 1)
+    }
+    return size - store.size
+}
+
+/** Exchanges the values at [a] and [b]. The table still points where it did. */
+func<T> swapRows(store: Storage<T>!, a: Int, b: Int) {
+    if a == b then return
+    var value = take store.values[a]
+    store.values[a] = take store.values[b]
+    store.values[b] = take value
+    fin entity = store.entities[a]
+    store.entities.copyRow(b, a)
+    store.entities.ids[b] = entity.id
+    store.entities.generations[b] = entity.generation
+    fin added = store.addedAt[a]
+    store.addedAt[a] = store.addedAt[b]
+    store.addedAt[b] = added
+    fin changed = store.changedAt[a]
+    store.changedAt[a] = store.changedAt[b]
+    store.changedAt[b] = changed
+}
+
+/** Forgets who lost their value at or before [horizon]. */
+func<T> storageForgetRemoved(store: Storage<T>!, horizon: Long) {
+    fin size = store.removedAt.size
+    fin old = for i: Int in 0..<size { if store.removedAt[i] > horizon then break i } else size
+    if old == 0 then return
+    fin left = size - old
+    for i: Int in 0..<left {
+        store.removed.copyRow(i + old, i)
+        store.removedAt[i] = store.removedAt[i + old]
+    }
+    for i: Int in 0..<old {
+        store.removed.remove(store.removed.size - 1)
+        store.removedAt.remove(store.removedAt.size - 1)
+    }
+}
+
+/** How many values belong to an entity. */
+func<T> storageCount(store: Storage<T>&): Int = store.count
+
+/** The entity whose value is at place [index]. */
+func<T> storageEntityAt(store: Storage<T>&, index: Int): Entity = store.entities[index]
+
+/** The value at place [index]. */
+func<T> storageValueAt(store: Storage<T>&, index: Int): T& = store.values[index]
+
+/** How many values there are; with [storageEntityAt] and [storageValueAt], a walk over them all. */
+func<T> storageLength(store: Storage<T>&): Int = store.size
+
+test "a storage keeps the order its values came in" {
+    var store: Storage<Int> = .()
+    for i: Int in 0..<6 then storageInsert(store, .(i, 0), i * 100)
+    assert storageRemove(store, .(2, 0)) && !storageRemove(store, .(2, 0)) panic "a value leaves once"
+    assert store.size == 5 && store.values[2] == 300 && store.values[4] == 500 panic "the tail closes the gap"
+    for i: Int in 3..<6 then assert storageGet(store, .(i, 0)) == i * 100 panic "entity ${i} lost its value"
+    assert !storageHas(store, .(2, 0)) && !storageHas(store, .(77, 0)) panic "nobody else has one"
+}
+
+test "an unordered storage fills a gap with its last value" {
+    var store: Storage<Int> = .()
+    store.unordered()
+    for i: Int in 0..<6 then storageInsert(store, .(i, 0), i * 100)
+    storageRemove(store, .(1, 0))
+    assert store.values[1] == 500 && storageGet(store, .(5, 0)) == 500 && store.size == 5 panic "the last fills the gap"
+    storageRemove(store, .(4, 0))
+    assert store.size == 4 && !storageHas(store, .(4, 0)) panic "the last itself just leaves"
+}
+
+test "a handle to an entity that is gone finds nothing" {
+    var store: Storage<Int> = .()
+    storageInsert(store, .(3, 0), 1)
+    assert storageIndexOf(store, .(3, 1)) == -1 panic "the id is another entity's now"
+    storageInsert(store, .(3, 1), 2)
+    assert store.size == 1 && storageGet(store, .(3, 1)) == 2 &&
+        !storageHas(store, .(3, 0)) panic "which takes its place"
+}
+
+test "many values leave together" {
+    var store: Storage<Int> = .()
+    var leaving: Presence = .()
+    for i: Int in 0..<100 {
+        storageInsert(store, .(i, 0), i)
+        if i % 3 == 0 then leaving.add(i)
+    }
+    assert storageRemoveAll(store, leaving) == 34 && store.size == 66 && storageCount(store) == 66 panic "a third leave"
+    for i: Int in 1..<store.size then assert store.values[i] > store.values[i - 1] panic "the others keep their order"
+    for i: Int in 0..<100
+    then assert storageHas(store, .(i, 0)) == (i % 3 != 0) panic "entity ${i} is where it should not be"
+    assert storageRemoveAll(store, leaving) == 0 panic "nobody is left to leave"
+}
+
+test "a few leave without a pass over the rest" {
+    fin orders: Array<Bool> = [true, false]
+    for ordered in orders {
+        var store: Storage<Int> = .()
+        store.ordered = ordered
+        for i: Int in 0..<200 then storageInsert(store, .(i, 0), i)
+        var leaving: Presence = .()
+        for id in [150, 20, 199, 500] then leaving.add(id)
+        assert storageRemoveAll(store, leaving) == 3 && store.size == 197 panic "three of the four had a value"
+        for i: Int in 0..<200 {
+            fin stays = i != 20 && i != 150 && i != 199
+            assert storageHas(store, .(i, 0)) == stays panic "entity ${i} is where it should not be"
+            if stays then assert storageGet(store, .(i, 0)) == i panic "and has its own value"
+        }
+        if ordered then for i: Int in 1..<store.size
+        then assert store.values[i] > store.values[i - 1] panic "in the order they came"
+    }
+}
+
+test "a watched storage remembers who lost their value" {
+    var store: Storage<Int> = .()
+    store.watched = true
+    for i: Int in 0..<4 {
+        store.now = i as Long + 1
+        storageInsert(store, .(i, 0), i)
+        storageRemove(store, .(i, 0))
+    }
+    assert store.removed.size == 4 && store.removed[2].id == 2 panic "each is remembered"
+    storageForgetRemoved(store, 2)
+    assert store.removed.size == 2 && store.removed[0].id == 2 && store.removedAt[1] == 4 panic "until it is old"
+}
+
+test "a storage made from arrays belongs to their entities" {
+    var store = Storage<Int>([.(4, 0), .(9, 2)], [40, 90], [true, false], [false, false], 0)
+    assert storageGet(store, .(9, 2)) == 90 && storageWasAdded(store, .(4, 0)) &&
+        !storageWasAdded(store, .(9, 2)) panic "as given"
+    store.now = 5
+    storageInsert(store, .(9, 2), 91)
+    assert store.values[1] == 91 &&
+        storageWasChanged(store, .(9, 2), 4) panic "a second value takes the place of the first"
+}

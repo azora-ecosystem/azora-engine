@@ -1,0 +1,169 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * Access: what a system reads and writes, read off what it asks for.
+ *
+ * Two systems get in each other's way when one writes what the other uses, for
+ * an entity both may meet. A system's parameters say all of that already:
+ *
+ * ```azora
+ * @System
+ * func steer(cars: @query [Velocity!] with Player) { … }
+ * @System
+ * func think(cars: @query [Velocity!] without Player) { … }
+ * ```
+ *
+ * Both write `Velocity`, and never the same one. [SystemAccess.conflicts] knows,
+ * and `SystemPlan.batches` puts the two side by side.
+ *
+ * What it is for: an inspector that shows who touches what, and a program that
+ * wants to know why two systems are ordered. The plan runs systems one after
+ * another whatever it says.
+ *
+ * @since 0.1.0
+ */
+module engine.ecs.access
+
+import std.container.array
+
+/** What one parameter uses: a query's components, and who it lets through. */
+@Experimental(since: "0.1")
+pack AccessTerm {
+    var reads: Array<String> = []
+    var writes: Array<String> = []
+    /** The components everybody it meets has. */
+    var having: Array<String> = []
+    /** The components nobody it meets has. */
+    var lacking: Array<String> = []
+}
+
+impl AccessTerm {
+    func !.read(name: String) scope self.reads.add(name)
+
+    func !.write(name: String) scope self.writes.add(name)
+
+    /** Adds only what [declare] reads: whom it lets through says nothing of whom this does. */
+    func !.looksAt(declare: inline (AccessTerm!) -> Unit) {
+        var those = AccessTerm()
+        declare(those)
+        for name in those.reads then self.read(name)
+    }
+
+    /** Whether no entity is met by both this and [other]. */
+    func &.apart(other: AccessTerm&): Bool
+    scope return shareName(self.having, other.lacking) || shareName(self.lacking, other.having)
+
+    /** Whether one of this and [other] writes what the other uses, for somebody both meet. */
+    func &.conflicts(other: AccessTerm&): Bool {
+        if self.apart(other) then return false
+        return shareName(self.writes, other.writes) || shareName(self.writes, other.reads) ||
+            shareName(self.reads, other.writes)
+    }
+}
+
+/** Whether some name is in both lists. */
+func shareName(one: Array<String>&, other: Array<String>&): Bool {
+    for name in one then for listed in other then if listed == name then return true
+    return false
+}
+
+/** Everything a system uses. */
+@Experimental(since: "0.1")
+pack SystemAccess {
+    var terms: Array<AccessTerm> = []
+    /** It has the whole world, to read or to write. */
+    var readsWorld: Bool = false
+    var writesWorld: Bool = false
+    /** The types it asks for that do not say what they use: a window, a frame, what a package adds. */
+    var untold: Array<String> = []
+}
+
+impl SystemAccess {
+    /** Adds what one more parameter uses, and answers it to be filled in. */
+    func !.term(): AccessTerm! {
+        self.terms.add(AccessTerm())
+        return self.terms[self.terms.size - 1]
+    }
+
+    /**
+     * Whether this system and [other] may not run at the same time. Who has the
+     * whole world to write, or asks for something that does not say what it uses,
+     * is in the way of everybody.
+     */
+    func &.conflicts(other: SystemAccess&): Bool {
+        if self.exclusive || other.exclusive then return true
+        if self.readsWorld && other.writes || other.readsWorld && self.writes then return true
+        for one in self.terms then for another in other.terms then if one.conflicts(another) then return true
+        return false
+    }
+
+    prop &.exclusive: Bool = self.writesWorld || self.untold.size > 0
+
+    /** Whether it writes anything at all. */
+    prop &.writes: Bool {
+        for term in self.terms then if term.writes.size > 0 then return true
+        return self.writesWorld
+    }
+}
+
+/**
+ * What a system may ask any world for: a query, a resource, the world itself.
+ *
+ * A type of yours becomes one with this and two functions of its own:
+ *
+ * - `func fromWorld(world: World!): Mine` makes it, each time the system runs;
+ * - `func stamp(world: World&): Int`, for a runner that runs a system again only
+ *   when what it asks for has moved, says how far it has.
+ *
+ * Every runner then gives it to systems - a game's, an interface's, a test's. A
+ * type that is not one of these is the runner's own, such as its window, and is
+ * taken to use everything.
+ */
+@Experimental(since: "0.1")
+spec SystemParam {
+    /** Adds to [access] what a system that asks for this uses. */
+    func declareAccess(access: SystemAccess!)
+}
+
+/** The name `T` is listed under: the type's own, however it is borrowed. */
+inline func<T> accessName(): String = T.typeName
+
+test "who meets nobody in common is in nobody's way" {
+    var steer = AccessTerm()
+    steer.write("Velocity")
+    steer.having.add("Player")
+    var think = AccessTerm()
+    think.write("Velocity")
+    think.lacking.add("Player")
+    var draw = AccessTerm()
+    draw.read("Velocity")
+    assert !steer.conflicts(think) && steer.conflicts(draw) && think.conflicts(draw) panic "only drawing meets both"
+    assert !draw.conflicts(draw) panic "reading is in nobody's way"
+}
+
+test "who does not say what it uses is in everybody's way" {
+    var quiet: SystemAccess = .()
+    var draw: SystemAccess = .()
+    draw.term().read("Mesh")
+    assert !quiet.conflicts(draw) panic "nothing is used"
+    quiet.untold.add("App")
+    assert quiet.conflicts(draw) && draw.conflicts(quiet) panic "nobody knows what a window uses"
+    var look: SystemAccess = .(readsWorld: true)
+    assert !look.conflicts(draw) panic "both read"
+    draw.term().write("Mesh")
+    assert look.conflicts(draw) && draw.conflicts(look) panic "one reads what the other writes"
+}

@@ -1,0 +1,150 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * A camera that follows what a player controls, and stays out of the walls.
+ *
+ * It looks at a point above its subject from [FollowCamera.distance] behind. Where
+ * something is in between it comes closer at once, for a wall before the lens hides
+ * the game, and goes back slowly. When the player gets into a car it is the car it
+ * follows, for it asks who is controlled each time.
+ *
+ * @since 0.1.0
+ */
+module engine.gameplay.camera
+
+import std.math
+import std.serializer::SerialIgnore
+import std.traits::Clone
+import engine.core
+import engine.ecs
+import engine.gameplay.character
+import engine.gameplay.ground
+import engine.gameplay.possession
+import engine.gameplay.solids
+import engine.math
+import engine.math.vec
+import engine.scene
+import engine.scene.transforms
+
+/** A camera behind whatever a player controls. */
+@Experimental(since: "0.1")
+@Component
+@Inspectable(title: "Follow camera", icon: "video", category: "Gameplay", order: 23)
+pack FollowCamera derives Clone {
+    /** Which player it follows. */
+    var player: Int = 0
+    /** How far behind it is, in metres. */
+    @Range(min: 0.0, max: 100.0, step: 0.1)
+    var distance: Double = 5.0
+    /** How high above its subject's place it looks. */
+    @Range(min: -5.0, max: 20.0, step: 0.05)
+    var above: Double = 1.45
+    /** Which way it looks, in degrees: around the up axis, and up from level. */
+    var yaw: Double = 0.0
+    var pitch: Double = -15.0
+    /** The lowest and the highest [pitch]. */
+    var lowest: Double = -60.0
+    var highest: Double = 25.0
+    /** The room it keeps to walls, in metres; more than its near plane is wide. */
+    @Range(min: 0.0, max: 2.0, step: 0.01)
+    var margin: Double = 0.25
+    /** How soon it goes back to its distance once nothing is in the way. */
+    @Range(min: 0.1, max: 60.0, step: 0.1)
+    var easing: Double = 4.0
+    /** How far behind it is now. */
+    @SerialIgnore
+    var now: Double = -1.0
+}
+
+impl FollowCamera {
+    /** Turns it by [across] and [up] degrees. */
+    func !.turn(across: Double, up: Double) {
+        self.yaw += across
+        self.pitch = clamp(self.pitch + up, self.lowest, self.highest)
+    }
+
+    /** The way from what it looks at to itself, one long. */
+    func &.behind(): Vec3 {
+        fin yaw = self.yaw * degreesToRadians
+        fin pitch = self.pitch * degreesToRadians
+        return .(sin(yaw) * cos(pitch), -sin(pitch), cos(yaw) * cos(pitch))
+    }
+}
+
+/** The way over the ground that is [right] and [forward] on the screen, as [yaw] degrees sees it. */
+@Experimental(since: "0.1")
+func groundWay(yaw: Double, right: Double, forward: Double): Vec3 {
+    fin turned = yaw * degreesToRadians
+    return .(right * cos(turned) - forward * sin(turned), 0.0, -right * sin(turned) - forward * cos(turned))
+}
+
+/** Puts every follow camera where it belongs, after what it follows was put in its place. */
+@System(phase: .Update, inSet: "FollowPlayers", runAfter: "ShowCharacters")
+func followPlayers(world: World!, cameras: @query [FollowCamera&, Transform&]) {
+    for camera in cameras.entities() {
+        fin subject = controlledBy(world, playerAt(world, world.get<FollowCamera>(camera).player))
+        if !subject.isValid then continue
+        fin config = world.get<FollowCamera>(camera).clone()
+        fin target = worldPosition(world, subject) + Vec3(0.0, config.above, 0.0)
+        fin behind = config.behind()
+        fin room = rayGround(world, target, behind * config.distance, config.margin, subject).part * config.distance
+        fin eased = if config.now < 0.0 then room
+            else config.now + (config.distance - config.now) * (1.0 - exp(-config.easing * world.deltaTime))
+        world.edit<FollowCamera>(camera).now = min(room, eased)
+        let pose = world.edit<Transform>(camera)
+        pose.translation = target + behind * min(room, eased)
+        pose.rotation = .(config.pitch, config.yaw, 0.0)
+    }
+}
+
+test scope {
+    func testFollow(world: World!) {
+        followPlayers(world, QueryOf<FollowCamera&, Transform&>::provide(world))
+    }
+}
+
+test "it looks at whom it follows, from behind, and not through a wall" {
+    var world: World = .()
+    fin hero = world.spawn()
+    world.insert(hero, Transform(.(3.0, 0.0, 0.0)))
+    fin player = world.spawn()
+    world.insert(player, Player())
+    fin camera = world.spawn()
+    world.insert(camera, Transform())
+    world.insert(camera, FollowCamera(pitch: 0.0, above: 1.0))
+    testFollow(world)
+    assert world.get<Transform>(camera).translation == Vec3::zero panic "nobody to follow"
+    possess(world, player, hero)
+    testFollow(world)
+    assert world.get<Transform>(camera).translation.distanceTo(.(3.0, 1.0, 5.0)) < 0.001 panic "five behind"
+    insertResource(world, Solids([testBox(.(3.0, 1.0, 3.0), .(2.0, 2.0, 0.5))]))
+    testFollow(world)
+    assert absValue(world.get<Transform>(camera).translation.z - 2.25) < 0.001 panic "before the wall"
+    editResource<Solids>(world).list.clear()
+    world.deltaTime = 0.1
+    testFollow(world)
+    fin back = world.get<Transform>(camera).translation.z
+    assert back > 2.5 && back < 4.5 panic "and back, not at once: ${back}"
+}
+
+test "what is ahead on the screen is ahead of the camera" {
+    var camera: FollowCamera = .(yaw: 90.0, pitch: 0.0)
+    fin ahead = groundWay(camera.yaw, 0.0, 1.0)
+    assert (ahead + camera.behind()).length < 0.000001 panic "away from it"
+    camera.turn(10.0, 200.0)
+    assert camera.yaw == 100.0 && camera.pitch == camera.highest panic "and no higher than it may"
+}

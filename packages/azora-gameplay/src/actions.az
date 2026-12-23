@@ -1,0 +1,433 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * Actions: what the player means, whatever they press for it.
+ *
+ * ```azora
+ * var actions: Actions = .()
+ * actions.define("forward", [::key(.W), ::key(.S, -1), ::stick(.LeftY, -1)])
+ * actions.define("jump", [::key(.Space), ::button(.South)])
+ * insertResource(world, take actions)
+ *
+ * @System
+ * func leap(actions: Res<Actions>) { if actions.value.pressed("jump") then … }
+ * ```
+ *
+ * An action has a value from -1 to 1, the sum of what is bound to it, and is
+ * held once that is past [Actions.threshold]. Actions live in layers, and only
+ * the highest open one hears anything: while a menu is open the player does not
+ * walk. What was held as a layer opened, or as the window came back to the
+ * front, counts for nothing until it was let go, so the key that closed the menu
+ * does not also jump.
+ *
+ * @since 0.1.0
+ */
+module engine.gameplay.actions
+
+import std.container.array
+import std.math
+import std.string
+import std.traits::{Copy, Clone}
+import engine.input::{GamepadAxis, GamepadButton, KeyCode, MouseButton}
+import engine.math
+import engine.math.vec
+
+/** Who hears the player: the highest layer that is open. */
+@Experimental(since: "0.1")
+enum InputLayer: Int {
+    Play(0)
+    /** A shot plays, and may be skipped. */
+    Shot(1)
+    Menu(2)
+    Editor(3)
+}
+
+/** What kind of thing a [Binding] listens to. */
+@Experimental(since: "0.1")
+enum Control: Int {
+    Key(0)
+    Mouse(1)
+    /** A gamepad's button. */
+    Button(2)
+    /** A gamepad's stick, along one axis. */
+    Stick(3)
+    /** The wheel, by how far it turned this frame. */
+    Wheel(4)
+    /** The pointer, by how far it moved this frame, in points. */
+    Pointer(5)
+    /** A finger within a part of the screen. */
+    Touch(6)
+}
+
+/** One thing the player can do that means an action, and by how much. */
+@Experimental(since: "0.1")
+pack Binding derives (Copy, Clone) {
+    var control: Control
+    /** Which key, button or axis; for the wheel and the pointer, 0 across and 1 down. */
+    var code: Int = 0
+    /** What it counts for: -1 where it means the opposite. */
+    var scale: Double = 1.0
+    /** Where a finger counts, in parts of the screen from its upper left. */
+    var x: Double = 0.0
+    var y: Double = 0.0
+    var width: Double = 0.0
+    var height: Double = 0.0
+}
+
+impl Binding {
+    func key(key: KeyCode, scale: Double = 1.0): Self = .(.Key, key.value, scale)
+
+    func mouse(button: MouseButton, scale: Double = 1.0): Self = .(.Mouse, button.value, scale)
+
+    func button(button: GamepadButton, scale: Double = 1.0): Self = .(.Button, button.value, scale)
+
+    func stick(axis: GamepadAxis, scale: Double = 1.0): Self = .(.Stick, axis.value, scale)
+
+    /** The wheel, turned across or, by default, up and down. */
+    func wheel(scale: Double = 1.0, across: Bool = false): Self = .(.Wheel, if across then 0 else 1, scale)
+
+    /** The pointer, moved across or down the screen. */
+    func pointer(across: Bool, scale: Double = 1.0): Self = .(.Pointer, if across then 0 else 1, scale)
+
+    /** A finger in the part of the screen that starts at [x], [y]. */
+    func touch(x: Double, y: Double, width: Double, height: Double, scale: Double = 1.0): Self =
+        .(.Touch, 0, scale, x, y, width, height)
+
+    /** Whether it says how far something moved, and not how far it is held. */
+    prop &.relative: Bool = self.control == .Wheel || self.control == .Pointer
+
+    /** Whether it listens to the very thing [other] does. */
+    func &.sameAs(other: Self&): Bool = self.control == other.control && self.code == other.code &&
+        self.x == other.x && self.y == other.y && self.scale * other.scale > 0.0
+
+    /** Itself as `Key:87:1.0`, for [Actions.toText]. */
+    func &.toText(): String {
+        fin text = "${self.control.value}:${self.code}:${self.scale}"
+        return if self.control == .Touch then "${text}:${self.x}:${self.y}:${self.width}:${self.height}" else text
+    }
+
+    /** What [toText] wrote, or nothing where it is no binding. */
+    func fromText(text: String): Self? {
+        fin parts = split(text, ":")
+        if parts.size != 3 && parts.size != 7 then return null
+        fin kind = (strParseInt(parts[0]) catch -1) as? Control
+        if kind == null then return null
+        var read: Binding = .(kind ?? .Key, strParseInt(parts[1]) catch 0, strParseReal(parts[2]) catch 1.0)
+        if parts.size == 7 {
+            read.x = strParseReal(parts[3]) catch 0.0
+            read.y = strParseReal(parts[4]) catch 0.0
+            read.width = strParseReal(parts[5]) catch 0.0
+            read.height = strParseReal(parts[6]) catch 0.0
+        }
+        return read
+    }
+}
+
+/** Where actions hear what is pressed: the window, or a recording of one. */
+@Experimental(since: "0.1")
+spec ActionSource {
+    /** How far what [binding] listens to is held or was moved, before its scale. */
+    func &.strength(binding: Binding&): Double
+}
+
+/** Something the player can mean. */
+@Experimental(since: "0.1")
+pack Action derives Clone {
+    fin name: String
+    fin layer: InputLayer = .Play
+    var bindings: Array<Binding> = []
+    var value: Double = 0.0
+    var held: Bool = false
+    /** Whether it was held the frame before. */
+    var wasHeld: Bool = false
+    /** What is held now was held before anybody listened, and counts for nothing until it is let go. */
+    var stale: Bool = false
+}
+
+/** Every action of a game; a resource of the world. */
+@Experimental(since: "0.1")
+pack Actions derives Clone {
+    var list: Array<Action> = []
+    var open: Array<InputLayer> = [.Play]
+    /** How far a stick is from its middle before it counts. */
+    var deadZone: Double = 0.15
+    /** How much of an action is enough to be held. */
+    var threshold: Double = 0.5
+}
+
+impl Actions {
+    /** Adds an action, or gives the one there is its [bindings]. */
+    func !.define(name: String, bindings: Array<Binding>, layer: InputLayer = .Play) {
+        fin known = self.indexOf(name)
+        if known < 0 then self.list.add(Action(name, layer, take bindings))
+            else self.list[known] = Action(name, layer, take bindings)
+    }
+
+    /** Where the action [name] is among the others; -1 where there is none. */
+    func &.indexOf(name: String): Int
+    scope return for i: Int in 0..<self.list.size { if self.list[i].name == name then break i } else -1
+
+    /**
+     * The action [name]. To ask for one nobody defined is a mistake in the
+     * program, and is said with the names there are.
+     */
+    func &.action(name: String): Action& {
+        fin at = self.indexOf(name)
+        if at < 0 then panic "there is no action '${name}'; there are: ${self.names()}"
+        return self.list[at]
+    }
+
+    /** The names of all actions, with commas between. */
+    func &.names(): String {
+        var text = ""
+        for action in self.list then text = if text == "" then action.name else "${text}, ${action.name}"
+        return text
+    }
+
+    /** How much the player means it: from -1 to 1, or how far the wheel or the pointer went. */
+    func &.value(name: String): Double = self.action(name).value
+
+    func &.held(name: String): Bool = self.action(name).held
+
+    /** Whether it came to be held this frame. */
+    func &.pressed(name: String): Bool {
+        fin action = self.action(name)
+        return action.held && !action.wasHeld
+    }
+
+    /** Whether it was let go this frame. */
+    func &.released(name: String): Bool {
+        fin action = self.action(name)
+        return action.wasHeld && !action.held
+    }
+
+    /** Two actions as one direction, no longer than 1, so that slanting is not faster. */
+    func &.direction(across: String, along: String): Vec2 {
+        fin wanted: Vec2 = .(self.value(across), self.value(along))
+        fin length = wanted.length
+        return if length > 1.0 then wanted / length else wanted
+    }
+
+    /** The layer that hears the player. */
+    prop &.layer: InputLayer {
+        var highest: InputLayer = .Play
+        for layer in self.open { if layer.value > highest.value then highest = layer }
+        return highest
+    }
+
+    /** Opens [layer]; it is heard until it is closed or a higher one is opened. */
+    func !.openLayer(layer: InputLayer) { if !self.open.contains(layer) then self.open.add(layer) }
+
+    /** Closes [layer]. The game's own is always there to go back to. */
+    func !.closeLayer(layer: InputLayer) {
+        if layer == .Play then return
+        for i: Int in 0..<self.open.size {
+            if self.open[i] == layer {
+                self.open.removeAt(i)
+                return
+            }
+        }
+    }
+
+    /**
+     * Reads this frame from [source]. Without the window's focus nothing is
+     * held, and what was is let go.
+     */
+    func !.read(source: ActionSource&, focused: Bool = true) {
+        fin heard = self.layer
+        for i: Int in 0..<self.list.size {
+            let action: Action! = self.list[i]
+            fin listening = focused && action.layer == heard
+            var value = if listening then self.valueOf(self.list[i].bindings, source) else 0.0
+            if !listening then action.stale = true
+                else if absValue(value) < self.threshold then action.stale = false
+            if action.stale then value = 0.0
+            action.wasHeld = action.held
+            action.value = value
+            action.held = absValue(value) >= self.threshold
+        }
+    }
+
+    /** What [bindings] add up to: no more than 1 where they are held, and as far as they moved where they move. */
+    func &.valueOf(bindings: Array<Binding>&, source: ActionSource&): Double {
+        var held: Double = 0
+        var moved: Double = 0
+        for binding in bindings {
+            fin raw = source.strength(binding)
+            if binding.relative then moved += raw * binding.scale
+                else if binding.control == .Stick then held += self.pastDeadZone(raw) * binding.scale
+                else held += raw * binding.scale
+        }
+        return clamp(held, -1.0, 1.0) + moved
+    }
+
+    /** A stick's place with its middle taken out and what is left stretched to reach 1 again. */
+    func &.pastDeadZone(raw: Double): Double {
+        fin past = (absValue(raw) - self.deadZone) / (1.0 - self.deadZone)
+        return if past <= 0.0 then 0.0 else if raw < 0.0 then -past else past
+    }
+
+    /** Pairs of actions one press would mean both of, as `jump and use`. */
+    func &.conflicts(): Array<String> {
+        var found: Array<String> = []
+        for i: Int in 0..<self.list.size {
+            for j: Int in i + 1..<self.list.size {
+                fin one = self.list[i].&
+                fin other = self.list[j].&
+                if one.layer == other.layer && sharedBinding(one.bindings, other.bindings) {
+                    found.add("${one.name} and ${other.name}")
+                }
+            }
+        }
+        return found
+    }
+
+    /** The bindings of every action, a line for each, to be kept with the player's settings. */
+    func &.toText(): String {
+        var text = ""
+        for action in self.list {
+            text += "${action.name}="
+            for binding in action.bindings with i then text += (if i == 0 then "" else ",") + binding.toText()
+            text += "\n"
+        }
+        return text
+    }
+
+    /**
+     * Takes the bindings [toText] wrote, answering what could not be used. What
+     * a line does not say, or says wrongly, stays as it was defined, so a file
+     * from another version costs the player no more than what changed.
+     */
+    func !.rebind(text: String): Array<String> {
+        var refused: Array<String> = []
+        for line in split(text, "\n") {
+            if line == "" then continue
+            fin equals = strIndexOf(line, "=")
+            fin at = if equals > 0 then self.indexOf(substring(line, 0, equals)) else -1
+            if at < 0 {
+                refused.add(line)
+                continue
+            }
+            var bindings: Array<Binding> = []
+            for part in split(substring(line, equals + 1, line.size), ",") {
+                fin read = Binding::fromText(part)
+                if read == null then refused.add(part) else bindings.add(read ?? .(.Key))
+            }
+            if bindings.size > 0 then self.list[at].bindings = take bindings
+        }
+        return refused
+    }
+}
+
+/** Whether one press would do for both. */
+func sharedBinding(one: Array<Binding>&, other: Array<Binding>&): Bool {
+    for binding in one {
+        for against in other { if binding.sameAs(against) then return true }
+    }
+    return false
+}
+
+test scope {
+    /** A player who holds what the test says. */
+    pack TestHands {
+        var keys: Array<Int> = []
+        var stick: Double = 0.0
+        var moved: Double = 0.0
+    }
+
+    impl ActionSource for TestHands {
+        func &.strength(binding: Binding&): Double = when binding.control {
+            .Key -> if self.keys.contains(binding.code) then 1.0 else 0.0
+            .Stick -> self.stick
+            .Pointer -> self.moved
+            else -> 0.0
+        }
+    }
+
+    func testActions(): Actions {
+        var actions: Actions = .()
+        actions.define("forward", [::key(.W), ::key(.S, -1.0), ::stick(.LeftY, -1.0)])
+        actions.define("right", [::key(.D), ::key(.A, -1.0)])
+        actions.define("jump", [::key(.Space)])
+        actions.define("look", [::pointer(true, 0.1)])
+        actions.define("confirm", [::key(.Space)], .Menu)
+        return actions
+    }
+}
+
+test "keys and sticks add up to one value" {
+    var actions = testActions()
+    actions.read(TestHands([KeyCode.W.value]))
+    assert actions.value("forward") == 1.0 && actions.pressed("forward") panic "forward"
+    actions.read(TestHands([KeyCode.W.value, KeyCode.S.value]))
+    assert actions.value("forward") == 0.0 && actions.released("forward") panic "both ways is no way"
+    actions.read(TestHands([KeyCode.W.value], stick: -1.0))
+    assert actions.value("forward") == 1.0 panic "never more than all of it"
+    actions.read(TestHands([], stick: 0.1, moved: 40.0))
+    assert actions.value("forward") == 0.0 && actions.value("look") == 4.0 panic "a resting stick, and a moved pointer"
+    actions.read(TestHands([KeyCode.W.value, KeyCode.D.value]))
+    assert absValue(actions.direction("right", "forward").length - 1.0) < 0.000001 panic "slanting is not faster"
+}
+
+test "what is held as a layer opens is not heard in it" {
+    var actions = testActions()
+    fin space: TestHands = .([KeyCode.Space.value])
+    fin nothing: TestHands = .()
+    actions.read(nothing)
+    actions.read(space)
+    assert actions.pressed("jump") && !actions.held("confirm") panic "the game hears it"
+    actions.openLayer(.Menu)
+    actions.read(space)
+    assert actions.released("jump") && !actions.held("confirm") panic "and the menu does not"
+    actions.read(nothing)
+    actions.read(space)
+    assert actions.pressed("confirm") && !actions.held("jump") panic "until it is pressed for the menu"
+    actions.closeLayer(.Menu)
+    actions.read(space)
+    assert !actions.held("jump") && !actions.held("confirm") panic "which does not jump either"
+    actions.read(nothing)
+    actions.read(space)
+    assert actions.pressed("jump") panic "and now it does"
+}
+
+test "nothing stays held when the window loses focus" {
+    var actions = testActions()
+    fin walking: TestHands = .([KeyCode.W.value])
+    actions.read(walking)
+    actions.read(walking, focused: false)
+    assert actions.released("forward") && actions.value("forward") == 0.0 panic "let go"
+    actions.read(walking)
+    assert !actions.held("forward") panic "and not taken up by itself"
+}
+
+test "bindings are written, read again, and never lost to a bad line" {
+    var actions = testActions()
+    actions.define("jump", [::key(.J), ::touch(0.8, 0.7, 0.2, 0.3)])
+    fin saved = actions.toText()
+    var fresh = testActions()
+    assert fresh.rebind(saved).size == 0 && fresh.toText() == saved panic "as they were"
+    fin refused = fresh.rebind("jump=9:x\nfly=0:70:1.0\nright=0:68:1.0,what")
+    assert refused.size == 3 && fresh.action("jump").bindings[0].code == KeyCode.J.value panic "kept: ${refused.size}"
+    assert fresh.action("right").bindings.size == 1 panic "and what is right is used"
+}
+
+test "one press that means two things is found" {
+    var actions = testActions()
+    assert actions.conflicts().size == 0 panic "another layer is no conflict"
+    actions.define("use", [::key(.E), ::key(.Space)])
+    assert actions.conflicts().size == 1 && actions.conflicts()[0] == "jump and use" panic "named"
+}

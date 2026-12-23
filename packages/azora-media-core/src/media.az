@@ -210,71 +210,73 @@ spec MediaProvider {
     func &.probe(source: MediaSource&): MediaInfo ?! MediaError
 }
 
-/**
- * Deterministic provider used by engine tests before native codecs are loaded.
- * It describes one H.264 video stream, one AAC stream and one subtitle stream.
- */
-pack FakeMediaProvider {
-    fin available: Bool
-}
+exposed test scope {
+    /**
+     * Deterministic provider used by engine tests before native codecs are loaded.
+     * It describes one H.264 video stream, one AAC stream and one subtitle stream.
+     */
+    pack FakeMediaProvider {
+        fin available: Bool
+    }
 
-/** A representative movie returned by [FakeMediaProvider]. */
-func fakeMovieInfo(): MediaInfo {
-    var streams: Array<MediaStreamInfo> = Array::fill<MediaStreamInfo>(3)
-    streams[0] = MediaStreamInfo(
-        StreamId(10)
-        MediaStreamKind.Video
-        "h264"
-        "und"
-        "Picture"
-        1920
-        1080
-        24.0
-        0
-        0
-        true
-    )
-    streams[1] = MediaStreamInfo(
-        StreamId(20)
-        MediaStreamKind.Audio
-        "aac"
-        "en"
-        "Main"
-        0
-        0
-        0.0
-        48000
-        2
-        true
-    )
-    streams[2] = MediaStreamInfo(
-        StreamId(30)
-        MediaStreamKind.Subtitle
-        "ass"
-        "en"
-        "English"
-        0
-        0
-        0.0
-        0
-        0
-        false
-    )
-    return .("matroska", mediaTimeSeconds(120.0), true, false, streams)
-}
+    /** A representative movie returned by [FakeMediaProvider]. */
+    func fakeMovieInfo(): MediaInfo {
+        var streams: Array<MediaStreamInfo> = .() * 3
+        streams[0] = MediaStreamInfo(
+            StreamId(10)
+            MediaStreamKind.Video
+            "h264"
+            "und"
+            "Picture"
+            1920
+            1080
+            24.0
+            0
+            0
+            true
+        )
+        streams[1] = MediaStreamInfo(
+            StreamId(20)
+            MediaStreamKind.Audio
+            "aac"
+            "en"
+            "Main"
+            0
+            0
+            0.0
+            48000
+            2
+            true
+        )
+        streams[2] = MediaStreamInfo(
+            StreamId(30)
+            MediaStreamKind.Subtitle
+            "ass"
+            "en"
+            "English"
+            0
+            0
+            0.0
+            0
+            0
+            false
+        )
+        return .("matroska", mediaTimeSeconds(120.0), true, false, take streams)
+    }
 
-impl MediaProvider for FakeMediaProvider {
-    func &.name(): String = "azora.fake-media"
+    impl MediaProvider for FakeMediaProvider {
+        func &.name(): String = "azora.fake-media"
 
-    func &.capabilities(): MediaProviderCapabilities = .(true, true, false, true, false, false, true, true)
+        func &.capabilities(): MediaProviderCapabilities = .(true, true, false, true, false, false, true, true)
 
-    func &.canOpen(source: MediaSource&): Bool = self.available && mediaSourceValid(source)
+        func &.canOpen(source: MediaSource&): Bool = self.available && mediaSourceValid(source)
 
-    func &.probe(source: MediaSource&): MediaInfo ?! MediaError {
-        return when {
-            !self.available -> .ProviderUnavailable
-            !self.canOpen(source) -> .InvalidSource
-            else -> fakeMovieInfo()
+        func &.probe(source: MediaSource&): MediaInfo ?! MediaError {
+            return when {
+                !self.available -> .ProviderUnavailable
+                !self.canOpen(source) -> .InvalidSource
+                else -> fakeMovieInfo()
+            }
         }
     }
 }

@@ -1,0 +1,600 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * Somebody on foot: walks, runs, jumps, climbs stairs and slopes, rides lifts.
+ *
+ * ```azora
+ * world.insert(player, Character())
+ *
+ * @System(phase: .Update, runBefore: "MoveCharacters")
+ * func steer(actions: Res<Actions>, walkers: @query [CharacterIntent!] with Hero) { … }
+ * ```
+ *
+ * Whoever steers writes a [CharacterIntent]: a player's keys, a companion's
+ * plan, a recorded run. The body is moved in fixed steps, so the same intents
+ * lead to the same place at any frame rate, and drawn between the last two. A
+ * character's `Transform` is where its feet are, and the scene's `Gravity` is
+ * what pulls it down: where there is none, it floats.
+ *
+ * Its body is a capsule that begins above the highest step it takes, and its feet
+ * are wherever the ground under that is. So stairs, kerbs and rubble are walked
+ * over like a slope, and a wall is only what is higher than a step.
+ *
+ * @since 0.1.0
+ */
+module engine.gameplay.character
+
+import std.container.array
+import std.math
+import std.traits::{Copy, Clone}
+import engine.core
+import engine.ecs
+import engine.gameplay.session::{Session, inPlay}
+import engine.gameplay.sitting::sitsSomewhere
+import engine.gameplay.solids
+import engine.gameplay.ground
+import engine.landscape.collision::rayLandscape
+import engine.landscape.staticcollision::sweepSceneCollision
+import engine.math
+import engine.math.vec
+import engine.physics.core::{Gravity, sceneGravity}
+import engine.scene
+
+/** A body that moves on foot, and how well. Lengths in metres, speeds in metres a second. */
+@Experimental(since: "0.1")
+@Component
+@Inspectable(title: "Character", icon: "person-standing", category: "Gameplay", order: 22)
+pack Character derives Clone {
+    @Range(min: 0.4, max: 6.0, step: 0.05)
+    var height: Double = 1.74
+    @Range(min: 0.1, max: 2.0, step: 0.01)
+    var radius: Double = 0.29
+    @Range(min: 0.0, max: 30.0, step: 0.1)
+    var walkSpeed: Double = 2.0
+    @Range(min: 0.0, max: 60.0, step: 0.1)
+    var runSpeed: Double = 4.6
+    /** How soon it goes as fast as it means to: the higher, the sooner. */
+    @Range(min: 0.5, max: 60.0, step: 0.5)
+    var grip: Double = 25.0
+    /** The same in the air, where there is less to push against. */
+    @Range(min: 0.0, max: 60.0, step: 0.5)
+    var airGrip: Double = 8.0
+    /** How soon it faces the way it goes: the higher, the sooner; 0 to turn it otherwise. */
+    @Range(min: 0.0, max: 60.0, step: 0.5)
+    var turning: Double = 15.0
+    /** How fast it leaves the ground. */
+    @Range(min: 0.0, max: 30.0, step: 0.05)
+    var jumpSpeed: Double = 5.15
+    /** The steepest it can stand on, in degrees. */
+    @Range(min: 0.0, max: 89.0, step: 1.0)
+    var slopeLimit: Double = 46.0
+    /** The highest step it takes without a jump. */
+    @Range(min: 0.0, max: 2.0, step: 0.01)
+    var stepHeight: Double = 0.3
+}
+
+/** What a character means to do; whoever steers it writes this. */
+@Experimental(since: "0.1")
+@Component
+pack CharacterIntent derives Clone {
+    /** Where to, over the ground; as long as it is fast, 1 being all it can. */
+    var move: Vec3 = ::zero
+    var run: Bool = false
+    /** Asked for a jump, which it takes as soon as it may. */
+    var jump: Bool = false
+}
+
+/** How a character is moving; kept by [moveCharacters]. */
+@Experimental(since: "0.1")
+@Component
+pack CharacterMotion derives Clone {
+    /** Where its feet are after the last fixed step, and after the one before. */
+    var place: Vec3 = ::zero
+    var before: Vec3 = ::zero
+    var velocity: Vec3 = ::zero
+    /** The way it faces, in degrees around the up axis, and the way it did before the last step. */
+    var facing: Double = 0.0
+    var facedBefore: Double = 0.0
+    var grounded: Bool = false
+    /** What it stands on, where that is something of the scene's. */
+    var ground: Entity = ::invalid
+    /** Out of the ground under it. */
+    var slope: Vec3 = ::up
+    /** How far it is drawn above where it stands, or below it: a step is eased over, not jumped. */
+    var easing: Double = 0.0
+    var easedBefore: Double = 0.0
+    /** For how long it may still jump, though it has left the ground. */
+    var grace: Double = 0.0
+    /** For how long it still means the jump it asked for. */
+    var waiting: Double = 0.0
+    /** Whether it has been put where its entity is. */
+    var placed: Bool = false
+}
+
+/** A character came down on something, this fast. */
+@Experimental(since: "0.1")
+pack CharacterLanded {
+    var who: Entity
+    var speed: Double
+}
+
+/** How long after it walked off an edge a character may still jump, in seconds. */
+fin jumpGrace: Double = 0.1
+/** How soon the eye has forgotten a step, a second. */
+fin easingRate: Double = 16.0
+/** How long before it lands a character may already ask for a jump, in seconds. */
+fin jumpBuffer: Double = 0.14
+
+impl CharacterMotion {
+    /** Where it is drawn, [part] of the way from the step before to the last. */
+    func &.shown(part: Double): Vec3 {
+        var at = self.before + (self.place - self.before) * part
+        at.y += self.easedBefore + (self.easing - self.easedBefore) * part
+        return at
+    }
+
+    /** The way it is drawn to face. */
+    func &.shownFacing(part: Double): Double = self.facedBefore + turnTo(self.facedBefore, self.facing) * part
+
+    /** Puts it somewhere at once, standing still and facing [facing] degrees. */
+    func !.placeAt(feet: Vec3&, facing: Double) {
+        self.facing = facing
+        self.facedBefore = facing
+        self.place = feet.clone()
+        self.before = feet.clone()
+        self.velocity = ::zero
+        self.grounded = false
+        self.ground = ::invalid
+        self.easing = 0.0
+        self.easedBefore = 0.0
+        self.grace = 0.0
+        self.waiting = 0.0
+        self.placed = true
+    }
+}
+
+/** How far to turn from [from] to face [to], the short way round, in degrees. */
+func turnTo(from: Double, to: Double): Double {
+    fin apart = (to - from) * degreesToRadians
+    return atan2(sin(apart), cos(apart)) / degreesToRadians
+}
+
+/** The ground under a character. */
+pack Floor derives Clone {
+    var found: Bool = false
+    var height: Double = 0.0
+    var normal: Vec3 = ::up
+    var entity: Entity = ::invalid
+}
+
+/** One character among all it can meet, for one step. */
+pack Walk {
+    let world: World!
+    fin solids: Solids&
+    fin config: Character&
+    /** Which of [solids] are near enough to matter. */
+    fin near: Array<Int>
+    /** How far up the steepest ground it can stand on points. */
+    fin steepest: Double
+    /** From its feet to the lowest and the highest middle of its body's ball. */
+    fin low: Double
+    fin high: Double
+}
+
+/** [config]'s character at [place], who goes no farther than [far] in this step. */
+func walkOf(world: World!, solids: Solids&, config: Character&, place: Vec3&, far: Double): Walk {
+    var near: Array<Int> = []
+    for i: Int in 0..<solids.list.size {
+        fin reach = solids.list[i].reach + config.height + config.stepHeight + far
+        if (solids.list[i].center - place).lengthSquared <= reach * reach then near.add(i)
+    }
+    fin low = config.radius + max(0.0, min(config.stepHeight, config.height - 2.0 * config.radius))
+    fin high = max(low, config.height - config.radius)
+    return .(world, solids, config, take near, cos(config.slopeLimit * degreesToRadians), low, high)
+}
+
+impl Walk {
+    /**
+     * The highest ground that can be stood on under [place], from [rise] above it to
+     * [drop] below: straight down, and a little to every side, so that feet stay on
+     * an edge until most of the body has left it.
+     */
+    func !.floorUnder(place: Vec3&, rise: Double, drop: Double): Floor {
+        fin aside = self.config.radius * 0.6
+        var best: Floor = .()
+        for ray: Int in 0..<5 {
+            fin dx = if ray == 1 then aside else if ray == 2 then -aside else 0.0
+            fin dz = if ray == 3 then aside else if ray == 4 then -aside else 0.0
+            fin from: Vec3 = .(place.x + dx, place.y + rise, place.z + dz)
+            fin hit = self.look(from, .(0.0, -rise - drop, 0.0))
+            if !hit.met || hit.normal.y < self.steepest then continue
+            // Where the ground it met would be under the middle: on a slope, not as high as under a side.
+            fin height = from.y - hit.part * (rise + drop) + (hit.normal.x * dx + hit.normal.z * dz) / hit.normal.y
+            if height > place.y + rise || best.found && height <= best.height then continue
+            best = .(true, height, hit.normal.clone(), hit.entity)
+        }
+        return best
+    }
+
+    /** The first thing a ray meets, among what is near. */
+    func !.look(from: Vec3&, motion: Vec3&): RayHit {
+        var first: RayHit = .()
+        for i in self.near {
+            var hit = self.solids.list[i].struck(from, motion)
+            if hit.part < first.part then first = take hit
+        }
+        fin mesh = sweepSceneCollision(self.world, from, motion, 0.0, 0.0)
+        if mesh.hit && mesh.t < first.part then first = .(mesh.t, .(mesh.nx, mesh.ny, mesh.nz), mesh.entity)
+        if hasResource<Ground>(self.world) {
+            fin land = rayLandscape(borrowResource<Ground>(self.world).surfaces, from, motion)
+            if land.hit && land.t < first.part then first = .(land.t, .(land.nx, land.ny, land.nz), ::invalid)
+        }
+        return first
+    }
+
+    /** Whether the body has room with its feet at [place]. */
+    func &.hasRoom(place: Vec3&): Bool
+    scope return for i in self.near {
+        fin touch = self.solids.list[i].touchCapsule(place, place.y + self.low, place.y + self.high, self.config.radius)
+        if touch.depth > 0.001 then break false
+    } else true
+
+    /** Moves the body out of the solids it is in, and stops what of its speed goes into them. */
+    func &.separate(motion: CharacterMotion!) {
+        for pass: Int in 0..<4 {
+            var touched = false
+            for i in self.near {
+                fin solid = self.solids.list[i].&
+                fin place = motion.place.clone()
+                fin touch = solid.touchCapsule(place, place.y + self.low, place.y + self.high, self.config.radius)
+                if touch.depth <= 0.0 then continue
+                touched = touched || touch.depth > 0.0001
+                motion.place += self.aside(touch)
+                motion.stop(touch.normal)
+            }
+            if !touched then return
+        }
+    }
+
+    /** The way out of what [touch] tells: down from a ceiling, and otherwise over the ground. */
+    func &.aside(touch: Touch&): Vec3 {
+        fin across = sqrt(touch.normal.x * touch.normal.x + touch.normal.z * touch.normal.z)
+        if touch.normal.y < -0.7 || across < 0.2 then return touch.normal * touch.depth
+        fin far = touch.depth / (across * across)
+        return .(touch.normal.x * far, 0.0, touch.normal.z * far)
+    }
+
+    /** Goes [way], turned aside by the walls of the scene's triangle meshes. */
+    func !.sweep(motion: CharacterMotion!, way: Vec3&) {
+        fin half = (self.high - self.low) * 0.5 + self.config.radius
+        var left = way.clone()
+        for turn: Int in 0..<3 {
+            fin from: Vec3 = .(motion.place.x, motion.place.y + (self.low + self.high) * 0.5, motion.place.z)
+            fin hit = sweepSceneCollision(self.world, from, left, self.config.radius, half)
+            if !hit.hit {
+                motion.place += left
+                return
+            }
+            motion.place += left * max(0.0, hit.t - 0.001)
+            fin normal: Vec3 = .(hit.nx, hit.ny, hit.nz)
+            left *= 1.0 - hit.t
+            fin into = left.dot(normal)
+            if into < 0.0 then left -= normal * into
+            motion.stop(normal)
+        }
+    }
+
+    /** Goes [way] over the ground, in strides too short to pass through anything, with the feet on it. */
+    func !.stride(motion: CharacterMotion!, way: Vec3&) {
+        fin count = max(1, ceil(way.length / (self.config.radius * 0.5)) as Int)
+        fin part = way / (count as Double)
+        for each: Int in 0..<count {
+            fin from = motion.place.clone()
+            self.sweep(motion, part)
+            self.separate(motion)
+            if motion.grounded then self.follow(motion, from, part.length)
+        }
+    }
+
+    /** Puts feet that were on the ground on it again, up a step or down one, having gone [far] since [from]. */
+    func !.follow(motion: CharacterMotion!, from: Vec3&, far: Double) {
+        fin floor = self.floorUnder(motion.place, self.config.stepHeight, self.config.stepHeight)
+        if !floor.found {
+            motion.grounded = false
+            return
+        }
+        fin climbed = floor.height - motion.place.y
+        fin there: Vec3 = .(motion.place.x, floor.height, motion.place.z)
+        if climbed > 0.001 && !self.hasRoom(there) {
+            // No room to stand up there.
+            motion.place = from.clone()
+            motion.velocity = ::zero
+            return
+        }
+        motion.place.y = floor.height
+        if absValue(climbed) > far * 1.2 + 0.001 then motion.easing -= climbed
+        motion.standOn(floor)
+    }
+
+    /** Goes [up], or down where that is below zero, answering whether it came to stand on something. */
+    func !.fall(motion: CharacterMotion!, up: Double): Bool {
+        if up > 0.0 {
+            motion.place.y += up
+            self.separate(motion)
+            return false
+        }
+        fin floor = self.floorUnder(motion.place, self.config.stepHeight, -up)
+        motion.place.y = if floor.found then floor.height else motion.place.y + up
+        if floor.found then motion.standOn(floor)
+        self.separate(motion)
+        return floor.found
+    }
+}
+
+impl CharacterMotion {
+    /** Stands on [floor]. */
+    func !.standOn(floor: Floor&) {
+        self.grounded = true
+        self.ground = floor.entity
+        self.slope = floor.normal.clone()
+    }
+
+    /** Takes out of its speed what goes against [normal], which never throws it up. */
+    func !.stop(normal: Vec3&) {
+        fin into = self.velocity.dot(normal)
+        if into >= 0.0 then return
+        fin up = self.velocity.y
+        self.velocity -= normal * into
+        if self.velocity.y > max(up, 0.0) then self.velocity.y = max(up, 0.0)
+    }
+}
+
+/**
+ * Moves one character by one fixed step of [dt] seconds, answering how fast it
+ * landed: 0 where it did not. [carried] is how far what it stands on has moved.
+ */
+@Experimental(since: "0.1")
+func stepCharacter(walk: Walk!, motion: CharacterMotion!, intent: CharacterIntent!, gravity: Vec3&,
+                   carried: Vec3&, dt: Double): Double {
+    fin config = walk.config.&
+    motion.before = motion.place.clone()
+    motion.facedBefore = motion.facing
+    motion.easedBefore = motion.easing
+    motion.easing *= exp(-dt * easingRate)
+    motion.place += carried
+    fin stood = motion.grounded
+    motion.grace = if stood then jumpGrace else max(0.0, motion.grace - dt)
+    motion.waiting = if intent.jump then jumpBuffer else max(0.0, motion.waiting - dt)
+    intent.jump = false
+
+    fin wanted: Vec3 = .(intent.move.x, 0.0, intent.move.z)
+    fin pace = (if intent.run then config.runSpeed else config.walkSpeed) / max(1.0, wanted.length)
+    fin answer = 1.0 - exp(-dt * (if stood then config.grip else config.airGrip))
+    motion.velocity.x += (wanted.x * pace - motion.velocity.x) * answer
+    motion.velocity.z += (wanted.z * pace - motion.velocity.z) * answer
+    if motion.grace > 0.0 && motion.waiting > 0.0 {
+        motion.velocity.y = config.jumpSpeed
+        motion.grounded = false
+        motion.grace = 0.0
+        motion.waiting = 0.0
+    } else {
+        motion.velocity.y += gravity.y * dt
+    }
+
+    if motion.velocity.x * motion.velocity.x + motion.velocity.z * motion.velocity.z > 0.04 {
+        fin ahead = atan2(-motion.velocity.x, -motion.velocity.z) / degreesToRadians
+        motion.facing += turnTo(motion.facing, ahead) * (1.0 - exp(-config.turning * dt))
+    }
+
+    fin falling = -motion.velocity.y
+    walk.stride(motion, .(motion.velocity.x * dt, 0.0, motion.velocity.z * dt))
+    fin landed = !motion.grounded && walk.fall(motion, motion.velocity.y * dt)
+    if motion.grounded then motion.velocity.y = 0.0 else motion.ground = ::invalid
+    return if landed && !stood then max(0.0, falling) else 0.0
+}
+
+/** Gives a new character what it needs to move. */
+@System(phase: .FixedUpdate, runBefore: "MoveCharacters")
+func readyCharacters(world: World!, fresh: @query [Character&] without CharacterMotion) {
+    for entity in fresh.entities() {
+        world.insert(entity, CharacterMotion())
+        if !world.has<CharacterIntent>(entity) then world.insert(entity, CharacterIntent())
+    }
+}
+
+/** Moves every character by one fixed step; none while the session is not played. */
+@System(phase: .FixedUpdate, inSet: "MoveCharacters", runAfter: "GatherSolids")
+func moveCharacters(world: World!, walkers: @query [Character&, CharacterMotion!, CharacterIntent!, Transform&]) {
+    if !inPlay(world) then return
+    fin gravity = sceneGravity(world)
+    if !hasResource<Solids>(world) then insertResource(world, Solids())
+    fin dt = world.fixedTimestep
+    var landed: Array<CharacterLanded> = []
+    for entity in walkers.entities() {
+        let motion = world.edit<CharacterMotion>(entity)
+        if sitsSomewhere(world, entity) then continue
+        if !motion.placed {
+            fin pose = world.get<Transform>(entity).clone()
+            motion.placeAt(pose.translation, pose.rotation.y)
+        }
+        let solids = borrowResource<Solids>(world)
+        let config = world.get<Character>(entity)
+        fin carried = carriedBy(solids, motion)
+        var walk = walkOf(world, solids, config, motion.place, (motion.velocity.length + config.runSpeed) * dt + 0.5)
+        fin speed = stepCharacter(walk, motion, world.edit<CharacterIntent>(entity), gravity, carried, dt)
+        if speed > 0.0 then landed.add(CharacterLanded(entity, speed))
+    }
+    for each in landed then world.send(CharacterLanded(each.who, each.speed))
+}
+
+/** Puts the character [who] somewhere at once: its body, and what is drawn of it. */
+@Experimental(since: "0.1")
+func placeCharacter(world: World!, who: Entity, feet: Vec3&, facing: Double) {
+    if !world.has<CharacterMotion>(who) then world.insert(who, CharacterMotion())
+    world.edit<CharacterMotion>(who).placeAt(feet, facing)
+    if !world.has<Transform>(who) then return
+    let pose = world.edit<Transform>(who)
+    pose.translation = feet.clone()
+    pose.rotation.y = facing
+}
+
+/** How far what [motion] stands on has moved in this step. */
+func carriedBy(solids: Solids&, motion: CharacterMotion&): Vec3 {
+    if motion.grounded && motion.ground != Entity::invalid {
+        for solid in solids.list { if solid.entity == motion.ground then return solid.moved.clone() }
+    }
+    return ::zero
+}
+
+/** Puts every character's entity where it is drawn: between the last two fixed steps, by the time left over. */
+@System(phase: .Update, inSet: "ShowCharacters")
+func showCharacters(world: World!, walkers: @query [CharacterMotion&, Transform!]) {
+    fin part = clamp(world.fixedAccumulator / world.fixedTimestep, 0.0, 1.0)
+    walkers.unpack { _, motion, pose ->
+        if motion.placed {
+            pose.translation = motion.shown(part)
+            pose.rotation.y = motion.shownFacing(part)
+        }
+    }
+}
+
+test scope {
+    /** A character on a floor at 0, among [others]. */
+    func testWorld(world: World!, others: Array<Solid>, feet: Vec3): Entity {
+        var solids: Solids = .([testBox(.(0.0, -0.5, 0.0), .(50.0, 0.5, 50.0))])
+        for solid in others then solids.list.add(solid.clone())
+        insertResource(world, take solids)
+        fin pull = world.spawn()
+        world.insert(pull, Gravity())
+        fin walker = world.spawn()
+        world.insert(walker, Transform(take feet))
+        world.insert(walker, Character())
+        world.insert(walker, CharacterIntent())
+        world.insert(walker, CharacterMotion())
+        return walker
+    }
+
+    /** Lets [seconds] pass for [walker], who means to go [move]. */
+    func testWalk(world: World!, walker: Entity, move: Vec3, seconds: Double, run: Bool = false) {
+        for step: Int in 0..<round(seconds / world.fixedTimestep) as Int {
+            let intent = world.edit<CharacterIntent>(walker)
+            intent.move = move.clone()
+            intent.run = run
+            moveCharacters(world, QueryOf<Character&, CharacterMotion!, CharacterIntent!, Transform&>::provide(world))
+        }
+    }
+}
+
+test "a character comes to its pace, and to a stand" {
+    var world: World = .()
+    fin walker = testWorld(world, [], .(0.0, 0.0, 0.0))
+    testWalk(world, walker, ::zero, 0.2)
+    assert world.get<CharacterMotion>(walker).grounded panic "it stands"
+    testWalk(world, walker, .(1.0, 0.0, 0.0), 2.0)
+    fin going = world.get<CharacterMotion>(walker).clone()
+    assert absValue(going.velocity.x - 2.0) < 0.001 panic "walks: ${going.velocity.x}"
+    assert absValue(going.place.y) < 0.001 panic "on the ground"
+    assert absValue(turnTo(going.facing, -90.0)) < 0.01 panic "facing where it goes: ${going.facing}"
+    testWalk(world, walker, .(1.0, 0.0, 1.0), 2.0, run: true)
+    assert absValue(world.get<CharacterMotion>(walker).velocity.length - 4.6) < 0.001 panic "runs no faster aslant"
+    testWalk(world, walker, ::zero, 1.0)
+    assert world.get<CharacterMotion>(walker).velocity.length < 0.001 panic "stands"
+}
+
+test "a jump is as high as its speed makes it, and is told where it ends" {
+    var world: World = .()
+    fin walker = testWorld(world, [], .(0.0, 0.0, 0.0))
+    testWalk(world, walker, ::zero, 0.2)
+    world.edit<CharacterIntent>(walker).jump = true
+    var top: Double = 0
+    for step: Int in 0..<90 {
+        testWalk(world, walker, ::zero, world.fixedTimestep)
+        top = max(top, world.get<CharacterMotion>(walker).place.y)
+    }
+    fin ideal = 5.15 * 5.15 / (2.0 * 9.81)
+    assert absValue(top - ideal) < 0.05 && world.get<CharacterMotion>(walker).grounded panic "up ${top}, and down"
+    assert Received<CharacterLanded>::fromWorld(world).size >= 1 panic "told"
+}
+
+test "it climbs a step and not a wall" {
+    var world: World = .()
+    fin walker = testWorld(world, [
+        testBox(.(2.0, 0.125, 0.0), .(1.0, 0.125, 5.0))
+        testBox(.(4.0, 0.25, 0.0), .(1.0, 0.25, 5.0))
+        testBox(.(6.0, 0.5, 0.0), .(1.0, 0.5, 5.0))
+    ], .(0.0, 0.0, 0.0))
+    testWalk(world, walker, .(1.0, 0.0, 0.0), 6.0)
+    fin motion = world.get<CharacterMotion>(walker).clone()
+    assert motion.grounded && absValue(motion.place.y - 0.5) < 0.01 panic "two steps up: ${motion.place.y}"
+    assert absValue(motion.place.x - (5.0 - 0.29)) < 0.05 panic "and stopped by the wall: ${motion.place.x}"
+    assert absValue(motion.easing) < 0.001 panic "the step is behind it"
+}
+
+test "it walks up what it can stand on, and stays there" {
+    var world: World = .()
+    // Three up over six, along -Z.
+    fin walker = testWorld(world, [testBox(.(0.0, 1.5, -5.0), .(2.0, 1.5, 3.0), ramp: true)], .(0.0, 0.0, 0.0))
+    testWalk(world, walker, .(0.0, 0.0, -1.0), 2.5)
+    fin up = world.get<CharacterMotion>(walker).clone()
+    assert up.grounded && up.place.y > 1.0 panic "up the ramp: ${up.place.y} at ${up.place.z}"
+    testWalk(world, walker, ::zero, 0.5)
+    fin rested = world.get<CharacterMotion>(walker).place.clone()
+    testWalk(world, walker, ::zero, 2.0)
+    assert rested.distanceTo(world.get<CharacterMotion>(walker).place) < 0.001 panic "without sliding"
+    testWalk(world, walker, .(0.0, 0.0, 1.0), 1.0)
+    fin down = world.get<CharacterMotion>(walker).clone()
+    assert down.grounded && down.place.y < up.place.y - 0.5 panic "and keeps to it going down"
+}
+
+test "it does not walk up what is too steep" {
+    var world: World = .()
+    fin walker = testWorld(world, [testBox(.(0.0, 2.0, -4.0), .(2.0, 2.0, 1.0), ramp: true)], .(0.0, 0.0, 0.0))
+    testWalk(world, walker, .(0.0, 0.0, -1.0), 4.0, run: true)
+    fin height = world.get<CharacterMotion>(walker).place.y
+    assert height < 0.35 panic "stopped at ${height}"
+}
+
+test "a lift takes along who stands on it" {
+    var world: World = .()
+    var lift = testBox(.(0.0, 0.1, 0.0), .(1.0, 0.1, 1.0), id: 9)
+    fin walker = testWorld(world, [lift.clone()], .(0.0, 0.2, 0.0))
+    testWalk(world, walker, ::zero, 0.2)
+    // Two metres a second up, one across.
+    for step: Int in 0..<60 {
+        let solid = editResource<Solids>(world).list[1].!
+        solid.moved = .(1.0 / 60.0, 2.0 / 60.0, 0.0)
+        solid.center += solid.moved
+        testWalk(world, walker, ::zero, world.fixedTimestep)
+    }
+    fin at = world.get<CharacterMotion>(walker).clone()
+    fin carried = absValue(at.place.x - 1.0) < 0.01 && absValue(at.place.y - 2.2) < 0.01
+    assert carried && at.grounded panic "at ${at.place.x}, ${at.place.y}"
+}
+
+test "the same intents lead to the same place, and nobody moves in a pause" {
+    var one: World = .()
+    var other: World = .()
+    fin first = testWorld(one, [testBox(.(2.0, 0.1, 0.0), .(0.5, 0.1, 5.0))], .(0.0, 0.0, 0.0))
+    fin second = testWorld(other, [testBox(.(2.0, 0.1, 0.0), .(0.5, 0.1, 5.0))], .(0.0, 0.0, 0.0))
+    testWalk(one, first, .(1.0, 0.0, 0.2), 3.0)
+    for third: Int in 0..<3 then testWalk(other, second, .(1.0, 0.0, 0.2), 1.0)
+    assert one.get<CharacterMotion>(first).place == other.get<CharacterMotion>(second).place panic "to the last digit"
+    insertResource(one, Session())
+    fin held = one.get<CharacterMotion>(first).place.clone()
+    testWalk(one, first, .(1.0, 0.0, 0.0), 1.0)
+    assert held == one.get<CharacterMotion>(first).place panic "held still"
+}

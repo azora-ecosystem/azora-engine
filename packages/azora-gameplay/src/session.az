@@ -1,0 +1,172 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * What a play session is doing, and what it may do next.
+ *
+ * ```azora
+ * insertResource(world, Session("harbour"))
+ * goTo(world, .Playing)
+ *
+ * @System
+ * func celebrate(turns: Received<SessionChanged>) {
+ *     turns.forEach { turn -> if turn.to == .Completed then … }
+ * }
+ * ```
+ *
+ * A session is always in one state, and moves from it only where the rules of
+ * [Session.allows] let it: a finished run cannot be paused, a paused one cannot
+ * be won. Whoever asks for what is not allowed is told so and nothing changes,
+ * so two systems that both end the run in one frame end it once.
+ *
+ * @since 0.1.0
+ */
+module engine.gameplay.session
+
+import std.traits::Clone
+import engine.core
+import engine.ecs
+
+/** What a session is doing. */
+@Experimental(since: "0.1")
+enum SessionState: Int {
+    /** Loaded, and waiting for the player. */
+    Ready(0)
+    Playing(1)
+    Paused(2)
+    /** A shot plays, and the player only watches. */
+    Cinematic(3)
+    Completed(4)
+    Failed(5)
+}
+
+/** The run being played; a resource of the world. */
+@Experimental(since: "0.1")
+pack Session derives Clone {
+    fin level: String = ""
+    var state: SessionState = .Ready
+    /** What a pause goes back to. */
+    var held: SessionState = .Playing
+    /** Which try this is, counting from one. */
+    var attempt: Int = 1
+    /** How long this try was played, in seconds, without its pauses and shots. */
+    var played: Double = 0.0
+}
+
+/** The session went from one state to another. */
+@Experimental(since: "0.1")
+pack SessionChanged {
+    var from: SessionState
+    var to: SessionState
+}
+
+impl Session {
+    /** Whether the player is in control. */
+    prop &.playing: Bool = self.state == .Playing
+
+    /** Whether the run is over, one way or the other. */
+    prop &.over: Bool = self.state == .Completed || self.state == .Failed
+
+    /** Whether [next] may follow what the session does now. Starting over always may. */
+    func &.allows(next: SessionState): Bool = if next == .Ready then true else when self.state {
+        .Ready -> next == .Playing || next == .Cinematic
+        .Playing -> next != .Playing
+        .Paused -> next == self.held
+        .Cinematic -> next == .Playing || next == .Paused || next == .Completed
+        else -> false
+    }
+
+    /** Goes to [next] where [allows] lets it, answering whether it did. */
+    func !.go(next: SessionState): Bool {
+        if !self.allows(next) then return false
+        if next == .Paused then self.held = self.state
+        if next == .Ready {
+            if self.state != .Ready then self.attempt++
+            self.held = .Playing
+            self.played = 0.0
+        }
+        self.state = next
+        return true
+    }
+}
+
+/**
+ * Takes the world's session to [next] and tells whoever asks for
+ * [SessionChanged], answering whether it went: not where the state it is in does
+ * not lead there, nor in a world without a session.
+ */
+@Experimental(since: "0.1")
+func goTo(world: World!, next: SessionState): Bool {
+    if !hasResource<Session>(world) then return false
+    fin from = borrowResource<Session>(world).state
+    if !borrowResource<Session>(world).allows(next) then return false
+    editResource<Session>(world).go(next)
+    world.send(SessionChanged(from, next))
+    return true
+}
+
+/** Pauses the session, or goes on with it where it was paused; answers whether either happened. */
+@Experimental(since: "0.1")
+func togglePause(world: World!): Bool {
+    if !hasResource<Session>(world) then return false
+    fin state = borrowResource<Session>(world).state
+    fin held = borrowResource<Session>(world).held
+    return goTo(world, if state == .Paused then held else .Paused)
+}
+
+/** Whether the player is in control: they are, too, in a world that has no session. */
+@Experimental(since: "0.1")
+func inPlay(world: World&): Bool = !hasResource<Session>(world) || borrowResource<Session>(world).playing
+
+/** Counts the time played. */
+@System(phase: .FixedUpdate)
+func countPlayed(world: World!) {
+    if hasResource<Session>(world) && inPlay(world) then editResource<Session>(world).played += world.fixedTimestep
+}
+
+test "a session goes only where its state leads" {
+    var session: Session = .("harbour")
+    assert !session.go(.Completed) && session.state == .Ready panic "not won before it began"
+    assert session.go(.Playing) && !session.go(.Playing) panic "begun once"
+    assert session.go(.Cinematic) && session.go(.Paused) panic "a shot can be paused"
+    assert !session.go(.Playing) && session.go(.Cinematic) panic "and goes on as it was"
+    assert session.go(.Playing) && session.go(.Failed) panic "then lost"
+    assert !session.go(.Completed) && !session.go(.Paused) && session.over panic "and that is that"
+    session.played = 4.0
+    assert session.go(.Ready) && session.attempt == 2 && session.played == 0.0 panic "until it starts over"
+}
+
+test "a run ends once, whoever ends it" {
+    var world: World = .()
+    assert !goTo(world, .Playing) && inPlay(world) panic "no session, no rules"
+    insertResource(world, Session("harbour"))
+    assert !inPlay(world) && goTo(world, .Playing) && inPlay(world) panic "playing"
+    fin first = goTo(world, .Completed)
+    fin second = goTo(world, .Failed)
+    assert first && !second && borrowResource<Session>(world).state == .Completed panic "the first word counts"
+    assert Received<SessionChanged>::fromWorld(world).size == 2 panic "and is told once"
+}
+
+test "a pause is a toggle, and time stands still in it" {
+    var world: World = .()
+    insertResource(world, Session())
+    goTo(world, .Playing)
+    countPlayed(world)
+    assert togglePause(world) && !inPlay(world) panic "paused"
+    countPlayed(world)
+    assert togglePause(world) && inPlay(world) panic "and on again"
+    assert borrowResource<Session>(world).played == world.fixedTimestep panic "one step was played"
+}

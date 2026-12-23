@@ -32,10 +32,18 @@ import engine.io
 macro @children => inline "react [; &]"
 
 /**
- * Ordered engine schedule phases.
+ * When in a frame a system runs. A phase is over before the next one starts, and
+ * in it systems run in the order their decorators ask for.
  *
- * Systems in one phase may run in parallel when their ECS access sets do not
- * conflict. A phase completes before the next phase begins.
+ * | Phase | What belongs there |
+ * |---|---|
+ * | `Startup` | once, before the first frame |
+ * | `PreUpdate` | what the others will want to know: input, what arrived; it runs while the game is paused too |
+ * | `FixedUpdate` | the simulation, in steps of one length: none, one or several in a frame |
+ * | `Update` | the game |
+ * | `PostUpdate` | what follows from all that moved: cameras, attachments |
+ * | `Render…` | drawing, see each |
+ * | `Audio`, `Last` | the frame is on the screen |
  */
 @Experimental(since: "0.1")
 enum SystemPhase {
@@ -44,16 +52,26 @@ enum SystemPhase {
     Update
     PostUpdate
     FixedUpdate
-    /** Inside the 3D view, before the opaque scene: a system that draws the sky claims it with `App.beginCustomSky`. */
+    /** In the 3D view, before the opaque scene: a system that draws the sky claims it with `App.beginCustomSky`. */
     RenderSky
     /** Into the sun's sharp shadow cascade (`AzGpu.casting` is set): what casts shadows draws its depth, from the sun. */
     RenderShadow
-    /** With the opaque scene, after the built-in meshes, terrain and roads: depth tested and written (water, plants, road furniture). */
+    /**
+     * With the opaque scene, after the built-in meshes, terrain and roads: depth
+     * tested and written (water, plants, road furniture).
+     */
     RenderOpaque
-    /** After the opaque scene, its encoder ended: passes that read the scene's colour and depth and draw over it (fog, clouds). */
+    /**
+     * After the opaque scene, its encoder ended: passes that read the scene's
+     * colour and depth and draw over it (fog, clouds).
+     */
     RenderVolumes
-    /** After the view is reconstructed, at full resolution: blended effects tested against the scene's depth (rain, snow). */
+    /**
+     * After the view is reconstructed, at full resolution: blended effects tested
+     * against the scene's depth (rain, snow).
+     */
     RenderTransparent
+    /** Over the finished view: the interface. */
     Render
     /** After drawing: audio systems mix this frame's sound (it runs while paused too). */
     Audio
@@ -100,8 +118,14 @@ annot @Component for (.Pack, .Enum)
  *
  * The engine finds `@System` functions by compile-time reflection, so there is
  * no registration step and nothing to keep in step with this decorator — what
- * is written here *is* the schedule. A scheduled system takes the world and
- * nothing else: `func movement(world: World!)`.
+ * is written here *is* the schedule. A system asks for what it works with by
+ * its parameters - queries, resources, events, commands, the world itself - and
+ * is given them each time it runs:
+ *
+ * ```azora
+ * @System(phase: .FixedUpdate, runAfter: "steer")
+ * func move(bodies: @query [Position!, Velocity&] without Frozen, world: World!) { … }
+ * ```
  *
  * Ordering is declared rather than implied by declaration order. `runBefore`
  * and `runAfter` name other systems and are resolved into a topological order
@@ -157,15 +181,37 @@ annot @System for (.Func, .AsyncFunc) {
 @Experimental(since: "0.1")
 annot @Event for (.Pack, .Enum)
 
+/** What becomes of the entities linked to a target that goes away. */
+@Experimental(since: "0.1")
+enum RelationPolicy {
+    /** Their links go, and they stay: a passenger outlives the car. */
+    Detach
+    /** They go with it: a wheel does not. */
+    Despawn
+}
+
 /**
- * Marks a pack as an ECS relationship between two entities.
+ * Marks a pack as an ECS relationship between two entities, and as what a link
+ * of it carries. This one joins two junctions, and says what driving between them
+ * costs:
+ *
+ * ```azora
+ * @Relation
+ * pack Road { var cost: Double }
+ * ```
  *
  * A relation is directed and indexed both ways, so "who is my parent" and "who
  * are my children" are both constant-time without either side storing a list
  * the other has to keep in step.
  */
 @Experimental(since: "0.1")
-annot @Relation for .Pack
+annot @Relation for .Pack {
+    /** A source has one target at most, and a new link takes the place of the old. */
+    fin exclusive: Bool = false
+    /** No entity may be reached from itself, which is what makes parents a tree. */
+    fin acyclic: Bool = false
+    fin onTargetGone: RelationPolicy = .Detach
+}
 
 /** Marks a pack as application-wide ECS resource data. */
 @Experimental(since: "0.1")
@@ -176,7 +222,7 @@ annot @Resource for .Pack
 annot @Query for .Param
 
 /**
- * Frame clock injected into systems through `time: res Time`.
+ * The frame clock. A system asks for it as `time: Time&`.
  *
  * `deltaSecs` is the clamped variable timestep. `fixedDeltaSecs` is the
  * deterministic simulation step used by `.FixedUpdate`.

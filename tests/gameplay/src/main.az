@@ -1,0 +1,210 @@
+/**
+ * One run of a small level without a window, by the same keys a player would hold:
+ * on foot to a coin and into a car, past a checkpoint, saved, to the finish, and
+ * over again from the save. At any frame rate it has to come out the same.
+ */
+
+import std.io
+import std.container.array
+import std.math
+import std.string
+import std.traits::Clone
+import engine.core
+import engine.ecs
+import engine.gameplay
+import engine.input::KeyCode
+import engine.io
+import engine.landscape.staticcollision
+import engine.math
+import engine.math.vec
+import engine.physics.core::Gravity
+import engine.scene
+import engine.scene.transforms
+
+/** Keys held for a while. */
+pack Hold derives Clone {
+    fin keys: Array<KeyCode>
+    fin seconds: Double
+}
+
+/** Hands that hold the keys of a script. */
+pack Hands { var keys: Array<KeyCode> = [] }
+
+impl ActionSource for Hands {
+    func &.strength(binding: Binding&): Double
+    scope return if binding.control != .Key then 0.0
+        else for key in self.keys { if key.value == binding.code then break 1.0 } else 0.0
+}
+
+/** What happened, in order; a resource of the world. */
+pack Diary derives Clone { var lines: String = "" }
+
+func note(world: World!, line: String) {
+    let diary = editResource<Diary>(world)
+    diary.lines = if diary.lines == "" then line else "${diary.lines}; ${line}"
+}
+
+/** The simplest car there is: it goes where "forward" says, as fast as it does. */
+@Component
+pack Kart derives Clone { var speed: Double = 10.0 }
+
+@System(phase: .FixedUpdate, runBefore: "MoveCharacters")
+func driveKarts(world: World!, karts: @query [Kart&, Transform!]) {
+    if !inPlay(world) then return
+    fin gas = borrowResource<Actions>(world).value("forward")
+    for kart in karts.entities() {
+        if !playerOf(world, kart).isValid then continue
+        world.edit<Transform>(kart).translation.x += gas * world.get<Kart>(kart).speed * world.fixedTimestep
+    }
+}
+
+@System(phase: .FixedUpdate, runAfter: "MakeProgress")
+func keepDiary(
+    world: World!
+    passed: Received<CheckpointReached>
+    taken: Received<PickedUp>
+    uses: Received<Interacted>
+) {
+    passed.forEach { each -> note(world, "passed ${world.getName(each.checkpoint)}") }
+    taken.forEach { each -> note(world, "took a ${each.kind} worth ${each.worth}") }
+    uses.forEach { each -> note(world, "used ${world.getName(each.what)}") }
+    if inPlay(world) && objectivesDone(world) then goTo(world, .Completed)
+}
+
+@System(phase: .PreUpdate)
+func followRun(world: World!, turns: Received<SessionChanged>) {
+    turns.forEach { turn -> if turn.to == .Completed then note(world, "won") }
+}
+
+func named(world: World!, id: String, at: Vec3, scale: Vec3 = ::one): Entity {
+    fin made = world.spawnNamed(id)
+    world.insert(made, PersistentId(id))
+    world.insert(made, Transform(take at, ::zero, take scale))
+    return made
+}
+
+/** A street along +X: a coin, a car, a gate and a finish. */
+func buildLevel(world: World!) {
+    insertResource(world, Diary())
+    insertResource(world, footActions())
+    insertResource(world, Session("street", .Playing))
+    world.insert(world.spawn(), Gravity())
+    fin road = world.spawnNamed("road")
+    world.insert(road, Transform(.(100.0, -0.5, 0.0), ::zero, .(400.0, 1.0, 40.0)))
+    world.insert(road, Mesh3d())
+    world.insert(road, Collision(shape: .Box))
+
+    fin hero = named(world, "hero", ::zero)
+    world.insert(hero, Character())
+    world.insert(hero, Interactor())
+    world.insert(hero, TriggerProbe())
+    fin player = world.spawnNamed("player")
+    world.insert(player, Player())
+    world.insert(world.spawnNamed("camera"), FollowCamera(yaw: -90.0))
+
+    fin coin = named(world, "coin", .(3.0, 1.0, 0.0))
+    world.insert(coin, TriggerVolume(shape: .Ball))
+    world.insert(coin, Pickup(kind: "coin", worth: 5, objective: "coins"))
+
+    fin car = named(world, "car", .(8.5, 0.0, 0.0))
+    world.insert(car, Kart())
+    world.insert(car, TriggerProbe(radius: 1.0))
+    fin seat = named(world, "seat", .(0.0, 0.6, 0.0))
+    world.insert(seat, Seat(door: .(0.0, -0.6, -1.6)))
+    world.insert(seat, Interactable(prompt: "Drive"))
+    world.setParent(seat, car)
+
+    for gate: Int in 0..<2 {
+        fin name = if gate == 0 then "bridge" else "finish"
+        fin line = named(world, name, .(40.0 + gate * 40.0, 2.0, 0.0), .(0.2, 4.0, 20.0))
+        world.insert(line, TriggerVolume())
+        world.insert(line, Checkpoint(order: gate, objective: "drive"))
+    }
+    world.insert(world.spawnNamed("coins"), PersistentId("coins"))
+    world.insert(world.lookup("coins"), Objective(name: "coins", title: "Take the coin"))
+    world.insert(world.spawnNamed("drive"), PersistentId("drive"))
+    world.insert(world.lookup("drive"), Objective(name: "drive", title: "Drive to the finish", goal: 2))
+    possess(world, player, hero)
+    startObjectives(world)
+}
+
+/** Plays [script] at [rate] frames a second. */
+func play(world: World!, plan: SystemPlan&, script: Array<Hold>&, rate: Int) {
+    for hold in script {
+        for frame: Int in 0..<round(hold.seconds * rate) as Int {
+            editResource<Actions>(world).read(Hands(hold.keys.clone()))
+            world.progress(1.0 / rate)
+            runSystems(plan, world)
+        }
+    }
+}
+
+/** How things stand: where the car is to the metre, and who does what. */
+func standing(world: World!): String {
+    fin player = playerAt(world, 0)
+    fin car = world.get<Transform>(world.lookup("car")).translation.x
+    let session = borrowResource<Session>(world)
+    return "${world.getName(controlledBy(world, player))}, car at ${round(car) as Int}, " +
+        "${session.state}, played ${formatDecimal(session.played, 1)}, try ${session.attempt}"
+}
+
+/** The save at [path] with [change] made to it. */
+func rewrite(path: String, change: (String) -> String) {
+    var blob = readFile(path)
+    fin text = blob.text(0, blob.size)
+    blob.release()
+    writeTextFile(path, change(text))
+}
+
+func main() {
+    fin plan = systemPlan()
+    assert !plan.cyclic panic "the systems have an order"
+    fin path = ".azora-build/saves/run/slot.azon"
+    fin first: Array<Hold> = [
+        .([.W, .Shift], 1.75), .([], 0.25), .([.E], 0.25), .([], 0.25), .([.W], 4.0), .([], 0.5)
+    ]
+    fin second: Array<Hold> = [.([.W], 4.0), .([], 0.5)]
+
+    for rate in [30, 60, 144] {
+        var world: World = .()
+        buildLevel(world)
+        play(world, plan, first, rate)
+        println("${rate} a second: ${standing(world)}")
+        fin saved = saveGame(world, path)
+        assert saved panic "the save is written"
+        play(world, plan, second, rate)
+        println("  ${borrowResource<Diary>(world).lines}")
+        println("  ${standing(world)}")
+
+        // The same from the save, in a level built anew.
+        var again: World = .()
+        buildLevel(again)
+        fin answer = loadGame(again, path)
+        println("  loaded: ${answer}, ${standing(again)}")
+        play(again, plan, second, rate)
+        println("  ${borrowResource<Diary>(again).lines}")
+        println("  ${standing(again)}")
+        assert absValue(again.get<Transform>(again.lookup("car")).translation.x -
+            world.get<Transform>(world.lookup("car")).translation.x) < 0.000001 panic "a loaded run goes the same way"
+    }
+
+    var world: World = .()
+    buildLevel(world)
+    play(world, plan, first, 60)
+    fin player = playerAt(world, 0)
+    assert respawn(world, player) panic "there is a checkpoint"
+    fin hero = world.get<Transform>(world.lookup("hero")).translation
+    println("respawned: ${standing(world)}, hero at ${round(hero.x) as Int}")
+    saveGame(world, path)
+    saveGame(world, path)
+    rewrite(path) { text -> replace(text, "coin", "Coin") }
+    println("damaged: ${loadGame(world, path)} from the one before")
+    rewrite("${path}.previous") { text -> "" }
+    println("both damaged: ${loadGame(world, path)}")
+    println("none: ${loadGame(world, ".azora-build/nothing.azon")}")
+    goTo(world, .Ready)
+    goTo(world, .Playing)
+    play(world, plan, [.([], 0.1)], 60)
+    fin coin = world.get<Pickup>(world.lookup("coin")).taken
+    println("started over: ${standing(world)}, coin taken: ${coin}, done: ${objectivesDone(world)}")
+}

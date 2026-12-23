@@ -1,0 +1,201 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * Copies: another entity like this one, with everything that is its.
+ *
+ * ```azora
+ * fin prefab = world.lookup("lamp post")
+ * for at in corners {
+ *     fin lamp = world.cloneTree(prefab)
+ *     world.edit<Transform>(lamp).translation = at
+ * }
+ * ```
+ *
+ * What is copied is every component whose type is a `@Component` that can be
+ * cloned. One that cannot - a buffer on the graphics card, a voice being played -
+ * belongs to the first, and the systems that made it make the copy its own.
+ *
+ * Links go along: one between two entities of the tree is copied as one between
+ * their copies, and one from the tree to somebody outside leads the copy to the
+ * same somebody, or is left out, as [OutsideLinks] says. As with components, the
+ * relation's type is one that can be cloned.
+ *
+ * @since 0.1.0
+ */
+module engine.ecs.copy
+
+import std.container.array
+import std.reflection
+import std.traits::{Copy, Clone}
+import engine.core
+import engine.ecs.component
+import engine.ecs.entity
+import engine.ecs.key
+import engine.ecs.link
+import engine.ecs.relation
+import engine.ecs.storage
+import engine.ecs.world
+
+/** What becomes of a link that leads out of what is copied. */
+@Experimental(since: "0.1")
+enum OutsideLinks {
+    /** The copy is linked to the same entity. */
+    Keep
+    /** The copy has no such link. */
+    Drop
+}
+
+/** Who is copied, and into whom. */
+pack CopyMap {
+    /** The ids of those copied, every parent before its children. */
+    var sources: Array<Int> = []
+    /** The copy of each of them. */
+    var made: Array<Entity> = []
+    /** The id of each one's copy, by the id copied and one more than it is; 0 for who is not copied. */
+    var copies: Array<Int> = []
+}
+
+impl World {
+    /** A new entity with a copy of what [source] has; its children stay its own. Invalid where it is gone. */
+    @ProvidesAccess
+    func !.cloneEntity(source: Entity, outside: OutsideLinks = .Keep): Entity {
+        if !self.isAlive(source) then return Entity::invalid
+        var map: CopyMap = .()
+        map.sources.add(source.id)
+        return self.copyAll(map, outside)
+    }
+
+    /**
+     * A copy of [source] and of all who are under it, however deep. The copy is
+     * nobody's child; [setParent] gives it a place. Invalid where [source] is gone.
+     */
+    @ProvidesAccess
+    func !.cloneTree(source: Entity, outside: OutsideLinks = .Keep): Entity {
+        if !self.isAlive(source) then return Entity::invalid
+        var map: CopyMap = .()
+        map.sources.add(source.id)
+        // The list grows as it is walked; a tree has no more entities than its world.
+        for next: Int in 0..<self.count {
+            if next == map.sources.size then break
+            for child in self.childrenOf(self.entityAt(map.sources[next])) then map.sources.add(child.id)
+        }
+        return self.copyAll(map, outside)
+    }
+
+    /** Makes a copy of everybody [map] lists, answering the first one's. */
+    @ProvidesAccess
+    func !.copyAll(map: CopyMap!, outside: OutsideLinks): Entity {
+        map.copies = .() * self.entityCount
+        for id in map.sources {
+            fin copied = self.spawnNamed(self.names[id])
+            if self.prefabs[id] then self.markPrefab(copied)
+            map.copies[id] = copied.id + 1
+            map.made.add(copied)
+        }
+        for id in map.sources {
+            fin parent = self.hierarchy.targetOf(id)
+            // The first one's own parent is not of the tree.
+            if parent < 0 || parent >= map.copies.size || map.copies[parent] == 0 then continue
+            self.hierarchy.link(map.copies[id] - 1, map.copies[parent] - 1)
+        }
+        inline for C in reflect<*>.withAnnot<Component> {
+            inline if C is Clone then copyRows<C>(ensureStorage<C>(self), map)
+        }
+        inline for R in reflect<*>.withAnnot<Relation> {
+            inline if R is Clone then copyLinks<R>(linksOf<R>(self), map, outside)
+        }
+        self.revision++
+        return map.made[0]
+    }
+}
+
+/** Gives every copy its own of what [store] holds for whom it is a copy of. */
+func<T: Clone> copyRows(store: Storage<T>!, map: CopyMap&) {
+    if store.size == 0 then return
+    for i: Int in 0..<map.sources.size {
+        fin id = map.sources[i]
+        if store.present.has(id)
+        then storageInsert<T>(store, map.made[i], store.values[storageRow<T>(store, id)].clone())
+    }
+}
+
+/** Links the copies as those they are copies of are linked. */
+func<R: Clone> copyLinks(links: Links<R>!, map: CopyMap&, outside: OutsideLinks) {
+    if links.index.count == 0 then return
+    for id in map.sources {
+        // The links there are now; those made here come after them.
+        var from: Array<Int> = []
+        var link = links.index.firstLinkOf(id)
+        while link >= 0 {
+            from.add(link)
+            link = links.index.sourceNext[link]
+        }
+        for each in from {
+            fin target = links.index.targets[each]
+            fin copied = if target < map.copies.size then map.copies[target] - 1 else -1
+            if copied < 0 && outside == .Drop then continue
+            linkWith<R>(links, map.copies[id] - 1, if copied < 0 then target else copied, links.values[each].clone())
+        }
+    }
+}
+
+test scope {
+    @Component
+    pack TestLamp derives Clone { var colour: String = "" }
+
+    @Component
+    pack TestVoice { var handle: Int = 0 }
+
+    @Relation
+    pack TestWiredTo derives (Copy, Clone) { var ohms: Int = 0 }
+}
+
+test "a tree is copied whole, and stands on its own" {
+    var world: World = .()
+    fin mains = world.spawnNamed("mains")
+    fin post = world.spawnNamed("post")
+    fin lamp = world.spawnNamed("lamp")
+    fin switch = world.spawnNamed("switch")
+    world.setParent(lamp, post)
+    world.setParent(switch, post)
+    world.setParent(post, mains)
+    world.insert(lamp, TestLamp("amber"))
+    world.insert(lamp, TestVoice(7))
+    world.relate(lamp, switch, TestWiredTo(3))
+    world.relate(switch, mains, TestWiredTo(5))
+    fin copied = world.cloneTree(post)
+    assert world.count == 7 && world.getName(copied) == "post" && !world.getParent(copied).isValid panic "three more"
+    fin children = world.childrenOf(copied)
+    assert children.size == 2 && world.getName(children[0]) == "lamp" panic "in the same order"
+    world.edit<TestLamp>(children[0]).colour = "blue"
+    assert world.get<TestLamp>(lamp).colour == "amber" && !world.has<TestVoice>(children[0]) panic "each its own"
+    assert world.isRelated<TestWiredTo>(children[0], children[1]) &&
+        world.relation<TestWiredTo>(children[0], children[1]).ohms == 3 panic "wired as they were"
+    assert !world.isRelated<TestWiredTo>(children[0], switch) && world.isRelated<TestWiredTo>(children[1], mains) &&
+        world.countTo<TestWiredTo>(mains) == 2 panic "to each other, and to the same mains"
+}
+
+test "links that lead out can be left out" {
+    var world: World = .()
+    fin mains = world.spawn()
+    fin lamp = world.spawn()
+    world.relate(lamp, mains, TestWiredTo(1))
+    fin copied = world.cloneEntity(lamp, .Drop)
+    assert world.isAlive(copied) && world.countTo<TestWiredTo>(mains) == 1 panic "only the first is wired"
+    world.despawn(lamp)
+    assert !world.cloneEntity(lamp).isValid panic "who is gone cannot be copied"
+}

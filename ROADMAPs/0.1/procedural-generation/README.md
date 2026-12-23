@@ -6,7 +6,7 @@
 
 **Baseline.** `WorldRecipe` and `WorldPlan` already describe settlement layout, roads, buildings and forest generation. The goal is a procedural workflow in which project authors write reusable generators in `.az` and inspect the resulting data in Studio.
 
-**Related work** · [Full ECS with Relations](../ecs-relations/README.md) · [Non-Heightfield Terrain](../terrain/README.md) · [Road System](../roads/README.md) · [Foliage and Vegetation Builder](../vegetation/README.md) · [World Partition](../world-partition/README.md)
+**Related work** · [Full ECS with Relations](../ecs/README.md) · [Non-Heightfield Terrain](../terrain/README.md) · [Road System](../roads/README.md) · [Foliage and Vegetation Builder](../vegetation/README.md) · [World Partition](../world-partition/README.md)
 
 **Studio starting point** — `azora-studio/native/src/worldtools.az` in the sibling workspace.
 

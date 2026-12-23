@@ -6,7 +6,7 @@
 
 **Baseline.** The engine records `Impact3D`, exposes breakable facings and crumple zones, and can represent triangular fracture cells. The 0.1 goal is hierarchical rigid-body fracture with editable physical support.
 
-**Related work** · [Full ECS with Relations](../ecs-relations/README.md) · [World Partition](../world-partition/README.md) · [Particle Effects](../particles/README.md) · [Procedural Audio](../procedural-audio/README.md)
+**Related work** · [Full ECS with Relations](../ecs/README.md) · [World Partition](../world-partition/README.md) · [Particle Effects](../particles/README.md) · [Procedural Audio](../procedural-audio/README.md)
 
 **Studio starting point** — `azora-studio/native/src/viewport.az` in the sibling workspace.
 

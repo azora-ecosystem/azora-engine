@@ -6,7 +6,7 @@
 
 **Baseline.** Existing sources cover sprite sheets, flipbooks, animation events, 2D contact queries, layered maps, parallax, isometric and hex coordinates. [Tile ECS](../../../packages/azora-tilemap/src/ecs.az) already separates static cells from behavior-bearing entities. Build on that split. Provide animation sources, sequences, directional variants, state graphs and notifications. Implement the runtime in Azora ECS.
 
-**Related work** · [ECS](../ecs-relations/README.md) · [Gameplay](../gameplay/README.md) · [Reactive UI](../reactive-ui-builder/README.md) · [Strata](../strata-materials/README.md) · [Audio](../procedural-audio/README.md)
+**Related work** · [ECS](../ecs/README.md) · [Gameplay](../gameplay/README.md) · [Reactive UI](../reactive-ui-builder/README.md) · [Strata](../strata-materials/README.md) · [Audio](../procedural-audio/README.md)
 
 **Studio starting point** — `azora-studio/native/src/viewport.az` in the sibling workspace.
 

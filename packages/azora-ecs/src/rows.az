@@ -1,0 +1,128 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * The entities a query found, before anything of theirs is read.
+ *
+ * Finding them is work on sets: who is in the scene, and has this, and that, and
+ * not the other. [Rows] holds such a set the way it is walked - sixty-four
+ * entities to a word, and only the words with anybody in them.
+ *
+ * @since 0.1.0
+ */
+module engine.ecs.rows
+
+import std.container.array
+import std.math::{trailingZeros, bitCount}
+import engine.ecs.presence
+
+/** A set of entity ids, in ascending order, to be made smaller and then walked. */
+pack Rows {
+    /** Which word of ids each of [bits] is: the ids `word * 64` and on. */
+    var words: Array<Int> = []
+    var bits: Array<Long> = []
+}
+
+impl Rows {
+    /** Those who are in both sets. Costs what the smaller one does. */
+    func common(one: Presence&, other: Presence&): Rows
+    scope return if one.count <= other.count then ::walk(one, other) else ::walk(other, one)
+
+    /** Those of [fewer] who are in [more] too. */
+    func walk(fewer: Presence&, more: Presence&): Rows {
+        var rows: Rows = .()
+        for group: Int in 0..<fewer.summary.size {
+            var occupied = fewer.summary[group]
+            while occupied != 0 {
+                fin word = (group << 6) + trailingZeros(occupied)
+                occupied &= occupied - 1
+                fin bits = fewer.words[word] & more.wordAt(word)
+                if bits != 0 {
+                    rows.words.add(word)
+                    rows.bits.add(bits)
+                }
+            }
+        }
+        return rows
+    }
+
+    /** Leaves only those who are in [present]. */
+    func !.keep(present: Presence&)
+    scope for i: Int in 0..<self.words.size then self.bits[i] &= present.wordAt(self.words[i])
+
+    /** Leaves only those who are not in [present]. */
+    func !.drop(present: Presence&)
+    scope for i: Int in 0..<self.words.size then self.bits[i] &= ~present.wordAt(self.words[i])
+
+    /** Leaves out those whom [narrow], given these rows, leaves in. */
+    func !.dropThose(narrow: inline (Rows!) -> Unit) {
+        var those = self.copied()
+        narrow(those)
+        for i: Int in 0..<self.words.size then self.bits[i] &= ~those.bits[i]
+    }
+
+    /** Adds those of [rows] whom [narrow], given [rows], leaves in. These rows were made of [rows]. */
+    func !.addThose(rows: Rows&, narrow: inline (Rows!) -> Unit) {
+        var those = rows.copied()
+        narrow(those)
+        for i: Int in 0..<self.words.size then self.bits[i] |= those.bits[i]
+    }
+
+    /** Adds those of [rows] who are in [present]. These rows were made of [rows]. */
+    func !.addCommon(rows: Rows&, present: Presence&)
+    scope for i: Int in 0..<self.words.size then self.bits[i] |= rows.bits[i] & present.wordAt(self.words[i])
+
+    /** These rows with nobody in them, for others to be added. */
+    func &.nobody(): Rows {
+        var bits: Array<Long> = .() * self.words.size
+        return .(self.words.clone(), take bits)
+    }
+
+    func &.copied(): Rows = .(self.words.clone(), self.bits.clone())
+
+    /** How many there are. */
+    prop &.count: Int {
+        var total = 0
+        for word in self.bits then total += bitCount(word)
+        return total
+    }
+
+    func &.has(id: Int): Bool {
+        for i: Int in 0..<self.words.size then
+            if self.words[i] == id >> 6 then return (self.bits[i] & bitAt(id)) != 0
+        return false
+    }
+}
+
+test "rows are who is in both sets, and stay so as they shrink" {
+    var some: Presence = .()
+    var others: Presence = .()
+    for i: Int in 0..<1000 {
+        if i % 2 == 0 then some.add(i)
+        if i % 3 == 0 then others.add(i * 10)
+    }
+    var rows = Rows::common(some, others)
+    assert rows.count == 34 && rows.has(990) && !rows.has(3) panic "found ${rows.count}"
+    var fours: Presence = .()
+    for i: Int in 0..<1000 then if i % 4 == 0 then fours.add(i)
+    var sum = rows.nobody()
+    sum.addCommon(rows, fours)
+    fin shared = sum.count
+    sum.addThose(rows) { those -> those.drop(fours) }
+    assert shared > 0 && shared < 34 && sum.count == 34 panic "each is in one of the two"
+    rows.dropThose { those -> those.keep(fours) }
+    assert rows.count == 34 - shared && !rows.has(60) && rows.has(30) panic "and the others are left"
+}

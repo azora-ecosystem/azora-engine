@@ -1,0 +1,345 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * What a body can stand on, run into and be hidden behind.
+ *
+ * A [Solid] is a box or a ramp turned any way, as the scene's `Collision`
+ * components of those shapes describe it. Two questions are asked of one: how a
+ * standing capsule touches it, and where a ray meets it. Both are answered in
+ * the solid's own axes, where it is not turned.
+ *
+ * @since 0.1.0
+ */
+module engine.gameplay.solids
+
+import std.container.array
+import std.math
+import std.traits::{Copy, Clone}
+import engine.core
+import engine.ecs
+import engine.landscape.staticcollision::{Collision, CollisionShape}
+import engine.math
+import engine.math.vec
+import engine.scene
+import engine.scene.transforms
+
+/** A box or a ramp in the world, turned but never slanted. */
+@Experimental(since: "0.1")
+pack Solid derives Clone {
+    fin entity: Entity
+    /** Whether its upper face falls from its far edge to the near one, along its own Z. */
+    fin ramp: Bool
+    var center: Vec3
+    /** Its own axes in the world, each one long. */
+    fin right: Vec3
+    fin up: Vec3
+    fin back: Vec3
+    /** Half its size along each. */
+    fin half: Vec3
+    /** How far it moved in the last fixed step: a lift, a ferry. */
+    var moved: Vec3 = ::zero
+}
+
+/** How a body touches a solid. */
+@Experimental(since: "0.1")
+pack Touch derives Clone {
+    /** How deep they are in each other; below zero, how far apart. */
+    var depth: Double
+    /** Out of the solid, one long. */
+    var normal: Vec3
+}
+
+impl Solid {
+    /** How far from its center its farthest corner is. */
+    prop &.reach: Double = self.half.length
+
+    /** [point] in the solid's own axes, from its center. */
+    func &.toOwn(point: Vec3&): Vec3 {
+        fin from = point - self.center
+        return .(from.dot(self.right), from.dot(self.up), from.dot(self.back))
+    }
+
+    /** The [direction] of the solid's own axes, in the world. */
+    func &.toWorld(direction: Vec3&): Vec3 =
+        self.right * direction.x + self.up * direction.y + self.back * direction.z
+
+    /** How high the solid is at [z], in its own axes: all along for a box, falling for a ramp. */
+    func &.topAt(z: Double): Double = if self.ramp then -self.half.y * z / self.half.z else self.half.y
+
+    /** Whether [own], in the solid's axes, is within it. */
+    func &.holds(own: Vec3&): Bool = absValue(own.x) <= self.half.x && absValue(own.z) <= self.half.z &&
+        own.y >= -self.half.y && own.y <= self.topAt(own.z)
+
+    /** The point of the solid nearest to [own], both in its own axes. */
+    func &.nearest(own: Vec3&): Vec3 {
+        fin inBox: Vec3 = .(
+            clamp(own.x, -self.half.x, self.half.x)
+            clamp(own.y, -self.half.y, self.half.y)
+            clamp(own.z, -self.half.z, self.half.z)
+        )
+        if !self.ramp || inBox.y <= self.topAt(inBox.z) && own.y <= self.topAt(own.z) then return inBox
+        // Above the slope: the nearest point of it is straight along its normal, or on one of its edges.
+        fin length = sqrt(self.half.y * self.half.y + self.half.z * self.half.z)
+        fin along = clamp((own.z * self.half.z - own.y * self.half.y) / length, -length, length)
+        return .(inBox.x, -along * self.half.y / length, along * self.half.z / length)
+    }
+
+    /** The shortest way out for [own], which is inside: how far it is, and where to. */
+    func &.wayOut(own: Vec3&): Touch {
+        var exit: Touch = .(self.half.x - absValue(own.x), .(if own.x < 0.0 then -1.0 else 1.0, 0.0, 0.0))
+        fin down = own.y + self.half.y
+        if down < exit.depth then exit = .(down, .(0.0, -1.0, 0.0))
+        fin far = own.z + self.half.z
+        if far < exit.depth then exit = .(far, .(0.0, 0.0, -1.0))
+        if self.ramp {
+            fin length = sqrt(self.half.y * self.half.y + self.half.z * self.half.z)
+            fin above = -(own.y * self.half.z + own.z * self.half.y) / length
+            if above <= exit.depth then exit = .(above, .(0.0, self.half.z / length, self.half.y / length))
+            return exit
+        }
+        fin above = self.half.y - own.y
+        if above <= exit.depth then exit = .(above, .(0.0, 1.0, 0.0))
+        fin near = self.half.z - own.z
+        if near < exit.depth then exit = .(near, .(0.0, 0.0, 1.0))
+        return exit
+    }
+
+    /** How a ball of [radius] around [point] touches the solid. */
+    func &.touchBall(point: Vec3&, radius: Double): Touch {
+        fin own = self.toOwn(point)
+        if self.holds(own) {
+            fin exit = self.wayOut(own)
+            return .(exit.depth + radius, self.toWorld(exit.normal))
+        }
+        fin gap = own - self.nearest(own)
+        fin distance = gap.length
+        return .(radius - distance, self.toWorld(gap / distance))
+    }
+
+    /**
+     * How a standing capsule touches the solid: a ball of [radius] at every
+     * height from [low] up to [high], in the world, above [place].
+     */
+    func &.touchCapsule(place: Vec3&, low: Double, high: Double, radius: Double): Touch {
+        // Of a line and a convex body, going from one's nearest point to the other's and back ends at the nearest two.
+        var at: Vec3 = .(place.x, clamp(self.center.y, low, high), place.z)
+        for step: Int in 0..<6 {
+            fin own = self.toOwn(at)
+            if self.holds(own) then break
+            fin near = self.center + self.toWorld(self.nearest(own))
+            fin height = clamp(near.y, low, high)
+            if absValue(height - at.y) < 0.00001 then break
+            at.y = height
+        }
+        return self.touchBall(at, radius)
+    }
+
+    /**
+     * Where a ray from [from] along [motion] meets the solid grown by [margin].
+     * One that starts inside meets it at once, on no face of it.
+     */
+    func &.struck(from: Vec3&, motion: Vec3&, margin: Double = 0.0): RayHit {
+        fin start = self.toOwn(from)
+        fin way: Vec3 = .(motion.dot(self.right), motion.dot(self.up), motion.dot(self.back))
+        var span: RaySpan = .()
+        span.between(start.x, way.x, self.half.x + margin, .(1.0, 0.0, 0.0))
+        span.between(start.y, way.y, self.half.y + margin, .(0.0, 1.0, 0.0))
+        span.between(start.z, way.z, self.half.z + margin, .(0.0, 0.0, 1.0))
+        if self.ramp {
+            fin length = sqrt(self.half.y * self.half.y + self.half.z * self.half.z)
+            fin slope: Vec3 = .(0.0, self.half.z / length, self.half.y / length)
+            span.below(start.dot(slope) - margin, way.dot(slope), slope)
+        }
+        return if span.enter > span.exit then .() else .(span.enter, self.toWorld(span.face), self.entity)
+    }
+}
+
+/** Where a ray met something. */
+@Experimental(since: "0.1")
+pack RayHit derives Clone {
+    /** How much of the ray is before it; 1 where it met nothing. */
+    var part: Double = 1.0
+    /** Out of what it met; nothing where the ray started inside. */
+    var normal: Vec3 = ::zero
+    var entity: Entity = ::invalid
+}
+
+impl RayHit {
+    prop &.met: Bool = self.part < 1.0
+}
+
+/** The part of a ray that may still be inside, as parts of its length. */
+pack RaySpan derives Clone {
+    var enter: Double = 0.0
+    var exit: Double = 1.0
+    /** Out of the face it enters by. */
+    var face: Vec3 = ::zero
+}
+
+impl RaySpan {
+    /** Keeps what lies within [half] of the middle along [axis], of a ray that is at [start] and goes [way]. */
+    func !.between(start: Double, way: Double, half: Double, axis: Vec3&) {
+        self.below(start - half, way, axis)
+        self.below(-start - half, -way, -axis)
+    }
+
+    /** Keeps what lies below a plane the ray starts [above] and leaves by [way], facing [normal]. */
+    func !.below(above: Double, way: Double, normal: Vec3&) {
+        if absValue(way) < 0.000000001 {
+            if above > 0.0 then self.exit = -1.0
+            return
+        }
+        fin at = -above / way
+        if way > 0.0 {
+            self.exit = min(self.exit, at)
+        } else if at > self.enter {
+            self.enter = at
+            self.face = normal.clone()
+        }
+    }
+}
+
+/** Every box and ramp near the players; a resource of the world, kept by [gatherSolids]. */
+@Experimental(since: "0.1")
+pack Solids derives Clone {
+    var list: Array<Solid> = []
+}
+
+impl Solids {
+    /** Where a ray from [from] along [motion] first meets a solid grown by [margin], other than [besides]. */
+    func &.struck(from: Vec3&, motion: Vec3&, margin: Double = 0.0, besides: Entity = ::invalid): RayHit {
+        var first: RayHit = .()
+        for solid in self.list {
+            if solid.entity == besides then continue
+            var hit = solid.struck(from, motion, margin)
+            if hit.part < first.part then first = take hit
+        }
+        return first
+    }
+}
+
+/** [entity]'s `Collision` as a solid, or nothing where it is neither a box nor a ramp of some size. */
+@Experimental(since: "0.1")
+func solidOf(world: World!, entity: Entity): Solid? {
+    fin shape = world.get<Collision>(entity).shape
+    if shape == .TriangleMesh || !world.has<Mesh3d>(entity) then return null
+    fin half = world.get<Mesh3d>(entity).size * 0.5
+    fin at = worldMatrix(world, entity)
+    fin right: Vec3 = .(at.m00, at.m10, at.m20)
+    fin up: Vec3 = .(at.m01, at.m11, at.m21)
+    fin back: Vec3 = .(at.m02, at.m12, at.m22)
+    fin size: Vec3 = .(right.length, up.length, back.length)
+    if size.x * size.y * size.z * half <= 0.0 then return null
+    fin center: Vec3 = .(at.m03, at.m13, at.m23)
+    return Solid(entity, shape == .Ramp, center, right / size.x, up / size.y, back / size.z, size * half)
+}
+
+/**
+ * Finds the scene's solids again before each fixed step, and how far each has
+ * moved since the one before.
+ */
+@System(phase: .FixedUpdate, inSet: "GatherSolids")
+func gatherSolids(world: World!, colliders: @query [Collision&]) {
+    if !hasResource<Solids>(world) then insertResource(world, Solids())
+    var found: Array<Solid> = []
+    for entity in colliders.entities() {
+        if !world.get<Collision>(entity).enabled then continue
+        fin made = solidOf(world, entity)
+        if made != null then found.add(take made)
+    }
+    let solids = editResource<Solids>(world)
+    // The two lists are in one order, but for who came and went.
+    var before = 0
+    for i: Int in 0..<found.size {
+        for j: Int in 0..<solids.list.size {
+            fin at = (before + j) % solids.list.size
+            if solids.list[at].entity == found[i].entity {
+                found[i].moved = found[i].center - solids.list[at].center
+                before = at + 1
+                break
+            }
+        }
+    }
+    solids.list = take found
+}
+
+exposed test scope {
+    func testBox(center: Vec3, half: Vec3, ramp: Bool = false, id: Int = 7): Solid =
+        .(Entity(id, 0), ramp, take center, .(1.0, 0.0, 0.0), .(0.0, 1.0, 0.0), .(0.0, 0.0, 1.0), take half)
+}
+
+test "a ball beside, above and inside a box" {
+    fin box = testBox(::zero, .(1.0, 0.5, 2.0))
+    fin beside = box.touchBall(.(1.5, 0.0, 0.0), 0.3)
+    assert absValue(beside.depth + 0.2) < 0.000001 && beside.normal.x == 1.0 panic "apart: ${beside.depth}"
+    fin above = box.touchBall(.(0.0, 0.7, 0.0), 0.3)
+    assert absValue(above.depth - 0.1) < 0.000001 && above.normal.y == 1.0 panic "resting: ${above.depth}"
+    fin inside = box.touchBall(.(0.0, 0.4, 0.0), 0.3)
+    assert absValue(inside.depth - 0.4) < 0.000001 && inside.normal.y == 1.0 panic "up is the way out: ${inside.depth}"
+}
+
+test "a ramp is touched along its slope" {
+    // Two high at its far end, falling over four.
+    fin ramp = testBox(.(0.0, 1.0, 0.0), .(1.0, 1.0, 2.0), ramp: true)
+    fin slope = sqrt(5.0)
+    fin above = ramp.touchBall(.(0.0, 2.0, 0.0), 0.5)
+    fin away = above.normal.distanceTo(.(0.0, 2.0 / slope, 1.0 / slope))
+    assert away < 0.000001 panic "straight out of the slope"
+    assert absValue(above.depth - (0.5 - 2.0 / slope)) < 0.000001 panic "how near: ${above.depth}"
+    fin behind = ramp.touchBall(.(0.0, 1.0, -2.2), 0.3)
+    assert behind.normal.z == -1.0 && absValue(behind.depth - 0.1) < 0.000001 panic "its far face is a wall"
+    fin front = ramp.touchBall(.(0.0, 1.0, 1.9), 0.3)
+    assert front.depth < 0.0 panic "and there is nothing above its foot"
+}
+
+test "a capsule touches with whatever part of it is nearest" {
+    fin ledge = testBox(.(1.0, 1.6, 0.0), .(0.5, 0.1, 1.0))
+    fin head = ledge.touchCapsule(.(0.3, 0.0, 0.0), 0.3, 1.5, 0.3)
+    assert absValue(head.depth - 0.1) < 0.000001 panic "at the head: ${head.depth}"
+    assert absValue(head.normal.x + 1.0) < 0.000001 panic "away from it"
+    fin feet = testBox(.(0.0, -0.5, 0.0), .(5.0, 0.5, 5.0)).touchCapsule(.(0.0, 0.0, 0.0), 0.3, 1.5, 0.3)
+    assert absValue(feet.depth) < 0.000001 && feet.normal.y == 1.0 panic "at the feet: ${feet.depth}"
+}
+
+test "a ray stops where a solid begins, and tells which way that faces" {
+    var solids: Solids = .([testBox(.(0.0, 1.0, -5.0), .(1.0, 1.0, 1.0))])
+    fin eye: Vec3 = .(0.0, 1.0, 0.0)
+    fin ahead = solids.struck(eye, .(0.0, 0.0, -10.0))
+    assert absValue(ahead.part - 0.4) < 0.000001 && ahead.normal.z == 1.0 panic "four of ten"
+    assert absValue(solids.struck(eye, .(0.0, 0.0, -10.0), 0.5).part - 0.35) < 0.000001 panic "less a margin"
+    assert !solids.struck(eye, .(0.0, 0.0, 10.0)).met panic "nothing behind"
+    solids.list.add(testBox(.(0.0, 1.0, 5.0), .(1.0, 1.0, 1.0), ramp: true))
+    assert absValue(solids.struck(eye, .(0.0, 0.0, 10.0)).part - 0.4) < 0.000001 panic "the back of a ramp"
+    fin slope = solids.struck(.(0.0, 3.0, 5.0), .(0.0, -4.0, 0.0))
+    assert absValue(slope.part - 0.5) < 0.000001 && slope.normal.y > 0.7 && slope.normal.z > 0.7 panic "and its slope"
+    fin inside = solids.struck(.(0.0, 1.0, -5.0), .(0.0, 0.0, 9.0))
+    assert inside.part == 0.0 && inside.normal == Vec3::zero panic "from inside there is no face"
+}
+
+test "solids are found, and known by how they move" {
+    var world: World = .()
+    fin lift = world.spawn()
+    world.insert(lift, Transform(.(0.0, 1.0, 0.0), .(0.0, 90.0, 0.0), .(4.0, 0.2, 2.0)))
+    world.insert(lift, Mesh3d())
+    world.insert(lift, Collision(shape: .Box))
+    gatherSolids(world, QueryOf<Collision&>::provide(world))
+    world.edit<Transform>(lift).translation.y = 1.25
+    gatherSolids(world, QueryOf<Collision&>::provide(world))
+    fin solid = borrowResource<Solids>(world).list[0].&
+    assert solid.moved.y == 0.25 && solid.half.x == 2.0 * world.get<Mesh3d>(lift).size panic "a lift, ${solid.half.x}"
+    assert absValue(solid.right.z + 1.0) < 0.000001 panic "turned, ${solid.right.z}"
+}

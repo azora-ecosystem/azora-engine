@@ -1,0 +1,242 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * Places that notice who comes and goes.
+ *
+ * A [TriggerVolume] is a box or a ball, placed, turned and sized by its entity's
+ * `Transform`; it stops nobody. A [TriggerProbe] is on whoever is to be noticed. A
+ * probe is followed from where it was to where it is, so one that crosses a volume
+ * between two steps has still been in it.
+ *
+ * @since 0.1.0
+ */
+module engine.gameplay.triggers
+
+import std.container.array
+import std.math
+import std.serializer::SerialIgnore
+import std.traits::Clone
+import engine.core
+import engine.ecs
+import engine.gameplay.solids
+import engine.math
+import engine.math.vec
+import engine.scene
+import engine.scene.transforms
+
+/** What a trigger is shaped like. */
+@Experimental(since: "0.1")
+@SceneEnum
+enum TriggerShape: Int {
+    /** As long, high and wide as the entity's scale, around its place. */
+    Box(0)
+    /** As wide as the largest of the entity's scale. */
+    Ball(1)
+}
+
+/** A place that notices probes. */
+@Experimental(since: "0.1")
+@Component
+@Inspectable(title: "Trigger volume", icon: "box-select", category: "Gameplay", order: 27)
+pack TriggerVolume derives Clone {
+    var enabled: Bool = true
+    var shape: TriggerShape = .Box
+}
+
+/** Something that triggers notice: a ball around its entity's place. */
+@Experimental(since: "0.1")
+@Component
+@Inspectable(title: "Trigger probe", icon: "radar", category: "Gameplay", order: 28)
+pack TriggerProbe derives Clone {
+    @Range(min: 0.0, max: 100.0, step: 0.05)
+    var radius: Double = 0.3
+    /** How high above its entity's place it is. */
+    @Range(min: -10.0, max: 10.0, step: 0.05)
+    var above: Double = 0.9
+    /** Where it was in the last step, once it was somewhere. */
+    @SerialIgnore
+    var last: Vec3 = ::zero
+    @SerialIgnore
+    var placed: Bool = false
+}
+
+/** A probe is in a volume. */
+@Experimental(since: "0.1")
+@Relation
+pack Inside
+
+/** A probe came into a volume. */
+@Experimental(since: "0.1")
+pack TriggerEntered {
+    var who: Entity
+    var volume: Entity
+}
+
+/** A probe went out of a volume, or the volume was switched off around it. */
+@Experimental(since: "0.1")
+pack TriggerLeft {
+    var who: Entity
+    var volume: Entity
+}
+
+/** Forgets where [who] was, so that nothing between there and where it is put is crossed. */
+@Experimental(since: "0.1")
+func forgetWay(world: World!, who: Entity) {
+    if world.has<TriggerProbe>(who) then world.edit<TriggerProbe>(who).placed = false
+}
+
+/** A volume as it is in this step. */
+pack Zone {
+    var solid: Solid
+    var ball: Bool
+}
+
+func zoneOf(world: World!, entity: Entity): Zone {
+    fin at = worldMatrix(world, entity)
+    fin right: Vec3 = .(at.m00, at.m10, at.m20)
+    fin up: Vec3 = .(at.m01, at.m11, at.m21)
+    fin back: Vec3 = .(at.m02, at.m12, at.m22)
+    fin size: Vec3 = .(max(right.length, 0.0001), max(up.length, 0.0001), max(back.length, 0.0001))
+    fin ball = world.get<TriggerVolume>(entity).shape == .Ball
+    fin widest = max(size.x, max(size.y, size.z)) * 0.5
+    fin half = if ball then Vec3(widest, widest, widest) else size * 0.5
+    fin solid: Solid = .(entity, false, .(at.m03, at.m13, at.m23), right / size.x, up / size.y, back / size.z, half)
+    return .(solid.clone(), ball)
+}
+
+impl Zone {
+    /** Whether a ball of [radius] around [point] reaches into it. */
+    func &.reaches(point: Vec3&, radius: Double): Bool
+    scope return if self.ball then point.distanceTo(self.solid.center) < self.solid.half.x + radius
+        else self.solid.touchBall(point, radius).depth > 0.0
+
+    /** Whether a ball of [radius] going from [from] to [to] does on its way. */
+    func &.crossedBy(from: Vec3&, to: Vec3&, radius: Double): Bool {
+        if self.ball {
+            fin way = to - from
+            fin along = clamp((self.solid.center - from).dot(way) / max(way.lengthSquared, 0.000001), 0.0, 1.0)
+            return self.reaches(from + way * along, radius)
+        }
+        return self.solid.struck(from, to - from, radius).met
+    }
+}
+
+/** Tells who came into which volume and who left, in this step. */
+@System(phase: .FixedUpdate, inSet: "CheckTriggers", runAfter: "MoveCharacters")
+func checkTriggers(world: World!, volumes: @query [TriggerVolume&, Transform&], probes: @query [TriggerProbe!]) {
+    var zones: Array<Zone> = []
+    for entity in volumes.entities() {
+        if world.get<TriggerVolume>(entity).enabled then zones.add(zoneOf(world, entity))
+    }
+    for who in probes.entities() {
+        fin radius = world.get<TriggerProbe>(who).radius
+        var at = worldPosition(world, who)
+        at.y += world.get<TriggerProbe>(who).above
+        fin known = world.get<TriggerProbe>(who).placed
+        fin last = if known then world.get<TriggerProbe>(who).last.clone() else at.clone()
+        fin moved = last.distanceTo(at)
+        for volume in world.targetsOf<Inside>(who) {
+            fin still = for zone in zones {
+                if zone.solid.entity == volume then break zone.reaches(at, radius)
+            } else false
+            if still then continue
+            world.unrelate<Inside>(who, volume)
+            world.send(TriggerLeft(who, volume))
+        }
+        for zone in zones {
+            fin volume = zone.solid.entity
+            if volume == who || zone.solid.center.distanceTo(at) > zone.solid.reach + radius + moved then continue
+            if world.isRelated<Inside>(who, volume) then continue
+            fin here = zone.reaches(at, radius)
+            // One that is only leaving has been told of already.
+            if !here && (zone.reaches(last, radius) || !zone.crossedBy(last, at, radius)) then continue
+            world.send(TriggerEntered(who, volume))
+            if here then world.relate<Inside>(who, volume) else world.send(TriggerLeft(who, volume))
+        }
+        let probe = world.edit<TriggerProbe>(who)
+        probe.last = at.clone()
+        probe.placed = true
+    }
+}
+
+test scope {
+    func testTriggers(world: World!) {
+        var volumes = QueryOf<TriggerVolume&, Transform&>::provide(world)
+        checkTriggers(world, take volumes, QueryOf<TriggerProbe!>::provide(world))
+    }
+
+    /** How many came and how many went, in all of the world's time. */
+    func testCounts(world: World!): String {
+        fin entered = Received<TriggerEntered>::fromWorld(world).size
+        fin left = Received<TriggerLeft>::fromWorld(world).size
+        return "${entered} in, ${left} left"
+    }
+}
+
+test "who comes in is told once, and who goes too" {
+    var world: World = .()
+    fin gate = world.spawn()
+    world.insert(gate, Transform(.(0.0, 1.0, 0.0), .(0.0, 45.0, 0.0), .(2.0, 2.0, 2.0)))
+    world.insert(gate, TriggerVolume())
+    fin who = world.spawn()
+    world.insert(who, Transform(.(-5.0, 0.0, 0.0)))
+    world.insert(who, TriggerProbe())
+    testTriggers(world)
+    // Its corner points this way, so it begins further out than a metre.
+    world.edit<Transform>(who).translation.x = -1.6
+    testTriggers(world)
+    testTriggers(world)
+    assert testCounts(world) == "1 in, 0 left" && world.isRelated<Inside>(who, gate) panic testCounts(world)
+    world.edit<Transform>(who).translation.x = -3.0
+    testTriggers(world)
+    assert testCounts(world) == "1 in, 1 left" && !world.isRelated<Inside>(who, gate) panic testCounts(world)
+}
+
+test "a fast one is noticed, and one that is put elsewhere is not" {
+    var world: World = .()
+    fin ball = world.spawn()
+    world.insert(ball, Transform(.(0.0, 0.9, 0.0), .(0.0, 0.0, 0.0), .(1.0, 1.0, 1.0)))
+    world.insert(ball, TriggerVolume(shape: .Ball))
+    fin who = world.spawn()
+    world.insert(who, Transform(.(-50.0, 0.0, 0.0)))
+    world.insert(who, TriggerProbe())
+    testTriggers(world)
+    world.edit<Transform>(who).translation.x = 50.0
+    testTriggers(world)
+    assert testCounts(world) == "1 in, 1 left" panic "through it: ${testCounts(world)}"
+    world.edit<Transform>(who).translation.x = -50.0
+    forgetWay(world, who)
+    testTriggers(world)
+    assert testCounts(world) == "1 in, 1 left" panic "around it: ${testCounts(world)}"
+}
+
+test "a volume that is switched off lets everyone go" {
+    var world: World = .()
+    fin room = world.spawn()
+    world.insert(room, Transform(.(0.0, 0.0, 0.0), .(0.0, 0.0, 0.0), .(9.0, 9.0, 9.0)))
+    world.insert(room, TriggerVolume())
+    for i: Int in 0..<3 {
+        fin who = world.spawn()
+        world.insert(who, Transform(.(i as Double, 0.0, 0.0)))
+        world.insert(who, TriggerProbe())
+    }
+    testTriggers(world)
+    assert world.countTo<Inside>(room) == 3 panic "all in it at once"
+    world.edit<TriggerVolume>(room).enabled = false
+    testTriggers(world)
+    assert testCounts(world) == "3 in, 3 left" && world.countTo<Inside>(room) == 0 panic testCounts(world)
+}

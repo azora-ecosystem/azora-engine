@@ -1,247 +1,188 @@
 /*
  * Copyright 2026 AzoraLabs
  *
- * Licensed under the Apache License, Version 2.0.
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
  */
 
 /**
- * @file engine/ecs/events
+ * What happened, told by one system to any number of others.
  *
- * Events: written by one system, read by any number of others, and forgotten
- * two frames later.
+ * A system does not know when its reader runs: a reader earlier in the frame has
+ * gone by when an event is sent. So an [Events] keeps last frame's beside this
+ * frame's, and every reader has a full frame to notice, whatever order the
+ * systems run in. Keeping only two frames is also what keeps a queue nobody
+ * reads from growing without end.
  *
- * ## Why two buffers
+ * ## Who has read what
  *
- * A reader scheduled *before* the writer would miss an event sent this frame if
- * the queue were cleared at the frame boundary. Keeping the previous frame's
- * events alongside the current one gives every reader a full frame to notice,
- * whatever order the systems run in. Keeping only two means a queue nobody
- * drains cannot grow without bound — the failure mode of a single ever-growing
- * list.
- *
- * ## Why readers hold a cursor
- *
- * Each [EventReader] remembers the sequence number it has read up to, so two
- * systems reading the same events do not consume each other's. That is the
- * whole difference from a plain queue, and it is why an event can be observed
- * by a sound system, a scoring system and a particle system without any of them
- * knowing about the others.
+ * An event is not taken out by being read: a sound, a score and a spark may all
+ * come of one hit. What each reader has seen is its own to know. A system that
+ * asks for `Received<Hit>` is shown what was sent since it last ran, for the
+ * world remembers when that was; anything else that reads keeps an [EventReader].
  *
  * @since 0.0.4
  */
 module engine.ecs.events
 
 import std.container.array
-import engine.core
 
-/**
- * A double-buffered event queue.
- *
- * `sent` counts every event ever written, which is what gives each one a stable
- * sequence number: a reader's cursor is a position in that sequence, not an
- * index into a buffer that shifts underneath it.
- */
+/** The events of one type, this frame's and last frame's. */
 pack Events<T> {
-    var current: Array<T>
-    var currentCount: Int
-    var previous: Array<T>
-    var previousCount: Int
-    /** Total events ever sent; the sequence number the next one will take. */
-    var sent: Long
+    /** What was sent this frame, oldest first, and when on the world's clock. */
+    var current: Array<T> = []
+    var currentAt: Array<Long> = []
+    /** What was sent the frame before. */
+    var previous: Array<T> = []
+    var previousAt: Array<Long> = []
+    /** How many were ever sent: the number the next one takes. */
+    var sent: Long = 0
+    /** The world's clock as the queue was last handed out to be written. */
+    var now: Long = 0
 }
 
-/**
- * One reader's position in an event stream.
- *
- * Independent of every other reader, and of the buffers themselves.
- */
+impl Events<T> {
+    /** How many events are kept, over both frames. */
+    prop &.size: Int = self.current.size + self.previous.size
+
+    /** The number of the oldest event still kept. */
+    prop &.oldest: Long = self.sent - (self.size as Long)
+
+    func !.send(event: T) {
+        self.current.add(take event)
+        self.currentAt.add(self.now)
+        self.sent++
+    }
+
+    /** The event at [index], counting from the oldest kept. */
+    func &.at(index: Int): T& {
+        fin older = self.previous.size
+        return if index < older then self.previous[index] else self.current[index - older]
+    }
+
+    /** When the event at [index] was sent, on the world's clock. */
+    func &.sentAt(index: Int): Long {
+        fin older = self.previous.size
+        return if index < older then self.previousAt[index] else self.currentAt[index - older]
+    }
+
+    /** Where, counting from the oldest kept, the events sent after [time] begin. */
+    func &.since(time: Long): Int
+    scope return for i: Int in self.size>..0 { if self.sentAt(i) <= time then break i + 1 } else 0
+
+    /** Ends a frame: this frame's events are last frame's, and last frame's are gone. */
+    func !.endFrame() {
+        self.previous = take self.current
+        self.previousAt = take self.currentAt
+        self.current = []
+        self.currentAt = []
+    }
+
+    func !.clear() {
+        self.previous.clear()
+        self.previousAt.clear()
+        self.current.clear()
+        self.currentAt.clear()
+    }
+}
+
+/** How far one reader has read, for a reader that is no system. */
 pack EventReader {
-    var next: Long
+    /** The number of the next event it has not seen. */
+    var next: Long = 0
 }
 
 impl EventReader {
-    /** A reader positioned at the start of whatever is currently buffered. */
-    fin start: Self = .(0)
-}
-
-/** An empty queue with room for [capacity] events per frame. */
-func<T> eventsNew(capacity: Int): Events<T> {
-    fin room = if capacity > 0 then capacity else 0
-    var current: Array<T> = Array::fill<T>(room)
-    var previous: Array<T> = Array::fill<T>(room)
-    return Events<T>(current, 0, previous, 0, 0)
-}
-
-/** The sequence number of the oldest event still readable. */
-func<T> eventsOldest(events: Events<T>&): Long {
-    fin buffered = (events.currentCount + events.previousCount) as Long
-    return events.sent - buffered
-}
-
-/** Writes [event], giving it the next sequence number. */
-func<T> eventsSend(events: Events<T>!, event: T) {
-    if events.currentCount >= events.current.size {
-        fin room = if events.current.size * 2 > 8 then events.current.size * 2 else 8
-        var grown: Array<T> = Array::fill<T>(room)
-        for i: Int in 0..<events.currentCount then grown[i] = events.current[i]
-        events.current = grown
+    /**
+     * How many of [events] this reader has not seen. One that fell more than a
+     * frame behind is told of those still kept, not of those that are gone.
+     */
+    func<T> &.unread(events: Events<T>&): Int {
+        fin from = if self.next < events.oldest then events.oldest else self.next
+        return if from >= events.sent then 0 else (events.sent - from) as Int
     }
-    events.current[events.currentCount] = event
-    events.currentCount++
-    events.sent += 1
-}
 
-/**
- * Advances to the next frame: this frame's events become last frame's, and the
- * frame before that is dropped.
- *
- * Call once per frame, after the systems have run. Anything not read by the end
- * of the *next* frame is gone, which is the contract that keeps the queue
- * bounded.
- */
-func<T> eventsUpdate(events: Events<T>!) {
-    fin swap = events.previous
-    events.previous = events.current
-    events.previousCount = events.currentCount
-    events.current = swap
-    events.currentCount = 0
-}
+    /** The next event of [events] for this reader, or null when it has seen them all. */
+    func<T> !.read(events: Events<T>&): T&? {
+        if self.next < events.oldest then self.next = events.oldest
+        if self.next >= events.sent then return null
+        self.next++
+        return events.at((self.next - 1 - events.oldest) as Int)
+    }
 
-/** Drops everything buffered and resets the sequence. */
-func<T> eventsClear(events: Events<T>!) {
-    events.currentCount = 0
-    events.previousCount = 0
-}
-
-/** The number of events currently buffered, across both frames. */
-func<T> eventsBuffered(events: Events<T>&): Int = events.currentCount + events.previousCount
-
-/**
- * The event with sequence number [sequence].
- *
- * The two buffers are addressed as one run: the older frame first, then this
- * one. A sequence that has already been dropped reads as the oldest still
- * present rather than as an error — a reader that fell behind sees what is
- * left, which is the only useful answer.
- */
-func<T> eventsAt(events: Events<T>&, sequence: Long, fallback: T): T {
-    fin oldest = eventsOldest<T>(events)
-    if events.sent <= oldest || sequence >= events.sent then return fallback
-    fin offset = if sequence < oldest then 0 else (sequence - oldest) as Int
-    if offset < events.previousCount then return events.previous[offset]
-    fin inCurrent = offset - events.previousCount
-    return if inCurrent < events.currentCount then events.current[inCurrent] else fallback
-}
-
-/**
- * How many events [reader] has not seen.
- *
- * A reader that has fallen more than a frame behind is counted from the oldest
- * event still buffered, not from where it left off, so the count never claims
- * events that are gone.
- */
-func<T> eventsUnread(events: Events<T>&, reader: EventReader&): Int {
-    fin oldest = eventsOldest<T>(events)
-    fin from = if reader.next < oldest then oldest else reader.next
-    return if from >= events.sent then 0 else (events.sent - from) as Int
-}
-
-/** True when [reader] has an event waiting. */
-func<T> eventsHasNext(events: Events<T>&, reader: EventReader&): Bool = eventsUnread<T>(events, reader) > 0
-
-/**
- * The next event for [reader], advancing its cursor.
- *
- * Returns [fallback] when there is nothing to read, so a caller that ignores
- * [eventsHasNext] gets a defined value rather than a stale one.
- */
-func<T> eventsNext(events: Events<T>&, reader: EventReader!, fallback: T): T {
-    fin oldest = eventsOldest<T>(events)
-    if reader.next < oldest then reader.next = oldest
-    if reader.next >= events.sent then return fallback
-    fin value = eventsAt<T>(events, reader.next, fallback)
-    reader.next += 1
-    return value
-}
-
-/** Moves [reader] past everything currently buffered without reading it. */
-func<T> eventsSkip(events: Events<T>&, reader: EventReader!) {
-    reader.next = events.sent
+    /** Passes over everything sent so far. */
+    func<T> !.skip(events: Events<T>&) scope self.next = events.sent
 }
 
 test "a reader sees what was sent, once" {
-    var events = eventsNew<Int>(4)
-    var reader: EventReader = ::start
-
-    assert !eventsHasNext<Int>(events, reader) panic "a fresh queue has nothing to read"
-
-    eventsSend<Int>(events, 10)
-    eventsSend<Int>(events, 20)
-    assert eventsUnread<Int>(events, reader) == 2 panic "both events must be waiting"
-    assert eventsNext<Int>(events, reader, -1) == 10 panic "events must arrive in order"
-    assert eventsNext<Int>(events, reader, -1) == 20 panic "and then the second"
-    assert !eventsHasNext<Int>(events, reader) panic "a drained reader must see nothing"
-    assert eventsNext<Int>(events, reader, -1) == -1 panic "reading past the end must give the fallback"
+    var events: Events<Int> = .()
+    var reader: EventReader = .()
+    assert reader.unread(events) == 0 && reader.read(events) == null panic "a fresh queue has nothing to read"
+    events.send(10)
+    events.send(20)
+    assert reader.unread(events) == 2 panic "both events wait"
+    assert reader.read(events) == 10 && reader.read(events) == 20 panic "and arrive in order"
+    assert reader.unread(events) == 0 && reader.read(events) == null panic "once"
 }
 
-test "two readers do not consume each other's events" {
-    var events = eventsNew<Int>(4)
-    var first: EventReader = ::start
-    var second: EventReader = ::start
-
-    eventsSend<Int>(events, 7)
-    assert eventsNext<Int>(events, first, -1) == 7 panic "the first reader sees the event"
-    assert eventsNext<Int>(events, second, -1) == 7 panic "the second reader must see it too — that is the whole point of a cursor"
-    assert !eventsHasNext<Int>(events, first) panic "each reader advances only itself"
+test "two readers do not take each other's events" {
+    var events: Events<Int> = .()
+    var first: EventReader = .()
+    var second: EventReader = .()
+    events.send(7)
+    assert first.read(events) == 7 && second.read(events) == 7 panic "each sees the event"
+    assert first.unread(events) == 0 panic "and is past it"
 }
 
-test "an event survives exactly one frame past the one it was sent in" {
-    var events = eventsNew<Int>(4)
-    var late: EventReader = ::start
-
-    eventsSend<Int>(events, 1)
-    eventsUpdate<Int>(events)
-    // A reader that only wakes up next frame must still see it.
-    assert eventsNext<Int>(events, late, -1) == 1 panic "last frame's events must still be readable"
-
-    eventsSend<Int>(events, 2)
-    eventsUpdate<Int>(events)
-    eventsUpdate<Int>(events)
-    assert eventsBuffered<Int>(events) == 0 panic "two frames on, the queue must be empty again"
+test "an event outlives its own frame by one" {
+    var events: Events<Int> = .()
+    var late: EventReader = .()
+    events.send(1)
+    events.endFrame()
+    assert late.read(events) == 1 panic "last frame's events are still there"
+    events.send(2)
+    events.endFrame()
+    events.endFrame()
+    assert events.size == 0 && late.unread(events) == 0 panic "two frames on, they are not"
 }
 
-test "a reader that falls behind sees what is left rather than nothing" {
-    var events = eventsNew<Int>(4)
-    var asleep: EventReader = ::start
-
-    eventsSend<Int>(events, 1)
-    eventsUpdate<Int>(events)
-    eventsSend<Int>(events, 2)
-    eventsUpdate<Int>(events)
-    eventsSend<Int>(events, 3)
-
-    // Event 1 has aged out; 2 and 3 remain.
-    assert eventsUnread<Int>(events, asleep) == 2 panic "the count must not claim dropped events"
-    assert eventsNext<Int>(events, asleep, -1) == 2 panic "reading resumes at the oldest survivor"
-    assert eventsNext<Int>(events, asleep, -1) == 3 panic "and continues into this frame"
+test "a reader that fell behind is told of what is left" {
+    var events: Events<Int> = .()
+    var asleep: EventReader = .()
+    for i: Int in 1..3 {
+        events.send(i)
+        if i < 3 then events.endFrame()
+    }
+    assert asleep.unread(events) == 2 panic "the first is gone, and not counted"
+    assert asleep.read(events) == 2 && asleep.read(events) == 3 panic "the others are read in order"
 }
 
-test "skipping moves past everything without reading it" {
-    var events = eventsNew<Int>(4)
-    var reader: EventReader = ::start
-    eventsSend<Int>(events, 1)
-    eventsSend<Int>(events, 2)
-    eventsSkip<Int>(events, reader)
-    assert !eventsHasNext<Int>(events, reader) panic "a skipped reader must be caught up"
-
-    eventsSend<Int>(events, 3)
-    assert eventsNext<Int>(events, reader, -1) == 3 panic "and still see what comes after"
+test "a reader may pass over what it does not want" {
+    var events: Events<Int> = .()
+    var reader: EventReader = .()
+    for i: Int in 0..<40 then events.send(i)
+    reader.skip(events)
+    events.send(99)
+    assert reader.unread(events) == 1 && reader.read(events) == 99 panic "and sees what comes after"
 }
 
-test "the queue grows past its initial capacity" {
-    var events = eventsNew<Int>(1)
-    var reader: EventReader = ::start
-    for i: Int in 0..<40 then eventsSend<Int>(events, i)
-    assert eventsUnread<Int>(events, reader) == 40 panic "every event must be kept"
-    assert eventsNext<Int>(events, reader, -1) == 0 panic "the first must still be first"
+test "the events sent after a moment are the last of them" {
+    var events: Events<Int> = .()
+    for i: Int in 1..6 {
+        events.now = i as Long
+        events.send(i * 10)
+        if i == 3 then events.endFrame()
+    }
+    assert events.since(0) == 0 && events.since(2) == 2 &&
+        events.since(3) == 3 && events.since(6) == 6 panic "found wrong"
+    assert events.at(events.since(2)) == 30 && events.at(events.since(4)) == 50 panic "the first after the moment"
 }

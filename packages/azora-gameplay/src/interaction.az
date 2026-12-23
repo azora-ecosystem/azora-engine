@@ -1,0 +1,276 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * What is within reach, and using it.
+ *
+ * Every fixed step finds, for each [Interactor], the best of what it could use:
+ * near enough, in front, in sight, and not switched off. It is linked to it by
+ * [Notices], which is what a prompt on the screen is drawn from. Using it sends
+ * [Interacted]; what that does is the game's to say.
+ *
+ * ```azora
+ * @System
+ * func open(uses: Received<Interacted>, doors: @query [Door!], world: World!) {
+ *     uses.forEach { use -> if world.has<Door>(use.what) then world.edit<Door>(use.what).open = true }
+ * }
+ * ```
+ *
+ * @since 0.1.0
+ */
+module engine.gameplay.interaction
+
+import std.container.array
+import std.math
+import std.serializer::SerialIgnore
+import std.traits::Clone
+import engine.core
+import engine.ecs
+import engine.gameplay.ground
+import engine.gameplay.session::inPlay
+import engine.gameplay.sitting::sitsSomewhere
+import engine.gameplay.solids
+import engine.math
+import engine.math.vec
+import engine.scene
+import engine.scene.transforms
+
+/** Something to be used by whoever stands before it. */
+@Experimental(since: "0.1")
+@Component
+@Inspectable(title: "Interactable", icon: "hand", category: "Gameplay", order: 25)
+pack Interactable derives Clone {
+    /** What using it does, in a word or two, for the prompt. */
+    var prompt: String = "Use"
+    var enabled: Bool = true
+    /** From how far, in metres. */
+    @Range(min: 0.1, max: 50.0, step: 0.1)
+    var range: Double = 2.0
+    /** How far aside of straight ahead it may be, in degrees. */
+    @Range(min: 1.0, max: 180.0, step: 1.0)
+    var angle: Double = 70.0
+    /** For how long it is held before it is used, in seconds. */
+    @Range(min: 0.0, max: 30.0, step: 0.1)
+    var hold: Double = 0.0
+    /** Whether it is switched off once it was used. */
+    var once: Bool = false
+    /** Whether it is reached through what stands in between. */
+    var through: Bool = false
+}
+
+/** Somebody who can use things. */
+@Experimental(since: "0.1")
+@Component
+@Inspectable(title: "Interactor", icon: "pointer", category: "Gameplay", order: 26)
+pack Interactor derives Clone {
+    var enabled: Bool = true
+    /** How high its eyes are above its place, in metres. */
+    @Range(min: 0.0, max: 5.0, step: 0.05)
+    var eyes: Double = 1.6
+    /** Whether it wants to use what it notices; whoever steers it writes this. */
+    @SerialIgnore
+    var wants: Bool = false
+    /** For how long it has been using it. */
+    @SerialIgnore
+    var held: Double = 0.0
+    /** Whether this use is done: the next needs to be asked for anew. */
+    @SerialIgnore
+    var done: Bool = false
+}
+
+/** An interactor would use this, were it to use something now. */
+@Experimental(since: "0.1")
+@Relation(exclusive: true)
+pack Notices
+
+/** Somebody used something. */
+@Experimental(since: "0.1")
+pack Interacted {
+    var who: Entity
+    var what: Entity
+}
+
+/** What [who] would use now; nothing where nothing is within reach. */
+@Experimental(since: "0.1")
+func noticedBy(world: World&, who: Entity): Entity = world.targetOf<Notices>(who)
+
+/** How far along [who]'s use of what it notices is, from 0 to 1, for the ring around a prompt. */
+@Experimental(since: "0.1")
+func useProgress(world: World&, who: Entity): Double {
+    fin what = noticedBy(world, who)
+    if !what.isValid || !world.has<Interactable>(what) || !world.has<Interactor>(who) then return 0.0
+    fin hold = world.get<Interactable>(what).hold
+    return if hold <= 0.0 then 0.0 else clamp(world.get<Interactor>(who).held / hold, 0.0, 1.0)
+}
+
+/** Something that could be used, and how well it offers itself: the less, the better. */
+pack Offer {
+    var what: Entity
+    var at: Vec3
+    var cost: Double
+}
+
+/** How much better something else has to be to take notice away from what has it. */
+fin noticeKept: Double = 0.8
+
+/** Finds what every interactor would use. */
+@System(phase: .FixedUpdate, inSet: "Notice", runAfter: "MoveCharacters")
+func notice(world: World!, users: @query [Interactor&], things: @query [Interactable&, Transform&]) {
+    fin found = things.entities()
+    for who in users.entities() {
+        fin before = noticedBy(world, who)
+        fin best = bestOffer(world, who, before, found)
+        if best == before then continue
+        // Whatever was being held is not what is held now.
+        world.edit<Interactor>(who).held = 0.0
+        if best.isValid then world.relate<Notices>(who, best) else world.unrelate<Notices>(who, before)
+    }
+}
+
+func bestOffer(world: World!, who: Entity, before: Entity, things: Array<Entity>&): Entity {
+    if !world.get<Interactor>(who).enabled || sitsSomewhere(world, who) then return ::invalid
+    fin pose = worldMatrix(world, who)
+    fin eyes: Vec3 = .(pose.m03, pose.m13 + world.get<Interactor>(who).eyes, pose.m23)
+    fin ahead = Vec3(-pose.m02, 0.0, -pose.m22)
+    var offers: Array<Offer> = []
+    for what in things {
+        if what == who || !world.get<Interactable>(what).enabled then continue
+        fin config = world.get<Interactable>(what).&
+        fin at = worldPosition(world, what)
+        fin far = at.distanceTo(.(pose.m03, at.y, pose.m23))
+        fin eyes = world.get<Interactor>(who).eyes
+        if far > config.range || absValue(at.y - pose.m13) > config.range + eyes then continue
+        fin aside = if far < 0.01 then 0.0 else angleBetween(ahead, .(at.x - pose.m03, 0.0, at.z - pose.m23))
+        if aside > config.angle then continue
+        fin cost = (far + 0.2) * (1.0 + aside / 90.0)
+        offers.add(.(what, at, if what == before then cost * noticeKept else cost))
+    }
+    // Looking is what costs, so only the best are looked at, best first.
+    for looked: Int in 0..<offers.size {
+        var best = 0
+        for i: Int in 1..<offers.size then if offers[i].cost < offers[best].cost then best = i
+        fin what = offers[best].what
+        if world.get<Interactable>(what).through || inSight(world, eyes, offers[best].at, what) then return what
+        offers.remove(best)
+    }
+    return ::invalid
+}
+
+/** The angle between two ways over the ground, in degrees. */
+func angleBetween(a: Vec3&, b: Vec3&): Double {
+    fin cross = a.z * b.x - a.x * b.z
+    return absValue(atan2(cross, a.x * b.x + a.z * b.z)) / degreesToRadians
+}
+
+/** Uses what is noticed, once it was held long enough: once for each time it is asked for. */
+@System(phase: .FixedUpdate, inSet: "UseNoticed", runAfter: "Notice")
+func use(world: World!, users: @query [Interactor!]) {
+    if !inPlay(world) then return
+    for who in users.entities() {
+        fin what = noticedBy(world, who)
+        let hand = world.edit<Interactor>(who)
+        if !hand.wants {
+            hand.held = 0.0
+            hand.done = false
+            continue
+        }
+        if hand.done || !what.isValid || !world.get<Interactable>(what).enabled then continue
+        hand.held += world.fixedTimestep
+        if hand.held + 0.000001 < world.get<Interactable>(what).hold then continue
+        hand.done = true
+        hand.held = 0.0
+        // Switched off at once, so that of two who use it in one step only the first does.
+        if world.get<Interactable>(what).once then world.edit<Interactable>(what).enabled = false
+        world.send(Interacted(who, what))
+    }
+}
+
+test scope {
+    /** Somebody at the middle who looks along -Z, among [things] of 2 metres' range. */
+    func testReach(world: World!, things: Array<Vec3>): Array<Entity> {
+        var made = [world.spawn()]
+        world.insert(made[0], Transform())
+        world.insert(made[0], Interactor())
+        for at in things {
+            fin thing = world.spawn()
+            world.insert(thing, Transform(at.clone()))
+            world.insert(thing, Interactable())
+            made.add(thing)
+        }
+        return made
+    }
+
+    func testNotice(world: World!) {
+        notice(world, QueryOf<Interactor&>::provide(world), QueryOf<Interactable&, Transform&>::provide(world))
+        use(world, QueryOf<Interactor!>::provide(world))
+    }
+}
+
+test "what is near and in front is noticed, and kept" {
+    var world: World = .()
+    fin all = testReach(world, [.(0.0, 1.0, -1.5), .(0.0, 1.0, 1.0), .(0.0, 1.0, -3.0), .(0.4, 1.0, -1.4)])
+    testNotice(world)
+    assert noticedBy(world, all[0]) == all[1] panic "not behind, nor far"
+    world.edit<Transform>(all[4]).translation = .(0.0, 1.0, -1.4)
+    testNotice(world)
+    assert noticedBy(world, all[0]) == all[1] panic "what is hardly better does not take over"
+    world.edit<Interactable>(all[1]).enabled = false
+    testNotice(world)
+    assert noticedBy(world, all[0]) == all[4] panic "the next, when it is switched off"
+    world.despawn(all[4])
+    testNotice(world)
+    assert !noticedBy(world, all[0]).isValid panic "and nothing in the end"
+}
+
+test "nothing is used through a wall, unless it says so" {
+    var world: World = .()
+    fin all = testReach(world, [.(0.0, 1.0, -1.5)])
+    insertResource(world, Solids([testBox(.(0.0, 1.0, -0.8), .(2.0, 1.0, 0.1))]))
+    testNotice(world)
+    assert !noticedBy(world, all[0]).isValid panic "hidden"
+    world.edit<Interactable>(all[1]).through = true
+    testNotice(world)
+    assert noticedBy(world, all[0]) == all[1] panic "a voice through a door"
+}
+
+test "one press uses once, after it was held" {
+    var world: World = .()
+    fin all = testReach(world, [.(0.0, 1.0, -1.5)])
+    world.edit<Interactable>(all[1]).hold = 0.1
+    world.edit<Interactor>(all[0]).wants = true
+    for step: Int in 0..<4 then testNotice(world)
+    assert useProgress(world, all[0]) > 0.5 && Received<Interacted>::fromWorld(world).isEmpty panic "not yet"
+    for step: Int in 0..<30 then testNotice(world)
+    assert Received<Interacted>::fromWorld(world).size == 1 panic "once"
+    world.edit<Interactor>(all[0]).wants = false
+    testNotice(world)
+    world.edit<Interactor>(all[0]).wants = true
+    for step: Int in 0..<10 then testNotice(world)
+    assert Received<Interacted>::fromWorld(world).size == 2 panic "and again when asked again"
+}
+
+test "of two who reach for the last one, one gets it" {
+    var world: World = .()
+    fin all = testReach(world, [.(0.0, 1.0, -1.5)])
+    fin other = world.spawn()
+    world.insert(other, Transform())
+    world.insert(other, Interactor(wants: true))
+    world.edit<Interactor>(all[0]).wants = true
+    world.edit<Interactable>(all[1]).once = true
+    testNotice(world)
+    testNotice(world)
+    assert Received<Interacted>::fromWorld(world).size == 1 panic "one"
+}

@@ -1,0 +1,454 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * How far a run has come: objectives, checkpoints, pickups and countdowns.
+ *
+ * Each is a component a level's author places, and each remembers for itself that
+ * it was done, taken or passed. So a second touch in the same step, a second player
+ * on the same pickup or a level loaded again counts nothing twice, and a saved run
+ * needs no list of its own beside the level.
+ *
+ * ```azora
+ * @System
+ * func score(taken: Received<PickedUp>, purse: ResMut<Purse>) {
+ *     taken.forEach { each -> purse.edit().coins += each.worth }
+ * }
+ * ```
+ *
+ * What it means to have done them all is the game's to say: see [ObjectiveChanged]
+ * and [objectivesDone].
+ *
+ * @since 0.1.0
+ */
+module engine.gameplay.progress
+
+import std.container.array
+import std.math
+import std.traits::Clone
+import engine.core
+import engine.ecs
+import engine.gameplay.character
+import engine.gameplay.possession
+import engine.gameplay.session
+import engine.gameplay.sitting
+import engine.gameplay.triggers::{TriggerEntered, forgetWay}
+import engine.math
+import engine.math.vec
+import engine.scene
+import engine.scene.transforms
+
+/** Where an objective is in its life. */
+@Experimental(since: "0.1")
+@SceneEnum
+enum ObjectiveState: Int {
+    Waiting(0)
+    Active(1)
+    Done(2)
+    Failed(3)
+}
+
+/** Something to be done in a level. */
+@Experimental(since: "0.1")
+@Component
+@Inspectable(title: "Objective", icon: "target", category: "Gameplay", order: 29)
+pack Objective derives Clone {
+    /** What the game and other components call it. */
+    var name: String = ""
+    /** What the player reads. */
+    var title: String = ""
+    /** Those of one order are active together; the next order follows once they are done. */
+    var order: Int = 0
+    /** How many times it has to be advanced. */
+    @Range(min: 1.0, max: 100000.0, step: 1.0)
+    var goal: Int = 1
+    var count: Int = 0
+    var state: ObjectiveState = .Waiting
+}
+
+/** A trigger volume that, passed, is where a run goes on from. */
+@Experimental(since: "0.1")
+@Component
+@Inspectable(title: "Checkpoint", icon: "flag", category: "Gameplay", order: 30)
+pack Checkpoint derives Clone {
+    /** Which comes before which; one is passed only after all of a lower order were. */
+    var order: Int = 0
+    /** The objective that passing it advances, where there is one. */
+    var objective: String = ""
+    var reached: Bool = false
+}
+
+/** A trigger volume that is taken by whoever a player controls. */
+@Experimental(since: "0.1")
+@Component
+@Inspectable(title: "Pickup", icon: "gem", category: "Gameplay", order: 31)
+pack Pickup derives Clone {
+    /** What it is, for the game to tell coins from keys. */
+    var kind: String = ""
+    var worth: Int = 1
+    /** The objective that taking it advances, where there is one. */
+    var objective: String = ""
+    var taken: Bool = false
+}
+
+/** Time that runs out while the session is played. */
+@Experimental(since: "0.1")
+@Component
+@Inspectable(title: "Countdown", icon: "timer", category: "Gameplay", order: 32)
+pack Countdown derives Clone {
+    @Range(min: 0.0, max: 100000.0, step: 0.5)
+    var seconds: Double = 60.0
+    var running: Bool = true
+    /** The objective that fails when it ends, where there is one. */
+    var objective: String = ""
+    var spent: Double = 0.0
+}
+
+impl Countdown {
+    prop &.left: Double = max(0.0, self.seconds - self.spent)
+}
+
+/** The run's own notes; a resource of the world. */
+@Experimental(since: "0.1")
+pack Progress derives Clone {
+    /** The last checkpoint passed. */
+    var checkpoint: Entity = ::invalid
+    /** What was given by [awardOnce]. */
+    var awards: Array<String> = []
+    /** How many changes of the session came before these notes: starting over then was of an earlier run. */
+    var after: Int = 0
+}
+
+/** A checkpoint was passed, for the first time. */
+@Experimental(since: "0.1")
+pack CheckpointReached {
+    var who: Entity
+    var checkpoint: Entity
+}
+
+/** A pickup was taken. */
+@Experimental(since: "0.1")
+pack PickedUp {
+    var who: Entity
+    var pickup: Entity
+    var kind: String
+    var worth: Int
+}
+
+/** An objective went to another state. */
+@Experimental(since: "0.1")
+pack ObjectiveChanged {
+    var objective: Entity
+    var name: String
+    var state: ObjectiveState
+}
+
+/** A countdown came to its end. */
+@Experimental(since: "0.1")
+pack CountdownEnded {
+    var countdown: Entity
+}
+
+/** The run's notes, made where there are none yet. */
+@Experimental(since: "0.1")
+func progressOf(world: World!): Progress!|world| {
+    if !hasResource<Progress>(world) then insertResource(world, Progress())
+    return editResource<Progress>(world)
+}
+
+/**
+ * Notes that [award] was given, answering whether this is the first time. What a
+ * game gives for something that can happen twice, it gives where this says so.
+ */
+@Experimental(since: "0.1")
+func awardOnce(world: World!, award: String): Bool {
+    if progressOf(world).awards.contains(award) then return false
+    progressOf(world).awards.add(award)
+    return true
+}
+
+/** Every objective of the world. */
+@Experimental(since: "0.1")
+func objectives(world: World!): Array<Entity> = QueryOf<Objective&>::provide(world).entities()
+
+/** The objective called [name]; nothing where there is none. */
+@Experimental(since: "0.1")
+func objectiveNamed(world: World!, name: String): Entity {
+    fin all = objectives(world)
+    return for each in all { if world.get<Objective>(each).name == name then break each } else ::invalid
+}
+
+/** Whether every objective of the world is done, and there is one. */
+@Experimental(since: "0.1")
+func objectivesDone(world: World!): Bool {
+    fin all = objectives(world)
+    return all.size > 0 && (for each in all { if world.get<Objective>(each).state != .Done then break false } else true)
+}
+
+func setObjective(world: World!, objective: Entity, state: ObjectiveState) {
+    world.edit<Objective>(objective).state = state
+    world.send(ObjectiveChanged(objective, world.get<Objective>(objective).name, state))
+}
+
+/** Makes the objectives whose turn it is active: those of the lowest order that is not done. */
+@Experimental(since: "0.1")
+func startObjectives(world: World!) {
+    fin all = objectives(world)
+    var turn = 2147483647
+    for each in all {
+        let objective = world.get<Objective>(each)
+        if objective.state == .Waiting || objective.state == .Active then turn = min(turn, objective.order)
+    }
+    for each in all {
+        let objective = world.get<Objective>(each)
+        if objective.state == .Waiting && objective.order == turn then setObjective(world, each, .Active)
+    }
+}
+
+/**
+ * Counts [amount] towards the objective called [name], answering whether it counted:
+ * only an active objective does. One that reaches its goal is done, and the next
+ * begin.
+ */
+@Experimental(since: "0.1")
+func advanceObjective(world: World!, name: String, amount: Int = 1): Bool {
+    fin found = objectiveNamed(world, name)
+    if !found.isValid || world.get<Objective>(found).state != .Active then return false
+    let objective = world.edit<Objective>(found)
+    objective.count = clamp(objective.count + amount, 0, objective.goal)
+    if objective.count < objective.goal then return true
+    setObjective(world, found, .Done)
+    startObjectives(world)
+    return true
+}
+
+/** Fails the objective called [name], answering whether it was active. */
+@Experimental(since: "0.1")
+func failObjective(world: World!, name: String): Bool {
+    fin found = objectiveNamed(world, name)
+    if !found.isValid || world.get<Objective>(found).state != .Active then return false
+    setObjective(world, found, .Failed)
+    return true
+}
+
+/** Puts the whole run back to its beginning. */
+@Experimental(since: "0.1")
+func resetProgress(world: World!) {
+    insertResource(world, Progress(after: Received<SessionChanged>::stamp(world)))
+    for each in objectives(world) {
+        let objective = world.edit<Objective>(each)
+        objective.count = 0
+        objective.state = .Waiting
+    }
+    for each in QueryOf<Checkpoint&>::provide(world).entities() then world.edit<Checkpoint>(each).reached = false
+    for each in QueryOf<Pickup&>::provide(world).entities() then showPickup(world, each, taken: false)
+    for each in QueryOf<Countdown&>::provide(world).entities() then world.edit<Countdown>(each).spent = 0.0
+}
+
+/**
+ * Puts [player] back on foot at the checkpoint passed last, facing the way it does,
+ * out of whatever they sat in. Answers false where none was passed, or they have no body.
+ */
+@Experimental(since: "0.1")
+func respawn(world: World!, player: Entity): Bool {
+    fin checkpoint = progressOf(world).checkpoint
+    if !world.isAlive(checkpoint) || !world.has<Transform>(checkpoint) then return false
+    if !world.isAlive(player) || !world.has<Player>(player) then return false
+    fin body = world.get<Player>(player).body
+    if !world.isAlive(body) then return false
+    fin seat = seatOf(world, body)
+    if seat.isValid then world.unrelate<SitsIn>(body, seat)
+    fin at = worldMatrix(world, checkpoint)
+    placeCharacter(world, body, .(at.m03, at.m13, at.m23), atan2(at.m02, at.m22) / degreesToRadians)
+    forgetWay(world, body)
+    return possess(world, player, body)
+}
+
+/** Marks a pickup taken or not, and shows it accordingly. */
+func showPickup(world: World!, pickup: Entity, taken: Bool) {
+    if world.get<Pickup>(pickup).taken == taken then return
+    world.edit<Pickup>(pickup).taken = taken
+    world.insert(pickup, Visibility(visible: !taken))
+}
+
+/** Whether [checkpoint] may be passed: not twice, and not before those of a lower order. */
+func isNext(world: World!, checkpoint: Entity): Bool {
+    if world.get<Checkpoint>(checkpoint).reached then return false
+    fin order = world.get<Checkpoint>(checkpoint).order
+    for each in QueryOf<Checkpoint&>::provide(world).entities() {
+        if world.get<Checkpoint>(each).order < order && !world.get<Checkpoint>(each).reached then return false
+    }
+    return true
+}
+
+/** Passes checkpoints and takes pickups that something a player controls came to. */
+@System(phase: .FixedUpdate, inSet: "MakeProgress", runAfter: "CheckTriggers")
+func makeProgress(world: World!, touches: Received<TriggerEntered>) {
+    if !inPlay(world) then return
+    touches.forEach { touch ->
+        fin at = touch.volume
+        fin counts = world.isAlive(at) && playerOf(world, touch.who).isValid
+        if counts && world.has<Checkpoint>(at) && isNext(world, at) {
+            world.edit<Checkpoint>(at).reached = true
+            progressOf(world).checkpoint = at
+            world.send(CheckpointReached(touch.who, at))
+            advanceObjective(world, world.get<Checkpoint>(at).objective)
+        }
+        if counts && world.has<Pickup>(at) && !world.get<Pickup>(at).taken {
+            showPickup(world, at, taken: true)
+            fin found = world.get<Pickup>(at).clone()
+            world.send(PickedUp(touch.who, at, found.kind, found.worth))
+            advanceObjective(world, found.objective)
+        }
+    }
+}
+
+/** Runs the countdowns, in fixed steps, while the session is played. */
+@System(phase: .FixedUpdate, runAfter: "MakeProgress")
+func runCountdowns(world: World!, clocks: @query [Countdown!]) {
+    if !inPlay(world) then return
+    for each in clocks.entities() {
+        let clock = world.edit<Countdown>(each)
+        if !clock.running || clock.spent >= clock.seconds then continue
+        clock.spent += world.fixedTimestep
+        if clock.spent < clock.seconds then continue
+        fin objective = clock.objective
+        world.send(CountdownEnded(each))
+        failObjective(world, objective)
+    }
+}
+
+/**
+ * Starts the objectives as play begins, and puts all back as the session starts
+ * over - unless that was done since, as by a save loaded in the same step.
+ */
+@System(phase: .PreUpdate)
+func followSession(world: World!, turns: Received<SessionChanged>) {
+    fin before = Received<SessionChanged>::stamp(world) - turns.size
+    for i: Int in 0..<turns.size {
+        if turns[i].to == .Ready && before + i >= progressOf(world).after then resetProgress(world)
+        if turns[i].to == .Playing then startObjectives(world)
+    }
+}
+
+/** How many pickups were ever told of. */
+func progressStamp(world: World!): Int = Received<PickedUp>::stamp(world)
+
+test scope {
+    /** A player with a body, and [count] volumes that are checkpoints in order. */
+    func testRun(world: World!, count: Int): Array<Entity> {
+        fin hero = world.spawn()
+        world.insert(hero, Character())
+        fin player = world.spawn()
+        world.insert(player, Player())
+        possess(world, player, hero)
+        var made = [hero]
+        for i: Int in 0..<count {
+            fin gate = world.spawn()
+            world.insert(gate, Checkpoint(order: i, objective: "drive"))
+            made.add(gate)
+        }
+        return made
+    }
+
+    /** [who] comes into each of [volumes], in one step. */
+    func testTouch(world: World!, who: Entity, volumes: Array<Entity>) {
+        world.beginFrame(0.016)
+        for volume in volumes then world.send(TriggerEntered(who, volume))
+        makeProgress(world, Received<TriggerEntered>::fromWorld(world))
+    }
+}
+
+test "checkpoints are passed in order, and once" {
+    var world: World = .()
+    fin all = testRun(world, 3)
+    fin objective = world.spawn()
+    world.insert(objective, Objective(name: "drive", goal: 3))
+    startObjectives(world)
+    testTouch(world, all[0], [all[2]])
+    assert !world.get<Checkpoint>(all[2]).reached panic "the second is not first"
+    testTouch(world, all[0], [all[1], all[1], all[2]])
+    assert progressOf(world).checkpoint == all[2] && world.get<Objective>(objective).count == 2 panic "two at once"
+    testTouch(world, all[1], [all[3]])
+    assert !world.get<Checkpoint>(all[3]).reached panic "nobody plays that one"
+    testTouch(world, all[0], [all[3], all[1]])
+    assert objectivesDone(world) panic "all of them"
+}
+
+test "a pickup is taken once, whoever comes" {
+    var world: World = .()
+    fin all = testRun(world, 0)
+    fin coin = world.spawn()
+    world.insert(coin, Pickup(kind: "coin", worth: 5))
+    testTouch(world, all[0], [coin, coin])
+    assert Received<PickedUp>::fromWorld(world).size == 1 && !world.get<Visibility>(coin).visible panic "once"
+    fin before = progressStamp(world)
+    testTouch(world, all[0], [coin])
+    assert progressStamp(world) == before panic "and never again"
+    resetProgress(world)
+    assert !world.get<Pickup>(coin).taken && world.get<Visibility>(coin).visible panic "and is there again"
+    assert awardOnce(world, "first coin") && !awardOnce(world, "first coin") panic "as is what the game gives"
+}
+
+test "objectives follow each other" {
+    var world: World = .()
+    for name in ["find", "carry", "talk"] with i {
+        fin each = world.spawn()
+        world.insert(each, Objective(name: name, order: if i == 2 then 1 else 0))
+    }
+    startObjectives(world)
+    assert advanceObjective(world, "find") && !advanceObjective(world, "find") panic "first"
+    assert !advanceObjective(world, "talk") panic "nobody asked for it"
+    assert !advanceObjective(world, "nothing") panic "there is no such thing"
+    advanceObjective(world, "carry")
+    assert advanceObjective(world, "talk") && objectivesDone(world) panic "and then the last"
+}
+
+test "time runs out once, and only while it is played" {
+    var world: World = .()
+    insertResource(world, Session("run"))
+    fin clock = world.spawn()
+    world.insert(clock, Countdown(seconds: 0.1, objective: "race"))
+    fin objective = world.spawn()
+    world.insert(objective, Objective(name: "race", state: .Active))
+    for step: Int in 0..<20 then runCountdowns(world, QueryOf<Countdown!>::provide(world))
+    assert world.get<Countdown>(clock).left == 0.1 panic "not begun"
+    goTo(world, .Playing)
+    for step: Int in 0..<20 then runCountdowns(world, QueryOf<Countdown!>::provide(world))
+    assert Received<CountdownEnded>::fromWorld(world).size == 1 &&
+        world.get<Objective>(objective).state == .Failed panic "over"
+}
+
+test "a player goes on from the checkpoint passed last" {
+    var world: World = .()
+    fin run = testRun(world, 2)
+    fin player = playerOf(world, run[0])
+    world.insert(run[0], Transform())
+    assert !respawn(world, player) panic "none is passed"
+    fin car = world.spawn()
+    fin seat = world.spawn()
+    world.insert(seat, Seat())
+    world.setParent(seat, car)
+    enterSeat(world, run[0], seat)
+    assert controlledBy(world, player) == car panic "driving"
+    world.insert(run[1], Transform(translation: .(4.0, 1.0, 9.0), rotation: .(0.0, 90.0, 0.0)))
+    progressOf(world).checkpoint = run[1]
+    assert respawn(world, player) && controlledBy(world, player) == run[0] panic "on foot"
+    fin motion = world.get<CharacterMotion>(run[0]).clone()
+    assert !sitsSomewhere(world, run[0]) && !sitterIn(world, seat).isValid panic "out of the car"
+    assert world.get<Transform>(run[0]).translation == Vec3(4.0, 1.0, 9.0) panic "at the checkpoint"
+    assert absValue(motion.facing - 90.0) < 0.001 panic "facing its way: ${motion.facing}"
+}

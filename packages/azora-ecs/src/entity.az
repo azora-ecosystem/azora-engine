@@ -1,0 +1,106 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * What a component belongs to: a number the world gives out, and how many times
+ * it has been given out before.
+ *
+ * @since 0.0.1
+ */
+module engine.ecs.entity
+
+import std.container.array
+import std.format::{Display, Formatter}
+import std.traits::{Copy, Clone, Equal, Hash}
+
+/**
+ * One thing in a world.
+ *
+ * The id is a place in the world's tables, used again once the entity in it is
+ * gone; the generation says which of the entities that place has held this one
+ * is, so a handle kept too long names nothing rather than a stranger.
+ */
+pack Entity derives (Copy, Clone, Equal, Hash) {
+    var id: Int
+    var generation: Int
+}
+
+impl Entity {
+    /** Whether this could name an entity at all; [World.isAlive] says whether it still does. */
+    prop &.isValid: Bool = self.id >= 0
+    /** The handle that names nothing. */
+    fin invalid: Entity = .(-1, 0)
+}
+
+/** `7v2`: the second to have place 7. */
+impl Display for Entity {
+    func &.display(formatter: Formatter!) {
+        formatter.write(if self.isValid then "${self.id}v${self.generation}" else "nobody")
+    }
+}
+
+/**
+ * Entities in a row, their ids and their generations each packed together: what
+ * walks a million of them reads numbers side by side, not a million handles.
+ */
+pack EntityList {
+    var ids: Array<Int> = []
+    var generations: Array<Int> = []
+}
+
+impl EntityList {
+    prop &.size: Int = self.ids.size
+
+    oper[] &.(index: Int): Entity = .(self.ids[index], self.generations[index])
+
+    func !.add(entity: Entity) {
+        self.ids.add(entity.id)
+        self.generations.add(entity.generation)
+    }
+
+    /** Takes out the entity at [index]; those after it move down one place. */
+    func !.remove(index: Int) {
+        self.ids.remove(index)
+        self.generations.remove(index)
+    }
+
+    /** Puts the entity at [from] at [to] too. */
+    func !.copyRow(from: Int, to: Int) {
+        self.ids[to] = self.ids[from]
+        self.generations[to] = self.generations[from]
+    }
+
+    func !.clear() {
+        self.ids.clear()
+        self.generations.clear()
+    }
+
+    /** The entities as handles, in an array of the caller's own. */
+    func &.clone(): Array<Entity> {
+        var handles: Array<Entity> = []
+        for i: Int in 0..<self.size then handles.add(self[i])
+        return handles
+    }
+}
+
+test "a list keeps entities in the order they came" {
+    var list: EntityList = .()
+    for i: Int in 0..<5 then list.add(.(i, i * 10))
+    list.remove(1)
+    assert list.size == 4 && list[1] == Entity(2, 20) && list[3].generation == 40 panic "the rest close the gap"
+    fin handles = list.clone()
+    assert handles.size == 4 && handles[0].id == 0 panic "and are there as handles too"
+}

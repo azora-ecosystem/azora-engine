@@ -1013,3 +1013,18 @@ func resolveScenePass(gpu: AzGpu!) {
     gpu.scenePass.historyValid = viewed && temporal
     gpu.scenePass.frame++
 }
+
+/**
+ * Retires cached text nothing has drawn or measured for [age] frames.
+ *
+ * Call once per frame after presenting: a texture the encoder still holds
+ * stays alive, because Metal retains what a command buffer uses.
+ */
+func releaseStaleText(age: Long) {
+    loop {
+        fin texture = azTextCacheEvict(age)
+        if texture == -1 then break
+        if texture != 0 then gfxRelease(texture)
+    }
+    azTextCacheAdvance()
+}

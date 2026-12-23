@@ -1,0 +1,225 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * Relations: links between entities, asked for by the type that names them.
+ *
+ * ```azora
+ * @Relation(exclusive: true)
+ * pack Drives
+ * @Relation
+ * pack Road { var cost: Double }
+ *
+ * world.relate<Drives>(pilot, car)
+ * world.relate(crossing, square, Road(cost: 4))
+ * linksOf<Road>(world).eachTarget(crossing) { next, road -> total += road.cost }
+ * ```
+ *
+ * A relation is directed and known from both ends, and a link carries a value of
+ * the relation's own type. What may be linked, and what becomes of a link whose
+ * target goes, is written once, on the type: see `@Relation` in `engine.core`.
+ * Parents and children are such a relation too, kept by [World.setParent].
+ *
+ * @since 0.1.0
+ */
+module engine.ecs.link
+
+import std.container.array
+import std.reflection
+import engine.core
+import engine.ecs.entity
+import engine.ecs.key
+import engine.ecs.relation
+import engine.ecs.world
+
+/** Every link of relation `R`, to be read or changed; made where there is none yet. */
+@Experimental(since: "0.1")
+inline func<R> linksOf(world: World!): Links<R>! = linksKeyed<R>(
+    world
+    keyOf(R.typeName)
+    R.typeName
+    reflect<R>.annotMeta<Relation>.exclusive
+    reflect<R>.annotMeta<Relation>.acyclic
+    reflect<R>.annotMeta<Relation>.onTargetGone
+)
+
+func<R> linksKeyed(
+    world: World!
+    key: Long
+    name: String
+    exclusive: Bool
+    acyclic: Bool
+    onTargetGone: RelationPolicy
+): Links<R>! {
+    var place = world.relationNames.find(key)
+    if place < 0 {
+        place = world.relationNames.place(key, name)
+        var made = Links<R>(.(name, .(exclusive, acyclic, onTargetGone)))
+        world.relations.add(take made)
+    }
+    return world.relations[place] as Links<R>!
+}
+
+/** Every link of relation `R`, to be read; none where nobody was ever linked by it. */
+@Experimental(since: "0.1")
+inline func<R> linksIn(world: World&): Links<R>& = linksFound<R>(world, keyOf(R.typeName))
+
+/** What stands for the links of a relation nobody has: see `emptyStorage`. */
+fin emptyLinks: Links<Any> = .()
+
+func<R> linksFound(world: World&, key: Long): Links<R>& {
+    fin place = world.relationNames.find(key)
+    return if place < 0 then emptyLinks as Links<R>& else world.relations[place] as Links<R>&
+}
+
+impl World {
+    /**
+     * Links [source] to [target], the link carrying [value], answering whether
+     * they are linked: not where either is gone, nor where the relation's rules
+     * forbid it. Where they were linked already, [value] takes the old one's place.
+     */
+    inline func<R> !.relate(source: Entity, target: Entity, value: R = .()): Bool
+    scope return self.isAlive(source) && self.isAlive(target) &&
+        linkWith<R>(linksOf<R>(self), source.id, target.id, take value)
+
+    /** Breaks the link from [source] to [target], answering whether there was one. */
+    inline func<R> !.unrelate(source: Entity, target: Entity): Bool
+    scope return self.isAlive(source) && self.isAlive(target) && breakLink(linksOf<R>(self).index, source.id, target.id)
+
+    inline func<R> &.isRelated(source: Entity, target: Entity): Bool
+    scope return self.isAlive(source) && self.isAlive(target) &&
+        linksIn<R>(self).index.linkBetween(source.id, target.id) >= 0
+
+    /** What the link from [source] to [target] carries, to be changed; there must be one. */
+    inline func<R> !.relation(source: Entity, target: Entity): R! = linkValue<R>(linksOf<R>(self), source, target)
+
+    /** The one [source] is linked to, or the first of them; nobody where there is none. */
+    inline func<R> &.targetOf(source: Entity): Entity = targetIn(self, linksIn<R>(self).index, source)
+
+    /** Everyone [source] is linked to, in the order they were linked. */
+    inline func<R> &.targetsOf(source: Entity): Array<Entity> = targetsIn(self, linksIn<R>(self).index, source)
+
+    /** Everyone linked to [target], in the order they were linked. */
+    inline func<R> &.sourcesOf(target: Entity): Array<Entity> = sourcesIn(self, linksIn<R>(self).index, target)
+
+    /** How many are linked to [target]. */
+    inline func<R> &.countTo(target: Entity): Int
+    scope return if self.isAlive(target) then linksIn<R>(self).index.countTo(target.id) else 0
+}
+
+func breakLink(index: RelationIndex!, source: Int, target: Int): Bool {
+    fin link = index.linkBetween(source, target)
+    index.unlink(link)
+    return link >= 0
+}
+
+func<R> linkValue(links: Links<R>!, source: Entity, target: Entity): R! {
+    fin link = links.index.linkBetween(source.id, target.id)
+    if link < 0 then panic "entity ${source.id} has no '${links.index.name}' to ${target.id}"
+    links.index.revision++
+    return links.values[link]
+}
+
+func targetIn(world: World&, index: RelationIndex&, source: Entity): Entity
+scope return if world.isAlive(source) then world.entityAt(index.targetOf(source.id)) else ::invalid
+
+func targetsIn(world: World&, index: RelationIndex&, source: Entity): Array<Entity> {
+    var found: Array<Entity> = []
+    var link = if world.isAlive(source) then index.firstLinkOf(source.id) else -1
+    while link >= 0 {
+        found.add(world.entityAt(index.targets[link]))
+        link = index.sourceNext[link]
+    }
+    return found
+}
+
+func sourcesIn(world: World&, index: RelationIndex&, target: Entity): Array<Entity> {
+    var found: Array<Entity> = []
+    var link = if world.isAlive(target) then index.firstLinkTo(target.id) else -1
+    while link >= 0 {
+        found.add(world.entityAt(index.sources[link]))
+        link = index.targetNext[link]
+    }
+    return found
+}
+
+impl Links<R> {
+    /** Runs [body] for each entity [source] is linked to, by its id, with what the link carries. */
+    func !.eachTarget(source: Entity, body: inline (Int, R!) -> Unit) {
+        var link = self.index.firstLinkOf(source.id)
+        while link >= 0 {
+            // Read first, so that the block may break this very link.
+            fin next = self.index.sourceNext[link]
+            body(self.index.targets[link], self.values[link])
+            link = next
+        }
+    }
+
+    /** Runs [body] for each entity linked to [target], by its id, with what the link carries. */
+    func !.eachSource(target: Entity, body: inline (Int, R!) -> Unit) {
+        var link = self.index.firstLinkTo(target.id)
+        while link >= 0 {
+            fin next = self.index.targetNext[link]
+            body(self.index.sources[link], self.values[link])
+            link = next
+        }
+    }
+}
+
+test scope {
+    @Relation(exclusive: true, onTargetGone: .Despawn)
+    pack TestWheelOf
+
+    @Relation
+    pack TestRoad { var cost: Double = 1 }
+}
+
+test "a relation links two entities, both ways" {
+    var world: World = .()
+    fin a = world.spawn()
+    fin b = world.spawn()
+    fin c = world.spawn()
+    assert world.relate(a, b, TestRoad(4)) && world.relate<TestRoad>(a, c) &&
+        world.relate<TestRoad>(c, a) panic "a circle is allowed"
+    assert world.targetsOf<TestRoad>(a).size == 2 && world.targetsOf<TestRoad>(a)[1] == c panic "forth"
+    assert world.sourcesOf<TestRoad>(a).size == 1 && world.countTo<TestRoad>(b) == 1 panic "and back"
+    world.relation<TestRoad>(a, b).cost += 1
+    var total: Double = 0
+    linksOf<TestRoad>(world).eachTarget(a) { _, road -> total += road.cost }
+    assert total == 6 panic "found ${total}"
+    assert world.unrelate<TestRoad>(a, b) && !world.isRelated<TestRoad>(a, b) panic "a link is broken"
+    assert world.isRelated<TestRoad>(a, c) panic "and the others hold"
+}
+
+test "what a target takes with it is the relation's to say" {
+    var world: World = .()
+    fin car = world.spawn()
+    var wheels: Array<Entity> = []
+    for i: Int in 0..<4 {
+        wheels.add(world.spawn())
+        world.relate<TestWheelOf>(wheels[i], car)
+    }
+    fin other = world.spawn()
+    world.relate<TestRoad>(other, car)
+    world.relate<TestWheelOf>(wheels[3], other)
+    assert world.targetOf<TestWheelOf>(wheels[3]) == other &&
+        world.countTo<TestWheelOf>(car) == 3 panic "one wheel is moved"
+    world.despawn(car)
+    assert !world.isAlive(wheels[0]) && !world.isAlive(wheels[2]) && world.isAlive(wheels[3]) panic "its own wheels go"
+    assert world.isAlive(other) && world.targetsOf<TestRoad>(other).size == 0 panic "a road only ends"
+    assert world.count == 2 panic "two are left"
+    assert !world.relate<TestRoad>(other, car) panic "nobody is linked to who is gone"
+}

@@ -22,7 +22,7 @@ Before implementing a checklist, read the [engineering requirements](0.1/enginee
 
 | ID | System | Target | What a creator must be able to do in May |
 |---|---|---|---|
-| 01 | [Full ECS with Relations](0.1/ecs-relations/README.md) | Beta | Author, query, inspect and stream typed entity graphs with predictable parallel execution. |
+| 01 | [Full ECS with Relations](0.1/ecs/README.md) | Beta | Author, query, inspect and stream typed entity graphs with predictable parallel execution. |
 | 02 | [Non-Heightfield Terrain](0.1/terrain/README.md) | Experimental | Sculpt caves, stacked surfaces, arches and portals with editable layers and matching physics. |
 | 03 | [Road System](0.1/roads/README.md) | Experimental | Design connected roads, junctions, bridges and tunnels that adapt to landscape edits and exclude vegetation. |
 | 04 | [Vehicle System](0.1/vehicles/README.md) | Experimental | Assemble, tune and instrument land, water and air vehicles. |

@@ -6,7 +6,7 @@
 
 **Baseline.** Vehicle types cover cars, bicycles, motorcycles, boats, helicopters and planes. Existing work includes sprung wheel contacts, drivetrain, hull and aircraft simulation, pilot systems, collision and synthesized audio. `VehicleSetup` provides tuning presets.
 
-**Related work** · [Full ECS with Relations](../ecs-relations/README.md) · [Road System](../roads/README.md) · [Water Dynamics](../water/README.md) · [Destructions](../destructions/README.md) · [Procedural Audio](../procedural-audio/README.md)
+**Related work** · [Full ECS with Relations](../ecs/README.md) · [Road System](../roads/README.md) · [Water Dynamics](../water/README.md) · [Destructions](../destructions/README.md) · [Procedural Audio](../procedural-audio/README.md)
 
 **Studio starting point** — `azora-studio/native/src/worldtools.az` in the sibling workspace.
 

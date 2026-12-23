@@ -1,0 +1,170 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+/**
+ * What the ECS costs, operation by operation: nanoseconds for one entity.
+ *
+ * Every case runs [rounds] times and reports the middle one and the slowest. Build
+ * it with `tools/build.sh tests/ecs-benchmark release`, one module in which every
+ * function can be inlined into every other, and give it a quiet machine.
+ */
+module benchmark
+
+import std.algorithm.sort
+import std.container.array
+import std.io
+import std.time
+import engine.core
+import engine.ecs
+
+@Component
+pack Position {
+    var x: Double
+    var y: Double
+    var z: Double
+}
+
+@Component
+pack Velocity {
+    var x: Double
+    var y: Double
+    var z: Double
+}
+
+/** Given and taken again and again. */
+@Component
+pack Burning { var left: Int }
+
+/** One entity in a hundred has it. */
+@Component
+pack Rare { var worth: Int }
+
+@Relation
+pack Knows { var since: Int = 0 }
+
+fin rounds = 9
+
+/** A world of [count] that move, and their handles. */
+pack Crowd {
+    var world: World = .()
+    var all: Array<Entity> = []
+}
+
+func crowdOf(count: Int): Crowd {
+    var crowd: Crowd = .()
+    for i: Int in 0..<count {
+        fin entity = crowd.world.spawn()
+        crowd.world.insert(entity, Position(i as Double, 0, 0))
+        crowd.world.insert(entity, Velocity(1, 2, 3))
+        crowd.all.add(entity)
+    }
+    return take crowd
+}
+
+/** [span] shared among [each], with one digit after the point. */
+func shared(span: Long, each: Int): String {
+    fin tenths = span * 10 / each
+    return "${tenths / 10}.${tenths % 10}"
+}
+
+/** Times [work], which does something for [each] entities, and prints the middle time and the slowest for one. */
+func measure(name: String, each: Int, work: inline () -> Unit) {
+    fin clock = SystemClock()
+    var times: Array<Long> = []
+    for turn in 0..<rounds {
+        fin began = clock.monotonicNow().readingNanoseconds
+        work()
+        times.add(clock.monotonicNow().readingNanoseconds - began)
+    }
+    fin sorted = sort(times)
+    println("| ${name} | ${shared(sorted[rounds / 2], each)} | ${shared(sorted[rounds - 1], each)} |")
+}
+
+func benchmark(count: Int) {
+    println("")
+    println("| ${count} entities | middle, ns | slowest, ns |")
+    println("|---|---|---|")
+    var crowd = crowdOf(count)
+    let world: World! = crowd.world
+    let all: Array<Entity>! = crowd.all
+    var sum: Double = 0
+
+    measure("spawn with two components", count) {
+        var made = crowdOf(count)
+        sum += made.world.count
+    }
+    measure("walk, `unpack`", count * 10) {
+        for turn in 0..<10 {
+            var moving = QueryOf<Position!, Velocity&>::provide(world)
+            moving.unpack { _, position, velocity ->
+                position.x += velocity.x
+                position.y += velocity.y
+                position.z += velocity.z
+            }
+        }
+    }
+    measure("walk, `for row in`", count * 10) {
+        for turn in 0..<10 {
+            for row in QueryOf<Position!, Velocity&>::provide(world) {
+                row.1.x += row.2.x
+                row.1.y += row.2.y
+                row.1.z += row.2.z
+            }
+        }
+    }
+
+    for i: Int in 0..<count / 100 then world.insert(all[i * 100], Rare(i))
+    measure("walk where one in a hundred matches", (count / 100) * 100) {
+        for turn in 0..<100 {
+            var few = QueryOf<Position&, Rare&>::provide(world)
+            few.unpack { _, position, rare -> sum += rare.worth }
+        }
+    }
+    measure("read by entity, in no order", count) {
+        for i: Int in 0..<count then sum += world.get<Position>(all[(i * 7919) % count]).x
+    }
+
+    ensureStorage<Burning>(world).unordered()
+    measure("add and remove a component", count) {
+        for entity in all then world.insert(entity, Burning(3))
+        for entity in all then world.remove<Burning>(entity)
+    }
+    measure("add and remove, through `Commands`", count) {
+        var orders = Commands::fromWorld(world)
+        for entity in all then orders.insert(entity, Burning(3))
+        world.commit()
+        for entity in all then orders.remove<Burning>(entity)
+        world.commit()
+    }
+    measure("link and unlink two entities", count) {
+        for i: Int in 0..<count then world.relate(all[i], all[(i * 7919) % count], Knows(i))
+        for i: Int in 0..<count then world.unrelate<Knows>(all[i], all[(i * 7919) % count])
+    }
+    measure("spawn and despawn through `Commands`", count) {
+        var orders = Commands::fromWorld(world)
+        for i: Int in 0..<count {
+            fin entity = orders.spawn()
+            orders.insert(entity, Position(0, 0, 0))
+            orders.despawn(entity)
+        }
+        world.commit()
+    }
+    if sum == 0 then println("nothing was done")
+}
+
+func main() {
+    benchmark(10000)
+    benchmark(100000)
+}

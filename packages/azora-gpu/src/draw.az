@@ -33,6 +33,7 @@ import engine.math.mat
 import engine.shaders
 import engine.atmosphere.legacy
 import std.math
+import std.traits::{Clone, Copy}
 import engine.io
 
 // ── Meshes & 3D drawing ─────────────────────────────────────────────────
@@ -859,21 +860,6 @@ impl App {
             }
         }
         dropLine(line)
-    }
-
-    /**
-     * Retires cached text nothing has drawn or measured for [age] frames.
-     *
-     * Call once per frame after presenting: a texture the encoder still holds
-     * stays alive, because Metal retains what a command buffer uses.
-     */
-    func &.releaseStaleText(age: Long) {
-        loop {
-            fin texture = azTextCacheEvict(age)
-            if texture == -1 then break
-            if texture != 0 then gfxRelease(texture)
-        }
-        azTextCacheAdvance()
     }
 
     /// Measured width in points of `text` at font `size`.

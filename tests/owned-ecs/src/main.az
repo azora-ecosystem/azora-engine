@@ -55,7 +55,8 @@ func main() {
         var resourceWorld: World = .()
         insertResource<OwnedResource>(resourceWorld, OwnedResource(6, audit))
         assert audit.destroyed == 5 panic "insert must transfer the resource into the world"
-        assert insertResource<OwnedResource>(resourceWorld, OwnedResource(7, audit)) panic "a second insert must report the replace"
+        fin again = insertResource<OwnedResource>(resourceWorld, OwnedResource(7, audit))
+        assert again panic "a second insert must report the replace"
         assert audit.destroyed == 6 panic "replacing a resource must destroy the previous one once"
         insertResource<Tally>(resourceWorld, Tally([1, 2]))
         var copy = resource<Tally>(resourceWorld)

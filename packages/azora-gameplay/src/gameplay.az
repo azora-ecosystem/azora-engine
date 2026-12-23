@@ -1,0 +1,73 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * What a game is played with, beside the world it is played in: who plays, what
+ * their hands mean, what they control, use, touch and achieve, and going on later.
+ *
+ * ```azora
+ * import engine.gameplay
+ * import engine.gameplay.devices
+ *
+ * @System(phase: .Startup)
+ * func begin(world: World!) {
+ *     insertResource(world, footActions())
+ *     insertResource(world, Session("harbour", .Playing))
+ *     fin hero = world.spawnNamed("hero")
+ *     world.insert(hero, Transform(translation: .(0.0, 1.0, 0.0)))
+ *     world.insert(hero, Character())
+ *     world.insert(hero, Interactor())
+ *     world.insert(hero, TriggerProbe())
+ *     fin player = world.spawnNamed("player")
+ *     world.insert(player, Player())
+ *     possess(world, player, hero)
+ * }
+ * ```
+ *
+ * | Module | What is in it |
+ * |---|---|
+ * | `session` | `Session`: ready, playing, paused, won or lost, and what comes after what |
+ * | `actions` | `Actions`: what keys, buttons, sticks and touches mean, and rebinding them |
+ * | `devices` | the window's hands; imported by a game that has one |
+ * | `character` | `Character`: walking, running, jumping, slopes, steps, lifts |
+ * | `possession`, `sitting` | `Player`, `possess`, `enterSeat`, `leaveSeat`: whom a player controls |
+ * | `steering`, `camera` | from actions to the character, and `FollowCamera` behind them |
+ * | `interaction` | `Interactable`, `Interactor`: what is in reach, and using it |
+ * | `triggers` | `TriggerVolume`, `TriggerProbe`: who came in and who left |
+ * | `progress` | `Objective`, `Checkpoint`, `Pickup`, `Countdown`, `respawn` |
+ * | `saves` | `PersistentId`, `saveGame`, `loadGame` |
+ * | `solids`, `ground` | what a character walks on and into |
+ *
+ * All of it is components and systems over a `World`, in fixed steps: it runs the
+ * same without a window, and at any frame rate.
+ *
+ * @since 0.1.0
+ */
+module engine.gameplay
+
+exposed import engine.gameplay.actions
+exposed import engine.gameplay.camera
+exposed import engine.gameplay.character
+exposed import engine.gameplay.ground
+exposed import engine.gameplay.interaction
+exposed import engine.gameplay.possession
+exposed import engine.gameplay.progress
+exposed import engine.gameplay.saves
+exposed import engine.gameplay.session
+exposed import engine.gameplay.sitting
+exposed import engine.gameplay.solids
+exposed import engine.gameplay.steering
+exposed import engine.gameplay.triggers
