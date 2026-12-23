@@ -16,6 +16,7 @@ import engine.landscape.collision
 exposed import engine.physics.d3.fracture
 import engine.vehicles.contacts
 exposed import engine.vehicles.handling
+exposed import engine.vehicles.tires
 exposed import engine.vehicles.drivetrain
 exposed import engine.vehicles.enginesound
 exposed import engine.vehicles.boat
@@ -964,6 +965,7 @@ func simulateVehicle(world: World!, entity: Entity, ground: Array<CollisionSurfa
     fin settings = storageGetOrDefault<VehicleHandling>(ensureStorage(world),entity,.())
     // Keep wheel and damper integration stable even at a low game tick rate.
     storageRemove<Impact3D>(ensureStorage(world),entity)
+    loseAir(world,entity,dt)
     fin count = ceil(dt*60.0) as Int
     for step: Int in 0..<count {
         integrateVehicleStep(world,entity,ground,input,settings,gravity,dt/(count as Double),step == 0)
@@ -1021,6 +1023,7 @@ func integrateVehicleStep(world: World!, entity: Entity, ground: Array<Collision
     // ── Suspension ──
     fin setup = storageGetOrDefault<VehicleSetup>(ensureStorage(world),entity,.())
     fin flat = ground.size == 0 && setup.flatGround
+    fin tires = tireAirOf(world,entity)
     var contacts: Array<WheelContact> = []
     var i = 0
     vehicle.grounded = 0
@@ -1050,9 +1053,10 @@ func integrateVehicleStep(world: World!, entity: Entity, ground: Array<Collision
             }
         }
         vehicle.wheels[i].steer = angle
-        var hit = landscapeWheel(ground,mount,down,heading,config.wheelRadius,config.restLength)
+        fin stands = config.wheelRadius*heightWith(tires.left(i))
+        var hit = landscapeWheel(ground,mount,down,heading,stands,config.restLength)
         if flat && down.y < -0.01 {
-            fin reach = (mount.y-setup.floorHeight-config.wheelRadius)/(-down.y)
+            fin reach = (mount.y-setup.floorHeight-stands)/(-down.y)
             if reach <= config.restLength {
                 fin point = mount.add(down.scale(reach))
                 hit = .(hit: true,t: realMaxOf(0.0,reach),grip: 1.0,px: point.x,py: setup.floorHeight,pz: point.z)
@@ -1207,7 +1211,8 @@ func integrateVehicleStep(world: World!, entity: Entity, ground: Array<Collision
         if i == stabilityWheel then brakeTorque += stabilityTorque
         // Engine braking on driven wheels when the throttle is off, through the gear.
         if axleShare > 0.0 then brakeTorque += engineDrag*axleShare/perAxle
-        fin radius = config.wheelRadius
+        fin air = tires.left(i)
+        fin radius = config.wheelRadius*heightWith(air)
         fin inertia = config.wheelInertia+engineInertia*axleShare/perAxle
         var omega = vehicle.wheels[i].omega
         fin load = vehicle.wheels[i].load
@@ -1219,7 +1224,7 @@ func integrateVehicleStep(world: World!, entity: Entity, ground: Array<Collision
             fin along = (contacts[i].heading.subtract(normal.scale(contacts[i].heading.dot(normal)))).normalized catch forward.clone()
             fin side = along.cross(normal)
             fin arm = point.subtract(position)
-            fin mu = config.tireGrip*contacts[i].hit.grip
+            fin mu = config.tireGrip*contacts[i].hit.grip*gripWith(air)
             fin limit = stableGrip(mu,if config.lean then 0.0 else settings.rollLimit,config.halfTrack,rideHeight(config))*load
             fin massAlong = effectiveMass(q,config,arm,along)
             fin massSide = effectiveMass(q,config,arm,side)
@@ -1250,7 +1255,8 @@ func integrateVehicleStep(world: World!, entity: Entity, ground: Array<Collision
                 ratio = (omega*radius-vLong-give*fx)/reference
             }
             // Rolling resistance drags at the contact.
-            fin rollingForce = vehicleClamp(-vLong*massAlong/dt,-config.rolling*load,config.rolling*load)
+            fin dragged = config.rolling+dragWith(air)
+            fin rollingForce = vehicleClamp(-vLong*massAlong/dt,-dragged*load,dragged*load)
             // Lateral: slip angle through the friction curve, held still when crawling.
             fin angle = atan2(vSide,realMaxOf(absReal(vLong),0.5))
             var fy = -limit*tireLateral(absReal(angle))*(if vSide > 0.0 then 1.0 else -1.0)

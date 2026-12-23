@@ -210,6 +210,7 @@ bash tools/build.sh templates/third-person run
 | Application and scheduling | [Host](packages/azora-app/src/app.az), [ECS](packages/azora-ecs/README.md), [jobs](packages/azora-jobs/src/), [scene runtime](packages/azora-game/src/) |
 | Playing | [Gameplay](packages/azora-gameplay/README.md): actions, character, seats, camera, interaction, objectives, saves |
 | Driving and racing | [Driving](packages/azora-driving/README.md): drivers, traffic, races, gates, starting grids |
+| Chases | [Pursuit](packages/azora-pursuit/README.md): who is after whom, heat levels, tactics, roadblocks, spike strips |
 | Window and interaction | [Platform](packages/azora-platform/), [input](packages/azora-input/), [UI](packages/azora-ui/src/) |
 | Rendering | [GPU resources and drawing](packages/azora-gpu/src/), [rendering](packages/azora-render/src/), [materials](packages/azora-material-fusion/README.md), [Photon Field](packages/azora-photon-field/README.md) |
 | Animation and 2D | [Animation Core](packages/azora-animation-core/README.md), [sprite animation](packages/azora-animation-2d/src/), [TileMap](packages/azora-tilemap/README.md), [2D physics](packages/azora-physics-2d/src/) |

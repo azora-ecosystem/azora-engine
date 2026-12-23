@@ -1,0 +1,558 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * The common line: where a quarry went and will most likely go, for all who
+ * chase it.
+ *
+ * On a road it is the middle of the road, from edge to edge, behind the quarry
+ * and straight on before it. Off the road it is the quarry's own trail. It goes
+ * over from one to the other within some metres, so that whoever drives along it
+ * never has to jump aside. The best way along it is where the quarry itself
+ * drove, which is known to be free.
+ *
+ * It is a route of `engine.driving.routes`, laid anew as the quarry drives on,
+ * and left as it is while nobody sees the quarry.
+ *
+ * @since 0.1.0
+ */
+module engine.pursuit.chaselines
+
+import std.container.array
+import std.math
+import std.traits::{Copy, Clone}
+import engine.core
+import engine.driving.racingline
+import engine.driving.routes
+import engine.ecs
+import engine.math
+import engine.math.vec
+import engine.physics.core
+import engine.physics.d3
+import engine.pursuit.chase
+import engine.roads.corridor
+import engine.roads.lanebuild
+import engine.roads.lanes
+import engine.roads.trackline
+import engine.scene
+
+/** From one point of the line to the next, in metres. */
+inline fin linePitch: Double = 3.0
+/** How long the line is behind the quarry, in metres. */
+inline fin lineBehind: Double = 200.0
+/** Before it, in seconds of driving, and the least and the most of it in metres. */
+inline fin lineSeconds: Double = 5.0
+inline fin lineLeast: Double = 120.0
+inline fin lineMost: Double = 400.0
+/** Off the roads, as far as this to each side there is room, in metres. */
+inline fin openRoom: Double = 6.0
+/** By how much the line goes aside for each metre along it, on its way from the road to the trail and back. */
+inline fin lineSlope: Double = 0.35
+/** So far beyond the edge of a road, in metres, somebody is still on it. */
+inline fin roadside: Double = 1.0
+/** The narrowest part of the road counts from here behind the quarry to here before it, in metres. */
+inline fin widthBehind: Double = 30.0
+inline fin widthAhead: Double = 80.0
+
+/** The common line of a quarry; on an entity of its own, which owns the route. */
+@Experimental(since: "0.1")
+@Component
+pack ChaseLine derives Clone {
+    /** Where the line went up to now, oldest first: the place, half of the room, and where the quarry was across. */
+    var x: Array<Double> = []
+    var y: Array<Double> = []
+    var z: Array<Double> = []
+    var half: Array<Double> = []
+    var own: Array<Double> = []
+    /** The lanes since the last road, the one the quarry is on last; none where it is on no road. */
+    var lanes: Array<Int> = []
+    /** The lanes that lie before it, the one it is on first, and where on that it is. */
+    var before: Array<Int> = []
+    var begun: Double = 0.0
+    /** Where the quarry was, or was last seen, in metres from the beginning, and how far to the right of the middle. */
+    var along: Double = 0.0
+    var aside: Double = 0.0
+    /** Where it was when the line was laid. */
+    var laidAt: Vec3 = ::zero
+    var laid: Bool = false
+    /** By how much the beginning has moved on since the line was laid before; below zero for a new line. */
+    var dropped: Double = 0.0
+}
+
+/** Whose line it is; it goes with its quarry. */
+@Experimental(since: "0.1")
+@Relation(exclusive: true, onTargetGone: .Despawn)
+pack LineOf
+
+/** Where on the roads somebody is. */
+pack RoadPlace derives (Copy, Clone) {
+    var lane: Int = -1
+    var along: Double = 0.0
+    /** Drives against the lane. */
+    var against: Bool = false
+}
+
+/** Whether [place] is on the road of [lane], or on its verge. */
+func onRoadOf(lane: Lane&, place: TrackPlace&): Bool {
+    if absValue(place.above) > 3.5 || place.distance > 40.0 then return false
+    fin left = if lane.leftEdge >= 0.0 then lane.leftEdge else lane.width * 0.5 + 3.0
+    fin right = if lane.rightEdge >= 0.0 then lane.rightEdge else lane.width * 0.5 + 3.0
+    // At its ends a lane is no nearer than its last point is.
+    fin beyond = sqrt(max(place.distance * place.distance - place.aside * place.aside, 0.0))
+    return beyond < 4.0 && place.aside > -left - roadside && place.aside < right + roadside
+}
+
+/** Where on the roads [place] is for who goes along [heading], having been on [before]; lane -1 for on none. */
+func roadUnder(net: LaneGraph&, before: Array<Int>&, place: Vec3&, heading: Vec3&): RoadPlace {
+    fin found = net.nearest(place, heading)
+    if before.size > 0 && before[before.size - 1] != found.lane {
+        // Where lanes part it stays with its own for as long as that is about as near.
+        fin last = before[before.size - 1]
+        let line = net.lanes[last].line.&
+        fin there = line.nearest(place)
+        fin goes = line.directionAt(there.along).dot(heading) > 0.5 && there.along < line.length - 0.5
+        if goes && there.distance < found.place.distance + 0.7 && onRoadOf(net.lanes[last], there)
+        then return .(last, there.along)
+    }
+    if found.lane >= 0 && onRoadOf(net.lanes[found.lane], found.place) then return .(found.lane, found.place.along)
+    fin other = net.nearest(place, heading.scale(-1.0))
+    if other.lane >= 0 && onRoadOf(net.lanes[other.lane], other.place)
+    then return .(other.lane, other.place.along, true)
+    return .()
+}
+
+/** The way before a quarry: points from where it is on, and half of the room beside them. */
+pack WayAhead {
+    var points: Array<Vec3> = []
+    var half: Double = openRoom
+}
+
+/** The way before who is at [place], on no road, for [length] metres along [heading]. */
+func openWay(place: Vec3&, heading: Vec3&, length: Double): WayAhead {
+    var way: WayAhead = .()
+    fin steps = ceil(length / linePitch) as Int
+    for i: Int in 0..(steps) then way.points.add(place + heading.scale((i as Double) * linePitch))
+    return way
+}
+
+/** The way before who is at [at] of the roads, having come over [came]: straight on where there is a choice. */
+func roadWay(net: LaneGraph&, came: Array<Int>&, at: RoadPlace, place: Vec3&, length: Double): WayAhead {
+    var row: Array<Int> = []
+    if !at.against then for i: Int in 0..<(came.size - 1) then row.add(came[i])
+    fin on = if at.against then [at.lane] else straightOn(net, at.lane, at.along + length)
+    for lane in on then row.add(lane)
+    fin road = corridorAlong(net, row, linePitch)
+    fin start = road.line.nearest(place).along
+    var way: WayAhead = .(half: narrowest(net, row, at.along + widthAhead))
+    fin sign: Double = if at.against then -1.0 else 1.0
+    fin left = if at.against then start else road.line.length - start
+    fin steps = max(floor(min(left, length) / linePitch) as Int, 0)
+    for i: Int in 0..(steps) then way.points.add(road.line.pointAt(start + sign * (i as Double) * linePitch))
+    if at.against {
+        // Beyond where that lane begins nobody knows its way: straight on.
+        fin last = way.points[way.points.size - 1].clone()
+        fin heading = road.line.directionAt(start - left).scale(-1.0)
+        for i: Int in 1..<max(ceil((length - left) / linePitch) as Int, 1)
+        then way.points.add(last + heading.scale((i as Double) * linePitch))
+    }
+    return way
+}
+
+/** Half of the width of the narrowest road of [lanes] within [length] metres, less what a car needs of it. */
+func narrowest(net: LaneGraph&, lanes: Array<Int>&, length: Double): Double {
+    var least: Double = 1000.0
+    var done: Double = 0.0
+    for number in lanes {
+        let lane = net.lanes[number].&
+        if done > length then break
+        if onRoad(lane) then least = min(least, (lane.leftEdge + lane.rightEdge) * 0.5)
+        done += lane.line.length
+    }
+    return max((if least > 999.0 then openRoom else least) - edgeRoom, 0.0)
+}
+
+impl ChaseLine {
+    /** Goes on to where the quarry is on the roads, [at]. */
+    func !.follow(net: LaneGraph&, at: RoadPlace) {
+        if at.lane < 0 || at.against {
+            self.lanes.clear()
+            return
+        }
+        if self.lanes.size > 0 && self.lanes[self.lanes.size - 1] == at.lane then return
+        fin last = if self.lanes.size > 0 then self.lanes[self.lanes.size - 1] else -1
+        // Across a junction the road before it is remembered: its middle goes over into that of the next.
+        fin leads = last >= 0 && leadsTo(net, last, at.lane)
+        if !leads || onRoad(net.lanes[at.lane]) then self.lanes.clear()
+        self.lanes.add(at.lane)
+    }
+
+    /** Drops what is behind point [first], and answers how long that was. */
+    func !.dropBefore(first: Int): Double {
+        var length: Double = 0.0
+        for i: Int in 0..<first {
+            length += self.between(0, 1)
+            self.x.remove(0)
+            self.y.remove(0)
+            self.z.remove(0)
+            self.half.remove(0)
+            self.own.remove(0)
+        }
+        return length
+    }
+
+    /** Drops the points after number [last]. */
+    func !.dropAfter(last: Int) {
+        while self.x.size > last + 1 {
+            fin end = self.x.size - 1
+            self.x.remove(end)
+            self.y.remove(end)
+            self.z.remove(end)
+            self.half.remove(end)
+            self.own.remove(end)
+        }
+    }
+
+    /** From point [one] to point [other], over the ground, in metres. */
+    func &.between(one: Int, other: Int): Double = self.awayFrom(one, self.x[other], self.z[other])
+
+    /** From point [number] to ([x], [z]), over the ground, in metres. */
+    func &.awayFrom(number: Int, x: Double, z: Double): Double {
+        fin overX = self.x[number] - x
+        fin overZ = self.z[number] - z
+        return sqrt(overX * overX + overZ * overZ)
+    }
+
+    /** Forgets what is behind. */
+    func !.begin() {
+        self.dropAfter(-1)
+        self.lanes.clear()
+        self.laid = false
+        self.dropped = -1.0
+    }
+
+    /**
+     * Goes on to [place], where the quarry is as it goes along [heading]. What it
+     * drove in a loop is left out, and all of it where it has turned around.
+     */
+    func !.reach(place: Vec3&, heading: Vec3&, half: Double, own: Double) {
+        fin count = self.x.size
+        if count >= 2 {
+            fin wayX = self.x[count - 1] - self.x[count - 2]
+            fin wayZ = self.z[count - 1] - self.z[count - 2]
+            if wayX * heading.x + wayZ * heading.z < -0.3 * self.between(count - 2, count - 1) {
+                self.dropAfter(-1)
+                self.dropped = -1.0
+            }
+        }
+        for i: Int in 0..<(self.x.size - 1) {
+            if self.awayFrom(i, place.x, place.z) < linePitch * 1.2 && absValue(self.y[i] - place.y) < 3.0 {
+                self.dropAfter(i)
+                break
+            }
+        }
+        fin last = self.x.size - 1
+        if last >= 0 && self.awayFrom(last, place.x, place.z) < linePitch then return
+        self.x.add(place.x)
+        self.y.add(place.y)
+        self.z.add(place.z)
+        self.half.add(half)
+        self.own.add(own)
+        var length: Double = 0.0
+        for i: Int in 1..<self.x.size then length += self.between(i - 1, i)
+        var spare = 0
+        while length > lineBehind {
+            length -= self.between(spare, spare + 1)
+            spare++
+        }
+        fin gone = self.dropBefore(spare)
+        if self.dropped >= 0.0 then self.dropped += gone
+    }
+
+    /** The least of the room beside the line over its last [length] metres. */
+    func &.roomBehind(length: Double): Double {
+        var least: Double = 1000.0
+        var behind: Double = 0.0
+        for back: Int in 1..(self.half.size) {
+            fin i = self.half.size - back
+            if back > 1 then behind += self.between(i, i + 1)
+            if behind > length then break
+            least = min(least, self.half[i])
+        }
+        return least
+    }
+}
+
+/** Whether lane [to] goes on from lane [from]. */
+func leadsTo(net: LaneGraph&, from: Int, to: Int): Bool {
+    for next in net.lanes[from].next then if next == to then return true
+    return false
+}
+
+/** Which way who moves as [motion] says goes; the way it faces, [facing], where it hardly moves. */
+func headingFor(motion: Vec3&, facing: Vec3&): Vec3 {
+    fin speed = motion.length
+    return if speed > 2.0 then motion.scale(1.0 / speed) else facing.clone()
+}
+
+/**
+ * Lays the line of a quarry at [place] that goes along [heading] at [speed], and
+ * answers the route of [owner] along it. [old] is the line it had.
+ */
+func layLine(
+    net: LaneGraph&
+    line: ChaseLine!
+    old: TrackLine&
+    owner: Entity
+    place: Vec3&
+    heading: Vec3&
+    speed: Double
+): Route {
+    line.dropped = 0.0
+    fin length = clamp(speed * lineSeconds, lineLeast, lineMost)
+    fin at = roadUnder(net, line.lanes, place, heading)
+    line.follow(net, at)
+    line.before = if at.lane < 0 || at.against then [] else straightOn(net, at.lane, at.along + length)
+    line.begun = at.along
+    fin way = if at.lane < 0 then openWay(place, heading, length) else roadWay(net, line.lanes, at, place, length)
+    // Where the line was going to be here is where it goes on from, and then it closes in on what is right now.
+    var over = Vec3::zero
+    if line.laid && !old.empty {
+        fin was = old.pointAt(old.nearest(place, line.along).along)
+        over = .(was.x - way.points[0].x, 0.0, was.z - way.points[0].z)
+        if over.length > openRoom + 4.0 {
+            over = Vec3::zero
+            line.begin()
+        }
+    }
+    fin fade = max(over.length / lineSlope, 0.001)
+    fin here = way.points[0] + over
+    fin own = (place.z - here.z) * heading.x - (place.x - here.x) * heading.z
+    line.reach(here, heading, way.half, own)
+    return routeOver(line, way, over, fade, here, own, owner)
+}
+
+/** Joins what is behind and what is ahead to a route, and finds where on it the quarry is. */
+func routeOver(
+    line: ChaseLine!
+    way: WayAhead&
+    over: Vec3&
+    fade: Double
+    here: Vec3&
+    own: Double
+    owner: Entity
+): Route {
+    var points: Array<Vec3> = []
+    var asides: Array<Double> = []
+    for i: Int in 0..<line.x.size {
+        points.add(.(line.x[i], line.y[i], line.z[i]))
+        asides.add(line.own[i])
+    }
+    line.along = 0.0
+    for i: Int in 1..<points.size then line.along += points[i].distanceTo(points[i - 1])
+    if points[points.size - 1].distanceTo(here) >= linePitch * 0.5 {
+        line.along += points[points.size - 1].distanceTo(here)
+        points.add(here.clone())
+        asides.add(own)
+    }
+    for i: Int in 1..<way.points.size {
+        fin away = (i as Double) * linePitch
+        points.add(way.points[i] + over.scale(max(1.0 - away / fade, 0.0)))
+        asides.add(own * max(1.0 - away / 40.0, 0.0))
+    }
+    fin half = min(way.half, line.roomBehind(widthBehind))
+    fin made = trackLine(points, false, linePitch)
+    fin best = calmed(valuesAlong(points, asides, made), half)
+    fin bend = bendsBeside(made, best)
+    line.aside = own
+    return .(owner, false, take made, half, half, 1.0, take best, take bend)
+}
+
+/** What [values], one for each of [points], are at each sample of [line] through them. */
+func valuesAlong(points: Array<Vec3>&, values: Array<Double>&, line: TrackLine&): Array<Double> {
+    var made: Array<Double> = []
+    var after = 1
+    var before: Double = 0.0
+    var next = points[1].distanceTo(points[0])
+    for i: Int in 0..<line.x.size {
+        fin along = (i as Double) * line.spacing
+        while after < points.size - 1 && next < along {
+            after++
+            before = next
+            next += points[after].distanceTo(points[after - 1])
+        }
+        fin part = clamp((along - before) / max(next - before, 0.001), 0.0, 1.0)
+        made.add(values[after - 1] + (values[after] - values[after - 1]) * part)
+    }
+    return made
+}
+
+/** [values] without what a nervous hand at the wheel put into them, and no farther out than [most]. */
+func calmed(values: Array<Double>, most: Double): Array<Double> {
+    var calm = take values
+    for round: Int in 0..<3 {
+        fin rough = calm.clone()
+        for i: Int in 1..<(calm.size - 1) then calm[i] = (rough[i - 1] + rough[i] * 2.0 + rough[i + 1]) * 0.25
+    }
+    for i: Int in 0..<calm.size then calm[i] = clamp(calm[i], -most, most)
+    return calm
+}
+
+/** The entity that has the common line of [quarry]; invalid while it has none. */
+@Experimental(since: "0.1")
+func lineOf(world: World&, quarry: Entity): Entity
+scope return for line in world.sourcesOf<LineOf>(quarry) { break line } else ::invalid
+
+/** Lays the lines of those who are seen, before anybody looks for its place on them. */
+@System(phase: .FixedUpdate, inSet: "RunChases", runAfter: "RunRace", runBefore: "SenseTraffic")
+func layChaseLines(world: World!, quarries: @query [Quarry&]) {
+    fin all = quarries.entities()
+    var hunted = false
+    for quarry in all then if world.get<Quarry>(quarry).hunted then hunted = true
+    if !hunted then return
+    var routes = takeRoutes(world)
+    if !routes.lanesMade {
+        routes.lanes = buildLaneGraph(world)
+        routes.lanesMade = true
+    }
+    for quarry in all then if world.get<Quarry>(quarry).stage == .Chased then layFor(world, routes, quarry.clone())
+    insertResource(world, take routes)
+}
+
+/** Lays the line of [quarry] anew, once it has driven on a little. */
+func layFor(world: World!, routes: Routes!, quarry: Entity) {
+    var owner = lineOf(world, quarry)
+    if !owner.isValid {
+        owner = world.spawnResource("Chase Line")
+        world.insert(owner, ChaseLine())
+        world.relate<LineOf>(owner, quarry)
+    }
+    fin place = placeOf(world, quarry)
+    var line = world.get<ChaseLine>(owner).clone()
+    fin number = routes.numberOf(owner)
+    if number >= 0 && line.laid && place.distanceTo(line.laidAt) < linePitch * 0.7 then return
+    fin motion = motionOf(world, quarry)
+    fin heading = headingFor(motion, facingOf(world, quarry))
+    fin old = if number >= 0 then routes.list[number].line.clone() else TrackLine()
+    var route = layLine(routes.lanes, line, old, owner, place, heading, motion.length)
+    fin rules = world.get<Quarry>(quarry).rules
+    fin loose = if world.isAlive(rules) then world.get<Chase>(rules).fieldGrip else 1.0
+    route.grip = if line.lanes.size > 0 then laneGrip(world, routes.lanes, line.lanes) else loose
+    if number >= 0 then routes.list[number] = take route else routes.list.add(take route)
+    line.laid = true
+    line.laidAt = place
+    fin dropped = line.dropped
+    world.insert(owner, take line)
+    // Everybody on it has come nearer to where it begins.
+    for chaser in chasersOf(world, quarry) {
+        if !world.has<RouteFollower>(chaser) || world.get<RouteFollower>(chaser).route != owner then continue
+        let follower = world.edit<RouteFollower>(chaser)
+        follower.along = if dropped < 0.0 || follower.along < 0.0 then -1.0 else max(follower.along - dropped, 0.0)
+    }
+}
+
+test scope {
+    /** A road along -Z, its right lane first, that is [left] and [right] metres wide around that lane. */
+    func testStreet(left: Double, right: Double): LaneGraph {
+        var net: LaneGraph = .(lanes: [
+            Lane(leftEdge: left, rightEdge: right, line: trackLine([.(1.75, 0.0, 0.0), .(1.75, 0.0, -900.0)]))
+            Lane(leftEdge: right, rightEdge: left, line: trackLine([.(-1.75, 0.0, -900.0), .(-1.75, 0.0, 0.0)]))
+        ])
+        net.index()
+        return net
+    }
+
+    /** What a quarry leaves behind that goes through [places], each an X and a Z, at 30 m/s. */
+    pack TestRun {
+        var line: ChaseLine = .()
+        var route: Route = .()
+        /** The most the line jumped aside between two times it was laid. */
+        var jump: Double = 0.0
+    }
+
+    func testRun(net: LaneGraph&, places: Array<Double>): TestRun {
+        var run: TestRun = .()
+        for i: Int in 1..<(places.size / 2) {
+            fin from: Vec3 = .(places[i * 2 - 2], 0.5, places[i * 2 - 1])
+            fin to: Vec3 = .(places[i * 2], 0.5, places[i * 2 + 1])
+            fin steps = max(from.distanceTo(to) / 2.5, 1.0) as Int
+            fin heading = (to - from).scale(1.0 / max(from.distanceTo(to), 0.001))
+            for k: Int in 0..<steps {
+                fin at = from + (to - from).scale((k as Double) / (steps as Double))
+                fin old = run.route.line.clone()
+                run.route = layLine(net, run.line, old, Entity(9, 0), at, heading, 30.0)
+                run.line.laid = true
+                if !old.empty {
+                    fin here = run.route.line.pointAt(run.line.along)
+                    run.jump = max(run.jump, old.nearest(here).distance)
+                }
+            }
+        }
+        return run
+    }
+}
+
+test "on a road the line is its middle, however the quarry drives on it" {
+    fin net = testStreet(5.25, 1.75)
+    fin run = testRun(net, [2.0, -20.0, 2.0, -100.0, -2.0, -160.0, -2.0, -260.0])
+    let line = run.route.line.&
+    for i: Int in 0..<line.x.size then assert absValue(line.x[i]) < 0.01 panic "${line.x[i]} at ${line.z[i]}"
+    assert line.length > 300.0 && run.jump < 0.01 panic "behind it and before it: ${line.length} m"
+    assert absValue(line.pointAt(run.line.along).z + 257.5) < 0.6 panic "there: ${line.pointAt(run.line.along).z}"
+    assert absValue(run.line.aside + 2.0) < 0.01 && absValue(run.route.left - 2.2) < 0.01 panic "${run.route.left}"
+    fin back = line.nearest(.(0.0, 0.0, -90.0)).along
+    assert absValue(run.route.between(run.route.best, back) - 2.0) < 0.05 panic "the best way is its own"
+}
+
+test "off the road it is the trail, and it goes over without a jump" {
+    fin net = testStreet(5.25, 1.75)
+    fin run = testRun(net, [2.0, -20.0, 2.0, -100.0, 40.0, -180.0, 40.0, -300.0, 2.0, -380.0, 2.0, -520.0])
+    let line = run.route.line.&
+    fin field = line.nearest(.(40.0, 0.5, -290.0))
+    assert field.distance > 30.0 panic "it is not kept forever: ${field.distance}"
+    fin leaves = testRun(net, [2.0, -20.0, 2.0, -100.0, 40.0, -180.0, 40.0, -240.0])
+    fin trail = leaves.route.line.nearest(.(40.0, 0.5, -215.0))
+    assert trail.distance < 0.5 panic "over the field: ${trail.distance} m from the trail"
+    assert leaves.route.line.nearest(.(0.0, 0.0, -60.0)).distance < 0.1 panic "and the road before it"
+    assert leaves.jump < 0.6 && run.jump < 0.6 panic "jumps ${leaves.jump} and ${run.jump} m"
+    for i: Int in 0..<line.bend.size then assert absValue(line.bend[i]) < 0.12 panic "a kink: ${line.bend[i]}"
+    assert absValue(line.pointAt(run.line.along + 60.0).x) < 0.1 panic "back in the middle of the road"
+}
+
+test "who turns around leaves a line that goes the other way, and circles are left out" {
+    fin net = testStreet(5.25, 1.75)
+    fin turned = testRun(net, [2.0, -20.0, 2.0, -200.0, -2.0, -206.0, -2.0, -150.0])
+    let back = turned.route.line.&
+    assert back.directionAt(turned.line.along).z > 0.9 panic "the other way"
+    assert back.pointAt(turned.line.along + 50.0).z > -110.0 panic "before it now"
+    var places: Array<Double> = []
+    for i: Int in 0..<48 {
+        fin turn = (i as Double) * 0.5236
+        places.add(500.0 + 9.0 * sin(turn))
+        places.add(9.0 * cos(turn))
+    }
+    fin circles = testRun(net, take places)
+    assert circles.line.along < 60.0 panic "once around at the most, not four times: ${circles.line.along}"
+}
+
+test "against the traffic it leads on along the road, too" {
+    var net = testStreet(1.75, 9.0)
+    net.lanes.remove(1)
+    net.index()
+    fin run = testRun(net, [3.0, -500.0, 3.0, -300.0])
+    let line = run.route.line.&
+    fin ahead = line.pointAt(run.line.along + 80.0)
+    assert absValue(ahead.x - 5.375) < 0.1 && ahead.z > -230.0 panic "${ahead.x}, ${ahead.z}"
+}

@@ -1,0 +1,137 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * How a chase gets harder.
+ *
+ * A [ChaseLevel] is an entity of the scene for each step of it: from so much
+ * heat on so many come, and so many of them may block, box in or ram. The one
+ * with the most heat that a quarry has reached is in force. A chase without any
+ * lets everybody come and do what they can.
+ *
+ * ```azora
+ * world.insert(one, ChaseLevel(number: 1, chasers: 2))
+ * world.insert(two, ChaseLevel(number: 2, heat: 40.0, chasers: 4, blocking: 1, ramming: 1, roadblocks: 25.0))
+ * ```
+ *
+ * @since 0.1.0
+ */
+module engine.pursuit.levels
+
+import std.container.array
+import std.serializer::SerialIgnore
+import std.traits::Clone
+import engine.core
+import engine.driving.routes
+import engine.ecs
+import engine.pursuit.chase
+import engine.scene
+
+/** What the chasers may do from so much heat on. */
+@Experimental(since: "0.1")
+@Component
+@Inspectable(title: "Chase Level", icon: "zap", category: "Pursuit", order: 81)
+pack ChaseLevel derives Clone {
+    /** The name of the [Chase]; empty for the first there is. */
+    var chase: String = ""
+    /** What it is called by, in events and for whoever draws it: 1 for the first. */
+    @Range(min: 1.0, max: 100.0, step: 1.0)
+    var number: Int = 1
+    /** How much heat it takes. */
+    @Range(min: 0.0, max: 10000.0, step: 1.0)
+    var heat: Double = 0.0
+    /** How many go after the quarry at once. */
+    @Range(min: 0.0, max: 100.0, step: 1.0)
+    var chasers: Int = 3
+    /** How many of them may get before it, box it in, and ram it at once. Boxing in takes two at least. */
+    @Range(min: 0.0, max: 10.0, step: 1.0)
+    var blocking: Int = 0
+    @Range(min: 0.0, max: 10.0, step: 1.0)
+    var boxing: Int = 0
+    @Range(min: 0.0, max: 10.0, step: 1.0)
+    var ramming: Int = 0
+    /** How much of their grip they use, in place of what their `DriverSkill` says; 0 leaves that as it is. */
+    @Range(min: 0.0, max: 1.2, step: 0.01)
+    var pace: Double = 0.0
+    /** How many seconds are between two roadblocks at least; 0 for none at all. */
+    @Range(min: 0.0, max: 600.0, step: 1.0)
+    var roadblocks: Double = 0.0
+    /** How many cars a roadblock has at the most, and how wide the way through it is, in metres. */
+    @Range(min: 0.0, max: 20.0, step: 1.0)
+    var barrier: Int = 3
+    @Range(min: 0.0, max: 20.0, step: 0.1)
+    var opening: Double = 0.0
+    /** Whether a spike strip lies before it. */
+    var strips: Bool = false
+    /** The entity of its chase; found by its name. */
+    @SerialIgnore
+    var rules: Entity = ::invalid
+}
+
+/** What holds in a chase that has no levels: as many as there are do all they can, without roadblocks. */
+func anyLevel(): ChaseLevel = .(number: 0, chasers: 1000, blocking: 1, boxing: 4, ramming: 2)
+
+/** The level in force for [quarry]. */
+@Experimental(since: "0.1")
+func levelOf(world: World!, quarry: Entity): ChaseLevel {
+    fin rules = world.get<Quarry>(quarry).rules
+    fin heat = world.get<Quarry>(quarry).heat
+    var best = anyLevel()
+    var least: ChaseLevel = .(number: 0, chasers: 0)
+    var any = false
+    for level in QueryOf<ChaseLevel&>::provide(world).entities() {
+        let it = world.get<ChaseLevel>(level)
+        if it.rules != rules then continue
+        if !any then best = least.clone()
+        any = true
+        if it.heat <= heat && (best.number == 0 || it.heat >= best.heat) then best = it.clone()
+    }
+    return best
+}
+
+/** Finds the chases that the levels name. */
+@System(phase: .PreUpdate, inSet: "BindChases", runAfter: "BringVehicles", runBefore: "GatherRoutes")
+func bindLevels(world: World!, levels: @query [ChaseLevel&]) {
+    for level in levels.entities() {
+        if world.isAlive(world.get<ChaseLevel>(level).rules) then continue
+        fin chase = chaseNamed(world, world.get<ChaseLevel>(level).chase)
+        if chase.isValid then world.edit<ChaseLevel>(level).rules = chase
+    }
+}
+
+test "the hottest level that was reached is in force" {
+    var world: World = .()
+    fin police = world.spawn()
+    world.insert(police, Chase())
+    fin runaway = world.spawn()
+    world.insert(runaway, Quarry(rules: police))
+    assert levelOf(world, runaway).chasers == 1000 && levelOf(world, runaway).number == 0 panic "all of them"
+    for i: Int in 0..<3 {
+        fin level = world.spawn()
+        // Placed in any order.
+        fin number = (i + 1) % 3 + 1
+        world.insert(level, ChaseLevel(number: number, heat: (number as Double) * 10.0, chasers: number * 2))
+    }
+    bindLevels(world, QueryOf<ChaseLevel&>::provide(world))
+    assert levelOf(world, runaway).chasers == 0 panic "nobody before the first"
+    addHeat(world, runaway, 10.0)
+    assert levelOf(world, runaway).number == 1 panic "just reached"
+    addHeat(world, runaway, 500.0)
+    assert levelOf(world, runaway).number == 3 && levelOf(world, runaway).chasers == 6 panic "the last stays"
+    fin other = world.spawn()
+    world.insert(other, Quarry(rules: other, heat: 50.0))
+    assert levelOf(world, other).number == 0 panic "the levels of another chase"
+}

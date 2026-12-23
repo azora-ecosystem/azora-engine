@@ -95,13 +95,13 @@ All of it ran on 2026-12-23 on an Apple silicon desktop with ten cores that othe
 | The `3d-racing` starter, headless | six cars finish three laps of 3 km; 12 touches, the hardest at 3.7 m/s; nobody put back |
 | The starter in its window and inside Studio | 115 to 120 frames a second with six cars; played and stopped by a script |
 
-What a fixed step costs, release build, flat ground, median of 3600 steps:
+What a fixed step costs, release build, flat ground, median of 3600 steps, the same in two runs on the quiet machine:
 
 | Vehicles | Racing: physics, drivers, contacts, standings | Standing: physics and contacts |
 | --- | --- | --- |
-| 1 | 0.03 ms | 0.01 ms |
-| 8 | 0.22 ms | 0.05 ms |
-| 30 | 0.86 ms | 0.16 ms |
+| 1 | 0.04 ms | 0.01 ms |
+| 8 | 0.25 ms | 0.05 ms |
+| 30 | 0.96 ms | 0.18 ms |
 
 The starter's roads were laid anew at the same time. The course had 22 bends with a radius of about 12 m or less on a
 road 12 m wide, the flyover climbed at 67 %, and the walls of the side roads stood in their lanes. Its mesh tool,
@@ -109,6 +109,6 @@ road 12 m wide, the flyover climbed at 67 %, and the walls of the side roads sto
 
 ## What comes next
 
-- A chase as a package of its own: roles, roadblocks and who is after whom, through `AdjustPlan`.
+- Done on 23 December 2026: a chase as a package of its own, [`azora-pursuit`](PURSUIT_PLAN_2026_12_23.md).
 - Traffic that obeys signals and priorities, which the `LaneGraph` does not hold yet.
 - Triggers of a gamepad as analog pedals: `GamepadAxis` has none, so they are buttons.

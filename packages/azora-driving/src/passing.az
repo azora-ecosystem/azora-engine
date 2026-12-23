@@ -143,6 +143,7 @@ func inTheWay(car: TrafficCar&, passing: Overtaking&, near: Nearby&, plan: Drive
     var first = -1
     for i: Int in 0..<near.cars.size {
         let other = near.cars[i].&
+        if !near.minds(other) then continue
         fin closing = max(car.speed - other.speed, 0.0)
         fin reach = max(car.speed * 0.4, 6.0) + closing * passing.foresight * 2.0
         if other.offset <= 0.0 || other.gap > reach then continue
@@ -164,7 +165,7 @@ func costOf(route: Route&, car: TrafficCar&, near: Nearby&, passed: Int, aside: 
     if aside < -route.left || aside > route.right then return shut
     for i: Int in 0..<near.cars.size {
         let other = near.cars[i].&
-        if i == passed || absValue(other.aside - aside) >= half + other.half then continue
+        if i == passed || !near.minds(other) || absValue(other.aside - aside) >= half + other.half then continue
         // Beside it by then, or before the one it passes and no faster.
         if soonBeside(car, other) then return shut
         if other.offset > 0.0 && other.gap < near.cars[passed].gap + 8.0 then return shut
@@ -194,7 +195,7 @@ func keepAway(world: World!, drivers: @query [KeepDistance&, DriverSkill&, Nearb
 func leaveRoom(route: Route&, car: TrafficCar&, skill: DriverSkill&, near: Nearby&, plan: DrivePlan!) {
     fin half = car.halfAcross(route.line.directionAt(car.along))
     for other in near.cars {
-        if !soonBeside(car, other) then continue
+        if !near.minds(other) || !soonBeside(car, other) then continue
         // Who is right before or behind it is not beside it: one of the two brakes, or goes around.
         if other.gap > 0.0 && absValue(other.aside - car.beside) < half + other.half then continue
         fin apart = half + other.half + sideRoom(skill)
@@ -222,7 +223,7 @@ func stayBehind(
     fin calm = 1.0 - 0.8 * clamp(skill.aggressiveness, 0.0, 1.0)
     fin clear = keeping.clearance * (0.4 + 0.6 * calm) + max(car.speed, 0.0) * skill.reaction * calm
     for other in near.cars {
-        if other.offset <= 0.0 || other.gap < -1.0 then continue
+        if !near.minds(other) || other.offset <= 0.0 || other.gap < -1.0 then continue
         fin there = laterAside(car, other)
         fin now = half + other.half - absValue(there - car.beside)
         fin later = half + other.half - absValue(there - plan.aside)
@@ -253,10 +254,11 @@ test scope {
     }
 
     /** What the first of [cars] means to do about the others, having wanted to go at 30 m/s in the middle. */
-    func testPlan(route: Route&, cars: Array<TrafficCar>, passes: Bool): DrivePlan {
+    func testPlan(route: Route&, cars: Array<TrafficCar>, passes: Bool, ignored: Entity = ::invalid): DrivePlan {
         fin traffic: Traffic = .(take cars)
         var near: Nearby = .(me: 0)
         lookAround(route, traffic, near)
+        near.ignored = ignored
         var plan: DrivePlan = .(speed: 30.0)
         fin skill: DriverSkill = .()
         if passes {
@@ -298,4 +300,13 @@ test "whoever is beside another leaves it room" {
     assert plan.aside < -1.4 && plan.aside > -2.5 panic "it stays on its side: ${plan.aside}"
     fin alone = testPlan(road, [testCar(0, 100.0, -2.0, 28.0)], false)
     assert alone.aside == 0.0 panic "and goes where it wants without one"
+}
+
+test "nobody keeps away from whom it ignores" {
+    fin road = testRoad(5.0, 5.0)
+    fin before = [testCar(0, 100.0, 0.0, 28.0), testCar(1, 112.0, 0.5, 15.0), testCar(2, 101.0, 2.6, 28.0)]
+    fin plan = testPlan(road, before.clone(), true, ignored: Entity(1, 0))
+    assert plan.speed == 30.0 panic "straight at it: ${plan.speed}"
+    assert plan.aside < 0.6 panic "and still clear of the other: ${plan.aside}"
+    assert testPlan(road, before.clone(), true).speed < 28.0 panic "else it would slow down"
 }

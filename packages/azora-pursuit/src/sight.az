@@ -1,0 +1,135 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * Who sees whom.
+ *
+ * A [Lookout] looks ahead, as far and as wide as it says, and all around it
+ * close by. Walls, hills and whatever else is solid in the scene hide what is
+ * behind them; other vehicles do not.
+ *
+ * @since 0.1.0
+ */
+module engine.pursuit.sight
+
+import std.container.array
+import std.math
+import std.traits::Clone
+import engine.core
+import engine.ecs
+import engine.gameplay.ground
+import engine.gameplay.solids
+import engine.math
+import engine.math.vec
+import engine.physics.d3
+import engine.pursuit.chase
+import engine.scene
+
+/** How far and how wide somebody looks. A `Chaser` without one looks as this does by itself. */
+@Experimental(since: "0.1")
+@Component
+@Inspectable(title: "Lookout", icon: "eye", category: "Pursuit", order: 84)
+pack Lookout derives Clone {
+    /** How far it sees, in metres. */
+    @Range(min: 5.0, max: 1000.0, step: 5.0)
+    var range: Double = 130.0
+    /** How wide, in degrees: half of it to each side of where it faces. */
+    @Range(min: 10.0, max: 360.0, step: 5.0)
+    var angle: Double = 150.0
+    /** Within so many metres it notices whoever is there, before it or behind it. */
+    @Range(min: 0.0, max: 200.0, step: 1.0)
+    var near: Double = 30.0
+    /** How high above its middle its eyes are, in metres. */
+    @Range(min: 0.0, max: 10.0, step: 0.1)
+    var eyes: Double = 0.8
+}
+
+/** Whether [seen] is where [look] reaches from [from], facing along [facing], whatever is between them. */
+func withinReach(look: Lookout&, from: Vec3&, facing: Vec3&, seen: Vec3&): Bool {
+    fin way = seen - from
+    fin far = way.length
+    if far <= look.near then return true
+    if far > look.range then return false
+    if look.angle >= 360.0 then return true
+    fin flat = sqrt(way.x * way.x + way.z * way.z)
+    return flat < 0.001 || (way.x * facing.x + way.z * facing.z) / flat >= cos(toRadians(look.angle * 0.5))
+}
+
+/** [degrees] in radians. */
+func toRadians(degrees: Double): Double = degrees * PI / 180.0
+
+/** Whether [watcher] sees [other] now. */
+@Experimental(since: "0.1")
+func sees(world: World!, watcher: Entity, other: Entity): Bool {
+    if !world.isAlive(watcher) || !world.isAlive(other) then return false
+    fin look = if world.has<Lookout>(watcher) then world.get<Lookout>(watcher).clone() else Lookout()
+    fin from = placeOf(world, watcher)
+    fin to = placeOf(world, other)
+    if !withinReach(look, from, facingOf(world, watcher), to) then return false
+    fin eyes: Vec3 = .(0.0, look.eyes, 0.0)
+    return inSight(world, from + eyes, to + eyes, besides: watcher)
+}
+
+/** The nearest of [watchers] that sees [other]; invalid for none. */
+@Experimental(since: "0.1")
+func firstToSee(world: World!, watchers: Array<Entity>, other: Entity): Entity {
+    fin place = placeOf(world, other)
+    var left = take watchers
+    // A ray through the scene is what costs: the nearest is asked first, and the first yes is enough.
+    while left.size > 0 {
+        var best = 0
+        var least: Double = 1000000000.0
+        for i: Int in 0..<left.size {
+            fin away = placeOf(world, left[i]).distanceTo(place)
+            if away < least {
+                least = away
+                best = i
+            }
+        }
+        if sees(world, left[best], other) then return left[best].clone()
+        left.remove(best)
+    }
+    return ::invalid
+}
+
+test scope {
+    func testWatcher(world: World!, x: Double, z: Double): Entity {
+        fin who = world.spawn()
+        world.insert(who, transform3d(.(x, 0.5, z)))
+        return who
+    }
+}
+
+test "seen before it, not behind its back unless close, and not through a wall" {
+    var world: World = .()
+    fin watcher = testWatcher(world, 0.0, 0.0)
+    fin ahead = testWatcher(world, 10.0, -100.0)
+    fin behind = testWatcher(world, 0.0, 60.0)
+    fin close = testWatcher(world, 0.0, 20.0)
+    fin far = testWatcher(world, 0.0, -140.0)
+    assert sees(world, watcher, ahead) && !sees(world, watcher, behind) panic "as it faces"
+    assert sees(world, watcher, close) && !sees(world, watcher, far) panic "all around it, and no farther than it can"
+    world.insert(watcher, Lookout(range: 200.0, angle: 360.0))
+    assert sees(world, watcher, behind) && sees(world, watcher, far) panic "as its lookout says"
+    insertResource(world, Solids([testBox(.(5.0, 1.0, -50.0), .(8.0, 3.0, 1.0))]))
+    assert !sees(world, watcher, ahead) panic "hidden"
+    assert sees(world, watcher, behind) panic "and nothing before that one"
+    fin aside = testWatcher(world, 30.0, -80.0)
+    assert firstToSee(world, [watcher, behind, aside], ahead) == aside panic "the first who does"
+    assert !firstToSee(world, [watcher], ahead).isValid && !firstToSee(world, [], ahead).isValid panic "nobody"
+    world.despawn(ahead)
+    assert !sees(world, watcher, ahead) panic "who is gone is not seen"
+}

@@ -1,0 +1,292 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * Seen, lost, caught and away: how it stands with every quarry at the end of a
+ * fixed step.
+ *
+ * @since 0.1.0
+ */
+module engine.pursuit.judge
+
+import std.container.array
+import std.math
+import engine.core
+import engine.driving.stepping
+import engine.ecs
+import engine.math
+import engine.math.vec
+import engine.physics.core
+import engine.physics.d3
+import engine.pursuit.chase
+import engine.pursuit.levels
+import engine.pursuit.sight
+import engine.scene
+import engine.vehicles.crashes
+
+/** How often, in seconds, it is looked whether somebody sees a quarry. */
+inline fin glance: Double = 0.15
+/** Out of sight for no longer than this, in seconds, it is not lost: everybody knows where it goes. */
+inline fin blink: Double = 0.6
+
+/** Those who may see and catch a quarry of [rules]: every chaser of that chase that is not waiting to be called. */
+func watchersOf(world: World!, rules: Entity, chasers: Array<Entity>&): Array<Entity> {
+    var watching: Array<Entity> = []
+    for chaser in chasers {
+        let it = world.get<Chaser>(chaser)
+        if it.rules == rules && !it.waiting then watching.add(chaser.clone())
+    }
+    return watching
+}
+
+/** The nearest of [chasers] to [place], and how far away it is. */
+func nearestOf(world: World!, chasers: Array<Entity>&, place: Vec3&): (Entity, Double) {
+    var best = Entity::invalid
+    var least: Double = 1000000000.0
+    for chaser in chasers {
+        fin away = placeOf(world, chaser).distanceTo(place)
+        if away < least {
+            least = away
+            best = chaser.clone()
+        }
+    }
+    return (best, least)
+}
+
+/** Heats up the chases of those who ran into a chaser. */
+@System(phase: .FixedUpdate, inSet: "JudgeChases", runAfter: "RecoverDrivers", runBefore: "judgeChases")
+func countHits(world: World!, hits: Received<VehicleHit>) {
+    hits.forEach { hit ->
+        heatByHit(world, hit.a, hit.b)
+        heatByHit(world, hit.b, hit.a)
+    }
+}
+
+/** Heats up the chase of [quarry], if it is one, for having met [other], if that chases it. */
+func heatByHit(world: World!, quarry: Entity, other: Entity) {
+    if !world.isAlive(quarry) || !world.isAlive(other) then return
+    if !world.has<Quarry>(quarry) || !world.has<Chaser>(other) then return
+    fin rules = world.get<Quarry>(quarry).rules
+    if world.isAlive(rules) && world.get<Chaser>(other).rules == rules && world.get<Quarry>(quarry).hunted
+    then addHeat(world, quarry, world.get<Chase>(rules).heatPerHit)
+}
+
+/** Says of every quarry whether it is seen, caught or away. */
+@System(phase: .FixedUpdate, inSet: "JudgeChases", runAfter: "RecoverDrivers")
+func judgeChases(world: World!, quarries: @query [Quarry&], chasers: @query [Chaser&]) {
+    fin all = quarries.entities()
+    if all.size == 0 || drivingPaused(world) then return
+    fin hunters = chasers.entities()
+    for quarry in all {
+        fin rules = world.get<Quarry>(quarry).rules
+        if world.isAlive(rules) && world.has<Chase>(rules)
+        then judge(world, quarry.clone(), world.get<Chase>(rules).clone(), watchersOf(world, rules, hunters))
+    }
+}
+
+/** Judges one [quarry] by the [rules] of its chase, for one fixed step. */
+func judge(world: World!, quarry: Entity, rules: Chase, watchers: Array<Entity>) {
+    fin step = world.fixedTimestep
+    look(world, quarry, watchers.clone(), step)
+    fin place = placeOf(world, quarry)
+    var now = world.get<Quarry>(quarry).clone()
+    now.since += step
+    now.unseen = if now.seenBy.isValid then 0.0 else now.unseen + step
+    fin known = now.unseen < blink
+    if now.hunted then now.chased += step
+    if now.hunted && known then now.lastSeen = place
+    now.heat = if now.hunted then now.heat + (if known then rules.heatPerSecond * step else 0.0)
+        else if now.stage == .Caught then now.heat
+        else max(now.heat - rules.cooling * step, 0.0)
+    world.insert(quarry, now.clone())
+    when now.stage {
+        .Free -> if rules.begins && now.seenBy.isValid then startChase(world, quarry)
+        .Chased -> if known then hold(world, quarry, rules, watchers, place, step) else lose(world, quarry)
+        .Hidden -> if known then find(world, quarry) else if now.unseen >= rules.escapeTime then letAway(world, quarry)
+        .Caught -> {}
+        .Away -> if now.since >= rules.truce then world.edit<Quarry>(quarry).become(.Free)
+    }
+    reachLevel(world, quarry)
+}
+
+/** Looks now and then whether one of [watchers] sees [quarry]. */
+func look(world: World!, quarry: Entity, watchers: Array<Entity>, step: Double) {
+    let before = world.edit<Quarry>(quarry)
+    before.spotting -= step
+    if before.spotting > 0.0 && world.isAlive(before.seenBy) then return
+    if before.spotting > 0.0 then before.seenBy = ::invalid
+    if before.spotting > 0.0 then return
+    fin seer = firstToSee(world, take watchers, quarry)
+    let after = world.edit<Quarry>(quarry)
+    after.spotting += glance
+    after.seenBy = seer
+}
+
+/** Counts for how long [quarry] has been held, and has it caught. */
+func hold(world: World!, quarry: Entity, rules: Chase&, watchers: Array<Entity>&, place: Vec3&, step: Double) {
+    fin (nearest, away) = nearestOf(world, watchers, place)
+    fin still = motionOf(world, quarry).length < rules.catchSpeed
+    let now = world.edit<Quarry>(quarry)
+    fin caught = still && nearest.isValid && away <= rules.catchDistance
+    now.held = if caught then now.held + step else max(now.held - step, 0.0)
+    if now.held < rules.catchTime then return
+    fin seconds = now.chased
+    now.become(.Caught)
+    world.send(QuarryCaught(quarry, nearest, seconds))
+}
+
+func lose(world: World!, quarry: Entity) {
+    let now = world.edit<Quarry>(quarry)
+    now.become(.Hidden)
+    now.held = 0.0
+    fin place = now.lastSeen.clone()
+    world.send(QuarryLost(quarry, place))
+}
+
+func find(world: World!, quarry: Entity) {
+    let now = world.edit<Quarry>(quarry)
+    now.become(.Chased)
+    fin chaser = now.seenBy
+    world.send(QuarryFound(quarry, chaser))
+}
+
+func letAway(world: World!, quarry: Entity) {
+    letGoOf(world, quarry)
+    let now = world.edit<Quarry>(quarry)
+    now.become(.Away)
+    fin seconds = now.chased
+    world.send(QuarryAway(quarry, seconds))
+}
+
+/** Tells when another level is in force for [quarry]. */
+func reachLevel(world: World!, quarry: Entity) {
+    fin number = levelOf(world, quarry).number
+    if world.get<Quarry>(quarry).level == number then return
+    world.edit<Quarry>(quarry).level = number
+    world.send(ChaseLevelReached(quarry, number))
+}
+
+test scope {
+    /** A chase with a quarry and [count] chasers ten metres behind it, side by side. */
+    pack TestChase {
+        var world: World
+        var police: Entity
+        var runaway: Entity
+        var cars: Array<Entity>
+    }
+
+    func testChase(count: Int, rules: Chase): TestChase {
+        var world: World = .()
+        fin police = world.spawn()
+        world.insert(police, take rules)
+        fin runaway = world.spawn()
+        world.insert(runaway, transform3d(.(0.0, 0.0, 0.0)))
+        world.insert(runaway, velocity3d(.(0.0, 0.0, 0.0)))
+        world.insert(runaway, Quarry())
+        var cars: Array<Entity> = []
+        for i: Int in 0..<count {
+            fin car = world.spawn()
+            world.insert(car, transform3d(.(i as Double, 0.0, 10.0 + (i as Double))))
+            world.insert(car, Chaser())
+            cars.add(car)
+        }
+        bindChases(world, QueryOf<Quarry&>::provide(world), QueryOf<Chaser&>::provide(world))
+        return .(take world, police, runaway, take cars)
+    }
+
+    /** Judges for [seconds]. */
+    func testJudge(world: World!, seconds: Double) {
+        for i: Int in 0..<(seconds * 60.0 + 0.5) as Int
+        then judgeChases(world, QueryOf<Quarry&>::provide(world), QueryOf<Chaser&>::provide(world))
+    }
+
+    func testStage(world: World&, who: Entity): QuarryStage = world.get<Quarry>(who).stage
+}
+
+test "seen it is chased, unseen it is lost and then away, and left alone for a while" {
+    var chase = testChase(2, .(escapeTime: 4.0, truce: 2.0, catchDistance: 5.0))
+    fin runaway = chase.runaway
+    testJudge(chase.world, 0.1)
+    assert testStage(chase.world, runaway) == .Chased panic "as soon as it is seen"
+    chase.world.relate<Chases>(chase.cars[0], runaway)
+    chase.world.insert(runaway, transform3d(.(900.0, 0.0, 0.0)))
+    testJudge(chase.world, 0.5)
+    assert testStage(chase.world, runaway) == .Chased panic "a blink is nothing"
+    testJudge(chase.world, 0.5)
+    assert testStage(chase.world, runaway) == .Hidden panic "lost"
+    assert chase.world.get<Quarry>(runaway).lastSeen.x == 900.0 panic "where it was when they lost it"
+    chase.world.insert(runaway, transform3d(.(0.0, 0.0, 0.0)))
+    testJudge(chase.world, 0.2)
+    assert testStage(chase.world, runaway) == .Chased panic "found"
+    chase.world.insert(runaway, transform3d(.(900.0, 0.0, 0.0)))
+    testJudge(chase.world, 4.5)
+    assert testStage(chase.world, runaway) == .Away panic "gone"
+    assert !quarryOf(chase.world, chase.cars[0]).isValid panic "nobody is after it"
+    chase.world.insert(runaway, transform3d(.(0.0, 0.0, 0.0)))
+    testJudge(chase.world, 1.5)
+    assert testStage(chase.world, runaway) == .Away panic "for a while"
+    testJudge(chase.world, 0.8)
+    assert testStage(chase.world, runaway) == .Chased panic "and then again"
+}
+
+test "caught when it is held long enough, and not when it gets going again" {
+    var chase = testChase(1, .(catchTime: 2.0, catchDistance: 11.0))
+    fin runaway = chase.runaway
+    testJudge(chase.world, 1.5)
+    chase.world.insert(runaway, velocity3d(.(0.0, 0.0, -8.0)))
+    testJudge(chase.world, 1.0)
+    chase.world.insert(runaway, velocity3d(.(0.0, 0.0, -0.5)))
+    testJudge(chase.world, 1.2)
+    fin held = chase.world.get<Quarry>(runaway).held
+    assert testStage(chase.world, runaway) == .Chased panic "the time ran back: ${held}"
+    testJudge(chase.world, 0.6)
+    assert testStage(chase.world, runaway) == .Caught panic "caught"
+    testJudge(chase.world, 9.0)
+    assert testStage(chase.world, runaway) == .Caught panic "until the game says what follows"
+    // Out of reach nobody is caught.
+    var far = testChase(1, .(catchTime: 0.5, catchDistance: 9.0))
+    testJudge(far.world, 3.0)
+    assert testStage(far.world, far.runaway) == .Chased panic "a metre too far"
+}
+
+test "a chase heats up to its levels, by time and by hits, and cools down" {
+    var chase = testChase(1, .(heatPerSecond: 2.0, heatPerHit: 10.0, cooling: 5.0, catchDistance: 1.0))
+    fin runaway = chase.runaway
+    for i: Int in 1..2 {
+        fin level = chase.world.spawn()
+        chase.world.insert(level, ChaseLevel(number: i, heat: (i as Double) * 6.0 - 6.0, rules: chase.police))
+    }
+    testJudge(chase.world, 1.0)
+    assert chase.world.get<Quarry>(runaway).level == 1 panic "the first"
+    heatByHit(chase.world, chase.cars[0], runaway)
+    heatByHit(chase.world, runaway, chase.cars[0])
+    fin heat = chase.world.get<Quarry>(runaway).heat
+    assert absValue(heat - 12.0) < 0.1 panic "one hit counts once: ${heat}"
+    testJudge(chase.world, 0.1)
+    assert chase.world.get<Quarry>(runaway).level == 2 panic "the second"
+    chase.world.edit<Chase>(chase.police).begins = false
+    endChase(chase.world, runaway, cools: false)
+    testJudge(chase.world, 2.0)
+    assert chase.world.get<Quarry>(runaway).level == 1 panic "cooler: ${chase.world.get<Quarry>(runaway).heat}"
+}
+
+test "who waits to be called sees nothing, and neither does another chase" {
+    var chase = testChase(2, .())
+    chase.world.edit<Chaser>(chase.cars[0]).waiting = true
+    chase.world.edit<Chaser>(chase.cars[1]).rules = chase.runaway
+    testJudge(chase.world, 1.0)
+    assert testStage(chase.world, chase.runaway) == .Free panic "nobody saw it"
+}

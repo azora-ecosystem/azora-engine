@@ -1,0 +1,110 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * Following: right behind the quarry, close enough for it to feel, and each
+ * further chaser behind that one, to one side of it and to the other.
+ *
+ * @since 0.1.0
+ */
+module engine.pursuit.tailing
+
+import std.container.array
+import std.math
+import std.serializer::SerialIgnore
+import std.traits::Clone
+import engine.core
+import engine.driving.drivers
+import engine.driving.routes
+import engine.driving.traffic
+import engine.ecs
+import engine.math
+import engine.math.vec
+import engine.pursuit.aim
+import engine.pursuit.chase
+import engine.roads.trackline
+import engine.scene
+import engine.vehicles
+
+/** Stays behind its quarry. */
+@Experimental(since: "0.1")
+@Component
+@Inspectable(title: "Tailing", icon: "target", category: "Pursuit", order: 85)
+pack Tailing derives Clone {
+    /** How far behind one that stands, in metres, and how much farther for each metre a second it goes. */
+    @Range(min: 0.0, max: 50.0, step: 0.1)
+    var clearance: Double = 1.5
+    @Range(min: 0.0, max: 3.0, step: 0.05)
+    var seconds: Double = 0.35
+    /** How far to the side of the first the others drive, in metres. */
+    @Range(min: 0.0, max: 10.0, step: 0.1)
+    var spread: Double = 2.0
+}
+
+/** Has every chaser whose role is `Tail` stay behind its quarry. */
+@System(phase: .FixedUpdate, inSet: "AdjustPlan", runAfter: "PlanDrive", runBefore: "passSlower")
+func tailQuarries(world: World!, chasers: @query [Chaser&, Tailing&, DriverSkill&, Nearby&, DrivePlan!]) {
+    if !hasResource<Routes>(world) || !hasResource<Traffic>(world) then return
+    let routes = borrowResource<Routes>(world)
+    let traffic = borrowResource<Traffic>(world)
+    chasers.unpack { who, chaser, tailing, skill, near, plan ->
+        fin at = if chaser.role == .Tail then numberIn(near, quarryOf(world, who)) else -1
+        if at >= 0 && near.me >= 0 && traffic.cars[near.me].route >= 0 {
+            let car = traffic.cars[near.me].&
+            tail(routes.list[car.route], car, tailing, skill, near.cars[at], chaser.slot, plan)
+        }
+    }
+}
+
+/** Has [car], the one with number [slot] behind [quarry], stay there. */
+func tail(
+    route: Route&
+    car: TrafficCar&
+    tailing: Tailing&
+    skill: DriverSkill&
+    quarry: Neighbor&
+    slot: Int
+    plan: DrivePlan!
+) {
+    if quarry.offset <= 0.0 {
+        // It has got before it: out of its way, and slower until it is past.
+        plan.aside = sideToPass(route, car, quarry, 0.8)
+        plan.speed = min(plan.speed, max(quarry.speed - 5.0, 0.0))
+        return
+    }
+    // The first alone, then two and two.
+    fin row = (slot + 1) / 2
+    fin apart = tailing.clearance + tailing.seconds * max(quarry.speed, 0.0)
+    fin behind = apart + (row as Double) * (reachOf(quarry) + tailing.clearance)
+    plan.speed = min(plan.speed, closeUp(max(quarry.speed, 0.0), quarry.gap - behind, brakesOf(car, skill)))
+    if slot > 0 then plan.aside = route.within(plan.aside + tailing.spread * (if slot % 2 == 1 then -1.0 else 1.0))
+}
+
+test "the first is right behind it, the others behind that one on both sides" {
+    var first = testDriver(6.0, [testCar(0, 100.0, 0.0, 30.0), testCar(1, 160.0, 1.0, 25.0)])
+    fin tailing: Tailing = .()
+    tail(first.route, first.traffic.cars[0], tailing, first.skill, first.near.cars[0], 0, first.plan)
+    assert first.plan.speed > 30.0 && first.plan.aside == 0.0 panic "it closes up: ${first.plan.speed}"
+    var near = testDriver(6.0, [testCar(0, 100.0, 0.0, 30.0), testCar(1, 108.0, 1.0, 25.0)])
+    tail(near.route, near.traffic.cars[0], tailing, near.skill, near.near.cars[0], 0, near.plan)
+    assert near.plan.speed < 25.0 && near.plan.speed > 10.0 panic "too close: ${near.plan.speed}"
+    near.plan.speed = 40.0
+    tail(near.route, near.traffic.cars[0], tailing, near.skill, near.near.cars[0], 2, near.plan)
+    assert near.plan.aside == 2.0 && near.plan.speed < 20.0 panic "farther behind, on the right"
+    var passed = testDriver(6.0, [testCar(0, 120.0, 0.0, 30.0), testCar(1, 108.0, 1.0, 25.0)])
+    tail(passed.route, passed.traffic.cars[0], tailing, passed.skill, passed.near.cars[0], 0, passed.plan)
+    assert passed.plan.speed == 20.0 && passed.plan.aside < -1.0 panic "it lets it by: ${passed.plan.aside}"
+}

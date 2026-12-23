@@ -1,0 +1,324 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * Cars in reserve: they stand where the scene has them until a chase needs them.
+ *
+ * One that is called is put on a road near the quarry, at rest, where the quarry
+ * cannot see it come: behind a house, or a good way behind it. Once nobody needs
+ * it any more it drives off, and when nobody sees it, it is back where it stood. So a few cars are
+ * enough for a whole town, and none has to be made while the game runs.
+ *
+ * @since 0.1.0
+ */
+module engine.pursuit.reserve
+
+import std.container.array
+import std.math
+import std.serializer::SerialIgnore
+import std.traits::Clone
+import engine.core
+import engine.driving.drivers
+import engine.driving.recovery
+import engine.driving.routes
+import engine.driving.stepping
+import engine.ecs
+import engine.gameplay.ground
+import engine.gameplay.solids
+import engine.math
+import engine.math.vec
+import engine.physics.core
+import engine.physics.d3
+import engine.pursuit.chase
+import engine.pursuit.levels
+import engine.roads.lanes
+import engine.roads.trackline
+import engine.scene
+import engine.vehicles
+import engine.vehicles.tires
+
+/** A `Chaser` that waits to be called. */
+@Experimental(since: "0.1")
+@Component
+@Inspectable(title: "On Call", icon: "target", category: "Pursuit", order: 89)
+pack OnCall derives Clone {
+    /** How far from the quarry it comes from, in metres. */
+    @Range(min: 30.0, max: 1000.0, step: 10.0)
+    var distance: Double = 140.0
+    /** Whether it has been called. */
+    @SerialIgnore
+    var called: Bool = false
+    /** Where it stands when it is not, and which way it faces, in radians. */
+    @SerialIgnore
+    var home: Vec3 = ::zero
+    @SerialIgnore
+    var yaw: Double = 0.0
+    @SerialIgnore
+    var settled: Bool = false
+    /** For how long nobody has needed it, in seconds. */
+    @SerialIgnore
+    var idle: Double = 0.0
+}
+
+/** [chaser] was called to go after [quarry]; an event of the world. */
+@Experimental(since: "0.1")
+pack ChaserCalled {
+    var chaser: Entity
+    var quarry: Entity
+}
+
+/** How long after one the next is called, in seconds. */
+inline fin callEvery: Double = 1.0
+/** How long nobody has to need a car before it goes home, in seconds. */
+inline fin idleFor: Double = 3.0
+
+/** Has the reserve stand and wait. */
+@System(phase: .PreUpdate, inSet: "BindChases", runAfter: "BringVehicles", runBefore: "GatherRoutes")
+func holdReserve(world: World!, reserve: @query [OnCall&, Chaser&, Vehicle&, Transform3D&]) {
+    for car in reserve.entities() {
+        if world.get<OnCall>(car).settled then continue
+        fin place = placeOf(world, car)
+        let waits = world.edit<OnCall>(car)
+        waits.settled = true
+        waits.home = place
+        waits.yaw = headingOf(facingOf(world, car))
+        standBy(world, car.clone())
+    }
+}
+
+/** Has [car] wait where it is. */
+func standBy(world: World!, car: Entity) {
+    world.insert(car, HeldVehicle())
+    world.remove<LaneFollower>(car)
+    let me = world.edit<Chaser>(car)
+    me.waiting = true
+    me.role = .None
+    let waits = world.edit<OnCall>(car)
+    waits.called = false
+    waits.idle = 0.0
+}
+
+/** Those of the reserve of [rules] who wait, in the order they were made. */
+func waitingFor(world: World!, rules: Entity): Array<Entity> {
+    var waiting: Array<Entity> = []
+    for car in QueryOf<OnCall&, Chaser&>::provide(world).entities() {
+        let me = world.get<Chaser>(car)
+        if me.waiting && me.rules == rules && world.get<OnCall>(car).settled then waiting.add(car.clone())
+    }
+    return waiting
+}
+
+/** Puts [car] of the reserve down at [place], facing along [way], ready to go. */
+func bringOut(world: World!, car: Entity, place: Vec3, way: Vec3&) {
+    putVehicle(world, car, take place, headingOf(way))
+    mendTires(world, car)
+    markCalled(world, car)
+}
+
+/** [car] waits no longer: it is a chaser like any other. */
+func letGo(world: World!, car: Entity) {
+    world.remove<HeldVehicle>(car)
+    markCalled(world, car)
+}
+
+/** Notes that [car] was called. */
+func markCalled(world: World!, car: Entity) {
+    world.edit<Chaser>(car).waiting = false
+    let waits = world.edit<OnCall>(car)
+    waits.called = true
+    waits.idle = 0.0
+    if world.has<Recovery>(car) then world.edit<Recovery>(car).rest()
+}
+
+/** Whether [quarry] could see somebody come at [place]. One far behind it does not count. */
+@Experimental(since: "0.1")
+func seesComing(world: World!, quarry: Entity, place: Vec3&, distance: Double): Bool {
+    fin from = placeOf(world, quarry)
+    fin way = place - from
+    fin far = way.length
+    if far > distance * 2.5 then return false
+    if way.dot(facingOf(world, quarry)) < -0.3 * far && far > distance then return false
+    fin eyes: Vec3 = .(0.0, 1.0, 0.0)
+    return inSight(world, from + eyes, place + eyes, besides: quarry)
+}
+
+/** Whether any quarry could see [place]. */
+func anybodySees(world: World!, place: Vec3&, distance: Double): Bool {
+    for quarry in QueryOf<Quarry&>::provide(world).entities()
+    then if seesComing(world, quarry, place, distance) then return true
+    return false
+}
+
+/** A place on a road, and which way it goes there. */
+pack Post derives Clone {
+    var place: Vec3 = ::zero
+    var way: Vec3 = ::zero
+    var found: Bool = false
+}
+
+/**
+ * Where a car can come from, about [distance] metres from [quarry] on a lane
+ * that leads towards it: before it rather than behind it, and never in its sight
+ * or where somebody is.
+ */
+func postNear(world: World!, net: LaneGraph&, quarry: Entity, distance: Double, car: Entity): Post {
+    fin from = placeOf(world, quarry)
+    fin ahead = headingOf(facingOf(world, quarry))
+    for i: Int in 0..<24 {
+        // Before it first, then more and more to the sides, and three times as far out.
+        fin side: Double = if i % 2 == 0 then 1.0 else -1.0
+        fin turn = ahead + side * ((((i % 8) + 1) / 2) as Double) * PI * 0.25
+        fin far = distance * (1.0 + 0.5 * ((i / 8) as Double))
+        fin way: Vec3 = .(-sin(turn), 0.0, -cos(turn))
+        fin point = from + way.scale(far)
+        fin on = net.nearest(point, way.scale(-1.0))
+        var post: Post = .(point.clone(), way.scale(-1.0), true)
+        if on.lane >= 0 {
+            let line = net.lanes[on.lane].line.&
+            if net.lanes[on.lane].kind != .Road then continue
+            post.place = line.pointAt(on.place.along)
+            post.way = line.directionAt(on.place.along)
+        } else if net.lanes.size > 0 {
+            continue
+        }
+        if post.place.distanceTo(from) < distance * 0.7 || !roomAt(world, post.place, car) then continue
+        if !anybodySees(world, post.place, distance) then return post
+    }
+    return .()
+}
+
+/** Calls cars of the reserve while there are fewer chasers than there should be, and sends home whom nobody needs. */
+@System(phase: .FixedUpdate, inSet: "RunChases", runAfter: "RunRace, giveRoles", runBefore: "SenseTraffic")
+func callReserve(world: World!, reserve: @query [OnCall!, Chaser&], quarries: @query [Quarry&]) {
+    fin cars = reserve.entities()
+    if cars.size == 0 || drivingPaused(world) then return
+    for quarry in quarries.entities() {
+        if world.get<Quarry>(quarry).stage != .Chased || !world.isAlive(world.get<Quarry>(quarry).rules) then continue
+        let now = world.edit<Quarry>(quarry)
+        now.calling -= world.fixedTimestep
+        if now.calling > 0.0 then continue
+        now.calling = callEvery
+        fin wanted = levelOf(world, quarry).chasers
+        if driversAfter(world, quarry) < wanted then callOne(world, quarry.clone())
+    }
+    for car in cars then sendHome(world, car.clone(), world.fixedTimestep)
+}
+
+/** How many drivers are after [quarry]. */
+func driversAfter(world: World!, quarry: Entity): Int {
+    var count = 0
+    for chaser in chasersOf(world, quarry) then if world.has<DriverSkill>(chaser) then count++
+    return count
+}
+
+/** Those of [cars] whom no quarry can see where they stand: they may be anywhere a moment later. */
+func outOfSight(world: World!, cars: Array<Entity>&): Array<Entity> {
+    var unseen: Array<Entity> = []
+    for car in cars
+    then if !anybodySees(world, placeOf(world, car), world.get<OnCall>(car).distance) then unseen.add(car.clone())
+    return unseen
+}
+
+/**
+ * Sends one car of the reserve after [quarry]: from somewhere near it, or from
+ * where it stands if it can be seen there.
+ */
+func callOne(world: World!, quarry: Entity) {
+    fin waiting = waitingFor(world, world.get<Quarry>(quarry).rules)
+    if waiting.size == 0 || !hasResource<Routes>(world) then return
+    fin unseen = outOfSight(world, waiting)
+    if unseen.size == 0 {
+        letGo(world, waiting[0].clone())
+        world.relate<Chases>(waiting[0], quarry)
+        world.send(ChaserCalled(waiting[0], quarry))
+        return
+    }
+    fin car = unseen[0].clone()
+    fin routes = takeRoutes(world)
+    fin post = postNear(world, routes.lanes, quarry, world.get<OnCall>(car).distance, car)
+    insertResource(world, take routes)
+    if !post.found then return
+    bringOut(world, car, post.place.clone(), post.way)
+    world.remove<HeldVehicle>(car)
+    world.relate<Chases>(car, quarry)
+    world.send(ChaserCalled(car, quarry))
+}
+
+/** Has all of the reserve of [rules] stand where it belongs, at once. */
+func recall(world: World!, rules: Entity) {
+    for car in QueryOf<OnCall&, Chaser&>::provide(world).entities() {
+        if world.get<Chaser>(car).rules != rules || !world.get<OnCall>(car).settled then continue
+        fin home = world.get<OnCall>(car).home.clone()
+        fin yaw = world.get<OnCall>(car).yaw
+        putVehicle(world, car, home.clone(), yaw)
+        mendTires(world, car)
+        standBy(world, car.clone())
+    }
+}
+
+/** Whether nobody but [car] stands on [place]. Those beside it may be as close as in any car park. */
+func freeToStand(world: World!, place: Vec3&, car: Entity): Bool {
+    for other in QueryOf<Vehicle&, Transform3D&>::provide(world).entities()
+    then if other != car && world.get<Transform3D>(other).position.distanceTo(place) < 2.4 then return false
+    return true
+}
+
+/** Takes [car] back to where it stood, once nobody has needed it for a while and nobody sees it go. */
+func sendHome(world: World!, car: Entity, step: Double) {
+    if !world.get<OnCall>(car).called then return
+    fin role = world.get<Chaser>(car).role
+    fin busy = quarryOf(world, car).isValid || role == .Stand || role == .Own
+    let waits = world.edit<OnCall>(car)
+    waits.idle = if busy then 0.0 else waits.idle + step
+    if waits.idle < idleFor then return
+    // It drives off, as nobody leaves a car in the middle of the road.
+    if !world.has<LaneFollower>(car) && world.has<RouteFollower>(car) then world.insert(car, LaneFollower(seed: car.id))
+    fin home = waits.home.clone()
+    fin yaw = waits.yaw
+    fin distance = waits.distance
+    fin before = waits.idle - step
+    // A look once a second is enough.
+    if floor(before) == floor(waits.idle) then return
+    if anybodySees(world, placeOf(world, car), distance) || anybodySees(world, home, distance) then return
+    if !freeToStand(world, home, car) then return
+    putVehicle(world, car, home.clone(), yaw)
+    mendTires(world, car)
+    standBy(world, car)
+}
+
+test "nobody comes where the quarry could see it, or where somebody is" {
+    var world: World = .()
+    fin runaway = world.spawn()
+    world.insert(runaway, transform3d(.(0.0, 0.5, 0.0)))
+    world.insert(runaway, Quarry())
+    assert seesComing(world, runaway, .(0.0, 0.0, -150.0), 100.0) panic "before it, in the open"
+    assert !seesComing(world, runaway, .(0.0, 0.0, 150.0), 100.0) panic "well behind it"
+    assert seesComing(world, runaway, .(0.0, 0.0, 60.0), 100.0) panic "too close behind it"
+    assert !seesComing(world, runaway, .(0.0, 0.0, -300.0), 100.0) panic "too far away to matter"
+    var net: LaneGraph = .(lanes: [
+        Lane(line: trackLine([.(100.0, 0.0, -200.0), .(100.0, 0.0, 200.0)]))
+        Lane(line: trackLine([.(0.0, 0.0, 300.0), .(0.0, 0.0, 60.0)]))
+    ])
+    net.index()
+    fin behind = postNear(world, net, runaway, 100.0, ::invalid)
+    assert behind.found && behind.place.x == 0.0 && behind.place.z > 90.0 panic "behind it: ${behind.place.z}"
+    assert behind.way.z < -0.99 panic "facing it"
+    insertResource(world, Solids([testBox(.(50.0, 5.0, -50.0), .(5.0, 5.0, 60.0))]))
+    fin hidden = postNear(world, net, runaway, 100.0, ::invalid)
+    assert hidden.found && hidden.place.x == 100.0 panic "or behind the house, which is before it"
+    fin field = postNear(world, LaneGraph(), runaway, 100.0, ::invalid)
+    assert field.found panic "without roads anywhere out of sight"
+}

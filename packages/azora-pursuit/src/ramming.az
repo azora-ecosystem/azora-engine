@@ -1,0 +1,105 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * Ramming: into the quarry, off its middle, so that it turns; and after that a
+ * while of keeping back, as nobody can do it all the time.
+ *
+ * @since 0.1.0
+ */
+module engine.pursuit.ramming
+
+import std.container.array
+import std.math
+import std.serializer::SerialIgnore
+import std.traits::Clone
+import engine.core
+import engine.driving.drivers
+import engine.driving.routes
+import engine.driving.traffic
+import engine.ecs
+import engine.math
+import engine.math.vec
+import engine.pursuit.aim
+import engine.pursuit.chase
+import engine.roads.trackline
+import engine.scene
+import engine.vehicles
+
+/** Drives into its quarry. */
+@Experimental(since: "0.1")
+@Component
+@Inspectable(title: "Ramming", icon: "target", category: "Pursuit", order: 88)
+pack Ramming derives Clone {
+    /** How much faster than the quarry it hits it at the most, in metres a second. */
+    @Range(min: 1.0, max: 50.0, step: 0.5)
+    var closing: Double = 7.0
+    /** How far off the middle it aims: 0 is right at it, at 1 it would just miss. The farther, the more it turns it. */
+    @Range(min: 0.0, max: 0.95, step: 0.05)
+    var swing: Double = 0.65
+    /** How long it keeps back after a hit, in seconds. */
+    @Range(min: 0.0, max: 60.0, step: 0.5)
+    var rest: Double = 5.0
+    /** For how long it still does. */
+    @SerialIgnore
+    var resting: Double = 0.0
+}
+
+/** Has every chaser whose role is `Ram` drive into its quarry. */
+@System(phase: .FixedUpdate, inSet: "AdjustPlan", runAfter: "PlanDrive", runBefore: "passSlower")
+func ramQuarries(world: World!, chasers: @query [Chaser&, Ramming!, Nearby!, DrivePlan!]) {
+    if !hasResource<Routes>(world) || !hasResource<Traffic>(world) then return
+    let routes = borrowResource<Routes>(world)
+    let traffic = borrowResource<Traffic>(world)
+    fin step = world.fixedTimestep
+    chasers.unpack { who, chaser, ramming, near, plan ->
+        ramming.resting = max(ramming.resting - step, 0.0)
+        fin at = if chaser.role == .Ram then numberIn(near, quarryOf(world, who)) else -1
+        if at >= 0 && near.me >= 0 && traffic.cars[near.me].route >= 0 {
+            let car = traffic.cars[near.me].&
+            if ram(routes.list[car.route], car, ramming, near.cars[at], plan) then near.ignored = near.cars[at].entity
+        }
+    }
+}
+
+/** Has [car] drive into [quarry]. Answers whether it goes for it. */
+func ram(route: Route&, car: TrafficCar&, ramming: Ramming!, quarry: Neighbor&, plan: DrivePlan!): Bool {
+    fin over = car.beside - quarry.aside
+    if quarry.gap < 0.15 && absValue(over) < besideOf(route, car, quarry) + 0.1 && ramming.resting <= 0.0
+    then ramming.resting = ramming.rest
+    if ramming.resting > 0.0 || quarry.offset < 0.0 {
+        plan.speed = min(plan.speed, max(quarry.speed - 3.0, 0.0))
+        return false
+    }
+    fin faster = max(car.speed - quarry.speed, 3.0)
+    fin off = besideOf(route, car, quarry) * ramming.swing * (if over < 0.0 then -1.0 else 1.0)
+    plan.aside = route.within(asideIn(quarry, min(quarry.gap / faster, 0.8)) + off)
+    plan.speed = min(plan.speed, max(quarry.speed, 0.0) + ramming.closing)
+    return true
+}
+
+test "it goes for the corner of the quarry, and keeps back after a hit" {
+    var ramming: Ramming = .()
+    var far = testDriver(6.0, [testCar(0, 100.0, 1.0, 27.0), testCar(1, 115.0, 0.0, 25.0)])
+    assert ram(far.route, far.traffic.cars[0], ramming, far.near.cars[0], far.plan) panic "at it"
+    assert far.plan.speed == 32.0 && far.plan.aside > 0.8 && far.plan.aside < 1.6 panic "its right: ${far.plan.aside}"
+    var hit = testDriver(6.0, [testCar(0, 100.0, 0.5, 27.0), testCar(1, 104.1, 0.0, 25.0)])
+    assert !ram(hit.route, hit.traffic.cars[0], ramming, hit.near.cars[0], hit.plan) panic "that was a hit"
+    assert ramming.resting == 5.0 && hit.plan.speed == 22.0 panic "it keeps back: ${hit.plan.speed}"
+    ramming.resting = 0.0
+    var beside = testDriver(6.0, [testCar(0, 104.0, 4.0, 27.0), testCar(1, 104.3, 0.0, 25.0)])
+    assert ram(beside.route, beside.traffic.cars[0], ramming, beside.near.cars[0], beside.plan) panic "beside is no hit"
+}

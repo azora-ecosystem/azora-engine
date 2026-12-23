@@ -1,0 +1,250 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/** Whole chases through a town: caught, away, past a roadblock, and with somebody gone in the middle. */
+module chases
+
+import std.io
+import std.container.array
+import std.math
+import engine.core
+import engine.ecs
+import engine.math
+import engine.math.vec
+import engine.physics.d3
+import engine.pursuit
+import engine.scene
+import engine.vehicles
+import engine.vehicles.tires
+import field
+import town
+
+/** What was told of a chase, and where everybody was at its end. */
+pack Told {
+    var started: Int = 0
+    var lost: Int = 0
+    var found: Int = 0
+    var caught: Double = -1.0
+    var away: Double = -1.0
+    var roadblocks: Int = 0
+    var passed: Int = 0
+    var called: Int = 0
+    /** Tyres of the quarry that were opened, and of others. */
+    var pierced: Int = 0
+    var others: Int = 0
+    var putBack: Int = 0
+    var place: Double = 0.0
+}
+
+/** Takes down what happened in this frame of the chase of [runaway], [now] seconds after its beginning. */
+func listen(world: World!, told: Told!, runaway: Entity, now: Double) {
+    told.started += Received<ChaseStarted>::fromWorld(world).size
+    told.lost += Received<QuarryLost>::fromWorld(world).size
+    told.found += Received<QuarryFound>::fromWorld(world).size
+    if Received<QuarryCaught>::fromWorld(world).size > 0 && told.caught < 0.0 then told.caught = now
+    if Received<QuarryAway>::fromWorld(world).size > 0 && told.away < 0.0 then told.away = now
+    told.roadblocks += Received<RoadblockSet>::fromWorld(world).size
+    told.passed += Received<RoadblockPassed>::fromWorld(world).size
+    told.called += Received<ChaserCalled>::fromWorld(world).size
+    told.putBack += Received<PutBack>::fromWorld(world).size
+    var own = 0
+    var others = 0
+    Received<TirePierced>::fromWorld(world).forEach { tyre -> if tyre.vehicle == runaway then own++ else others++ }
+    told.pierced += own
+    told.others += others
+}
+
+/** A town with a runaway that drives as [skill] says, and [count] chasers around it. */
+pack Hunt {
+    var world: World
+    var police: Entity
+    var runaway: Entity
+    var cars: Array<Entity>
+}
+
+func hunt(count: Int, skill: DriverSkill, rate: Double = 60.0, seed: Int = 3): Hunt {
+    var world = plain(rate)
+    addTown(world)
+    fin police = world.spawn()
+    world.insert(police, Chase())
+    fin runaway = addCar(world, 60.0, 78.25, 90.0, flat: false)
+    addRunaway(world, runaway, take skill, seed: seed)
+    fin places: Array<Double> = [
+        -78.25, 100.0, 0.0, -78.25, 160.0, 0.0, 238.0, 150.0, 0.0, -150.0, 238.3, 90.0
+        150.0, 81.75, 90.0, 78.25, -20.0, 180.0, -20.0, -78.25, -90.0
+    ]
+    var cars: Array<Entity> = []
+    for i: Int in 0..<count {
+        fin car = addCar(world, places[i * 3], places[i * 3 + 1], places[i * 3 + 2], flat: false)
+        addChaser(world, car, .(pace: 0.9))
+        cars.add(car)
+    }
+    return .(take world, police, runaway, take cars)
+}
+
+/** Runs [hunt] for [seconds], or until it is over. */
+func run(plan: SystemPlan&, hunt: Hunt!, seconds: Double, whole: Bool = false): Told {
+    var told: Told = .()
+    for step: Int in 0..<(seconds * 60.0) as Int {
+        frame(plan, hunt.world)
+        listen(hunt.world, told, hunt.runaway, (step as Double) / 60.0)
+        if !whole && (told.caught >= 0.0 || told.away >= 0.0) then break
+    }
+    fin at = hunt.world.get<Transform3D>(hunt.runaway).position.clone()
+    told.place = at.x * 3.0 + at.z
+    for car in hunt.cars {
+        if !hunt.world.isAlive(car) then continue
+        fin there = hunt.world.get<Transform3D>(car).position.clone()
+        told.place += there.x * 5.0 + there.z * 7.0
+    }
+    return told
+}
+
+/** Five chasers who can do everything catch one who is no faster than they are. */
+func caught(plan: SystemPlan&, rate: Double): Told {
+    var it = hunt(5, .(pace: 0.75, topSpeed: 24.0), rate)
+    for car in it.cars {
+        it.world.insert(car, Blocking())
+        it.world.insert(car, Boxing())
+        it.world.insert(car, Ramming())
+    }
+    return run(plan, it, 90.0)
+}
+
+func catches(plan: SystemPlan&) {
+    fin first = caught(plan, 60.0)
+    fin again = caught(plan, 60.0)
+    println("town: caught ${first.caught > 0.0}, the same twice ${first.place == again.place}")
+    fin slow = caught(plan, 30.0)
+    fin fast = caught(plan, 120.0)
+    println("town: caught at 30 steps a second ${slow.caught > 0.0}, and at 120 ${fast.caught > 0.0}")
+    if first.caught > 0.0 && slow.caught > 0.0 && fast.caught > 0.0 then return
+    println("  after ${first.caught}, ${slow.caught} and ${fast.caught} s")
+    println("  away ${first.away} ${slow.away} ${fast.away}")
+}
+
+/** One chaser that dawdles loses a fast one. */
+func escapes(plan: SystemPlan&) {
+    var it = hunt(1, .(pace: 0.9))
+    it.world.edit<DriverSkill>(it.cars[0]).topSpeed = 14.0
+    startAt(plan, it)
+    fin told = run(plan, it, 90.0)
+    println("town: lost ${told.lost > 0}, away ${told.away > 0.0}, and nobody is after it ${idle(it)}")
+}
+
+/** Has the chase begin though nobody has seen the runaway yet. */
+func startAt(plan: SystemPlan&, it: Hunt!) {
+    frame(plan, it.world)
+    startChase(it.world, it.runaway)
+}
+
+/** Whether no chaser of [it] is after anybody a moment later. */
+func idle(it: Hunt&): Bool {
+    for car in it.cars then if it.world.isAlive(car) && quarryOf(it.world, car).isValid then return false
+    return true
+}
+
+/** Roadblocks and spikes, set by a level with cars of a reserve. */
+func blocked(plan: SystemPlan&, seed: Int) {
+    var it = hunt(1, .(pace: 0.8, topSpeed: 26.0), seed: seed)
+    fin level = it.world.spawn()
+    it.world.insert(level, ChaseLevel(chasers: 2, roadblocks: 10.0, opening: 3.5, strips: true))
+    for i: Int in 0..<4 {
+        fin car = addCar(it.world, -300.0 - 6.0 * (i as Double), -300.0, 0.0, flat: false)
+        addChaser(it.world, car, .(pace: 0.9))
+        it.world.insert(car, OnCall())
+        it.cars.add(car)
+    }
+    startAt(plan, it)
+    it.world.insert(it.runaway, Overtaking())
+    let rules = it.world.edit<Chase>(it.police)
+    rules.escapeTime = 1000.0
+    rules.catchTime = 1000.0
+    fin told = run(plan, it, 80.0, whole: true)
+    println("roadblock: set ${told.roadblocks > 0}, passed ${told.passed > 0}, a car was called ${told.called > 0}")
+    println("roadblock: tyres of the quarry ${told.pierced > 0}, of anybody else ${told.others > 0}")
+    // Nobody is left to see them go.
+    despawnVehicle(it.world, it.runaway)
+    for step: Int in 0..<(60 * 8) then frame(plan, it.world)
+    var home = 0
+    for i: Int in 1..4 then if it.world.get<Chaser>(it.cars[i]).waiting then home++
+    println("roadblock: the reserve is home again ${home == 4}")
+    fin barriers = QueryOf<Roadblock&>::provide(it.world).entities().size
+    fin left = barriers + QueryOf<SpikeStrip&>::provide(it.world).entities().size
+    println("roadblock: nothing is left of them ${left == 0}")
+    if told.pierced > 0 && told.passed > 0 && home == 4 then return
+    println("  ${told.roadblocks} set, ${told.passed} passed, ${told.called} called")
+    println("  ${told.pierced} tyres, ${home} home")
+}
+
+/** Somebody is taken out of the world in the middle of it. */
+func leaving(plan: SystemPlan&) {
+    var it = hunt(5, .(pace: 0.75, topSpeed: 24.0))
+    startAt(plan, it)
+    run(plan, it, 4.0)
+    despawnVehicle(it.world, it.cars[4])
+    run(plan, it, 4.0)
+    fin left = chasersOf(it.world, it.runaway).size
+    println("leaving: the others go on ${left == 4 && it.world.get<Quarry>(it.runaway).hunted}")
+    fin runaway = it.runaway
+    despawnVehicle(it.world, runaway)
+    for step: Int in 0..<30 then frame(plan, it.world)
+    fin lines = QueryOf<ChaseLine&>::provide(it.world).entities().size
+    println("leaving: without the quarry nobody chases ${idle(it)}, and its line is gone ${lines == 0}")
+}
+
+/** A player who drives a chaser: seen and caught by the same rules. */
+func playing(plan: SystemPlan&) {
+    var world = plain()
+    fin police = world.spawn()
+    world.insert(police, Chase())
+    fin runaway = addCar(world, 0.0, -20.0)
+    world.insert(runaway, Quarry())
+    fin car = addCar(world, 0.0, 30.0)
+    world.insert(car, Chaser())
+    var told: Told = .()
+    var role: ChaseRole = .None
+    for step: Int in 0..<(60 * 12) {
+        fin apart = world.get<Transform>(car).translation.z - world.get<Transform>(runaway).translation.z
+        if world.has<DriveInput>(car) {
+            fin speed = world.get<Vehicle>(car).speed
+            fin stops = speed * speed / 12.0 > apart - 6.5
+            world.edit<DriveInput>(car).throttle = if stops then 0.0 else 0.4
+            world.edit<DriveInput>(car).footBrake = if stops then 1.0 else 0.0
+        }
+        frame(plan, world)
+        listen(world, told, runaway, (step as Double) / 60.0)
+        role = world.get<Chaser>(car).role
+    }
+    println("playing: chases ${told.started == 1}, catches ${told.caught > 0.0}, and is told no role ${role == .None}")
+}
+
+/** Spikes under a car that goes as fast as any does, and under one side of another. */
+func spikes(plan: SystemPlan&) {
+    var opened: Array<Int> = []
+    for i: Int in 0..<3 {
+        var world = plain(30.0)
+        fin strip = world.spawn()
+        world.insert(strip, Transform(.(if i == 1 then -3.0 else 0.0, 0.0, -20.0)))
+        world.insert(strip, SpikeStrip(width: 6.0))
+        fin car = addCar(world, 0.0, 0.0)
+        frame(plan, world)
+        world.edit<Velocity3D>(car).linear = .(0.0, 0.0, if i == 2 then -0.0 else -100.0)
+        for step: Int in 0..<90 then frame(plan, world)
+        opened.add(world.get<SpikeStrip>(strip).opened)
+    }
+    println("spikes: at 100 m/s ${opened[0]} tyres, on one side ${opened[1]}, and ${opened[2]} of one that stands")
+}

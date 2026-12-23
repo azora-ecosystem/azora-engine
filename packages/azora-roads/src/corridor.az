@@ -1,0 +1,248 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * The whole road along a row of lanes: its middle, and how wide it is.
+ *
+ * A lane is what traffic keeps to. Whoever passes, blocks or gets away uses the
+ * road from edge to edge, and measures from its middle. Where the lanes cross a
+ * junction the middle of one road goes over into that of the next.
+ *
+ * ```azora
+ * fin lanes = straightOn(net, net.nearest(car, way).lane, 200.0)
+ * fin road = corridorAlong(net, lanes)
+ * road.line.pointAt(50.0)     // in the middle, fifty metres on
+ * road.half                   // so far it is from there to the edges
+ * ```
+ *
+ * @since 0.1.0
+ */
+module engine.roads.corridor
+
+import std.container.array
+import std.math
+import std.traits::{Copy, Clone}
+import engine.core
+import engine.ecs
+import engine.math
+import engine.math.vec
+import engine.roads.lanes
+import engine.roads.trackline
+
+/** A road from edge to edge, in the direction it is driven. */
+@Experimental(since: "0.1")
+pack Corridor derives Clone {
+    /** The middle between both edges. */
+    var line: TrackLine = .()
+    /** From the middle to an edge, in metres, where the road is narrowest. */
+    var half: Double = 0.0
+}
+
+/** The road at one end of a lane: how far to the lane's right its middle is, and half of its width. */
+pack RoadShape derives (Copy, Clone) {
+    var aside: Double = 0.0
+    var half: Double = 0.0
+}
+
+/** Whether [lane] is on a road, and not across a junction. */
+func onRoad(lane: Lane&): Bool = lane.leftEdge >= 0.0 && lane.rightEdge >= 0.0
+
+/** The road that [lane] is on. */
+func shapeOf(lane: Lane&): RoadShape = .((lane.rightEdge - lane.leftEdge) * 0.5, (lane.rightEdge + lane.leftEdge) * 0.5)
+
+/** The road where lane number [at] of [lanes] begins and ends; across a junction one goes over into the other. */
+func shapesAround(net: LaneGraph&, lanes: Array<Int>&, at: Int): (RoadShape, RoadShape) {
+    let lane = net.lanes[lanes[at]].&
+    if onRoad(lane) then return (shapeOf(lane), shapeOf(lane))
+    // From the last road before it to the first after it, by how much of the way between them is done.
+    var before = at
+    var after = at
+    var done: Double = 0.0
+    var left = lane.line.length
+    while before > 0 && !onRoad(net.lanes[lanes[before]]) {
+        before--
+        if !onRoad(net.lanes[lanes[before]]) then done += net.lanes[lanes[before]].line.length
+    }
+    while after + 1 < lanes.size && !onRoad(net.lanes[lanes[after]]) {
+        after++
+        if !onRoad(net.lanes[lanes[after]]) then left += net.lanes[lanes[after]].line.length
+    }
+    fin came = onRoad(net.lanes[lanes[before]])
+    fin goes = onRoad(net.lanes[lanes[after]])
+    fin alone: RoadShape = .(0.0, lane.width * 0.5)
+    fin next = if goes then shapeOf(net.lanes[lanes[after]]) else alone
+    fin one = if came then shapeOf(net.lanes[lanes[before]]) else next
+    fin other = if goes then next else one
+    return (blend(one, other, done / (done + left)), blend(one, other, (done + lane.line.length) / (done + left)))
+}
+
+/** What is [part] of the way from [one] to [other]. */
+func blend(one: RoadShape, other: RoadShape, part: Double): RoadShape =
+    .(one.aside + (other.aside - one.aside) * part, one.half + (other.half - one.half) * part)
+
+/** The road along [lanes], each of which leads to the next or runs beside it. No lanes make a corridor of no length. */
+@Experimental(since: "0.1")
+func corridorAlong(net: LaneGraph&, lanes: Array<Int>&, spacing: Double = 3.0): Corridor {
+    var points: Array<Vec3> = []
+    var half: Double = 1000000.0
+    for i: Int in 0..<lanes.size {
+        let line = net.lanes[lanes[i]].line.&
+        // Two side by side have one middle: the first gives one half of it and the second the other.
+        fin first = if i > 0 && net.beside(lanes[i - 1], lanes[i]) then line.length * 0.5 else 0.0
+        fin last = if i + 1 < lanes.size && net.beside(lanes[i], lanes[i + 1]) then line.length * 0.5 else line.length
+        fin (start, end) = shapesAround(net, lanes, i)
+        half = min(half, min(start.half, end.half))
+        fin steps = max(ceil((last - first) / line.spacing) as Int, 1)
+        for k: Int in 0..(steps) {
+            fin along = first + (last - first) * (k as Double) / (steps as Double)
+            points.add(line.pointBeside(along, start.aside + (end.aside - start.aside) * along / line.length))
+        }
+    }
+    if points.size == 0 then return .()
+    return .(trackLine(points, false, spacing), half)
+}
+
+/**
+ * The lanes from [from] on for at least [length] metres, straight on wherever
+ * there is a choice: across a roundabout, too. It ends where the road does, or
+ * with a lane that goes around.
+ */
+@Experimental(since: "0.1")
+func straightOn(net: LaneGraph&, from: Int, length: Double): Array<Int> {
+    if from < 0 || from >= net.lanes.size then return []
+    var way: Array<Int> = [from]
+    var done = net.lanes[from].line.length
+    var heading = headingAt(net.lanes[from])
+    for turns: Int in 0..<net.lanes.size {
+        let last = net.lanes[way[way.size - 1]].&
+        if done >= length || last.next.size == 0 || last.line.closed then break
+        if onRoad(last) then heading = headingAt(last)
+        var best = last.next[0]
+        for next in last.next then if straighter(net, heading, next, best) then best = next
+        way.add(best)
+        done += net.lanes[best].line.length
+    }
+    return way
+}
+
+/** Which way whoever comes to the end of [lane] goes. */
+func headingAt(lane: Lane&): Vec3 = lane.line.directionAt(lane.line.length - 0.01)
+
+/** Whether lane [one] leads on along [heading] better than lane [other] does. */
+func straighter(net: LaneGraph&, heading: Vec3&, one: Int, other: Int): Bool =
+    straightness(net, heading, one) > straightness(net, heading, other)
+
+/** How much of [heading] is left at the end of [lane]; a part of a ring is what remains where no way out is near it. */
+func straightness(net: LaneGraph&, heading: Vec3&, lane: Int): Double {
+    let on = net.lanes[lane].&
+    return if on.kind == .Ring then 0.5 else headingAt(on).dot(heading)
+}
+
+test scope {
+    /** A lane of a two-way road, or of one three lanes wide, along Z or X from ([x], [z]) to ([toX], [toZ]). */
+    func testRoadLane(
+        x: Double
+        z: Double
+        toX: Double
+        toZ: Double
+        left: Double
+        right: Double
+        next: Array<Int>
+    ): Lane = Lane(
+        leftEdge: left
+        rightEdge: right
+        line: trackLine([.(x, 0.0, z), .(toX, 0.0, toZ)])
+        next: take next
+    )
+
+    /**
+     * Northwards on the right lane of a road with two ways, over a junction ten
+     * metres wide, and on along a road with three lanes one way, 11.4 m wide,
+     * whose middle is where the lane before it was. Another way turns right.
+     */
+    func testTown(): LaneGraph {
+        var net: LaneGraph = .(lanes: [
+            testRoadLane(1.75, 100.0, 1.75, 5.0, 5.25, 1.75, [1, 3])
+            testRoadLane(1.75, 5.0, 1.75, -5.0, -1.0, -1.0, [2])
+            testRoadLane(1.75, -5.0, 1.75, -200.0, 5.7, 5.7, [])
+            testRoadLane(1.75, 5.0, 11.75, 1.75, -1.0, -1.0, [4])
+            testRoadLane(11.75, 1.75, 200.0, 1.75, 5.25, 1.75, [])
+        ])
+        net.lanes[1].kind = .Crossing
+        net.lanes[3].kind = .Crossing
+        net.lanes[3].turning = .Right
+        net.index()
+        return net
+    }
+}
+
+test "the middle of the road from the lane on its right" {
+    fin net = testTown()
+    fin road = corridorAlong(net, [0])
+    assert absValue(road.line.pointAt(40.0).x) < 0.000001 panic "the middle: ${road.line.pointAt(40.0).x}"
+    assert absValue(road.half - 3.5) < 0.000001 && absValue(road.line.length - 95.0) < 0.01 panic "${road.half}"
+    assert corridorAlong(net, []).line.empty panic "no lanes, no road"
+}
+
+test "over a junction one middle goes over into the next, without a jump" {
+    fin net = testTown()
+    fin road = corridorAlong(net, [0, 1, 2])
+    assert absValue(road.line.pointAt(90.0).x) < 0.1 panic "before it: ${road.line.pointAt(90.0).x}"
+    assert absValue(road.line.pointAt(110.0).x - 1.75) < 0.1 panic "beyond it: ${road.line.pointAt(110.0).x}"
+    assert absValue(road.half - 3.5) < 0.000001 panic "as narrow as the narrower: ${road.half}"
+    for i: Int in 0..<(road.line.x.size - 1) {
+        fin over = absValue(road.line.x[i + 1] - road.line.x[i])
+        assert over < 0.9 panic "${over} m sideways within ${road.line.spacing} m"
+    }
+}
+
+test "changing to the lane beside leaves the middle where it is" {
+    var net: LaneGraph = .(lanes: [
+        testRoadLane(-3.8, 0.0, -3.8, -90.0, 1.9, 9.5, [])
+        testRoadLane(0.0, 0.0, 0.0, -90.0, 5.7, 5.7, [])
+    ])
+    net.lanes[0].right = 1
+    net.lanes[1].left = 0
+    fin road = corridorAlong(net, [0, 1])
+    assert absValue(road.line.length - 90.0) < 0.01 panic "once, not twice: ${road.line.length}"
+    for i: Int in 0..<road.line.x.size then assert absValue(road.line.x[i]) < 0.000001 panic "in the middle"
+    assert absValue(road.half - 5.7) < 0.000001 panic "of all three lanes"
+}
+
+test "straight on where there is a choice, as far as asked or as it goes" {
+    fin net = testTown()
+    fin way = straightOn(net, 0, 150.0)
+    assert way.size == 3 && way[1] == 1 && way[2] == 2 panic "${way.size} lanes"
+    assert straightOn(net, 0, 50.0).size == 1 panic "no farther than asked"
+    assert straightOn(net, 4, 900.0).size == 1 panic "to the end of the road"
+    assert straightOn(net, -1, 50.0).size == 0 panic "from nowhere"
+}
+
+test "straight on over a roundabout is around it to the road opposite" {
+    // From the south onto the ring, past the way out to the east, and out to the north.
+    var net: LaneGraph = .(lanes: [
+        testRoadLane(0.0, 90.0, 0.0, 20.0, 1.75, 1.75, [1])
+        testRoadLane(0.0, 20.0, 10.0, 10.0, -1.0, -1.0, [2, 3])
+        testRoadLane(10.0, 10.0, 90.0, 10.0, -1.0, -1.0, [])
+        testRoadLane(10.0, 10.0, 10.0, -10.0, -1.0, -1.0, [5, 4])
+        testRoadLane(10.0, -10.0, 0.0, -90.0, -1.0, -1.0, [])
+        testRoadLane(10.0, -10.0, -10.0, -10.0, -1.0, -1.0, [3])
+    ])
+    net.lanes[3].kind = .Ring
+    net.lanes[5].kind = .Ring
+    fin way = straightOn(net, 0, 170.0)
+    assert way.size == 4 && way[2] == 3 && way[3] == 4 panic "${way.size} lanes, over ${way[way.size - 1]}"
+}

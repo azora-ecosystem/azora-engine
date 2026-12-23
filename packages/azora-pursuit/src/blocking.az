@@ -1,0 +1,98 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * Blocking: past the quarry, in before it, and slower and slower.
+ *
+ * @since 0.1.0
+ */
+module engine.pursuit.blocking
+
+import std.container.array
+import std.math
+import std.serializer::SerialIgnore
+import std.traits::Clone
+import engine.core
+import engine.driving.drivers
+import engine.driving.routes
+import engine.driving.traffic
+import engine.ecs
+import engine.math
+import engine.math.vec
+import engine.pursuit.aim
+import engine.pursuit.chase
+import engine.roads.trackline
+import engine.scene
+import engine.vehicles
+
+/** Gets before its quarry and slows it down. */
+@Experimental(since: "0.1")
+@Component
+@Inspectable(title: "Blocking", icon: "target", category: "Pursuit", order: 86)
+pack Blocking derives Clone {
+    /** How far before it, in metres, and how much slower than it, in metres a second. */
+    @Range(min: 0.0, max: 30.0, step: 0.1)
+    var gap: Double = 2.5
+    @Range(min: 0.0, max: 20.0, step: 0.5)
+    var slows: Double = 5.0
+    /** How long after the quarry it goes to the side that goes to, in seconds. */
+    @Range(min: 0.0, max: 2.0, step: 0.05)
+    var reaction: Double = 0.2
+}
+
+/** Has every chaser whose role is `Block` do so. */
+@System(phase: .FixedUpdate, inSet: "AdjustPlan", runAfter: "PlanDrive", runBefore: "passSlower")
+func blockQuarries(world: World!, chasers: @query [Chaser&, Blocking&, Nearby!, DrivePlan!]) {
+    if !hasResource<Routes>(world) || !hasResource<Traffic>(world) then return
+    let routes = borrowResource<Routes>(world)
+    let traffic = borrowResource<Traffic>(world)
+    chasers.unpack { who, chaser, blocking, near, plan ->
+        fin at = if chaser.role == .Block then numberIn(near, quarryOf(world, who)) else -1
+        if at >= 0 && near.me >= 0 && traffic.cars[near.me].route >= 0 {
+            let car = traffic.cars[near.me].&
+            fin before = block(routes.list[car.route], car, blocking, near.cars[at], plan)
+            if before then near.ignored = near.cars[at].entity
+        }
+    }
+}
+
+/** Has [car] get before [quarry] and slow down there. Answers whether it is before it. */
+func block(route: Route&, car: TrafficCar&, blocking: Blocking&, quarry: Neighbor&, plan: DrivePlan!): Bool {
+    if quarry.offset > 0.0 || quarry.gap < 0.5 {
+        plan.aside = sideToPass(route, car, quarry, 0.6)
+        return false
+    }
+    plan.aside = route.within(asideIn(quarry, 0.5 - blocking.reaction))
+    // The farther before it, the more it slows down for it to come closer.
+    fin less = clamp(blocking.slows + (quarry.gap - blocking.gap) * 0.4, 0.0, 15.0)
+    plan.speed = min(plan.speed, max(quarry.speed - less, 0.0))
+    return true
+}
+
+test "it goes past, then in before it, and slows down" {
+    fin blocking: Blocking = .()
+    var behind = testDriver(6.0, [testCar(0, 100.0, 0.0, 30.0), testCar(1, 112.0, 1.0, 25.0)])
+    assert !block(behind.route, behind.traffic.cars[0], blocking, behind.near.cars[0], behind.plan) panic "not yet"
+    assert behind.plan.speed == 40.0 && behind.plan.aside < -1.0 panic "past it on the left: ${behind.plan.aside}"
+    var beside = testDriver(6.0, [testCar(0, 113.0, -1.6, 30.0), testCar(1, 112.0, 1.0, 25.0)])
+    assert !block(beside.route, beside.traffic.cars[0], blocking, beside.near.cars[0], beside.plan) panic "beside it"
+    var before = testDriver(6.0, [testCar(0, 121.0, -1.6, 30.0), testCar(1, 112.0, 1.0, 25.0)])
+    assert block(before.route, before.traffic.cars[0], blocking, before.near.cars[0], before.plan) panic "before it"
+    assert absValue(before.plan.aside - 1.0) < 0.01 && before.plan.speed < 21.0 panic "in its way: ${before.plan.speed}"
+    var still = testDriver(6.0, [testCar(0, 121.0, 1.0, 3.0), testCar(1, 112.0, 1.0, 0.0)])
+    block(still.route, still.traffic.cars[0], blocking, still.near.cars[0], still.plan)
+    assert still.plan.speed == 0.0 panic "and it stands with it"
+}

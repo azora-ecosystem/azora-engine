@@ -1,0 +1,420 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * How chasers get to where the quarry is, and look for it once they have lost
+ * it.
+ *
+ * From afar each comes by the shortest way over the roads, or straight across
+ * where there are none. Near the common line it changes over to that. When the
+ * quarry is lost it goes on along the line, which ends where the quarry would
+ * have gone, and then drives around in the roads there, each another way.
+ *
+ * What a driver did before - a round it drove, lanes it followed - it goes back
+ * to when the chase is over.
+ *
+ * @since 0.1.0
+ */
+module engine.pursuit.approach
+
+import std.container.array
+import std.math
+import std.traits::Clone
+import engine.core
+import engine.driving.drivers
+import engine.driving.routes
+import engine.driving.stepping
+import engine.driving.traffic
+import engine.ecs
+import engine.math
+import engine.math.vec
+import engine.physics.core
+import engine.physics.d3
+import engine.pursuit.chase
+import engine.pursuit.chaselines
+import engine.roads.corridor
+import engine.roads.lanebuild
+import engine.roads.lanes
+import engine.roads.trackline
+import engine.scene
+
+/** How often, in seconds, a chaser thinks over its way. */
+inline fin waysAnew: Double = 0.5
+/** This near to where the quarry was last seen, in metres, a chaser begins to look for it. */
+inline fin searchNear: Double = 30.0
+/** Farther than this from there, in metres, it goes back. */
+inline fin searchFar: Double = 220.0
+/** This near to the quarry, in metres, whoever is on its road is on the common line, whichever way it faces. */
+inline fin besideIt: Double = 50.0
+/** How far before the quarry a chaser drives to, as a part of how far away it is. */
+inline fin meets: Double = 0.6
+/** How much shorter the way has to be, in metres, for a chaser to turn around on the road for it. */
+inline fin turnWorth: Double = 50.0
+/** How fast a driver turns around, in metres a second. */
+inline fin turnSpeed: Double = 7.0
+
+/** A driver that chases somebody, and what it did before. */
+@Experimental(since: "0.1")
+@Component
+pack OnDuty derives Clone {
+    var follower: RouteFollower = .()
+    var wander: LaneFollower = .()
+    var wandered: Bool = false
+    var pace: Double = 0.0
+    /** How often it has set out to search; every time it takes other turns. */
+    var searches: Int = 0
+}
+
+/** Gives a driver that chases what it needs to follow a route. */
+@System(phase: .PreUpdate, inSet: "BindChases", runAfter: "BringVehicles", runBefore: "SeatDrivers")
+func seatChasers(world: World!, chasers: @query [Chaser&, DriverSkill&] without RouteFollower) {
+    for chaser in chasers.entities() then world.insert(chaser, RouteFollower())
+}
+
+/** Has [chaser] leave what it did, for as long as it is after somebody. */
+func takeOver(world: World!, chaser: Entity) {
+    var duty: OnDuty = .(world.get<RouteFollower>(chaser).clone(), pace: world.get<DriverSkill>(chaser).pace)
+    if world.has<LaneFollower>(chaser) {
+        duty.wander = world.get<LaneFollower>(chaser).clone()
+        duty.wandered = true
+        world.remove<LaneFollower>(chaser)
+    }
+    world.insert(chaser, take duty)
+    world.insert(chaser, RouteFollower())
+    forgetWay(world, chaser)
+}
+
+/** Has [chaser] do again what it did before. */
+func goBack(world: World!, chaser: Entity) {
+    fin duty = world.get<OnDuty>(chaser).clone()
+    world.remove<OnDuty>(chaser)
+    var follower = duty.follower.clone()
+    follower.route = ::invalid
+    follower.along = -1.0
+    world.insert(chaser, take follower)
+    world.remove<LaneFollower>(chaser)
+    if duty.wandered then world.insert(chaser, LaneFollower(seed: duty.wander.seed, turns: duty.wander.turns))
+    if world.has<DriverSkill>(chaser) then world.edit<DriverSkill>(chaser).pace = duty.pace
+    forgetWay(world, chaser)
+    let me = world.edit<Chaser>(chaser)
+    if me.role != .Stand && me.role != .Own then me.role = .None
+    me.since = 0.0
+}
+
+/** Has [chaser] look for a way at once. */
+func forgetWay(world: World!, chaser: Entity) {
+    let me = world.edit<Chaser>(chaser)
+    me.joined = false
+    me.planning = 0.0
+    me.heads = -1
+}
+
+/** Leads every driver that is after somebody to it. */
+@System(phase: .FixedUpdate, inSet: "RunChases", runAfter: "RunRace, layChaseLines", runBefore: "SenseTraffic")
+func leadChasers(world: World!, chasers: @query [Chaser&, DriverSkill&, RouteFollower&, Transform3D&]) {
+    if !hasResource<Routes>(world) || drivingPaused(world) then return
+    var routes = takeRoutes(world)
+    for chaser in chasers.entities() {
+        fin quarry = quarryOf(world, chaser)
+        fin role = world.get<Chaser>(chaser).role
+        fin mine = role == .Stand || role == .Own
+        if !quarry.isValid || !world.get<Quarry>(quarry).wanted || mine {
+            if world.has<OnDuty>(chaser) then goBack(world, chaser.clone())
+            continue
+        }
+        if !world.has<OnDuty>(chaser) then takeOver(world, chaser.clone())
+        lead(world, routes, chaser.clone(), quarry, world.fixedTimestep)
+    }
+    insertResource(world, take routes)
+}
+
+/** Leads [chaser] to [quarry] for one fixed step. */
+func lead(world: World!, routes: Routes!, chaser: Entity, quarry: Entity, step: Double) {
+    fin owner = lineOf(world, quarry)
+    fin number = if owner.isValid then routes.numberOf(owner) else -1
+    fin hidden = world.get<Quarry>(quarry).stage == .Hidden
+    fin goal = world.get<Quarry>(quarry).lastSeen.clone()
+    fin away = placeOf(world, chaser).distanceTo(goal)
+    let me = world.edit<Chaser>(chaser)
+    me.since += step
+    me.planning -= step
+    if me.joined {
+        fin follower = world.get<RouteFollower>(chaser).clone()
+        fin off = number < 0 || follower.distance > lostDistance
+        if !off && !(hidden && atItsEnd(routes.list[number].line, follower, chaser, away)) then return
+        fin lost = !off
+        forgetWay(world, chaser)
+        if lost then begins(world, chaser, .Search)
+        return
+    }
+    if me.role == .Search {
+        if hidden && away < searchFar {
+            search(world, routes, chaser, goal)
+            return
+        }
+        world.remove<LaneFollower>(chaser)
+        forgetWay(world, chaser)
+        begins(world, chaser, .Coming)
+        return
+    }
+    if me.planning > 0.0 then return
+    me.planning = waysAnew
+    if me.role != .Coming then begins(world, chaser, .Coming)
+    if number >= 0 && joinLine(world, routes.list[number], owner, chaser, away) then return
+    if hidden && away < searchNear {
+        begins(world, chaser, .Search)
+        return
+    }
+    layWay(world, routes, chaser, quarry, goal)
+}
+
+/** Gives [chaser] [role]. */
+func begins(world: World!, chaser: Entity, role: ChaseRole) {
+    let me = world.edit<Chaser>(chaser)
+    me.role = role
+    me.since = 0.0
+    me.slot = 0
+}
+
+/** Whether [chaser] has come to the end of the [line] of a lost quarry; half of them stop where it was last seen. */
+func atItsEnd(line: TrackLine&, follower: RouteFollower&, chaser: Entity, away: Double): Bool =
+    line.length - follower.along < searchNear || (chaser.id % 2 == 1 && away < searchNear)
+
+/** Has [chaser] change over to the common line [route] if it is on it. Answers whether it is. */
+func joinLine(world: World!, route: Route&, owner: Entity, chaser: Entity, away: Double): Bool {
+    fin on = route.line.nearest(placeOf(world, chaser))
+    if absValue(on.above) > otherRoad || on.distance > route.left + 6.0 then return false
+    // Who only crosses it goes on, unless the quarry is right there.
+    fin goes = absValue(route.line.directionAt(on.along).dot(facingOf(world, chaser)))
+    if goes < 0.6 && away > besideIt then return false
+    let follower = world.edit<RouteFollower>(chaser)
+    follower.route = owner
+    follower.cutsCorners = true
+    follower.along = on.along
+    follower.beside = on.aside
+    follower.distance = on.distance
+    world.edit<Chaser>(chaser).joined = true
+    return true
+}
+
+/** Lays a way of its own for [chaser] to [goal], where [quarry] is or was, if the one it has does not lead there. */
+func layWay(world: World!, routes: Routes!, chaser: Entity, quarry: Entity, goal: Vec3&) {
+    fin place = placeOf(world, chaser)
+    fin facing = facingOf(world, chaser)
+    fin to = laneToMeet(world, routes.lanes, quarry, goal, place.distanceTo(goal))
+    fin now = world.get<RouteFollower>(chaser).clone()
+    fin has = routes.numberOf(chaser)
+    fin good = now.route == chaser && has >= 0 && now.along >= 0.0 && now.distance < 12.0
+    fin leads = good && to >= 0 && world.get<Chaser>(chaser).heads == to
+    if leads && routes.list[has].line.length - now.along > 30.0 then return
+    fin lanes = shorterWay(routes.lanes, place, facing, to)
+    var way = if lanes.size > 0 then wayAlong(world, routes.lanes, lanes, chaser) else straightTo(world, chaser, goal)
+    let follower = world.edit<RouteFollower>(chaser)
+    follower.route = chaser
+    follower.along = -1.0
+    follower.cutsCorners = false
+    follower.aside = if lanes.size > 0 then -sideOf(routes.lanes, lanes) else 0.0
+    world.edit<Chaser>(chaser).heads = if lanes.size > 0 then to else -1
+    if has >= 0 then routes.list[has] = take way else routes.list.add(take way)
+}
+
+/**
+ * The lane where whoever is [away] metres from [quarry] can meet it, if it goes
+ * straight on; the nearest to [goal] where it is on no road, and -1 for none.
+ */
+func laneToMeet(world: World!, net: LaneGraph&, quarry: Entity, goal: Vec3&, away: Double): Int {
+    fin owner = lineOf(world, quarry)
+    if !owner.isValid || world.get<ChaseLine>(owner).before.size == 0 then return net.nearest(goal).lane
+    let line = world.get<ChaseLine>(owner)
+    // Both drive: the one towards where the other will be.
+    fin seen = world.get<Quarry>(quarry).stage == .Chased
+    var left = line.begun + (if seen then away * meets else 0.0)
+    for lane in line.before {
+        left -= net.lanes[lane].line.length
+        if left <= 0.0 && onRoad(net.lanes[lane]) then return lane
+    }
+    return line.before[0]
+}
+
+/** The lanes that lead from [place] to lane [to], forwards or, where that is much shorter, after turning around. */
+func shorterWay(net: LaneGraph&, place: Vec3&, facing: Vec3&, to: Int): Array<Int> {
+    fin (on, length) = wayFrom(net, net.nearest(place, facing), to)
+    fin (back, other) = wayFrom(net, net.nearest(place, facing.scale(-1.0)), to)
+    return if other + turnWorth < length then back.clone() else on.clone()
+}
+
+/** The lanes from [from] to lane [to], and how long they are, in metres; very long where there is no way. */
+func wayFrom(net: LaneGraph&, from: LanePlace&, to: Int): (Array<Int>, Double) {
+    var length: Double = -from.place.along
+    fin near = from.lane >= 0 && from.place.distance < 15.0
+    fin lanes: Array<Int> = if near then net.route(from.lane, to) else []
+    for lane in lanes then length += net.lanes[lane].line.length
+    return (lanes.clone(), if lanes.size > 0 then length else 1000000000.0)
+}
+
+/** How far to the right of the lane the middle of its road is, on the first road of [lanes]. */
+func sideOf(net: LaneGraph&, lanes: Array<Int>&): Double {
+    for lane in lanes then if onRoad(net.lanes[lane]) then return shapeOf(net.lanes[lane]).aside
+    return 0.0
+}
+
+/** A route for [chaser] along [lanes], with the whole road to pass others on. */
+func wayAlong(world: World!, net: LaneGraph&, lanes: Array<Int>&, chaser: Entity): Route {
+    fin road = corridorAlong(net, lanes, linePitch)
+    fin half = max(road.half - edgeRoom, 0.0)
+    return middleRoute(chaser, road.line.clone(), half, half, laneGrip(world, net, lanes))
+}
+
+/** A route for [chaser] straight to [goal] and a little on. */
+func straightTo(world: World!, chaser: Entity, goal: Vec3&): Route {
+    fin place = placeOf(world, chaser)
+    fin way = goal - place
+    fin far = way.length
+    if far < 1.0 then return .(chaser)
+    fin line = trackLine([place.clone(), goal + way.scale(40.0 / far)])
+    fin rules = world.get<Chaser>(chaser).rules
+    fin grip = if world.isAlive(rules) then world.get<Chase>(rules).fieldGrip else 1.0
+    return middleRoute(chaser, line.clone(), openRoom, openRoom, grip)
+}
+
+/** Has [chaser] drive around near [center]: by the roads, or from point to point where there are none. */
+func search(world: World!, routes: Routes!, chaser: Entity, center: Vec3&) {
+    if world.has<LaneFollower>(chaser) then return
+    fin near = routes.lanes.nearest(placeOf(world, chaser), facingOf(world, chaser))
+    if near.lane >= 0 {
+        let duty = world.edit<OnDuty>(chaser)
+        duty.searches++
+        world.insert(chaser, LaneFollower(seed: chaser.id * 131 + duty.searches))
+        let follower = world.edit<RouteFollower>(chaser)
+        follower.cutsCorners = false
+        follower.aside = 0.0
+        followLanes(world, routes, chaser)
+        return
+    }
+    if world.get<Chaser>(chaser).planning > 0.0 then return
+    let duty = world.edit<OnDuty>(chaser)
+    duty.searches++
+    // Another corner of a wide star each time.
+    fin turn = PI / 6.0 * (((chaser.id * 3 + duty.searches * 5) % 12) as Double)
+    fin way = straightTo(world, chaser, center + Vec3(sin(turn), 0.0, cos(turn)).scale(searchNear * 2.0))
+    fin has = routes.numberOf(chaser)
+    if has >= 0 then routes.list[has] = way.clone() else routes.list.add(way.clone())
+    let follower = world.edit<RouteFollower>(chaser)
+    follower.route = chaser
+    follower.along = -1.0
+    world.edit<Chaser>(chaser).planning = 6.0
+}
+
+/** Slows down who faces the other way, so that it can turn around. */
+@System(phase: .FixedUpdate, inSet: "AdjustPlan", runAfter: "PlanDrive", runBefore: "passSlower")
+func turnAround(world: World!, chasers: @query [OnDuty&, Nearby&, DrivePlan!]) {
+    if !hasResource<Routes>(world) || !hasResource<Traffic>(world) then return
+    let routes = borrowResource<Routes>(world)
+    let traffic = borrowResource<Traffic>(world)
+    chasers.unpack { _, _, near, plan ->
+        if near.me >= 0 && traffic.cars[near.me].route >= 0 {
+            let car = traffic.cars[near.me].&
+            fin way = routes.list[car.route].line.directionAt(car.along)
+            if way.dot(car.facing) < 0.3 {
+                plan.speed = min(plan.speed, turnSpeed)
+                plan.careful = false
+            }
+        }
+    }
+}
+
+test scope {
+    /** A chaser at ([x], [z]) that looks along -Z, and a driver. */
+    func testChaser(world: World!, x: Double, z: Double): Entity {
+        fin car = world.spawn()
+        world.insert(car, transform3d(.(x, 0.5, z)))
+        world.insert(car, Chaser())
+        world.insert(car, DriverSkill(pace: 0.7))
+        world.insert(car, RouteFollower(line: "Round", aside: 1.0))
+        return car
+    }
+
+    /** A step of everybody's way to a quarry that is seen. */
+    func testLead(world: World!) {
+        layChaseLines(world, QueryOf<Quarry&>::provide(world))
+        leadChasers(world, QueryOf<Chaser&, DriverSkill&, RouteFollower&, Transform3D&>::provide(world))
+        placeFollowers(world, QueryOf<RouteFollower!, Transform3D&>::provide(world))
+    }
+
+    /** A quarry at (0, -100) that is chased. */
+    func testRunaway(world: World!): Entity {
+        fin rules = world.spawn()
+        world.insert(rules, Chase())
+        fin runaway = world.spawn()
+        world.insert(runaway, transform3d(.(0.0, 0.5, -100.0)))
+        world.insert(runaway, velocity3d(.(0.0, 0.0, -20.0)))
+        world.insert(runaway, Quarry(rules: rules))
+        startChase(world, runaway)
+        return runaway
+    }
+}
+
+test "it turns around on the road where that is much shorter" {
+    // Up along one lane and back down along the other, joined at both ends.
+    var net: LaneGraph = .(lanes: [
+        Lane(line: trackLine([.(2.0, 0.0, 0.0), .(2.0, 0.0, -400.0)]), next: [1])
+        Lane(line: trackLine([.(-2.0, 0.0, -400.0), .(-2.0, 0.0, 0.0)]), next: [0])
+    ])
+    net.index()
+    fin turns = shorterWay(net, .(2.0, 0.0, -100.0), .(0.0, 0.0, -1.0), 1)
+    assert turns.size == 1 && turns[0] == 1 panic "back at once"
+    fin goes = shorterWay(net, .(2.0, 0.0, -390.0), .(0.0, 0.0, -1.0), 1)
+    assert goes.size == 2 && goes[0] == 0 panic "around the end, which is near: ${goes.size}"
+    assert shorterWay(net, .(500.0, 0.0, 0.0), .(0.0, 0.0, -1.0), 1).size == 0 panic "far from any road"
+}
+
+test "from afar straight across a field, then along the common line, and home when it is over" {
+    var world: World = .()
+    fin runaway = testRunaway(world)
+    fin car = testChaser(world, 200.0, 300.0)
+    world.insert(car, LaneFollower(seed: 5))
+    world.relate<Chases>(car, runaway)
+    testLead(world)
+    fin way = world.get<RouteFollower>(car).clone()
+    assert way.route == car && way.line == "" && world.get<Chaser>(car).role == .Coming panic "on a way of its own"
+    assert way.distance < 0.1 && !world.has<LaneFollower>(car) panic "from where it is"
+    world.insert(car, transform3d(.(3.0, 0.5, -90.0)))
+    for i: Int in 0..<40 then testLead(world)
+    fin joined = world.get<RouteFollower>(car).clone()
+    assert world.get<Chaser>(car).joined && joined.route == lineOf(world, runaway) panic "on the common line"
+    endChase(world, runaway)
+    testLead(world)
+    fin home = world.get<RouteFollower>(car).clone()
+    assert home.line == "Round" && home.aside == 1.0 && !home.route.isValid panic "back to what it did"
+    assert world.get<LaneFollower>(car).seed == 5 && world.get<Chaser>(car).role == .None panic "with its lanes"
+}
+
+test "a lost quarry is looked for where the line ends, and a quarry that is gone frees who chased it" {
+    var world: World = .()
+    fin runaway = testRunaway(world)
+    fin car = testChaser(world, 3.0, -90.0)
+    world.relate<Chases>(car, runaway)
+    for i: Int in 0..<3 then testLead(world)
+    world.edit<Quarry>(runaway).become(.Hidden)
+    world.insert(car, transform3d(.(0.0, 0.5, -205.0)))
+    for i: Int in 0..<3 then testLead(world)
+    assert world.get<Chaser>(car).role == .Search panic "at the end of the line"
+    fin first = world.get<RouteFollower>(car).clone()
+    assert first.route == car && first.along >= 0.0 panic "somewhere around there"
+    world.despawn(runaway)
+    testLead(world)
+    assert world.get<Chaser>(car).role == .None && !world.has<OnDuty>(car) panic "nobody to look for"
+}

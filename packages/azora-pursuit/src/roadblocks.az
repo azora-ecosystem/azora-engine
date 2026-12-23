@@ -1,0 +1,349 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * Roadblocks: cars of the reserve across the road before a quarry, with a way
+ * through or without one, and spikes before them if asked for.
+ *
+ * ```azora
+ * setRoadblock(world, runaway, cars: 3, opening: 3.5, strip: true)
+ * ```
+ *
+ * A `ChaseLevel` has them set as often as it says; a game may set one itself.
+ * Nobody sees them come. Once the quarry is past, or has gone another way, the
+ * strip is taken up and the cars join the chase or go home.
+ *
+ * @since 0.1.0
+ */
+module engine.pursuit.roadblocks
+
+import std.container.array
+import std.math
+import std.traits::Clone
+import engine.core
+import engine.driving.recovery
+import engine.driving.routes
+import engine.driving.stepping
+import engine.ecs
+import engine.gameplay.solids
+import engine.math
+import engine.math.vec
+import engine.physics.core
+import engine.physics.d3
+import engine.pursuit.chase
+import engine.pursuit.chaselines
+import engine.pursuit.levels
+import engine.pursuit.reserve
+import engine.pursuit.strips
+import engine.roads.corridor
+import engine.roads.lanes
+import engine.roads.trackline
+import engine.scene
+import engine.vehicles
+
+/** Cars across the road. */
+@Experimental(since: "0.1")
+@Component
+pack Roadblock derives Clone {
+    var quarry: Entity = ::invalid
+    /** The middle of the road there, and which way the quarry comes along it. */
+    var place: Vec3 = ::zero
+    var way: Vec3 = ::zero
+    /** Its spikes; invalid where it has none. */
+    var strip: Entity = ::invalid
+    /** For how long it has been there, in seconds, and how near to it the quarry has come, in metres. */
+    var age: Double = 0.0
+    var nearest: Double = 1000000.0
+    /** Whether the quarry has come up to it. */
+    var reached: Bool = false
+}
+
+/** A car is a part of a roadblock. */
+@Experimental(since: "0.1")
+@Relation(exclusive: true)
+pack Blocks
+
+/** A roadblock of [cars] was set before [quarry]; an event of the world. */
+@Experimental(since: "0.1")
+pack RoadblockSet {
+    var roadblock: Entity
+    var quarry: Entity
+    var cars: Int
+}
+
+/** [quarry] has got past a roadblock. */
+@Experimental(since: "0.1")
+pack RoadblockPassed {
+    var roadblock: Entity
+    var quarry: Entity
+}
+
+/** How far before a quarry one is at least, in seconds of driving and in metres, and at the most in metres. */
+inline fin blockSeconds: Double = 4.5
+inline fin blockLeast: Double = 110.0
+inline fin blockMost: Double = 520.0
+/** How straight the road has to be there: one over the least radius, in metres. */
+inline fin blockBend: Double = 0.008
+/** This far from a junction, in metres, it is at least. */
+inline fin blockClear: Double = 14.0
+/** How far before the cars the spikes lie, in metres, and how wide the way around them is where there is one. */
+inline fin stripBefore: Double = 24.0
+inline fin stripGap: Double = 3.0
+/** One that the quarry never came to is taken away after so many seconds, or once it is so many metres farther away. */
+inline fin blockLasts: Double = 45.0
+inline fin blockLeft: Double = 120.0
+
+/** Where a roadblock can be: the middle of the road there, half of its width, and where its spikes go. */
+pack BlockSite {
+    var post: Post = .()
+    var half: Double = 0.0
+    var spikes: Post = .()
+}
+
+/** The middle of the road that [lane] is on, [along] metres from the lane's beginning. */
+func middleAt(lane: Lane&, along: Double): Post =
+    .(lane.line.pointBeside(along, shapeOf(lane).aside), lane.line.directionAt(along), true)
+
+/**
+ * The first place on the way before [quarry] where a roadblock can be: along the
+ * lanes [row], [least] metres or more from the place [start] metres from their
+ * beginning. [before] metres of the same road have to be there for its spikes.
+ */
+func blockSite(
+    world: World!
+    net: LaneGraph&
+    row: Array<Int>&
+    start: Double
+    least: Double
+    before: Double
+    quarry: Entity
+): BlockSite {
+    var begins: Double = 0.0
+    for number in row {
+        let lane = net.lanes[number].&
+        fin first = max(blockClear + before, least + start - begins)
+        if onRoad(lane) {
+            fin steps = max(ceil((lane.line.length - blockClear - first) / 10.0) as Int, 0)
+            for i: Int in 0..<steps {
+                fin along = first + (i as Double) * 10.0
+                fin bend = max(absValue(lane.line.bendAt(along)), absValue(lane.line.bendAt(along - before)))
+                if bend > blockBend then continue
+                fin post = middleAt(lane, along)
+                if roomAt(world, post.place, ::invalid) && !seesComing(world, quarry, post.place, blockLeast)
+                then return .(post.clone(), shapeOf(lane).half, middleAt(lane, along - before))
+            }
+        }
+        begins += lane.line.length
+        if begins - start > blockMost then break
+    }
+    return .()
+}
+
+/**
+ * Sets a roadblock of at most [cars] waiting cars of the reserve before
+ * [quarry], with a way through that is [opening] metres wide, and with spikes
+ * before it if [strip] says so. Answers it, or an invalid entity where there are
+ * no cars or no place for one.
+ */
+@Experimental(since: "0.1")
+func setRoadblock(world: World!, quarry: Entity, cars: Int = 3, opening: Double = 0.0, strip: Bool = false): Entity {
+    if !world.isAlive(quarry) || !world.has<Quarry>(quarry) || cars < 1 then return ::invalid
+    fin rules = world.get<Quarry>(quarry).rules
+    fin owner = lineOf(world, quarry)
+    fin waiting = outOfSight(world, waitingFor(world, rules))
+    if !owner.isValid || waiting.size == 0 || !hasResource<Routes>(world) then return ::invalid
+    fin lanes = world.get<ChaseLine>(owner).lanes.clone()
+    if lanes.size == 0 then return ::invalid
+    fin routes = takeRoutes(world)
+    fin on = lanes[lanes.size - 1]
+    fin start = routes.lanes.lanes[on].line.nearest(placeOf(world, quarry)).along
+    fin row = straightOn(routes.lanes, on, start + blockMost)
+    fin least = max(motionOf(world, quarry).length * blockSeconds, blockLeast)
+    fin before: Double = if strip then stripBefore else 0.0
+    fin site = blockSite(world, routes.lanes, row, start, least, before, quarry)
+    insertResource(world, take routes)
+    if !site.post.found then return ::invalid
+    return build(world, quarry, site, waiting, cars, opening, strip)
+}
+
+/** Where across a road, [half] metres to each side, the cars of a roadblock stand. */
+func standsAcross(half: Double, opening: Double, onLeft: Bool, cars: Int, long: Double): Array<Double> {
+    fin closed = max(half * 2.0 - opening, long * 0.5)
+    // Never more than there is road for.
+    fin count = min(cars, max(ceil(closed / (long + 0.6) - 0.2) as Int, 1))
+    fin first: Double = if onLeft then half - closed else -half
+    var stands: Array<Double> = []
+    for i: Int in 0..<count then stands.add(first + closed * ((i as Double) + 0.5) / (count as Double))
+    return stands
+}
+
+/** Puts the cars and the spikes of a roadblock at [site]. */
+func build(
+    world: World!
+    quarry: Entity
+    site: BlockSite&
+    waiting: Array<Entity>&
+    cars: Int
+    opening: Double
+    strip: Bool
+): Entity {
+    let now = world.edit<Quarry>(quarry)
+    now.blocks++
+    fin onLeft = now.blocks % 2 == 0
+    fin rules = now.rules
+    fin block = world.spawn()
+    let post = site.post.&
+    fin half = site.half
+    fin across: Vec3 = .(-post.way.z, 0.0, post.way.x)
+    fin model = configuredVehicle(world, waiting[0], .Car)
+    fin stands = standsAcross(half, opening, onLeft, min(cars, waiting.size), model.bodyHalfLength * 2.0)
+    for i: Int in 0..<stands.size {
+        fin car = waiting[i].clone()
+        // Across the road, every other one the other way, and none quite square.
+        fin turned = (if i % 2 == 0 then across else across.scale(-1.0)) + post.way.scale(-0.25)
+        bringOut(world, car, post.place + across.scale(stands[i]), turned)
+        world.edit<Chaser>(car).role = .Stand
+        world.relate<Blocks>(car, block)
+    }
+    var spikes = Entity::invalid
+    if strip {
+        fin gap: Double = if opening > 0.0 then stripGap else 0.0
+        // The way around the spikes is on the other side than the way between the cars.
+        fin shift: Double = if onLeft then -gap * 0.5 else gap * 0.5
+        fin way = site.spikes.way.clone()
+        fin at = site.spikes.place + Vec3(-way.z, 0.0, way.x).scale(shift)
+        spikes = world.spawn()
+        world.insert(spikes, Transform(at.clone(), .(0.0, headingOf(way) * 180.0 / PI, 0.0)))
+        world.insert(spikes, SpikeStrip(width: half * 2.0 - gap, rules: rules))
+    }
+    world.insert(block, Roadblock(quarry, post.place.clone(), post.way.clone(), spikes))
+    world.send(RoadblockSet(block, quarry, stands.size))
+    return block
+}
+
+/** Takes [block] away: its spikes at once, and its cars are free to go. */
+@Experimental(since: "0.1")
+func liftRoadblock(world: World!, block: Entity) {
+    if !world.isAlive(block) || !world.has<Roadblock>(block) then return
+    for car in world.sourcesOf<Blocks>(block) {
+        world.unrelate<Blocks>(car, block)
+        world.remove<HeldVehicle>(car)
+        world.edit<Chaser>(car).role = .None
+    }
+    fin strip = world.get<Roadblock>(block).strip
+    if world.isAlive(strip) then world.despawnTree(strip)
+    world.despawnTree(block)
+}
+
+/**
+ * Begins anew with [chase], as when a game starts again: its roadblocks are
+ * taken away, nobody is chased or remembered, and its reserve is back where it
+ * stood. Where the cars of the game stand is the game's to say.
+ */
+@Experimental(since: "0.1")
+func resetChase(world: World!, chase: Entity) {
+    for block in QueryOf<Roadblock&>::provide(world).entities() {
+        fin quarry = world.get<Roadblock>(block).quarry
+        if !world.isAlive(quarry) || world.get<Quarry>(quarry).rules == chase then liftRoadblock(world, block.clone())
+    }
+    for quarry in QueryOf<Quarry&>::provide(world).entities() {
+        if world.get<Quarry>(quarry).rules != chase then continue
+        endChase(world, quarry.clone())
+        let now = world.edit<Quarry>(quarry)
+        now.calling = 0.0
+        now.blocking = 0.0
+    }
+    recall(world, chase)
+}
+
+/** Sets the roadblocks that the levels ask for, and lifts those that are passed. */
+@System(phase: .FixedUpdate, inSet: "RunChases", runAfter: "RunRace, giveRoles, callReserve", runBefore: "SenseTraffic")
+func runRoadblocks(world: World!, blocks: @query [Roadblock&], quarries: @query [Quarry&]) {
+    if drivingPaused(world) then return
+    for block in blocks.entities() then watch(world, block.clone(), world.fixedTimestep)
+    for quarry in quarries.entities() {
+        if world.get<Quarry>(quarry).stage != .Chased then continue
+        fin level = levelOf(world, quarry)
+        if level.roadblocks <= 0.0 then continue
+        let now = world.edit<Quarry>(quarry)
+        now.blocking -= world.fixedTimestep
+        if now.blocking > 0.0 then continue
+        // Where there is no place for one now there may be soon.
+        fin made = setRoadblock(world, quarry, level.barrier, level.opening, level.strips)
+        world.edit<Quarry>(quarry).blocking = if made.isValid then level.roadblocks else 1.0
+    }
+}
+
+/** Looks after [block] for one step. */
+func watch(world: World!, block: Entity, step: Double) {
+    let state = world.edit<Roadblock>(block)
+    state.age += step
+    var it = state.clone()
+    if !world.isAlive(it.quarry) || !world.get<Quarry>(it.quarry).hunted {
+        liftRoadblock(world, block)
+        return
+    }
+    fin from = placeOf(world, it.quarry) - it.place
+    it.nearest = min(it.nearest, from.length)
+    fin beyond = from.dot(it.way)
+    fin beside = from.distanceTo(it.way.scale(beyond))
+    it.reached = it.reached || (beyond < 0.0 && beyond > -40.0 && beside < 15.0)
+    let now = world.edit<Roadblock>(block)
+    now.nearest = it.nearest
+    now.reached = it.reached
+    // Those who follow it closely are not to drive over what was meant for it.
+    if world.isAlive(it.strip) && beyond > -stripBefore + 6.0 && beside < 30.0 then world.despawnTree(it.strip)
+    if it.reached && beyond > 8.0 {
+        world.send(RoadblockPassed(block, it.quarry))
+        liftRoadblock(world, block)
+    } else if it.age > blockLasts || from.length > it.nearest + blockLeft {
+        liftRoadblock(world, block)
+    }
+}
+
+test "a roadblock is on a straight road out of sight, clear of junctions, with its spikes on the same road" {
+    var world: World = .()
+    fin runaway = world.spawn()
+    world.insert(runaway, transform3d(.(1.75, 0.5, 0.0)))
+    world.insert(runaway, Quarry())
+    // Two streets with a junction between them, the second a little to the right.
+    var net: LaneGraph = .(lanes: [
+        Lane(leftEdge: 5.25, rightEdge: 1.75, line: trackLine([.(1.75, 0.0, 0.0), .(1.75, 0.0, -300.0)]), next: [1])
+        Lane(kind: .Crossing, line: trackLine([.(1.75, 0.0, -300.0), .(1.75, 0.0, -320.0)]), next: [2])
+        Lane(leftEdge: 5.25, rightEdge: 1.75, line: trackLine([.(1.75, 0.0, -320.0), .(1.75, 0.0, -700.0)]))
+    ])
+    net.index()
+    fin row = straightOn(net, 0, 600.0)
+    fin open = blockSite(world, net, row, 0.0, 120.0, 24.0, runaway)
+    assert open.post.found && open.post.place.z < -275.0 panic "as far as it does not matter: ${open.post.place.z}"
+    fin beside = net.lanes[1].line.nearest(open.post.place)
+    assert beside.distance > blockClear - 1.0 && absValue(open.post.place.x) < 0.01 panic "not in the junction"
+    insertResource(world, Solids([testBox(.(0.0, 5.0, -60.0), .(20.0, 5.0, 5.0))]))
+    fin hidden = blockSite(world, net, row, 0.0, 120.0, 24.0, runaway)
+    assert absValue(hidden.post.place.z + 120.0) < 1.0 && hidden.half == 3.5 panic "as near as it may be"
+    assert absValue(hidden.spikes.place.z + 96.0) < 1.0 && hidden.spikes.way.z < -0.9 panic "and the spikes before it"
+}
+
+test "the cars close all of the road but the opening" {
+    fin whole = standsAcross(5.0, 0.0, false, 5, 4.4)
+    assert whole.size == 2 && absValue(whole[0] + 2.5) < 0.01 && absValue(whole[1] - 2.5) < 0.01 panic "${whole.size}"
+    fin left = standsAcross(5.0, 4.0, true, 5, 4.4)
+    assert left.size == 1 && absValue(left[0] - 2.0) < 0.01 panic "the way through is on the left: ${left[0]}"
+    fin wide = standsAcross(8.0, 3.5, false, 5, 4.4)
+    assert wide.size == 3 && wide[2] + 2.2 < 4.7 panic "on the right: ${wide[2]}"
+    assert standsAcross(8.0, 3.5, false, 2, 4.4).size == 2 panic "no more than there are"
+    assert standsAcross(3.0, 9.0, false, 2, 4.4).size == 1 panic "one at least"
+}

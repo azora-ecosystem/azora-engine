@@ -178,6 +178,8 @@ impl LaneBuild {
         fin width = roadLimit(style.laneWidth, 2.5, 5.0)
         fin middle = roadLateralOffset(style)
         fin fall = roadLimit(style.crossfall, 0.0, 6.0) * 0.01
+        fin leftEdge = roadLeft(style)
+        fin rightEdge = roadRight(style)
         fin steps = max(ceil((piece.to - piece.from) / line.spacing) as Int, 1)
         var start: RoadMouth = .(piece.before, line.pointAt(piece.from), levelled(line.directionAt(piece.from + 0.01)))
         var end: RoadMouth = .(piece.after, line.pointAt(piece.to), levelled(-line.directionAt(piece.to - 0.01)))
@@ -198,6 +200,8 @@ impl LaneBuild {
                     owner: owner
                     index: i
                     width: width
+                    leftEdge: if back then rightEdge - aside else leftEdge + aside
+                    rightEdge: if back then leftEdge + aside else rightEdge - aside
                     line: trackLine(points, around, line.spacing)
                     next: if around then [number] else []
                     left: if i > 0 then number - 1 else -1
@@ -449,6 +453,11 @@ test "a road with two ways has a lane for each, and a circuit goes around" {
     var net = buildLaneGraph(world)
     assert net.lanes.size == 3 && net.lanes[0].right == 1 && net.lanes[1].left == 0 panic "two there and one back"
     assert absValue(net.lanes[0].line.pointAt(50.0).x - 1.75) < 0.01 panic "to the right of the middle"
+    fin outer = net.lanes[1].&
+    // Two lanes there, one back and a shoulder of 0.8 m on both sides.
+    assert absValue(outer.leftEdge - 9.55) < 0.01 && absValue(outer.rightEdge - 2.55) < 0.01 panic "${outer.leftEdge}"
+    fin other = net.lanes[2].&
+    assert absValue(other.leftEdge - 9.55) < 0.01 && absValue(other.rightEdge - 2.55) < 0.01 panic "${other.leftEdge}"
     fin back = net.lanes[2].line.pointAt(50.0)
     assert absValue(back.x + 1.75) < 0.01 && absValue(back.z + 150.0) < 0.01 panic "to the left, and back: ${back.z}"
     var circuit: World = .()

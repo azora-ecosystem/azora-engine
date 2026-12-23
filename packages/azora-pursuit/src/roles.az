@@ -1,0 +1,369 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * Who goes after whom, and who does what: as many as the level lets, the nearest
+ * first, each with a part that it can play and that is still to be had.
+ *
+ * Roles are given anew twice a second. Whoever has one keeps it unless another
+ * is clearly better placed.
+ *
+ * @since 0.1.0
+ */
+module engine.pursuit.roles
+
+import std.container.array
+import std.math
+import std.traits::Clone
+import engine.core
+import engine.driving.drivers
+import engine.driving.routes
+import engine.driving.stepping
+import engine.ecs
+import engine.math
+import engine.math.vec
+import engine.physics.core
+import engine.physics.d3
+import engine.pursuit.approach
+import engine.pursuit.blocking
+import engine.pursuit.boxing
+import engine.pursuit.chase
+import engine.pursuit.chaselines
+import engine.pursuit.levels
+import engine.pursuit.ramming
+import engine.pursuit.tailing
+import engine.scene
+
+/** How often, in seconds, it is thought over who does what. */
+inline fin rolesAnew: Double = 0.5
+/** By how many metres another has to be better placed to take over a role. */
+inline fin rolesKept: Double = 15.0
+/** How far from a quarry, in metres, a chaser may be to begin to block, to box in or to ram. */
+inline fin blockReach: Double = 90.0
+inline fin boxReach: Double = 45.0
+inline fin ramReach: Double = 50.0
+/** What a car needs on either side of a quarry to box it in there, in metres from its middle. */
+inline fin boxSide: Double = 2.4
+
+/** A chaser on the common line, what it can do, and what it is to do. */
+pack Hand derives Clone {
+    var who: Entity
+    /** How far before the quarry it is, in metres; below zero behind it. */
+    var before: Double = 0.0
+    var aside: Double = 0.0
+    var tails: Bool = true
+    var blocks: Bool = false
+    var boxes: Bool = false
+    var rams: Bool = false
+    var role: ChaseRole = .None
+    var slot: Int = 0
+    /** What it did until now. */
+    var was: ChaseRole = .None
+    var wasSlot: Int = 0
+}
+
+/** Has everybody who is to be there go after each quarry, and gives them their roles. */
+@System(phase: .FixedUpdate, inSet: "RunChases", runAfter: "RunRace, leadChasers", runBefore: "SenseTraffic")
+func giveRoles(world: World!, quarries: @query [Quarry&], chasers: @query [Chaser&]) {
+    if drivingPaused(world) then return
+    for quarry in quarries.entities() {
+        if !world.get<Quarry>(quarry).wanted then continue
+        let now = world.edit<Quarry>(quarry)
+        now.planning -= world.fixedTimestep
+        if now.planning > 0.0 then continue
+        now.planning = rolesAnew
+        fin level = levelOf(world, quarry)
+        recruit(world, quarry.clone(), level, chasers.entities())
+        cast(world, quarry.clone(), level)
+    }
+}
+
+/** Sends those after [quarry] who are near, as many as [level] says, and home who is too far away or too many. */
+func recruit(world: World!, quarry: Entity, level: ChaseLevel&, chasers: Array<Entity>) {
+    fin rules = world.get<Quarry>(quarry).rules
+    if !world.isAlive(rules) then return
+    fin reach = world.get<Chase>(rules).reach
+    fin place = world.get<Quarry>(quarry).lastSeen.clone()
+    var drivers = 0
+    for chaser in chasersOf(world, quarry) {
+        if placeOf(world, chaser).distanceTo(place) > reach * 1.5 then world.unrelate<Chases>(chaser, quarry)
+        else if world.has<DriverSkill>(chaser) then drivers++
+    }
+    while drivers > level.chasers {
+        fin last = farthest(world, chasersOf(world, quarry), place)
+        world.unrelate<Chases>(last, quarry)
+        drivers--
+    }
+    var free: Array<Entity> = []
+    for chaser in chasers then if isFree(world, chaser, rules, place, reach) then free.add(chaser.clone())
+    while free.size > 0 {
+        fin next = nearestAmong(world, free, place)
+        fin chaser = free[next].clone()
+        free.remove(next)
+        // Whoever is driven by a player goes along whatever the level says.
+        fin driver = world.has<DriverSkill>(chaser)
+        if driver && drivers >= level.chasers then continue
+        if driver then drivers++
+        world.relate<Chases>(chaser, quarry)
+    }
+}
+
+/** Whether [chaser] is after nobody and could go after one of the chase [rules] at [place]. */
+func isFree(world: World!, chaser: Entity, rules: Entity, place: Vec3&, reach: Double): Bool {
+    let me = world.get<Chaser>(chaser)
+    if me.rules != rules || me.waiting || me.role == .Stand || me.role == .Own then return false
+    return !quarryOf(world, chaser).isValid && placeOf(world, chaser).distanceTo(place) <= reach
+}
+
+/** The number of the one of [chasers] that is nearest to [place]. */
+func nearestAmong(world: World!, chasers: Array<Entity>&, place: Vec3&): Int {
+    var best = 0
+    for i: Int in 1..<chasers.size {
+        fin nearer = placeOf(world, chasers[i]).distanceTo(place) < placeOf(world, chasers[best]).distanceTo(place)
+        if nearer then best = i
+    }
+    return best
+}
+
+/** The driver among [chasers] that is farthest from [place]. */
+func farthest(world: World!, chasers: Array<Entity>, place: Vec3&): Entity {
+    var most: Double = -1.0
+    var last = Entity::invalid
+    for chaser in chasers {
+        fin away = placeOf(world, chaser).distanceTo(place)
+        if away > most && world.has<DriverSkill>(chaser) {
+            most = away
+            last = chaser.clone()
+        }
+    }
+    return last
+}
+
+/** Gives those on the line of [quarry] their roles. */
+func cast(world: World!, quarry: Entity, level: ChaseLevel&) {
+    fin owner = lineOf(world, quarry)
+    if !owner.isValid || !hasResource<Routes>(world) then return
+    fin number = borrowResource<Routes>(world).numberOf(owner)
+    if number < 0 then return
+    fin half = borrowResource<Routes>(world).list[number].left
+    fin along = world.get<ChaseLine>(owner).along
+    fin aside = world.get<ChaseLine>(owner).aside
+    fin seen = world.get<Quarry>(quarry).stage != .Hidden
+    var hands: Array<Hand> = []
+    for chaser in chasersOf(world, quarry) {
+        if !world.has<OnDuty>(chaser) then continue
+        fin duty = world.get<OnDuty>(chaser).pace
+        world.edit<DriverSkill>(chaser).pace = if level.pace > 0.0 then level.pace else duty
+        let me = world.get<Chaser>(chaser)
+        if !me.joined || me.role == .Own then continue
+        let follower = world.get<RouteFollower>(chaser)
+        hands.add(.(
+            chaser.clone(), follower.along - along, follower.beside, true
+            world.has<Blocking>(chaser), world.has<Boxing>(chaser)
+            world.has<Ramming>(chaser) && world.get<Ramming>(chaser).resting <= 0.0
+            was: me.role, wasSlot: me.slot
+        ))
+    }
+    // Where nobody sees it, nobody can do more than go where it went.
+    if seen then share(hands, level, half - aside, half + aside, motionOf(world, quarry).length)
+    else for i: Int in 0..<hands.size then hands[i].role = .Coming
+    for hand in hands {
+        let me = world.edit<Chaser>(hand.who)
+        if me.role != hand.role then me.since = 0.0
+        me.role = hand.role
+        me.slot = hand.slot
+    }
+}
+
+/**
+ * Shares out the roles among [hands]: boxing in first, or else blocking and
+ * ramming, and the rest follows. The quarry goes at [speed] and has [right] and
+ * [left] metres of road beside it.
+ */
+func share(hands: Array<Hand>!, level: ChaseLevel&, right: Double, left: Double, speed: Double) {
+    for i: Int in 0..<hands.size then hands[i].role = .None
+    fin boxed = boxIn(hands, level, right, left)
+    if !boxed {
+        for i: Int in 0..<level.blocking {
+            fin best = foremost(hands, .Block, blockReach)
+            if best >= 0 then hands[best].role = .Block
+        }
+        // One that stands is held, not hit.
+        for i: Int in 0..<(if speed > 4.0 then level.ramming else 0) {
+            fin best = foremost(hands, .Ram, ramReach)
+            if best >= 0 then hands[best].role = .Ram
+        }
+    }
+    // The nearest behind it is the first of those who follow.
+    var slot = 0
+    for i: Int in 0..<hands.size {
+        fin next = nextToTail(hands)
+        if next < 0 then break
+        hands[next].role = .Tail
+        hands[next].slot = slot
+        slot++
+    }
+}
+
+/** Whether [hand] may take [role]. */
+func canTake(hand: Hand&, role: ChaseRole): Bool = hand.role == .None && when role {
+    .Block -> hand.blocks
+    .Box -> hand.boxes
+    .Ram -> hand.rams && hand.before < 8.0
+    else -> hand.tails
+}
+
+/** The number of the free hand that is farthest on, within [reach] of the quarry, and can take [role]; or -1. */
+func foremost(hands: Array<Hand>&, role: ChaseRole, reach: Double): Int {
+    var best = -1
+    var most: Double = -1000000.0
+    for i: Int in 0..<hands.size {
+        if !canTake(hands[i], role) || absValue(hands[i].before) > reach then continue
+        fin worth = hands[i].before + (if hands[i].was == role then rolesKept else 0.0)
+        if worth > most {
+            most = worth
+            best = i
+        }
+    }
+    return best
+}
+
+/** The number of the free hand that follows next: those behind the quarry from the nearest on, then those before it. */
+func nextToTail(hands: Array<Hand>&): Int {
+    var best = -1
+    var least: Double = 1000000.0
+    for i: Int in 0..<hands.size {
+        if hands[i].role != .None then continue
+        fin worth: Double = if hands[i].before <= 0.0 then -hands[i].before else 10000.0 + hands[i].before
+        fin kept: Double = if hands[i].was == .Tail then worth + (hands[i].wasSlot as Double) * 0.5 else worth + 3.0
+        if kept < least {
+            least = kept
+            best = i
+        }
+    }
+    return best
+}
+
+/** Gives the places around the quarry to those who box it in, if they are two at least. Answers whether they are. */
+func boxIn(hands: Array<Hand>!, level: ChaseLevel&, right: Double, left: Double): Bool {
+    var able = 0
+    for hand in hands then if canTake(hand, .Box) && absValue(hand.before) < boxReach then able++
+    fin count = min(min(able, level.boxing), 4)
+    if count < 2 then return false
+    for place: Int in 0..<count {
+        fin slot = if place < 2 then place else if place == 2 && left >= right then boxLeft else boxRight
+        fin free = if place == 3 && taken(hands, boxRight) then boxLeft else slot
+        // On a side there has to be road for it.
+        if (free == boxLeft && left < boxSide) || (free == boxRight && right < boxSide) then continue
+        fin best = bestFor(hands, free)
+        if best < 0 then break
+        hands[best].role = .Box
+        hands[best].slot = free
+    }
+    return true
+}
+
+/** Whether somebody has place [slot] around the quarry. */
+func taken(hands: Array<Hand>&, slot: Int): Bool {
+    for hand in hands then if hand.role == .Box && hand.slot == slot then return true
+    return false
+}
+
+/** The number of the free hand best placed for place [slot] around the quarry, or -1. */
+func bestFor(hands: Array<Hand>&, slot: Int): Int {
+    var best = -1
+    var most: Double = -1000000.0
+    for i: Int in 0..<hands.size {
+        let hand = hands[i].&
+        if !canTake(hand, .Box) || absValue(hand.before) >= boxReach then continue
+        fin near: Double = when slot {
+            boxFront -> hand.before
+            boxRear -> -absValue(hand.before + 5.0)
+            boxLeft -> -absValue(hand.before) - hand.aside
+            else -> hand.aside - absValue(hand.before)
+        }
+        fin worth = near + (if hand.was == .Box && hand.wasSlot == slot then rolesKept else 0.0)
+        if worth > most {
+            most = worth
+            best = i
+        }
+    }
+    return best
+}
+
+test scope {
+    /** Chasers that can do everything, as far before the quarry as [before] says. */
+    func testHands(before: Array<Double>): Array<Hand> {
+        var hands: Array<Hand> = []
+        for i: Int in 0..<before.size
+        then hands.add(.(Entity(i, 0), before[i], 0.0, blocks: true, boxes: true, rams: true))
+        return take hands
+    }
+
+    func testCount(hands: Array<Hand>&, role: ChaseRole): Int {
+        var count = 0
+        for hand in hands then if hand.role == role then count++
+        return count
+    }
+
+    /** What they did becomes what they did before. */
+    func testAgain(hands: Array<Hand>!) {
+        for i: Int in 0..<hands.size {
+            hands[i].was = hands[i].role
+            hands[i].wasSlot = hands[i].slot
+        }
+    }
+}
+
+test "as many block and ram as the level lets, and the rest follows" {
+    var hands = testHands([-30.0, -8.0, 4.0, -60.0])
+    share(hands, .(blocking: 1, ramming: 1), 4.0, 4.0, 30.0)
+    assert hands[2].role == .Block && hands[1].role == .Ram panic "the foremost blocks, the next one rams"
+    assert hands[0].role == .Tail && hands[0].slot == 0 && hands[3].slot == 1 panic "the nearest first"
+    share(hands, .(), 4.0, 4.0, 30.0)
+    assert testCount(hands, .Tail) == 4 && hands[1].slot == 0 && hands[2].slot == 3 panic "all follow"
+    share(hands, .(ramming: 2), 4.0, 4.0, 1.0)
+    assert testCount(hands, .Ram) == 0 panic "nobody hits one that stands"
+}
+
+test "a role is kept until another is much better placed" {
+    var hands = testHands([-20.0, -25.0])
+    share(hands, .(blocking: 1), 4.0, 4.0, 30.0)
+    testAgain(hands)
+    hands[1].before = -12.0
+    share(hands, .(blocking: 1), 4.0, 4.0, 30.0)
+    assert hands[0].role == .Block panic "eight metres are not enough"
+    testAgain(hands)
+    hands[1].before = 0.0
+    share(hands, .(blocking: 1), 4.0, 4.0, 30.0)
+    assert hands[1].role == .Block && hands[0].role == .Tail panic "twenty are"
+}
+
+test "boxing in takes two, and road beside the quarry for more" {
+    var one = testHands([-10.0])
+    share(one, .(boxing: 4, blocking: 1), 4.0, 4.0, 30.0)
+    assert one[0].role == .Block panic "one alone cannot"
+    var four = testHands([-10.0, -20.0, 3.0, -30.0])
+    share(four, .(boxing: 4), 4.0, 4.0, 30.0)
+    assert testCount(four, .Box) == 4 && four[2].slot == boxFront && four[0].slot == boxRear panic "before and behind"
+    assert taken(four, boxLeft) && taken(four, boxRight) panic "and on both sides"
+    var narrow = testHands([-10.0, -20.0, 3.0, -30.0])
+    share(narrow, .(boxing: 4), 2.0, 2.0, 30.0)
+    assert testCount(narrow, .Box) == 2 && testCount(narrow, .Tail) == 2 panic "no room beside it"
+    var aside = testHands([-10.0, -20.0, 3.0])
+    share(aside, .(boxing: 3), 5.0, 1.0, 30.0)
+    assert taken(aside, boxRight) panic "on the side where there is"
+}

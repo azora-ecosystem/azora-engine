@@ -56,6 +56,7 @@ What happened is told by events: `RaceStarted`, `GatePassed`, `LapCompleted`, `R
 | Time trial | The same with one `Racer`; `bestLap` and `LapCompleted` are there already |
 | Town traffic | `LaneFollower`, `KeepDistance` and `DriverSkill` with a `topSpeed`; no race |
 | Oncoming traffic in a race | Both of the above in one scene |
+| Chase | [Pursuit](../azora-pursuit/README.md) on top of any of these |
 
 ## Where your code goes
 
@@ -89,4 +90,4 @@ Everything is stepped at the world's fixed rate, and nothing depends on how long
 
 ## What is not in it yet
 
-Rules of a chase, drivers for boats and aircraft, a cheaper model for hundreds of cars far away, traffic lights that traffic obeys, and pushing loose things around.
+Drivers for boats and aircraft, a cheaper model for hundreds of cars far away, traffic lights that traffic obeys, and pushing loose things around.

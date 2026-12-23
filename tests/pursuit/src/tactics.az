@@ -1,0 +1,108 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/** Each tactic by itself, on a long straight way across a field where there is no road. */
+module tactics
+
+import std.io
+import std.container.array
+import std.math
+import engine.core
+import engine.ecs
+import engine.math
+import engine.math.vec
+import engine.physics.d3
+import engine.pursuit
+import engine.scene
+import engine.vehicles
+import field
+import town
+
+/** How a chase across the field went. */
+pack Course {
+    /** Over the last ten seconds: the least and the most between the middles of the quarry and the first chaser. */
+    var nearest: Double = 1000000.0
+    var farthest: Double = 0.0
+    /** The slowest the quarry went once the chase was on, and how often it was hit. */
+    var slowest: Double = 1000000.0
+    var hits: Int = 0
+    /** After how many seconds it was caught; below zero for never. */
+    var caught: Double = -1.0
+    /** The most it was turned away from its way by a hit, in radians. */
+    var turned: Double = 0.0
+}
+
+/** What the chasers of a trial can do besides following. */
+enum Skillset { Follow Block Box Ram }
+
+/** A quarry at [speed] on a straight way, and [count] chasers behind it that can do [what]. */
+func across(plan: SystemPlan&, what: Skillset, count: Int, speed: Double, seconds: Int): Course {
+    var world = plain()
+    fin way = world.spawn()
+    world.insert(way, Name("Track"))
+    world.insert(way, Transform())
+    world.insert(way, DrivingLine(width: 14.0))
+    addKnots(world, way, [0.0, 100.0, 0.0, -1200.0, 0.0, -2600.0])
+    fin police = world.spawn()
+    world.insert(police, Chase(fieldGrip: 1.0))
+    fin runaway = addCar(world, 0.0, 0.0)
+    addRunaway(world, runaway, .(pace: 0.8, topSpeed: speed), "Track")
+    var cars: Array<Entity> = []
+    for i: Int in 0..<count {
+        fin car = addCar(world, 3.0 - 6.0 * ((i % 2) as Double), 25.0 + 8.0 * (i as Double))
+        addChaser(world, car, .(pace: 0.9, aggressiveness: 0.8))
+        when what {
+            .Follow -> {}
+            .Block -> world.insert(car, Blocking())
+            .Box -> world.insert(car, Boxing())
+            .Ram -> world.insert(car, Ramming())
+        }
+        cars.add(car)
+    }
+    var course: Course = .()
+    for step: Int in 0..<(60 * seconds) {
+        frame(plan, world)
+        course.hits += Received<VehicleHit>::fromWorld(world).size
+        if Received<QuarryCaught>::fromWorld(world).size > 0 then course.caught = (step as Double) / 60.0
+        fin apart = world.get<Transform3D>(runaway).position.distanceTo(world.get<Transform3D>(cars[0]).position)
+        if step > 60 * 8 then course.slowest = min(course.slowest, world.get<Vehicle>(runaway).speed)
+        fin yaw = world.get<Vehicle>(runaway).yaw
+        course.turned = max(course.turned, absValue(atan2(sin(yaw), cos(yaw))))
+        if step < 60 * (seconds - 10) then continue
+        course.nearest = min(course.nearest, apart)
+        course.farthest = max(course.farthest, apart)
+    }
+    return course
+}
+
+/** What each tactic comes to. */
+func tactics(plan: SystemPlan&) {
+    fin follows = across(plan, .Follow, 1, 22.0, 30)
+    fin behind = follows.nearest > 8.0 && follows.farthest < 18.0
+    println("follow: stays close behind ${behind}, touches it ${follows.hits > 0}")
+    fin blocks = across(plan, .Block, 1, 22.0, 30)
+    println("block: slows it down ${blocks.slowest < 3.0}, and it is caught ${blocks.caught > 0.0}")
+    fin boxes = across(plan, .Box, 4, 22.0, 30)
+    println("box in: brings it to a stop ${boxes.slowest < 1.0}, and it is caught ${boxes.caught > 0.0}")
+    fin rams = across(plan, .Ram, 1, 22.0, 30)
+    fin turns = rams.turned > 0.03
+    println("ram: hits it ${rams.hits > 1}, and turns it ${turns}, but does not stop it ${rams.slowest > 5.0}")
+    if behind && blocks.caught > 0.0 && boxes.caught > 0.0 && rams.hits > 1 && rams.turned > 0.03 then return
+    println("  follow ${follows.nearest} to ${follows.farthest} m, ${follows.hits} hits, slowest ${follows.slowest}")
+    println("  block slowest ${blocks.slowest}, ${blocks.hits} hits, caught ${blocks.caught}")
+    println("  box slowest ${boxes.slowest}, ${boxes.hits} hits, caught ${boxes.caught}")
+    println("  ram slowest ${rams.slowest}, ${rams.hits} hits, turned ${rams.turned}")
+}

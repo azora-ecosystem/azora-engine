@@ -1,0 +1,99 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/** A small town: streets around and through nine blocks, with houses to hide behind. */
+module town
+
+import std.container.array
+import engine.core
+import engine.driving
+import engine.ecs
+import engine.landscape
+import engine.landscape.staticcollision::{Collision, CollisionShape}
+import engine.math
+import engine.math.vec
+import engine.pursuit
+import engine.roads
+import engine.scene
+import engine.vehicles
+import field
+
+/** A street through [points], each an X and a Z. */
+func addStreet(world: World!, points: Array<Double>, closed: Bool = false) {
+    fin road = world.spawn()
+    world.insert(road, Transform())
+    world.insert(road, SplineRoad(closed: closed))
+    addKnots(world, road, take points)
+}
+
+/** A junction at ([x], [z]): 0 for a T, whose foot points along [yaw], 1 for a crossroads. */
+func addJunction(world: World!, x: Double, z: Double, kind: Int, yaw: Double = 0.0) {
+    fin crossing = world.spawn()
+    world.insert(crossing, Transform(.(x, 0.0, z), .(0.0, yaw, 0.0)))
+    world.insert(crossing, RoadJunction(kind: kind))
+}
+
+/** Streets at 80 and 240 metres from the middle, in both directions, and a house in each block. */
+func addTown(world: World!, houses: Bool = true) {
+    fin field = world.spawn()
+    world.insert(field, HeightfieldTerrain(image: "Terrain/flat.pgm", width: 2000.0, length: 2000.0, elevation: 1.0))
+    world.insert(field, LandscapeCollision())
+    addStreet(world, [
+        -240.0, -205.0, -240.0, -80.0, -240.0, 80.0, -240.0, 205.0, -205.0, 240.0, -80.0, 240.0, 80.0, 240.0
+        205.0, 240.0, 240.0, 205.0, 240.0, 80.0, 240.0, -80.0, 240.0, -205.0, 205.0, -240.0, 80.0, -240.0
+        -80.0, -240.0, -205.0, -240.0
+    ], closed: true)
+    for i: Int in 0..<2 {
+        fin at: Double = if i == 0 then -80.0 else 80.0
+        addStreet(world, [at, -240.0, at, -80.0, at, 80.0, at, 240.0])
+        addStreet(world, [-240.0, at, -80.0, at, 80.0, at, 240.0, at])
+        addJunction(world, at, -80.0, 1)
+        addJunction(world, at, 80.0, 1)
+        addJunction(world, at, -240.0, 0)
+        addJunction(world, at, 240.0, 0)
+        addJunction(world, -240.0, at, 0)
+        addJunction(world, 240.0, at, 0)
+    }
+    if !houses then return
+    for i: Int in 0..<9 {
+        fin house = world.spawn()
+        fin across = (i % 3 - 1) as Double
+        fin along = (i / 3 - 1) as Double
+        world.insert(house, Transform(.(across * 160.0, 6.0, along * 160.0), ::zero, .(110.0, 12.0, 110.0)))
+        world.insert(house, Mesh3d())
+        world.insert(house, Collision(shape: .Box))
+    }
+}
+
+/** Has [car] drive about the town as it likes, or along [line], until somebody is after it and no less then. */
+func addRunaway(world: World!, car: Entity, skill: DriverSkill, line: String = "", seed: Int = 3) {
+    world.insert(car, Quarry())
+    world.insert(car, RouteFollower(line: line, cutsCorners: false))
+    if line == "" then world.insert(car, LaneFollower(seed: seed))
+    world.insert(car, take skill)
+    world.insert(car, KeepDistance())
+    world.insert(car, Recovery())
+}
+
+/** Has [car] chase whoever is a quarry, staying behind it if nothing else is said. */
+func addChaser(world: World!, car: Entity, skill: DriverSkill) {
+    world.insert(car, Chaser())
+    world.insert(car, take skill)
+    world.insert(car, KeepDistance())
+    world.insert(car, Overtaking())
+    world.insert(car, Recovery())
+    world.insert(car, Tailing())
+}

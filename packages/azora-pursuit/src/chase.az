@@ -1,0 +1,409 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * A chase: its rules, whom it is about, and who takes part.
+ *
+ * ```azora
+ * fin police = world.spawnNamed("Police")
+ * world.insert(police, Chase())
+ * world.insert(runaway, Quarry())
+ * for car in cars then world.insert(car, Chaser())
+ * ```
+ *
+ * A [Chaser] that sees a [Quarry] of its chase goes after it, and is linked to
+ * it by [Chases] for as long as it does. Who drives either of them, a player or
+ * a `DriverSkill`, makes no difference to the rules.
+ *
+ * What happens is told by events: [ChaseStarted], [QuarryLost], [QuarryFound],
+ * [ChaseLevelReached], [QuarryCaught] and [QuarryAway]. What it means - a fine,
+ * a game that is over, a prize - is the game's to say.
+ *
+ * @since 0.1.0
+ */
+module engine.pursuit.chase
+
+import std.container.array
+import std.math
+import std.serializer::SerialIgnore
+import std.traits::{Clone, Copy}
+import engine.core
+import engine.driving.routes
+import engine.ecs
+import engine.math
+import engine.math.quat
+import engine.math.vec
+import engine.physics.core
+import engine.physics.d3
+import engine.scene
+import engine.scene.transforms
+
+/** The rules of a chase; those who take part name it, or take the first there is. */
+@Experimental(since: "0.1")
+@Component
+@Inspectable(title: "Chase", icon: "target", category: "Pursuit", order: 80)
+pack Chase derives Clone {
+    /** Whether a quarry is chased as soon as it is seen; a game that begins it otherwise calls [startChase]. */
+    var begins: Bool = true
+    /** How far away, in metres, chasers are called from. */
+    @Range(min: 50.0, max: 5000.0, step: 10.0)
+    var reach: Double = 600.0
+    /** How long a quarry has to be out of sight to be away, in seconds. */
+    @Range(min: 1.0, max: 120.0, step: 1.0)
+    var escapeTime: Double = 15.0
+    /** For how long after it got away nobody goes after it, though they see it. */
+    @Range(min: 0.0, max: 60.0, step: 1.0)
+    var truce: Double = 5.0
+    /** Slower than this, in metres a second, a quarry can be caught. */
+    @Range(min: 0.1, max: 20.0, step: 0.1)
+    var catchSpeed: Double = 2.0
+    /** How near a chaser has to be for it, in metres from middle to middle. */
+    @Range(min: 1.0, max: 50.0, step: 0.5)
+    var catchDistance: Double = 8.0
+    /** How long it takes, in seconds. */
+    @Range(min: 0.1, max: 20.0, step: 0.1)
+    var catchTime: Double = 3.0
+    /** How much a chase heats up in a second, and by each hit between its quarry and a chaser. */
+    @Range(min: 0.0, max: 100.0, step: 0.1)
+    var heatPerSecond: Double = 1.0
+    @Range(min: 0.0, max: 100.0, step: 0.5)
+    var heatPerHit: Double = 5.0
+    /** How much it cools in a second while nobody is after the quarry. */
+    @Range(min: 0.0, max: 100.0, step: 0.1)
+    var cooling: Double = 2.0
+    /** How well tyres hold off the roads, where the chasers cannot tell from a road. */
+    @Range(min: 0.05, max: 2.0, step: 0.05)
+    var fieldGrip: Double = 0.7
+}
+
+/** How it stands with a quarry. */
+@Experimental(since: "0.1")
+@SceneEnum
+enum QuarryStage: Int {
+    /** Nobody is after it. */
+    Free(0)
+    /** It is chased, and seen. */
+    Chased(1)
+    /** It is chased, but nobody sees where it is. */
+    Hidden(2)
+    /** It was caught. It stays so until [endChase] or [startChase]. */
+    Caught(3)
+    /** It got away, a moment ago. */
+    Away(4)
+}
+
+/** May be chased. */
+@Experimental(since: "0.1")
+@Component
+@Inspectable(title: "Quarry", icon: "target", category: "Pursuit", order: 82)
+pack Quarry derives Clone {
+    /** The name of the [Chase]; empty for the first there is. */
+    var chase: String = ""
+    /** How hot the chase is. It decides which `ChaseLevel` is in force. */
+    @Range(min: 0.0, max: 10000.0, step: 1.0)
+    var heat: Double = 0.0
+    @SerialIgnore
+    var stage: QuarryStage = .Free
+    /** For how long, in seconds, it has been in that stage, and for how long it has been chased. */
+    @SerialIgnore
+    var since: Double = 0.0
+    @SerialIgnore
+    var chased: Double = 0.0
+    /** The number of the `ChaseLevel` in force, 0 for none. */
+    @SerialIgnore
+    var level: Int = 0
+    /** For how long nobody has seen it, in seconds. */
+    @SerialIgnore
+    var unseen: Double = 0.0
+    /** Who sees it, and in how many seconds it is looked again. */
+    @SerialIgnore
+    var seenBy: Entity = ::invalid
+    @SerialIgnore
+    var spotting: Double = 0.0
+    /** In how many seconds it is thought over who chases it, and how. */
+    @SerialIgnore
+    var planning: Double = 0.0
+    /** In how many seconds another car may be called, and another roadblock set, and how many there were. */
+    @SerialIgnore
+    var calling: Double = 0.0
+    @SerialIgnore
+    var blocking: Double = 0.0
+    @SerialIgnore
+    var blocks: Int = 0
+    /** For how long it has been held, in seconds: at `catchTime` it is caught. */
+    @SerialIgnore
+    var held: Double = 0.0
+    /** Where it was when somebody last saw it. */
+    @SerialIgnore
+    var lastSeen: Vec3 = ::zero
+    /** The entity of its chase; found by its name. */
+    @SerialIgnore
+    var rules: Entity = ::invalid
+}
+
+/** What a chaser does. */
+@Experimental(since: "0.1")
+@SceneEnum
+enum ChaseRole: Int {
+    /** Nothing: it is after nobody. */
+    None(0)
+    /** On its way to where the quarry is, or was. */
+    Coming(1)
+    /** Behind the quarry. */
+    Tail(2)
+    /** Gets before it and slows it down. */
+    Block(3)
+    /** One of those around it who bring it to a stop. */
+    Box(4)
+    /** Drives into it. */
+    Ram(5)
+    /** Looks for it where it was last seen. */
+    Search(6)
+    /** Stands, as a part of a roadblock. */
+    Stand(7)
+    /** Does what the game has it do; none of the engine's tactics touch its plan. */
+    Own(8)
+}
+
+/** Goes after those of its chase whom it sees. */
+@Experimental(since: "0.1")
+@Component
+@Inspectable(title: "Chaser", icon: "target", category: "Pursuit", order: 83)
+pack Chaser derives Clone {
+    /** The name of the [Chase]; empty for the first there is. */
+    var chase: String = ""
+    @SerialIgnore
+    var role: ChaseRole = .None
+    /** For how long it has had that role, in seconds. */
+    @SerialIgnore
+    var since: Double = 0.0
+    /** Which one it is of those with the same role, counting from zero. */
+    @SerialIgnore
+    var slot: Int = 0
+    /** Whether it waits to be called, and neither sees nor chases anybody. */
+    @SerialIgnore
+    var waiting: Bool = false
+    /** Whether it is on the common line, and not on a way of its own to it. */
+    @SerialIgnore
+    var joined: Bool = false
+    /** In how many seconds it looks for a better way, and the lane that its own way leads to. */
+    @SerialIgnore
+    var planning: Double = 0.0
+    @SerialIgnore
+    var heads: Int = -1
+    /** The entity of its chase; found by its name. */
+    @SerialIgnore
+    var rules: Entity = ::invalid
+}
+
+/** Whom a chaser goes after. */
+@Experimental(since: "0.1")
+@Relation(exclusive: true)
+pack Chases
+
+/** Somebody goes after [quarry]. */
+@Experimental(since: "0.1")
+pack ChaseStarted {
+    var chase: Entity
+    var quarry: Entity
+}
+
+/** Nobody sees [quarry] any more; [place] is where it was. */
+@Experimental(since: "0.1")
+pack QuarryLost {
+    var quarry: Entity
+    var place: Vec3
+}
+
+/** [chaser] sees [quarry] again. */
+@Experimental(since: "0.1")
+pack QuarryFound {
+    var quarry: Entity
+    var chaser: Entity
+}
+
+/** The chase of [quarry] has got as hot as the `ChaseLevel` with number [level] asks, or cooled down to it. */
+@Experimental(since: "0.1")
+pack ChaseLevelReached {
+    var quarry: Entity
+    var level: Int
+}
+
+/** [quarry] was held long enough, [chaser] being the nearest to it. */
+@Experimental(since: "0.1")
+pack QuarryCaught {
+    var quarry: Entity
+    var chaser: Entity
+    /** How long the chase took, in seconds. */
+    var seconds: Double
+}
+
+/** [quarry] has not been seen for so long that nobody is after it any more. */
+@Experimental(since: "0.1")
+pack QuarryAway {
+    var quarry: Entity
+    var seconds: Double
+}
+
+impl Quarry {
+    /** Whether somebody is after it, whether they see it or not. */
+    prop &.hunted: Bool = self.stage == .Chased || self.stage == .Hidden
+
+    /** Whether those who are after it still have something to do: it is caught as well. */
+    prop &.wanted: Bool = self.hunted || self.stage == .Caught
+
+    /** Makes [next] of its stage, from now on. */
+    func !.become(next: QuarryStage) {
+        self.stage = next
+        self.since = 0.0
+    }
+}
+
+/** The chase called [name], or the first there is where that is empty; invalid where there is none. */
+@Experimental(since: "0.1")
+func chaseNamed(world: World!, name: String): Entity {
+    if name != "" {
+        fin named = namedEntity(world, name)
+        return if named.isValid && world.has<Chase>(named) then named else ::invalid
+    }
+    for chase in QueryOf<Chase&>::provide(world).entities() then return chase.clone()
+    return ::invalid
+}
+
+/** Those who are after [quarry], in the order they joined. */
+@Experimental(since: "0.1")
+func chasersOf(world: World&, quarry: Entity): Array<Entity> = world.sourcesOf<Chases>(quarry)
+
+/** Whom [chaser] is after; invalid for nobody. */
+@Experimental(since: "0.1")
+func quarryOf(world: World&, chaser: Entity): Entity = world.targetOf<Chases>(chaser)
+
+/**
+ * Has [quarry] chased from where it is now, seen or not. Answers whether it is:
+ * not where it has no chase, nor where it is chased already.
+ */
+@Experimental(since: "0.1")
+func startChase(world: World!, quarry: Entity): Bool {
+    if !world.isAlive(quarry) || !world.has<Quarry>(quarry) then return false
+    fin was = world.get<Quarry>(quarry).clone()
+    fin chase = if world.isAlive(was.rules) then was.rules else chaseNamed(world, was.chase)
+    if !chase.isValid || was.hunted then return false
+    let now = world.edit<Quarry>(quarry)
+    now.rules = chase
+    now.become(.Chased)
+    now.chased = 0.0
+    now.unseen = 0.0
+    now.held = 0.0
+    // First those who are about are told, and only then more of them are called.
+    now.planning = 0.0
+    now.calling = 1.0
+    fin place = placeOf(world, quarry)
+    world.edit<Quarry>(quarry).lastSeen = place
+    world.send(ChaseStarted(chase, quarry))
+    return true
+}
+
+/** Has nobody go after [quarry] any more, and makes it free; its heat stays unless it [cools]. */
+@Experimental(since: "0.1")
+func endChase(world: World!, quarry: Entity, cools: Bool = true) {
+    if !world.isAlive(quarry) || !world.has<Quarry>(quarry) then return
+    letGoOf(world, quarry)
+    let now = world.edit<Quarry>(quarry)
+    now.become(.Free)
+    now.unseen = 0.0
+    now.held = 0.0
+    // Who saw it a moment ago has to see it again.
+    now.seenBy = ::invalid
+    now.spotting = 0.0
+    if cools {
+        now.heat = 0.0
+        now.level = 0
+    }
+}
+
+/** Heats the chase of [quarry] up by [amount], or cools it by one below zero. */
+@Experimental(since: "0.1")
+func addHeat(world: World!, quarry: Entity, amount: Double) {
+    if !world.isAlive(quarry) || !world.has<Quarry>(quarry) then return
+    let now = world.edit<Quarry>(quarry)
+    now.heat = max(now.heat + amount, 0.0)
+}
+
+/** Where [who] is: a vehicle where the last fixed step left it. */
+func placeOf(world: World!, who: Entity): Vec3 =
+    if world.has<Transform3D>(who) then world.get<Transform3D>(who).position.clone() else worldPosition(world, who)
+
+/** Which way [who] faces, over the ground and one long. */
+func facingOf(world: World!, who: Entity): Vec3 {
+    if !world.has<Transform3D>(who) then return .(0.0, 0.0, -1.0)
+    fin turned = world.get<Transform3D>(who).rotation.clone()
+    fin way = quatEuler(turned.x, turned.y, turned.z).rotate(.(0.0, 0.0, -1.0))
+    fin flat = sqrt(way.x * way.x + way.z * way.z)
+    return if flat < 0.001 then .(0.0, 0.0, -1.0) else .(way.x / flat, 0.0, way.z / flat)
+}
+
+/** How [who] moves over the ground, in metres a second. */
+func motionOf(world: World!, who: Entity): Vec3 {
+    if !world.has<Velocity3D>(who) then return ::zero
+    let motion = world.get<Velocity3D>(who)
+    return .(motion.linear.x, 0.0, motion.linear.z)
+}
+
+/** Unlinks all who are after [quarry]. */
+func letGoOf(world: World!, quarry: Entity) {
+    for chaser in chasersOf(world, quarry) then world.unrelate<Chases>(chaser, quarry)
+}
+
+/** Finds the chases that quarries and chasers name, once they are there. */
+@System(phase: .PreUpdate, inSet: "BindChases", runAfter: "BringVehicles", runBefore: "GatherRoutes")
+func bindChases(world: World!, quarries: @query [Quarry&], chasers: @query [Chaser&]) {
+    for quarry in quarries.entities() {
+        if world.isAlive(world.get<Quarry>(quarry).rules) then continue
+        fin chase = chaseNamed(world, world.get<Quarry>(quarry).chase)
+        if chase.isValid then world.edit<Quarry>(quarry).rules = chase
+    }
+    for chaser in chasers.entities() {
+        if world.isAlive(world.get<Chaser>(chaser).rules) then continue
+        fin chase = chaseNamed(world, world.get<Chaser>(chaser).chase)
+        if chase.isValid then world.edit<Chaser>(chaser).rules = chase
+    }
+}
+
+test "a chase is begun once, and ended for all" {
+    var world: World = .()
+    fin runaway = world.spawn()
+    world.insert(runaway, Transform(.(4.0, 0.0, 9.0)))
+    world.insert(runaway, Quarry())
+    assert !startChase(world, runaway) panic "without a chase there is none"
+    fin police = world.spawn()
+    world.insert(police, Chase())
+    fin other = world.spawn()
+    world.insert(other, Name("Hunters"))
+    world.insert(other, Chase())
+    assert chaseNamed(world, "") == police && chaseNamed(world, "Hunters") == other panic "the first, or by name"
+    assert !chaseNamed(world, "Nobody").isValid panic "nobody"
+    assert startChase(world, runaway) && !startChase(world, runaway) panic "once"
+    let now = world.get<Quarry>(runaway)
+    assert now.stage == .Chased && now.lastSeen.z == 9.0 && now.rules == police panic "from where it is"
+    fin car = world.spawn()
+    world.insert(car, Chaser())
+    world.relate<Chases>(car, runaway)
+    addHeat(world, runaway, 30.0)
+    addHeat(world, runaway, -40.0)
+    assert world.get<Quarry>(runaway).heat == 0.0 panic "no colder than cold"
+    endChase(world, runaway)
+    assert world.get<Quarry>(runaway).stage == .Free && !quarryOf(world, car).isValid panic "nobody is after it"
+}

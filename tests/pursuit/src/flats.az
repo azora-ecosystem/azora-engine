@@ -1,0 +1,84 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/** What flat tyres do to a car: as fast, as steady and as high as it is without them, and with one or four of them. */
+module flats
+
+import std.io
+import std.container.array
+import std.math
+import engine.core
+import engine.driving
+import engine.ecs
+import engine.math
+import engine.math.vec
+import engine.physics.d3
+import engine.vehicles
+import field
+
+/** What became of a car that pulled away for six seconds and then braked. */
+pack Drive {
+    var fastest: Double = 0.0
+    var stopping: Double = 0.0
+    var height: Double = 0.0
+    var roll: Double = 0.0
+    var place: Double = 0.0
+}
+
+/** Drives a car whose tyres in [flat] are empty; [bare] gives it no `TireAir` at all. */
+func drive(plan: SystemPlan&, flat: Array<Int>, bare: Bool = false): Drive {
+    var world = plain()
+    fin car = addCar(world, 0.0, 0.0)
+    frame(plan, world)
+    if !bare then world.insert(car, TireAir())
+    for wheel in flat then pierceTire(world, car, wheel, 0.1)
+    var seen: Drive = .()
+    for i: Int in 0..<60 then frame(plan, world)
+    seen.height = world.get<Transform3D>(car).position.y
+    seen.roll = world.get<Vehicle>(car).roll
+    world.edit<DriveInput>(car).throttle = 1.0
+    for i: Int in 0..<360 then frame(plan, world)
+    seen.fastest = world.get<Vehicle>(car).speed
+    fin began = world.get<Transform3D>(car).position.z
+    world.edit<DriveInput>(car).throttle = 0.0
+    world.edit<DriveInput>(car).footBrake = 1.0
+    for i: Int in 0..<600 {
+        frame(plan, world)
+        if absValue(world.get<Vehicle>(car).speed) < 0.5 then break
+    }
+    seen.stopping = began - world.get<Transform3D>(car).position.z
+    seen.place = world.get<Transform3D>(car).position.z
+    return seen
+}
+
+func flatTires(plan: SystemPlan&) {
+    fin whole = drive(plan, [], bare: true)
+    fin full = drive(plan, [])
+    fin one = drive(plan, [0])
+    fin all = drive(plan, [0, 1, 2, 3])
+    fin same = whole.place == full.place && whole.fastest == full.fastest && whole.height == full.height
+    println("flat tyres: full ones change nothing ${same}")
+    // From 60 km/h or so on it takes much longer to stop, and gets nowhere near as fast.
+    fin worse = all.fastest < whole.fastest * 0.85 && one.fastest < whole.fastest
+    fin longer = all.stopping / (all.fastest * all.fastest) > 1.4 * whole.stopping / (whole.fastest * whole.fastest)
+    println("flat tyres: slower ${worse}, longer to stop ${longer}")
+    println("flat tyres: lower ${all.height < whole.height - 0.05}, leans to the flat one ${absValue(one.roll) > 0.01}")
+    if !worse || !longer {
+        println("  ${whole.fastest} ${one.fastest} ${all.fastest} m/s")
+        println("  ${whole.stopping} ${one.stopping} ${all.stopping} m")
+        println("  ${whole.height} ${all.height} m, ${whole.roll} ${one.roll} rad")
+    }
+}

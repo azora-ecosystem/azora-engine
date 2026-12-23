@@ -1,0 +1,117 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * Boxing in: one before the quarry, one behind it, one on each side where the
+ * road is wide enough, and then all of them slower until it stands.
+ *
+ * @since 0.1.0
+ */
+module engine.pursuit.boxing
+
+import std.container.array
+import std.math
+import std.serializer::SerialIgnore
+import std.traits::Clone
+import engine.core
+import engine.driving.drivers
+import engine.driving.routes
+import engine.driving.traffic
+import engine.ecs
+import engine.math
+import engine.math.vec
+import engine.pursuit.aim
+import engine.pursuit.chase
+import engine.roads.trackline
+import engine.scene
+import engine.vehicles
+
+/** Takes its place around a quarry. */
+@Experimental(since: "0.1")
+@Component
+@Inspectable(title: "Boxing In", icon: "target", category: "Pursuit", order: 87)
+pack Boxing derives Clone {
+    /** How much room it leaves between itself and the quarry, in metres. */
+    @Range(min: 0.0, max: 10.0, step: 0.1)
+    var gap: Double = 0.7
+    /** How much slower than the quarry the one before it goes, in metres a second. */
+    @Range(min: 0.0, max: 20.0, step: 0.5)
+    var slows: Double = 4.0
+}
+
+/** The places around a quarry, as the `slot` of a chaser whose role is `Box`. */
+inline fin boxFront = 0
+inline fin boxRear = 1
+inline fin boxLeft = 2
+inline fin boxRight = 3
+
+/** Has every chaser whose role is `Box` keep its place around its quarry. */
+@System(phase: .FixedUpdate, inSet: "AdjustPlan", runAfter: "PlanDrive", runBefore: "passSlower")
+func boxQuarries(world: World!, chasers: @query [Chaser&, Boxing&, Nearby!, DrivePlan!]) {
+    if !hasResource<Routes>(world) || !hasResource<Traffic>(world) then return
+    let routes = borrowResource<Routes>(world)
+    let traffic = borrowResource<Traffic>(world)
+    chasers.unpack { who, chaser, boxing, near, plan ->
+        fin at = if chaser.role == .Box then numberIn(near, quarryOf(world, who)) else -1
+        if at >= 0 && near.me >= 0 && traffic.cars[near.me].route >= 0 {
+            let car = traffic.cars[near.me].&
+            fin there = box(routes.list[car.route], car, boxing, near.cars[at], chaser.slot, plan)
+            if there then near.ignored = near.cars[at].entity
+        }
+    }
+}
+
+/** Has [car] go to place [slot] around [quarry]. Answers whether it need not keep clear of it any more. */
+func box(route: Route&, car: TrafficCar&, boxing: Boxing&, quarry: Neighbor&, slot: Int, plan: DrivePlan!): Bool {
+    fin ends = reachOf(quarry) + boxing.gap
+    // How far before the quarry its place is, and how far before the quarry it is itself.
+    fin wanted: Double = when slot {
+        boxFront -> ends
+        boxRear -> -ends
+        else -> 0.0
+    }
+    fin now = -quarry.offset
+    fin sides = besideOf(route, car, quarry) + boxing.gap * 0.6
+    fin side: Double = when slot {
+        boxLeft -> -sides
+        boxRight -> sides
+        else -> 0.0
+    }
+    // Not through it: who has to go to its other end goes around.
+    fin around = (slot == boxFront && now < ends - 0.6) || (slot == boxRear && now > 0.6 - ends)
+    plan.aside = if around then sideToPass(route, car, quarry, 0.5) else route.within(asideIn(quarry, 0.2) + side)
+    fin catches = clamp((wanted - now) * 0.9, -8.0, 14.0)
+    fin closes: Double = if slot == boxFront && !around then boxing.slows * clamp(1.5 - (now - ends), 0.0, 1.0) else 0.0
+    plan.speed = min(plan.speed, max(quarry.speed + catches - closes, 0.0))
+    return !around
+}
+
+test "each goes to its place around it, and the one before it slows it down" {
+    fin boxing: Boxing = .()
+    var cars = [testCar(0, 100.0, 0.0, 25.0), testCar(1, 100.0 + 9.0, 0.0, 25.0)]
+    var rear = testDriver(6.0, cars.clone())
+    assert box(rear.route, rear.traffic.cars[0], boxing, rear.near.cars[0], boxRear, rear.plan) panic "right behind it"
+    assert rear.plan.speed > 25.0 && rear.plan.aside == 0.0 panic "a little closer: ${rear.plan.speed}"
+    var left = testDriver(6.0, cars.clone())
+    box(left.route, left.traffic.cars[0], boxing, left.near.cars[0], boxLeft, left.plan)
+    assert left.plan.speed > 31.0 && left.plan.aside < -1.8 panic "up beside it: ${left.plan.aside}"
+    var front = testDriver(6.0, take cars)
+    assert !box(front.route, front.traffic.cars[0], boxing, front.near.cars[0], boxFront, front.plan) panic "around it"
+    assert absValue(front.plan.aside) > 1.8 && front.plan.speed > 36.0 panic "fast: ${front.plan.speed}"
+    var before = testDriver(6.0, [testCar(0, 105.4, 0.0, 25.0), testCar(1, 100.0, 0.5, 25.0)])
+    assert box(before.route, before.traffic.cars[0], boxing, before.near.cars[0], boxFront, before.plan) panic "there"
+    assert before.plan.speed < 23.0 && absValue(before.plan.aside - 0.5) < 0.01 panic "slower: ${before.plan.speed}"
+}

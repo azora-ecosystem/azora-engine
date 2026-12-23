@@ -1,0 +1,112 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * How the driver of a chaser sees its quarry, and gets past it: what the
+ * tactics have in common.
+ *
+ * @since 0.1.0
+ */
+module engine.pursuit.aim
+
+import std.container.array
+import std.math
+import engine.core
+import engine.driving.drivers
+import engine.driving.routes
+import engine.driving.traffic
+import engine.ecs
+import engine.math
+import engine.math.vec
+import engine.roads.trackline
+import engine.vehicles
+
+/** The number of [quarry] among those that [near] sees, or -1. */
+@Experimental(since: "0.1")
+func numberIn(near: Nearby&, quarry: Entity): Int {
+    for i: Int in 0..<near.cars.size then if near.cars[i].entity == quarry then return i
+    return -1
+}
+
+/** From the middle of a car to that of [other] when they touch end to end, in metres. */
+func reachOf(other: Neighbor&): Double = absValue(other.offset) - other.gap
+
+/** From the middle of [car] to that of [other] when they touch side by side, in metres. */
+func besideOf(route: Route&, car: TrafficCar&, other: Neighbor&): Double =
+    car.halfAcross(route.line.directionAt(car.along)) + other.half
+
+/** Where across the road [other] will be in [seconds], if it goes on as it does. */
+func asideIn(other: Neighbor&, seconds: Double): Double = other.aside + other.drift * seconds
+
+/**
+ * Where [car] drives to get past [other] with [room] metres between them: on the
+ * side it is on already, or on the wider one.
+ */
+@Experimental(since: "0.1")
+func sideToPass(route: Route&, car: TrafficCar&, other: Neighbor&, room: Double): Double {
+    fin apart = besideOf(route, car, other) + room
+    fin left = other.aside - apart
+    fin right = other.aside + apart
+    fin over = car.beside - other.aside
+    // What is left of the road beyond it on either side; the side it is on counts for more.
+    fin kept: Double = if absValue(over) > apart * 0.5 then 3.0 else 0.0
+    fin leftRoom = left + route.left + (if over < 0.0 then kept else 0.0)
+    fin rightRoom = route.right - right + (if over > 0.0 then kept else 0.0)
+    return route.within(if leftRoom > rightRoom then left else right)
+}
+
+/** How fast to go at most to be [spare] metres farther on when it goes at [speed], with brakes of [brakes]. */
+func closeUp(speed: Double, spare: Double, brakes: Double): Double =
+    if spare > 0.0 then sqrt(speed * speed + 2.0 * brakes * spare) else max(speed + spare * 1.2, 0.0)
+
+/** What the brakes of [car] do as [skill] uses them, in metres a second squared. */
+func brakesOf(car: TrafficCar&, skill: DriverSkill&): Double = max(car.brakes * skill.braking, 0.5)
+
+exposed test scope {
+    /** A car at [speed], [along] metres down a straight road along -Z and [beside] to the right of its middle. */
+    func testCar(id: Int, along: Double, beside: Double, speed: Double): TrafficCar = .(
+        Entity(id, 0), vehicleSpec(.Car), 9.81, 9.81, 0.0, 0.3, Vec3(beside, 0.0, -along), Vec3(0.0, 0.0, -speed)
+        Vec3(0.0, 0.0, -1.0), speed, 0.0, 0, along, beside
+    )
+
+    /** What the first of some cars on a straight road sees and means to do. The second is the quarry. */
+    pack TestDriver {
+        var route: Route
+        var traffic: Traffic
+        var near: Nearby
+        var plan: DrivePlan
+        var skill: DriverSkill = .()
+    }
+
+    /** A chaser that would go 40 m/s in the middle of a road with [side] metres to each side. */
+    func testDriver(side: Double, cars: Array<TrafficCar>): TestDriver {
+        fin line = trackLine([.(0.0, 0.0, 0.0), .(0.0, 0.0, -1000.0)])
+        var driver: TestDriver = .(
+            makeRoute(Entity(90, 0), take line, side, side), .(take cars), .(me: 0), .(speed: 40.0)
+        )
+        lookAround(driver.route, driver.traffic, driver.near)
+        return take driver
+    }
+}
+
+test "it passes on the side it is on, or else on the wider one" {
+    fin wide = testDriver(6.0, [testCar(0, 100.0, 0.0, 30.0), testCar(1, 112.0, 2.0, 25.0)])
+    fin on = wide.near.cars[numberIn(wide.near, Entity(1, 0))].&
+    assert sideToPass(wide.route, wide.traffic.cars[0], on, 0.5) < 0.0 panic "on the left there is more room"
+    fin begun = testDriver(6.0, [testCar(0, 108.0, 3.6, 30.0), testCar(1, 112.0, 1.0, 25.0)])
+    assert sideToPass(begun.route, begun.traffic.cars[0], begun.near.cars[0], 0.5) > 3.0 panic "it has begun already"
+    assert numberIn(wide.near, Entity(7, 0)) == -1 panic "nobody of that name"
+}

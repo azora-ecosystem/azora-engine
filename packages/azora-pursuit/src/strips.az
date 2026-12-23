@@ -1,0 +1,250 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * Spike strips: what rolls over one loses the air in that tyre.
+ *
+ * A [SpikeStrip] lies across the way, along its own X. A roadblock lays one by
+ * itself, a scene may have some of its own, and a game may drop one behind a
+ * car. It does not ask whose wheels they are; the drivers of the chase that laid
+ * it know where it is, and stop before it or go around.
+ *
+ * @since 0.1.0
+ */
+module engine.pursuit.strips
+
+import std.container.array
+import std.math
+import std.serializer::SerialIgnore
+import std.traits::Clone
+import engine.core
+import engine.driving.drivers
+import engine.driving.routes
+import engine.driving.stepping
+import engine.driving.traffic
+import engine.ecs
+import engine.math
+import engine.math.quat
+import engine.math.vec
+import engine.physics.core
+import engine.physics.d3
+import engine.pursuit.aim
+import engine.pursuit.chase
+import engine.roads.trackline
+import engine.scene
+import engine.scene.transforms
+import engine.vehicles
+import engine.vehicles.tires
+
+/** Opens the tyres of whoever drives over it. */
+@Experimental(since: "0.1")
+@Component
+@Inspectable(title: "Spike Strip", icon: "zap", category: "Pursuit", order: 90)
+pack SpikeStrip derives Clone {
+    /** How long it is, along its own X, and how deep, along its own Z, in metres. */
+    @Range(min: 0.5, max: 50.0, step: 0.5)
+    var width: Double = 7.0
+    @Range(min: 0.05, max: 5.0, step: 0.05)
+    var depth: Double = 0.4
+    /** How long a tyre takes to go flat, in seconds. */
+    @Range(min: 0.0, max: 60.0, step: 0.1)
+    var seconds: Double = 1.2
+    /** The [Chase] whose drivers know of it; invalid for nobody. */
+    @SerialIgnore
+    var rules: Entity = ::invalid
+    /** How many tyres it has opened. */
+    @SerialIgnore
+    var opened: Int = 0
+}
+
+/** Higher above a strip than this, in metres, a wheel is over it and not on it. */
+inline fin spikeHeight: Double = 0.5
+
+/** Where a strip lies: its middle, and its own axes over the ground. */
+pack StripPlace {
+    var center: Vec3
+    var across: Vec3
+    var along: Vec3
+}
+
+func placeOfStrip(world: World!, strip: Entity): StripPlace {
+    fin at = worldMatrix(world, strip)
+    fin across: Vec3 = .(at.m00, 0.0, at.m20)
+    fin long = max(across.length, 0.000001)
+    fin right = across.scale(1.0 / long)
+    return .(.(at.m03, at.m13, at.m23), right.clone(), .(-right.z, 0.0, right.x))
+}
+
+/**
+ * Whether what went from [from] to [to] touched the ground of a strip on its
+ * way: at any speed, as all of the way counts and not only where it ends.
+ */
+func rollsOver(strip: SpikeStrip&, place: StripPlace&, from: Vec3&, to: Vec3&): Bool {
+    fin start = from - place.center
+    fin way = to - from
+    var first: Double = 0.0
+    var last: Double = 1.0
+    for axis: Int in 0..<2 {
+        let side = if axis == 0 then place.across.& else place.along.&
+        fin half = (if axis == 0 then strip.width else strip.depth) * 0.5
+        fin at = start.dot(side)
+        fin goes = way.dot(side)
+        if absValue(goes) < 0.0000001 {
+            if absValue(at) > half then return false
+            continue
+        }
+        fin one = (-half - at) / goes
+        fin other = (half - at) / goes
+        first = max(first, min(one, other))
+        last = min(last, max(one, other))
+    }
+    return first <= last && absValue(start.y + way.y * first) < spikeHeight
+}
+
+/** Where the tyre of wheel [number] stands on a vehicle at [position] turned as [turned]. */
+func footOf(config: VehicleSpec&, number: Int, position: Vec3&, turned: Quat&): Vec3 {
+    fin own: Vec3 = .(wheelX(config, number), -rideHeight(config) - config.centerOfMassDrop, wheelZ(config, number))
+    return position + turned.rotate(own)
+}
+
+/** Opens the tyres that rolled over a strip in this step. */
+@System(phase: .FixedUpdate, inSet: "PierceTires", runAfter: "StepVehicles", runBefore: "SolveContacts")
+func pierceTires(world: World!, strips: @query [SpikeStrip&], vehicles: @query [Vehicle&]) {
+    fin laid = strips.entities()
+    if laid.size == 0 || drivingPaused(world) then return
+    fin driven = vehicles.entities()
+    for strip in laid {
+        fin spikes = world.get<SpikeStrip>(strip).clone()
+        fin place = placeOfStrip(world, strip)
+        var opened = 0
+        for vehicle in driven {
+            let state = world.get<Vehicle>(vehicle)
+            fin moved = absValue(state.x - state.lastX) + absValue(state.z - state.lastZ)
+            fin reach = spikes.width * 0.5 + 8.0 + moved
+            if absValue(state.x - place.center.x) > reach || absValue(state.z - place.center.z) > reach then continue
+            opened += pierce(world, vehicle.clone(), spikes, place)
+        }
+        if opened > 0 then world.edit<SpikeStrip>(strip).opened += opened
+    }
+}
+
+/** Opens the tyres with which [vehicle] rolled over [spikes], and answers how many. */
+func pierce(world: World!, vehicle: Entity, spikes: SpikeStrip&, place: StripPlace&): Int {
+    fin state = world.get<Vehicle>(vehicle).clone()
+    fin config = configuredVehicle(world, vehicle, if state.motorcycle then .Motorcycle else .Car)
+    fin before: Vec3 = .(state.lastX, state.lastY, state.lastZ)
+    fin now: Vec3 = .(state.x, state.y, state.z)
+    fin was: Quat = .(state.lastDx, state.lastDy, state.lastDz, state.lastDw)
+    fin turned: Quat = .(state.dx, state.dy, state.dz, state.dw)
+    var opened = 0
+    for wheel: Int in 0..<config.wheelCount {
+        fin from = footOf(config, wheel, before, was)
+        fin to = footOf(config, wheel, now, turned)
+        if rollsOver(spikes, place, from, to) && pierceTire(world, vehicle, wheel, spikes.seconds) then opened++
+    }
+    return opened
+}
+
+/** Has the drivers of a chase go around the strips it laid, or stop before them. */
+@System(phase: .FixedUpdate, inSet: "AdjustPlan", runAfter: "PlanDrive, keepAway", runBefore: "ApplyDrive")
+func mindStrips(
+    world: World!
+    strips: @query [SpikeStrip&]
+    chasers: @query [Chaser&, DriverSkill&, Nearby&, DrivePlan!]
+) {
+    fin laid = strips.entities()
+    if laid.size == 0 || !hasResource<Routes>(world) || !hasResource<Traffic>(world) then return
+    var places: Array<StripPlace> = []
+    var known: Array<SpikeStrip> = []
+    for strip in laid {
+        places.add(placeOfStrip(world, strip))
+        known.add(world.get<SpikeStrip>(strip).clone())
+    }
+    let routes = borrowResource<Routes>(world)
+    let traffic = borrowResource<Traffic>(world)
+    chasers.unpack { _, chaser, skill, near, plan ->
+        if near.me >= 0 && traffic.cars[near.me].route >= 0 {
+            let car = traffic.cars[near.me].&
+            for i: Int in 0..<known.size
+            then if known[i].rules == chaser.rules && chaser.rules.isValid
+            then avoid(routes.list[car.route], car, skill, known[i], places[i], plan)
+        }
+    }
+}
+
+/** Has [car] stay off [spikes] at [place], if they lie on its way. */
+func avoid(
+    route: Route&
+    car: TrafficCar&
+    skill: DriverSkill&
+    spikes: SpikeStrip&
+    place: StripPlace&
+    plan: DrivePlan!
+) {
+    fin brakes = brakesOf(car, skill)
+    fin reach = max(car.speed, 0.0) * max(car.speed, 0.0) / (2.0 * brakes) + 25.0
+    fin there = route.line.nearest(place.center, car.along, reach + 10.0)
+    fin before = route.line.ahead(car.along, there.along)
+    fin half = spikes.width * 0.5
+    if before < -3.0 || before > reach || there.distance > half + route.right + 2.0 then return
+    fin clear = half + car.halfAcross(route.line.directionAt(car.along)) + 0.3
+    if absValue(plan.aside - there.aside) >= clear && absValue(car.beside - there.aside) >= clear then return
+    // Around it where the road lets it, or else up to it and no farther.
+    fin left = there.aside - clear
+    fin right = there.aside + clear
+    fin nearer = if absValue(car.beside - left) < absValue(car.beside - right) then left else right
+    fin other = if nearer == left then right else left
+    fin free = if within(route, nearer) then nearer else other
+    fin leads = within(route, free)
+    if leads then plan.aside = free
+    if leads && absValue(car.beside - there.aside) >= clear then return
+    // The farther it still has to go aside, the sooner it slows down.
+    fin over: Double = if leads then absValue(car.beside - free) else 0.0
+    fin room = before - car.model.bodyHalfLength - 3.0 - over
+    plan.speed = min(plan.speed, if room > 0.0 then sqrt(2.0 * brakes * room) else 0.0)
+}
+
+/** Whether a car can be [aside] metres to the right of the middle of [route]. */
+func within(route: Route&, aside: Double): Bool = aside >= -route.left && aside <= route.right
+
+test scope {
+    func testStripPlace(): StripPlace = .(::zero, .(1.0, 0.0, 0.0), .(0.0, 0.0, 1.0))
+}
+
+test "a wheel is on it anywhere on its way over it, and not beside it or above it" {
+    fin strip: SpikeStrip = .(width: 6.0)
+    fin place = testStripPlace()
+    assert rollsOver(strip, place, .(1.0, 0.0, 2.0), .(1.0, 0.0, -1.4)) panic "a hundred metres a second at 30 Hz"
+    assert rollsOver(strip, place, .(1.0, 0.0, 0.1), .(1.0, 0.0, 0.1)) panic "standing on it"
+    assert !rollsOver(strip, place, .(1.0, 0.0, 2.0), .(1.0, 0.0, 0.3)) panic "not there yet"
+    assert !rollsOver(strip, place, .(3.2, 0.0, 2.0), .(3.2, 0.0, -2.0)) panic "beside it"
+    assert !rollsOver(strip, place, .(1.0, 0.8, 2.0), .(1.0, 0.9, -2.0)) panic "over it"
+    assert rollsOver(strip, place, .(-4.0, 0.0, 0.5), .(4.0, 0.0, -0.5)) panic "at a slant"
+}
+
+test "who knows of it goes around where it can, and stops before it where it cannot" {
+    fin place: StripPlace = .(.(0.0, 0.0, -140.0), .(1.0, 0.0, 0.0), .(0.0, 0.0, 1.0))
+    var around = testDriver(6.0, [testCar(0, 100.0, 0.5, 20.0)])
+    avoid(around.route, around.traffic.cars[0], around.skill, .(width: 4.0), place, around.plan)
+    assert around.plan.aside > 2.9 && around.plan.speed > 15.0 panic "on the right: ${around.plan.aside}"
+    var stops = testDriver(6.0, [testCar(0, 100.0, 0.5, 20.0)])
+    avoid(stops.route, stops.traffic.cars[0], stops.skill, .(width: 14.0), place, stops.plan)
+    fin allowed = stops.plan.speed
+    assert allowed < 24.0 && allowed > 18.0 panic "it can still stop: ${allowed}"
+    var past = testDriver(6.0, [testCar(0, 145.0, 0.5, 20.0)])
+    avoid(past.route, past.traffic.cars[0], past.skill, .(width: 14.0), place, past.plan)
+    assert past.plan.speed == 40.0 panic "behind it, it is nothing"
+}

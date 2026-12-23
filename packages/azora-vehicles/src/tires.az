@@ -1,0 +1,161 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * The air in the tyres.
+ *
+ * A vehicle without a [TireAir] has all of it, for good. One that lost some on
+ * a wheel stands lower there, holds the ground less and rolls harder, in the
+ * same step that moves every other vehicle, so whoever drives it feels it: a
+ * player at the wheel, and a driver of `azora-driving` in how early it brakes.
+ *
+ * ```azora
+ * pierceTire(world, car, 0)       // the front left, flat within a second or two
+ * mendTires(world, car)           // as good as new
+ * ```
+ *
+ * @since 0.1.0
+ */
+module engine.vehicles.tires
+
+import std.container.array
+import std.math
+import std.traits::Clone
+import engine.core
+import engine.ecs
+import engine.math
+
+/** How much of its grip a tyre without air has left. */
+inline fin flatGrip: Double = 0.5
+/** What a tyre without air adds to the drag of a rolling one, as a share of the weight on it. */
+inline fin flatDrag: Double = 0.12
+/** By how much of its radius a wheel stands lower without air. */
+inline fin flatSink: Double = 0.2
+
+/** How much air is left in each tyre of a vehicle, in the order of its wheels: front left, front right, and so on. */
+@Experimental(since: "0.1")
+@Component
+pack TireAir derives Clone {
+    /** From 0 to 1 for each wheel; one that is not listed is full. */
+    var air: Array<Double> = []
+    /** How much of it each loses in a second. */
+    var leaks: Array<Double> = []
+}
+
+/** A tyre of [vehicle] was opened; an event of the world. */
+@Experimental(since: "0.1")
+pack TirePierced derives Clone {
+    var vehicle: Entity
+    var wheel: Int
+}
+
+impl TireAir {
+    /** What is left in the tyre of [wheel], from 0 to 1. */
+    func &.left(wheel: Int): Double = if wheel < self.air.size then self.air[wheel] else 1.0
+
+    /** Whether the tyre of [wheel] has been opened. */
+    func &.pierced(wheel: Int): Bool = wheel < self.leaks.size && self.leaks[wheel] > 0.0
+
+    /** Whether every tyre is full and stays so. */
+    prop &.whole: Bool {
+        for leak in self.leaks then if leak > 0.0 then return false
+        for left in self.air then if left < 1.0 then return false
+        return true
+    }
+}
+
+/** How much of its grip a tyre has with so much [air] left. */
+func gripWith(air: Double): Double = flatGrip + (1.0 - flatGrip) * air
+
+/** How much more than a full one a tyre drags with so much [air] left. */
+func dragWith(air: Double): Double = flatDrag * (1.0 - air)
+
+/** How high a wheel stands with so much [air] left, as a part of its radius. */
+func heightWith(air: Double): Double = 1.0 - flatSink * (1.0 - air)
+
+/** The air of [vehicle], for whoever steps it. */
+func tireAirOf(world: World!, vehicle: Entity): TireAir =
+    storageGetOrDefault<TireAir>(ensureStorage(world), vehicle, .())
+
+/**
+ * Opens the tyre of [wheel] of [vehicle], which is empty [seconds] later.
+ * Answers whether it was: not one that is open already.
+ */
+@Experimental(since: "0.1")
+func pierceTire(world: World!, vehicle: Entity, wheel: Int, seconds: Double = 1.5): Bool {
+    if !world.isAlive(vehicle) || wheel < 0 then return false
+    if !world.has<TireAir>(vehicle) then world.insert(vehicle, TireAir())
+    let tires = world.edit<TireAir>(vehicle)
+    if tires.pierced(wheel) then return false
+    for i: Int in tires.air.size..wheel then tires.air.add(1.0)
+    for i: Int in tires.leaks.size..wheel then tires.leaks.add(0.0)
+    tires.leaks[wheel] = 1.0 / max(seconds, 0.01)
+    world.send(TirePierced(vehicle, wheel))
+    return true
+}
+
+/** Gives [vehicle] four new tyres, or as many as it has. */
+@Experimental(since: "0.1")
+func mendTires(world: World!, vehicle: Entity) {
+    if world.isAlive(vehicle) then world.remove<TireAir>(vehicle)
+}
+
+/** Lets out what the opened tyres of [vehicle] lose in [seconds]. */
+func loseAir(world: World!, vehicle: Entity, seconds: Double) {
+    if !world.has<TireAir>(vehicle) then return
+    let tires = world.edit<TireAir>(vehicle)
+    for i: Int in 0..<tires.leaks.size then tires.air[i] = max(tires.air[i] - tires.leaks[i] * seconds, 0.0)
+}
+
+/** How much of the grip it has on full tyres [vehicle] has left, over all of its [wheels]. */
+@Experimental(since: "0.1")
+func gripLeft(world: World!, vehicle: Entity, wheels: Int): Double {
+    if !world.has<TireAir>(vehicle) then return 1.0
+    let tires = world.get<TireAir>(vehicle)
+    var sum: Double = 0.0
+    for i: Int in 0..<wheels then sum += gripWith(tires.left(i))
+    return sum / (max(wheels, 1) as Double)
+}
+
+test "an opened tyre is empty when it was said to be, and the others are not" {
+    var world: World = .()
+    fin car = world.spawn()
+    assert gripLeft(world, car, 4) == 1.0 && tireAirOf(world, car).whole panic "whole without one"
+    assert pierceTire(world, car, 2, 0.5) && !pierceTire(world, car, 2, 0.5) panic "once"
+    for i: Int in 0..<15 then loseAir(world, car, 1.0 / 60.0)
+    let half = world.get<TireAir>(car)
+    assert absValue(half.left(2) - 0.5) < 0.000001 && half.left(0) == 1.0 && half.left(3) == 1.0 panic "${half.left(2)}"
+    for i: Int in 0..<60 then loseAir(world, car, 1.0 / 60.0)
+    let flat = world.get<TireAir>(car)
+    assert flat.left(2) == 0.0 && flat.pierced(2) && !flat.pierced(1) && !flat.whole panic "empty: ${flat.left(2)}"
+    assert absValue(gripLeft(world, car, 4) - 0.875) < 0.000001 panic "one of four: ${gripLeft(world, car, 4)}"
+    mendTires(world, car)
+    assert gripLeft(world, car, 4) == 1.0 && !world.has<TireAir>(car) panic "as good as new"
+}
+
+test "full tyres change no number of the step" {
+    assert gripWith(1.0) == 1.0 && dragWith(1.0) == 0.0 && heightWith(1.0) == 1.0 panic "exactly"
+    assert gripWith(0.0) == flatGrip && heightWith(0.0) == 0.8 panic "and flat ones all of it"
+}
+
+test "nobody's tyres" {
+    var world: World = .()
+    fin gone = world.spawn()
+    world.despawn(gone)
+    assert !pierceTire(world, gone, 0) panic "who is gone has none"
+    fin car = world.spawn()
+    assert !pierceTire(world, car, -1) && !world.has<TireAir>(car) panic "nor is there a wheel before the first"
+}

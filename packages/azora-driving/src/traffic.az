@@ -112,11 +112,22 @@ pack Nearby derives Clone {
     var sight: Double = 140.0
     @Range(min: 0.0, max: 200.0, step: 5.0)
     var mirror: Double = 30.0
+    /**
+     * Whom it does not keep away from, as one that means to ram it. Rules that
+     * need it set it anew in every fixed step.
+     */
+    @SerialIgnore
+    var ignored: Entity = ::invalid
     /** Its own number in [Traffic], or -1. */
     @SerialIgnore
     var me: Int = -1
     @SerialIgnore
     var cars: Array<Neighbor> = []
+}
+
+impl Nearby {
+    /** Whether it has to keep out of the way of [other]. */
+    func &.minds(other: Neighbor&): Bool = other.entity != self.ignored
 }
 
 /** Someone this far above or below a route, in metres, is on another road. */
@@ -147,7 +158,8 @@ func trafficCar(world: World!, vehicle: Entity, surface: Double): TrafficCar {
     fin model = configuredVehicle(world, vehicle, if motorcycle then .Motorcycle else .Car)
     fin aids = storageGetOrDefault<VehicleHandling>(ensureStorage(world), vehicle, .())
     fin upright = if model.lean then 0.0 else aids.rollLimit
-    fin mu = stableGrip(model.tireGrip * surface, upright, model.halfTrack, rideHeight(model))
+    fin holds = surface * gripLeft(world, vehicle, model.wheelCount)
+    fin mu = stableGrip(model.tireGrip * holds, upright, model.halfTrack, rideHeight(model))
     // One caliper for each wheel of a car, one for each axle of a two-wheeler.
     fin calipers: Double = if model.lean then 1.0 else 2.0
     fin stopping = calipers * (model.brakeFront + model.brakeRear) / (model.wheelRadius * model.mass)
@@ -194,6 +206,7 @@ func senseTraffic(world: World!, vehicles: @query [Vehicle&, Transform3D&], watc
         let routes = borrowResource<Routes>(world)
         watching.unpack { who, near ->
             near.cars.clear()
+            near.ignored = ::invalid
             near.me = -1
             for i: Int in 0..<traffic.cars.size then if traffic.cars[i].entity == who then near.me = i
             if near.me >= 0 && traffic.cars[near.me].route >= 0

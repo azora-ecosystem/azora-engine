@@ -1,0 +1,67 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * Chases: who is after whom, being seen and lost, and how it ends.
+ *
+ * Importing this brings all of it. A game says who takes part by components and
+ * nothing more:
+ *
+ * ```azora
+ * import engine.pursuit
+ *
+ * fin police = world.spawnNamed("Police")
+ * world.insert(police, Chase())
+ * world.insert(player, Quarry())
+ * for car in patrol {
+ *     world.insert(car, Chaser())
+ *     world.insert(car, DriverSkill(pace: 0.9))
+ *     world.insert(car, KeepDistance())
+ *     world.insert(car, Recovery())
+ *     world.insert(car, Tailing())
+ *     world.insert(car, Blocking())
+ * }
+ * ```
+ *
+ * It adds these sets to those of a fixed step of `engine.driving`:
+ *
+ * | Set | When | What happens |
+ * |---|---|---|
+ * | `RunChases` | before `SenseTraffic` | the common line is laid, ways are chosen, roles are given |
+ * | `AdjustPlan` | before `passSlower` | the tactics change what each driver means to do |
+ * | `PierceTires` | after `StepVehicles` | spike strips |
+ * | `JudgeChases` | after `RecoverDrivers` | who is seen, caught and away |
+ *
+ * @since 0.1.0
+ */
+module engine.pursuit
+
+exposed import engine.driving
+exposed import engine.pursuit.aim
+exposed import engine.pursuit.approach
+exposed import engine.pursuit.blocking
+exposed import engine.pursuit.boxing
+exposed import engine.pursuit.chase
+exposed import engine.pursuit.chaselines
+exposed import engine.pursuit.judge
+exposed import engine.pursuit.levels
+exposed import engine.pursuit.ramming
+exposed import engine.pursuit.reserve
+exposed import engine.pursuit.roadblocks
+exposed import engine.pursuit.roles
+exposed import engine.pursuit.sight
+exposed import engine.pursuit.strips
+exposed import engine.pursuit.tailing
