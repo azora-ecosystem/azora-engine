@@ -1,0 +1,107 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * From a place and a speed to a wheel and pedals.
+ *
+ * @since 0.1.0
+ */
+module engine.driving.hands
+
+import std.math
+import engine.core
+import engine.driving.routes
+import engine.driving.traffic
+import engine.math
+import engine.math.vec
+import engine.roads.trackline
+import engine.vehicles
+
+/** How far ahead a driver steers for, in seconds: the time its hands and its tyres take. */
+inline fin handSeconds = 0.12
+/** Within this many metres a second of how fast it means to be, a driver has a foot half down. */
+inline fin footReach = 1.5
+/** This far outside of where it means to be in a bend, in metres, a driver slows down. */
+inline fin carried = 0.7
+/** The most a driver turns away from its route to get to another place on it, in radians. */
+inline fin crossing = 0.3
+
+/**
+ * What the driver of [car] does to be [aside] metres to the right of the middle
+ * of [route] at [speed]. [usual] is where it would be on its own; the nearer to
+ * it, the more it follows the best line's own direction.
+ */
+@Experimental(since: "0.1")
+func driveTo(route: Route&, car: TrafficCar&, speed: Double, aside: Double, usual: Double): DriveInput {
+    let line = route.line.&
+    if speed < 0.0 then return backUp(route, car, speed)
+    fin going = sqrt(car.velocity.x * car.velocity.x + car.velocity.z * car.velocity.z)
+    fin ahead = car.along + going * handSeconds
+    fin way = line.directionAt(ahead)
+    // Which way it moves is what counts; at a walking pace that is the way it faces.
+    fin moves = going > 3.0 && car.speed > 0.0
+    fin x = if moves then car.velocity.x / going else car.facing.x
+    fin z = if moves then car.velocity.z / going else car.facing.z
+    fin off = atan2(z * way.x - x * way.z, x * way.x + z * way.z)
+    fin beside = car.beside + going * handSeconds * sin(off)
+    // How the best line itself goes across the road.
+    fin follows = clamp(1.0 - absValue(aside - usual) * 0.5, 0.0, 1.0)
+    fin slope = (route.between(route.best, ahead + 2.0) - route.between(route.best, ahead - 2.0)) * 0.25 * follows
+    fin over = clamp((aside - beside) / max(going * 0.6, 6.0), -crossing, crossing)
+    fin wanted = atan2(slope + over, 1.0)
+    fin bend = route.bendBeside(ahead, aside) + (wanted - off) / max(going * 0.35, 3.0)
+    // Whoever is carried wide of where it means to be has less grip than it thought, and lifts.
+    fin wide = clamp((if bend > 0.0 then aside - beside else beside - aside) - carried, 0.0, 6.0)
+    fin held = if absValue(bend) * going * going > car.grip * 0.4 then max(speed - wide * 1.5, 5.0) else speed
+    return .(
+        steer: wheelFor(car, bend, going)
+        throttle: throttleFor(car, min(speed, held), bend)
+        footBrake: brakeFor(car, min(speed, held))
+    )
+}
+
+/** The steering, from -1 to 1, that takes [car] around a bend of [bend] at [going]. */
+func wheelFor(car: TrafficCar&, bend: Double, going: Double): Double {
+    // No more than the tyres can turn it.
+    fin most = car.grip * 1.1 / max(going * going, 1.0) + car.pressed
+    fin round = clamp(bend, -most, most)
+    fin base = car.model.rearAxle - car.model.frontAxle
+    // Turns the wheel further while the car turns less than it should.
+    fin late = clamp((round * going - car.turning) * 0.05, -0.1, 0.1)
+    return clamp((atan(base * round) + late) / car.lock, -1.0, 1.0)
+}
+
+/** How far down the throttle is to get to [speed], less where the tyres have to turn the car, too. */
+func throttleFor(car: TrafficCar&, speed: Double, bend: Double): Double {
+    if car.speed >= speed + footReach * 0.2 then return 0.0
+    fin used = min(car.speed * car.speed * absValue(bend) / car.grip, 1.0)
+    fin left = sqrt(max(1.0 - used * used, 0.04))
+    return clamp((speed - car.speed) / footReach + 0.25, 0.0, 1.0) * clamp(left * 1.5, 0.3, 1.0)
+}
+
+/** How far down the brake is to get to [speed]. */
+func brakeFor(car: TrafficCar&, speed: Double): Double {
+    if speed < 0.5 then return 1.0
+    return clamp((car.speed - speed - footReach * 0.2) / footReach, 0.0, 1.0)
+}
+
+/** Backs up at [speed], below zero, turning the nose to where the route goes. */
+func backUp(route: Route&, car: TrafficCar&, speed: Double): DriveInput {
+    fin way = route.line.directionAt(car.along)
+    fin off = atan2(car.facing.z * way.x - car.facing.x * way.z, car.facing.x * way.x + car.facing.z * way.z)
+    if car.speed < speed then return .(steer: clamp(off * 2.0, -1.0, 1.0))
+    return .(throttle: -0.7, steer: clamp(off * 2.0, -1.0, 1.0))
+}

@@ -1,0 +1,96 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/** The worlds the drivers are tried in: a circuit on a plain, and roads that cross. */
+module course
+
+import std.container.array
+import engine.core
+import engine.driving
+import engine.ecs
+import engine.landscape
+import engine.math
+import engine.math.vec
+import engine.physics.core::Gravity
+import engine.roads
+import engine.scene
+import engine.vehicles
+
+/** Road Points under [owner], each an X and a Z. */
+func addKnots(world: World!, owner: Entity, points: Array<Double>) {
+    for i: Int in 0..<(points.size / 2) {
+        fin knot = world.spawn()
+        world.insert(knot, Transform(translation: .(points[i * 2], 0.0, points[i * 2 + 1])))
+        world.insert(knot, RoadPoint(i))
+        world.setParent(knot, owner)
+    }
+}
+
+/** A world with gravity, stepped [rate] times a second. */
+func plain(rate: Double): World {
+    var world: World = .()
+    world.setFixedTimestep(1.0 / rate)
+    fin down = world.spawn()
+    world.insert(down, Gravity())
+    return take world
+}
+
+/** A circuit of about 1090 metres with bends both ways, thirteen metres wide. */
+func addCircuit(world: World!) {
+    fin road = world.spawn()
+    world.insert(road, Name("Circuit"))
+    world.insert(road, Transform())
+    world.insert(road, DrivingLine(closed: true, width: 13.0))
+    addKnots(world, road, [
+        0.0, 0.0, 0.0, -160.0, 30.0, -230.0, 100.0, -250.0, 170.0, -220.0, 190.0, -150.0, 150.0, -90.0
+        170.0, -30.0, 230.0, 10.0, 240.0, 80.0, 190.0, 130.0, 100.0, 130.0, 60.0, 90.0, 20.0, 70.0
+    ])
+}
+
+/** Two roads that cross, and a ring around them, on a wide field. */
+func addTown(world: World!) {
+    fin field = world.spawn()
+    world.insert(field, HeightfieldTerrain(image: "Terrain/flat.pgm", width: 2000.0, length: 2000.0, elevation: 1.0))
+    world.insert(field, LandscapeCollision())
+    fin across = world.spawn()
+    world.insert(across, Transform())
+    world.insert(across, SplineRoad())
+    addKnots(world, across, [-220.0, 0.0, 0.0, 0.0, 220.0, 0.0])
+    fin along = world.spawn()
+    world.insert(along, Transform())
+    world.insert(along, SplineRoad())
+    addKnots(world, along, [0.0, -220.0, 0.0, 0.0, 0.0, 220.0])
+    fin crossing = world.spawn()
+    world.insert(crossing, Transform())
+    world.insert(crossing, RoadJunction())
+}
+
+/** A car at ([x], [z]) that faces [yaw] degrees, driven by whoever writes its `DriveInput`. */
+func addCar(world: World!, x: Double, z: Double, yaw: Double = 0.0, flat: Bool = true): Entity {
+    fin car = world.spawn()
+    world.insert(car, Transform(.(x, 1.0, z), .(0.0, yaw, 0.0)))
+    world.insert(car, VehicleSetup(sport: true, flatGround: flat))
+    world.insert(car, DrivenVehicle())
+    return car
+}
+
+/** Has [car] drive itself among others. */
+func addDriver(world: World!, car: Entity, skill: DriverSkill) {
+    world.insert(car, take skill)
+    world.insert(car, KeepDistance())
+    world.insert(car, Overtaking())
+    world.insert(car, Recovery())
+}

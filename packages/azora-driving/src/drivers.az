@@ -1,0 +1,208 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * Drivers: how fast a car can go where its route leads, and what to do with the
+ * wheel and the pedals for it.
+ *
+ * In every fixed step a driver goes through three sets of systems. `PlanDrive`
+ * writes into its [DrivePlan] what it would do alone on the road. `AdjustPlan`
+ * is for whatever changes that: other cars, being stuck, the rules of a game.
+ * `ApplyDrive` turns the plan into the car's `DriveInput`, the same a player's
+ * keys write, so a driver has no more grip, power or brakes than a player.
+ *
+ * ```azora
+ * world.insert(car, DrivenVehicle())
+ * world.insert(car, RouteFollower(line: "Race Course"))
+ * world.insert(car, DriverSkill(pace: 0.85))
+ * ```
+ *
+ * @since 0.1.0
+ */
+module engine.driving.drivers
+
+import std.container.array
+import std.math
+import std.traits::Clone
+import engine.core
+import engine.driving.hands
+import engine.driving.routes
+import engine.driving.stepping
+import engine.driving.traffic
+import engine.ecs
+import engine.math
+import engine.math.vec
+import engine.physics.core
+import engine.physics.d3
+import engine.roads.trackline
+import engine.scene
+import engine.vehicles
+import engine.vehicles.handling
+
+/** How well somebody drives. A game may change it while they do. */
+@Experimental(since: "0.1")
+@Component
+@Inspectable(title: "Driver Skill", icon: "gamepad-2", category: "Driving", order: 44)
+pack DriverSkill derives Clone {
+    /** How much of the grip the car has it uses in a bend. At 1 it is on the edge of sliding. */
+    @Range(min: 0.2, max: 1.2, step: 0.01)
+    var pace: Double = 0.85
+    /** How much of its brakes it uses. Less means braking earlier. */
+    @Range(min: 0.1, max: 1.0, step: 0.01)
+    var braking: Double = 0.75
+    /** How long after another it does what the other does, in seconds: this far it stays behind. */
+    @Range(min: 0.0, max: 2.0, step: 0.05)
+    var reaction: Double = 0.3
+    /** How close it goes to others: 0 leaves much room, 1 hardly any. */
+    @Range(min: 0.0, max: 1.0, step: 0.05)
+    var aggressiveness: Double = 0.5
+    /** The fastest it goes, in metres a second; 0 for as fast as the car can. */
+    @Range(min: 0.0, max: 150.0, step: 1.0)
+    var topSpeed: Double = 0.0
+}
+
+/** What a driver means to do. It is made anew in every fixed step. */
+@Experimental(since: "0.1")
+@Component
+pack DrivePlan derives Clone {
+    /** How fast it wants to be now, in metres a second. Less than nothing backs up. */
+    var speed: Double = 0.0
+    /** Where it wants to be, in metres to the right of the route's middle. */
+    var aside: Double = 0.0
+    /** Slows down for what is ahead of [aside], too. A rule that means to run off the road clears it. */
+    var careful: Bool = true
+}
+
+/** For how long, in seconds, a driver that left its usual place counts on staying away from it. */
+inline fin awaySeconds = 1.5
+
+/**
+ * How fast [car] can go through a bend of [bend], one over its radius, with
+ * [pace] of its grip. The faster it goes the more the air presses it down.
+ */
+@Experimental(since: "0.1")
+func bendSpeed(car: TrafficCar&, bend: Double, pace: Double): Double {
+    fin needed = absValue(bend) - car.pressed * pace
+    return if needed * 40000.0 <= car.grip * pace then 200.0 else sqrt(car.grip * pace / needed)
+}
+
+/**
+ * How fast [car] may be where it is on [route], so that it can still slow down
+ * for all that comes. For [held] metres it goes [aside] metres to the right of
+ * the middle, and from there on where it usually would.
+ */
+@Experimental(since: "0.1")
+func speedAhead(
+    route: Route&
+    follower: RouteFollower&
+    car: TrafficCar&
+    skill: DriverSkill&
+    aside: Double
+    held: Double = 0.0
+): Double {
+    let line = route.line.&
+    fin most: Double = if skill.topSpeed > 0.0 then skill.topSpeed else 200.0
+    fin brakes = max(car.brakes * skill.braking, 0.5)
+    fin reach = car.speed * car.speed / (2.0 * brakes) + 2.0 * line.spacing
+    fin steps = min(ceil(reach / line.spacing) as Int, line.x.size)
+    fin here = car.along + max(car.speed, 0.0) * handSeconds
+    // From far to near: what it may do there, and what braking from here to there allows.
+    var allowed = most
+    var turned: Double = 0.0
+    for back: Int in 0..(steps) {
+        fin away = ((steps - back) as Double) * line.spacing
+        fin at = here + away
+        if !line.closed && at >= line.length {
+            allowed = 0.0
+            continue
+        }
+        fin place = if away < held then aside else route.placeOf(follower, at)
+        fin bend = route.bendBeside(at, place)
+        // Whoever turns has that much less grip left to brake with.
+        fin used = min(allowed * allowed * turned / car.grip, 1.0)
+        fin slowing = brakes * sqrt(max(1.0 - used * used, 0.05))
+        fin gap = if !line.closed && at + line.spacing > line.length then line.length - at else line.spacing
+        allowed = min(most, min(bendSpeed(car, bend, skill.pace), sqrt(allowed * allowed + 2.0 * slowing * gap)))
+        turned = absValue(bend)
+    }
+    return allowed
+}
+
+/** Gives a driver what it needs: a plan, eyes for the others, and hands and feet. */
+@System(phase: .PreUpdate, inSet: "SeatDrivers", runAfter: "BringVehicles")
+func seatDrivers(world: World!, drivers: @query [RouteFollower&, DriverSkill&]) {
+    for driver in drivers.entities() {
+        if !world.has<DrivePlan>(driver) then world.insert(driver, DrivePlan())
+        if !world.has<Nearby>(driver) then world.insert(driver, Nearby())
+        if !world.has<DriveInput>(driver) then world.insert(driver, DriveInput())
+    }
+}
+
+/** Plans for each driver as if it were alone. Without a route it stops. */
+@System(phase: .FixedUpdate, inSet: "PlanDrive", runAfter: "SenseTraffic")
+func planDrives(world: World!, drivers: @query [RouteFollower&, DriverSkill&, Nearby&, DrivePlan!]) {
+    fin known = hasResource<Routes>(world) && hasResource<Traffic>(world)
+    if !known {
+        drivers.unpack { _, _, _, _, plan -> plan.speed = 0.0 }
+        return
+    }
+    let routes = borrowResource<Routes>(world)
+    let traffic = borrowResource<Traffic>(world)
+    drivers.unpack { _, follower, skill, near, plan ->
+        plan.speed = 0.0
+        plan.careful = true
+        if near.me >= 0 && traffic.cars[near.me].route >= 0 {
+            let car = traffic.cars[near.me].&
+            let route = routes.list[car.route].&
+            plan.aside = route.placeOf(follower, car.along + max(car.speed, 0.0) * handSeconds)
+            plan.speed = speedAhead(route, follower, car, skill, plan.aside)
+        }
+    }
+}
+
+/** Has the car do what [wanted] says. */
+func handOver(input: DriveInput!, wanted: DriveInput) {
+    input.throttle = wanted.throttle
+    input.steer = wanted.steer
+    input.brake = wanted.brake
+    input.footBrake = wanted.footBrake
+}
+
+/** Does with the wheel and the pedals what each driver means to. */
+@System(phase: .FixedUpdate, inSet: "ApplyDrive", runAfter: "PlanDrive, AdjustPlan")
+func applyDrives(world: World!, drivers: @query [RouteFollower&, DriverSkill&, Nearby&, DrivePlan&, DriveInput!]) {
+    if !hasResource<Routes>(world) || !hasResource<Traffic>(world) {
+        drivers.unpack { _, _, _, _, _, input -> handOver(input, .(footBrake: 1.0)) }
+        return
+    }
+    let routes = borrowResource<Routes>(world)
+    let traffic = borrowResource<Traffic>(world)
+    drivers.unpack { who, follower, skill, near, plan, input ->
+        if near.me < 0 || traffic.cars[near.me].route < 0 {
+            handOver(input, .(footBrake: 1.0))
+        } else {
+            let car = traffic.cars[near.me].&
+            let route = routes.list[car.route].&
+            var speed = plan.speed
+            fin usual = route.placeOf(follower, car.along + max(car.speed, 0.0) * handSeconds)
+            if plan.careful && absValue(plan.aside - usual) > 0.3 {
+                fin held = max(car.speed, 5.0) * awaySeconds
+                speed = min(speed, speedAhead(route, follower, car, skill, plan.aside, held))
+            }
+            handOver(input, driveTo(route, car, speed, plan.aside, usual))
+        }
+    }
+}

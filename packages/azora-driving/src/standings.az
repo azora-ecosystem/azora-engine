@@ -1,0 +1,206 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * How a race stands: who passed which gate, who is where, and who has finished.
+ *
+ * @since 0.1.0
+ */
+module engine.driving.standings
+
+import std.container.array
+import std.math
+import engine.core
+import engine.driving.gates
+import engine.driving.race
+import engine.driving.recovery
+import engine.driving.routes
+import engine.driving.stepping
+import engine.ecs
+import engine.math
+import engine.math.vec
+import engine.physics.d3
+import engine.roads.trackline
+import engine.vehicles
+
+/** Goes backwards along the course, in metres a second, whoever is told that it does. */
+inline fin wrongSpeed = 3.0
+
+/** Follows every racer through the gates, and says who is first. */
+@System(phase: .FixedUpdate, inSet: "TrackRace", runAfter: "SolveContacts, RecoverDrivers")
+func trackRaces(world: World!, races: @query [RaceCourse&]) {
+    if drivingPaused(world) then return
+    for race in races.entities() {
+        fin stage = world.get<RaceCourse>(race).stage
+        if stage == .Waiting then continue
+        fin number = routeOfRace(world, race)
+        if number < 0 then continue
+        fin racers = racersOf(world, race)
+        for racer in racers then follow(world, race, number, racer, stage == .Running)
+        rank(world, racers)
+        if stage != .Running || !allFinished(world, racers) then continue
+        world.edit<RaceCourse>(race).stage = .Over
+        world.send(RaceOver(race))
+    }
+}
+
+/** Whether all of [racers] have finished; nobody left has finished nothing. */
+func allFinished(world: World!, racers: Array<Entity>&): Bool {
+    for racer in racers then if !world.get<Racer>(racer).finished then return false
+    return racers.size > 0
+}
+
+/** Finds where [racer] is on the route [number], and what gate it has gone through. */
+func follow(world: World!, race: Entity, number: Int, racer: Entity, counts: Bool) {
+    if !world.has<Transform3D>(racer) then return
+    fin before = world.get<Racer>(racer).clone()
+    fin course = world.get<RaceCourse>(race).clone()
+    fin at = world.get<Transform3D>(racer).position.clone()
+    fin velocity = world.get<Velocity3D>(racer).linear.clone()
+    let route = borrowResource<Routes>(world).list[number].&
+    var place = route.line.nearest(at, before.along)
+    if before.along < 0.0 || place.distance > lostDistance then place = route.line.nearest(at)
+    fin way = route.line.directionAt(place.along)
+    fin all = course.allGates(route.line.closed)
+    fin next = before.passed % course.posts.size
+    fin wide = place.aside < -route.left - besideGate || place.aside > route.right + besideGate
+    fin through = before.along >= 0.0 && !wide
+    fin part = if through then crossed(route.line, before.along, place.along, course.posts[next]) else -1.0
+    // Whoever is held beyond the line has it behind it already.
+    fin beyond = before.passed == 0 && startsBeyond(route, course, place.along)
+    fin passes = counts && !before.finished && (part >= 0.0 || beyond)
+    fin time = if beyond then 0.0 else course.clock - (1.0 - max(part, 0.0)) * world.fixedTimestep
+    fin passed = if passes then before.passed + 1 else before.passed
+    fin covered = coveredBy(route, course, passed, place.along)
+    fin ahead = route.line.ahead(course.posts[passed % course.posts.size], place.along)
+    let now = world.edit<Racer>(racer)
+    now.along = place.along
+    now.beside = place.aside
+    now.wrongWay = velocity.x * way.x + velocity.z * way.z < -wrongSpeed
+    if before.finished then return
+    now.passed = passed
+    now.covered = covered
+    now.missedGate = counts && passed > 0 && ahead > 5.0 && ahead < 200.0
+    if passes then passGate(world, race, racer, all, next, time)
+}
+
+/** Whether [along] is past the starting line of [course] and before its first gate, where nobody has raced yet. */
+func startsBeyond(route: Route&, course: RaceCourse&, along: Double): Bool {
+    fin past = route.line.ahead(course.posts[0], along)
+    fin first = if course.posts.size > 1 then route.line.ahead(course.posts[0], course.posts[1]) else 50.0
+    return past >= 0.0 && past < absValue(first) && course.clock <= 1.0
+}
+
+/** How far into the race somebody is who has [passed] so many gates and is at [along], in metres. */
+func coveredBy(route: Route&, course: RaceCourse&, passed: Int, along: Double): Double {
+    fin count = course.posts.size
+    // Before the starting line it is less than nothing.
+    if passed == 0 then return min(route.line.ahead(course.posts[0], along), 0.0)
+    fin last = course.posts[(passed - 1) % count]
+    fin next = course.posts[passed % count]
+    fin rounds = (((passed - 1) / count) as Double) * route.line.length
+    fin done = if route.line.closed then route.line.wrapped(last - course.posts[0]) else last - course.posts[0]
+    fin whole = if route.line.closed then route.line.wrapped(next - last) else next - last
+    // Behind the gate it passed it has turned round; beyond the next one it has missed it.
+    fin since = route.line.ahead(last, along)
+    fin room = if count == 1 && route.line.closed then route.line.length else max(whole, 0.0)
+    fin gone = if since < -room * 0.5 then since + route.line.length else since
+    return rounds + done + clamp(gone, -50.0, room)
+}
+
+/** Notes that [racer] went through gate number [gate] at [time], and tells whoever asks. */
+func passGate(world: World!, race: Entity, racer: Entity, all: Int, gate: Int, time: Double) {
+    fin count = world.get<RaceCourse>(race).posts.size
+    let state = world.edit<Racer>(racer)
+    fin passed = state.passed
+    fin ends = passed >= all
+    fin lapDone = passed > 1 && (gate == 0 || ends)
+    if passed == 1 then state.lapBegan = 0.0
+    fin seconds = time - state.lapBegan
+    fin best = lapDone && (state.bestLap <= 0.0 || seconds < state.bestLap)
+    fin lap = state.lap
+    if lapDone {
+        state.lastLap = seconds
+        if best then state.bestLap = seconds
+        state.lapBegan = time
+        if !ends then state.lap++
+    }
+    if ends then state.finishedAt = time
+    world.send(GatePassed(race, racer, gate, lap, time))
+    if lapDone then world.send(LapCompleted(race, racer, lap, seconds, best))
+    if !ends then return
+    let course = world.edit<RaceCourse>(race)
+    course.finished++
+    // Two that finish in one step are told apart by when in it they did: see [rank].
+    fin place = placeAmong(world, race, time)
+    world.send(RacerFinished(race, racer, place, time))
+}
+
+/** Which one finishes at [time], counting from one. */
+func placeAmong(world: World!, race: Entity, time: Double): Int {
+    var place = 1
+    for racer in racersOf(world, race) {
+        fin at = world.get<Racer>(racer).finishedAt
+        if at >= 0.0 && at < time then place++
+    }
+    return place
+}
+
+/** Gives each of [racers] its place, and how far the one before it is. */
+func rank(world: World!, racers: Array<Entity>&) {
+    var order: Array<Entity> = []
+    for racer in racers {
+        var at = order.size
+        order.add(racer)
+        while at > 0 && isBefore(world, racer, order[at - 1]) {
+            order[at] = order[at - 1]
+            at--
+        }
+        order[at] = racer
+    }
+    var leader: Double = 0.0
+    for i: Int in 0..<order.size {
+        let state = world.edit<Racer>(order[i])
+        state.place = i + 1
+        state.behind = if i == 0 then 0.0 else max(leader - state.covered, 0.0)
+        leader = state.covered
+    }
+}
+
+/** Whether [one] is before [other] in the race. */
+func isBefore(world: World!, one: Entity, other: Entity): Bool {
+    let a = world.get<Racer>(one)
+    let b = world.get<Racer>(other)
+    if a.finished && b.finished then return a.finishedAt < b.finishedAt
+    if a.finished != b.finished then return a.finished
+    return a.covered > b.covered
+}
+
+/**
+ * Puts [racer] back on the course where it left it, facing along it and at rest:
+ * for a player who asks for it. Answers whether it was; not while somebody is
+ * in that place.
+ */
+@Experimental(since: "0.1")
+func putOnCourse(world: World!, racer: Entity): Bool {
+    fin race = raceOf(world, racer)
+    if !race.isValid then return false
+    fin number = routeOfRace(world, race)
+    fin along = world.get<Racer>(racer).along
+    if number < 0 || along < 0.0 then return false
+    fin aside = borrowResource<Routes>(world).list[number].within(world.get<Racer>(racer).beside)
+    return putAlong(world, racer, number, along, aside)
+}

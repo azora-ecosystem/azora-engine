@@ -1,0 +1,89 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * Where everybody stands before a race.
+ *
+ * @since 0.1.0
+ */
+module engine.driving.grid
+
+import std.math
+import std.traits::Clone
+import engine.core
+import engine.driving.routes
+import engine.ecs
+import engine.math
+import engine.roads.trackline
+import engine.scene
+
+/**
+ * Lines up the racers of the race it is on, in rows behind the starting line.
+ * Without one they start where the scene has them.
+ */
+@Experimental(since: "0.1")
+@Component
+@Inspectable(title: "Starting Grid", icon: "grid-3x3", category: "Racing", order: 61)
+pack StartingGrid derives Clone {
+    /** How many stand side by side. */
+    @Range(min: 1.0, max: 8.0, step: 1.0)
+    var columns: Int = 2
+    /** From one row to the next, in metres. */
+    @Range(min: 4.0, max: 40.0, step: 0.5)
+    var rows: Double = 9.0
+    /** From one to its neighbour across the road. */
+    @Range(min: 2.0, max: 20.0, step: 0.1)
+    var across: Double = 4.0
+    /** How far each stands behind its neighbour on the left. */
+    @Range(min: 0.0, max: 20.0, step: 0.5)
+    var stagger: Double = 4.0
+    /** From the starting line to the first of them. */
+    @Range(min: 0.0, max: 100.0, step: 0.5)
+    var behind: Double = 5.0
+}
+
+/** A place on the grid, on a route. */
+@Experimental(since: "0.1")
+pack GridPlace {
+    var along: Double
+    var aside: Double
+}
+
+/** The place number [index], from zero, of [grid] before a line [start] metres along [route]. */
+@Experimental(since: "0.1")
+func gridPlace(grid: StartingGrid&, route: Route&, start: Double, index: Int): GridPlace {
+    fin columns = max(grid.columns, 1)
+    fin column = index % columns
+    fin row = index / columns
+    fin back = grid.behind + (row as Double) * grid.rows + (column as Double) * grid.stagger
+    fin aside = ((column as Double) - ((columns - 1) as Double) * 0.5) * grid.across
+    fin middle = (route.right - route.left) * 0.5
+    fin along = start - back
+    return .(if route.line.closed then route.line.wrapped(along) else max(along, 0.0), route.within(middle + aside))
+}
+
+test "the grid stands in rows behind the line, on the road" {
+    fin route: Route = .(line: trackLine([.(0.0, 0.0, 0.0), .(0.0, 0.0, -200.0)]), left: 5.0, right: 5.0)
+    fin grid: StartingGrid = .()
+    fin first = gridPlace(grid, route, 100.0, 0)
+    fin second = gridPlace(grid, route, 100.0, 1)
+    fin third = gridPlace(grid, route, 100.0, 2)
+    assert first.along == 95.0 && first.aside == -2.0 panic "the best place"
+    assert second.along == 91.0 && second.aside == 2.0 panic "beside it, a little behind"
+    assert third.along == 86.0 && third.aside == -2.0 panic "the next row"
+    fin wide: StartingGrid = .(columns: 4, across: 6.0)
+    assert gridPlace(wide, route, 100.0, 0).aside == -5.0 panic "nobody in the ditch"
+}

@@ -1,0 +1,476 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * What drivers follow: a road, a line somebody drew, or the lanes of the roads.
+ *
+ * ```azora
+ * world.insert(car, RouteFollower(line: "Race Course"))    // round a circuit
+ * world.insert(taxi, RouteFollower(cutsCorners: false))    // through traffic,
+ * world.insert(taxi, LaneFollower(seed: 7))                // turning as it likes
+ * ```
+ *
+ * A [RouteFollower] knows at every fixed step where on its route it is; it drives
+ * nothing itself. The routes are kept in [Routes], made once for all who follow
+ * the same one, with the best line through them. A course across a field has no
+ * road: a [DrivingLine] with Road Points under it is one.
+ *
+ * @since 0.1.0
+ */
+module engine.driving.routes
+
+import std.container.array
+import std.math
+import std.serializer::SerialIgnore
+import std.traits::Clone
+import engine.core
+import engine.driving.racingline
+import engine.ecs
+import engine.math
+import engine.math.quat
+import engine.math.vec
+import engine.physics.d3
+import engine.roads
+import engine.roads.lanebuild
+import engine.roads.lanes
+import engine.roads.trackline
+import engine.scene
+
+/** A way to drive that is no road: Road Points under it are its corners. */
+@Experimental(since: "0.1")
+@Component
+@Inspectable(title: "Driving Line", icon: "route", category: "Driving", order: 41)
+pack DrivingLine derives Clone {
+    /** Whether it goes from the last point back to the first. */
+    var closed: Bool = false
+    /** From side to side, in metres: how much room there is to drive in. */
+    @Range(min: 2.0, max: 100.0, step: 0.5)
+    var width: Double = 10.0
+    /** How well tyres hold on it, 1 being dry asphalt. */
+    @Range(min: 0.05, max: 2.0, step: 0.05)
+    var grip: Double = 1.0
+}
+
+/** Follows a route. Where it is on it is found anew at every fixed step. */
+@Experimental(since: "0.1")
+@Component
+@Inspectable(title: "Route Follower", icon: "route", category: "Driving", order: 42)
+pack RouteFollower derives Clone {
+    /** The name of the road or the [DrivingLine]; empty for a [LaneFollower]. */
+    var line: String = ""
+    /** From its end to its beginning. */
+    var backwards: Bool = false
+    /** Takes the best line through the bends, in place of staying [aside]. */
+    var cutsCorners: Bool = true
+    /** Where it keeps otherwise, in metres to the right of the middle. */
+    @Range(min: -50.0, max: 50.0, step: 0.1)
+    var aside: Double = 0.0
+    /** Whose route it is on: the road, the line, or itself for one along lanes. */
+    @SerialIgnore
+    var route: Entity = ::invalid
+    /** Where it is: metres from the beginning, to the right of the middle, and from the nearest point. */
+    @SerialIgnore
+    var along: Double = -1.0
+    @SerialIgnore
+    var beside: Double = 0.0
+    @SerialIgnore
+    var distance: Double = 0.0
+}
+
+/** Drives along the lanes of the roads, from one to the next. It goes beside a [RouteFollower]. */
+@Experimental(since: "0.1")
+@Component
+@Inspectable(title: "Lane Follower", icon: "route", category: "Driving", order: 43)
+pack LaneFollower derives Clone {
+    /** Where there is a choice of ways on, this decides: the same seed always goes the same way. */
+    var seed: Int = 1
+    /** The lanes still to be driven, from the one it is on. A game writes a route here; without one it goes on. */
+    @SerialIgnore
+    var lanes: Array<Int> = []
+    /** How many times it has chosen. */
+    @SerialIgnore
+    var turns: Int = 0
+}
+
+/** A line to drive and what is on both sides of it. */
+@Experimental(since: "0.1")
+pack Route derives Clone {
+    var owner: Entity = ::invalid
+    var backwards: Bool = false
+    /** Its middle. */
+    var line: TrackLine = .()
+    /** How far the middle of a car may be to the left and to the right of it, in metres. */
+    var left: Double = 0.0
+    var right: Double = 0.0
+    /** How well tyres hold on it. */
+    var grip: Double = 1.0
+    /** At each sample, how far to the right the best line is, and how much that line turns. */
+    var best: Array<Double> = []
+    var bend: Array<Double> = []
+}
+
+/** Every route somebody follows; a resource of the world. */
+@Experimental(since: "0.1")
+pack Routes {
+    var list: Array<Route> = []
+    /** The lanes of the roads, once somebody drives along them. */
+    var lanes: LaneGraph = .()
+    var lanesMade: Bool = false
+}
+
+/** Half of a car and a hand's breadth, in metres: what a route keeps from the edge of its road. */
+inline fin edgeRoom = 1.3
+/** How much of a route along lanes, in metres, is before the car when it is made. */
+inline fin laneSight = 500.0
+/** From sample to sample of one, in metres: close enough for a turn at a crossing. */
+inline fin laneSpacing = 1.5
+/** With less than this left, in metres, it is made anew. */
+inline fin laneShort = 200.0
+/** Farther than this from its route, in metres, a car looks for its place on all of it. */
+inline fin lostDistance = 25.0
+
+impl Route {
+    /** What [values], one for each sample, are at [along]. */
+    func &.between(values: Array<Double>&, along: Double): Double {
+        fin at = self.line.wrapped(along) / self.line.spacing
+        fin one = self.line.sampleBefore(at)
+        fin next = self.line.sampleAfter(one)
+        return values[one] + (values[next] - values[one]) * clamp(at - (one as Double), 0.0, 1.0)
+    }
+
+    /** How far to the right [follower] would be at [along] if nobody were in its way. */
+    func &.placeOf(follower: RouteFollower&, along: Double): Double =
+        self.within(if follower.cutsCorners then self.between(self.best, along) else follower.aside)
+
+    /** [aside], or as near to it as the road is wide. */
+    func &.within(aside: Double): Double = clamp(aside, -self.left, self.right)
+
+    /**
+     * One over the radius of the way [aside] metres to the right at [along],
+     * right positive. On the best line it is that line's own bend; away from
+     * it, the bend of the road there.
+     */
+    func &.bendBeside(along: Double, aside: Double): Double {
+        fin middle = self.line.bendAt(along)
+        // Right of a bend to the right the radius is shorter by as much.
+        fin there = middle / max(1.0 - middle * aside, 0.2)
+        fin off = clamp(absValue(aside - self.between(self.best, along)) * 0.5, 0.0, 1.0)
+        return self.between(self.bend, along) * (1.0 - off) + there * off
+    }
+}
+
+impl Routes {
+    /** The number of the route of [owner], or -1. */
+    func &.numberOf(owner: Entity, backwards: Bool = false): Int {
+        for i: Int in 0..<self.list.size
+        then if self.list[i].owner == owner && self.list[i].backwards == backwards then return i
+        return -1
+    }
+}
+
+/** The route [follower] is on, by its number in [routes], or -1. */
+@Experimental(since: "0.1")
+func routeOf(routes: Routes&, follower: RouteFollower&): Int = routes.numberOf(follower.route, follower.backwards)
+
+/** A route along [line], with [left] and [right] metres beside it for the middle of a car. */
+@Experimental(since: "0.1")
+func makeRoute(
+    owner: Entity
+    line: TrackLine
+    left: Double
+    right: Double
+    grip: Double = 1.0
+    backwards: Bool = false
+): Route {
+    if backwards {
+        var points: Array<Vec3> = []
+        for i: Int in 1..(line.x.size) {
+            fin at = line.x.size - i
+            points.add(.(line.x[at], line.y[at], line.z[at]))
+        }
+        return makeRoute(owner, trackLine(points, line.closed, line.spacing), right, left, grip).asBackwards()
+    }
+    fin best = bestLine(line, left, right)
+    fin bend = bendsBeside(line, best)
+    return .(owner, false, take line, left, right, grip, take best, take bend)
+}
+
+/** A route whose best line is its middle: for who does not cut corners anyhow. */
+func middleRoute(owner: Entity, line: TrackLine, left: Double, right: Double, grip: Double): Route {
+    fin bend = line.bend.clone()
+    fin best: Array<Double> = .() * line.x.size
+    return .(owner, false, take line, left, right, grip, best.clone(), take bend)
+}
+
+impl Route {
+    func &.asBackwards(): Route {
+        var turned = self.clone()
+        turned.backwards = true
+        return turned
+    }
+}
+
+/** Who is called [name], by the world or by their `Name` in the scene; invalid where nobody is. */
+@Experimental(since: "0.1")
+func namedEntity(world: World!, name: String): Entity {
+    fin known = world.lookup(name)
+    if known.isValid then return known
+    for who in QueryOf<Name&>::provide(world).entities() then if world.get<Name>(who).value == name then return who
+    return ::invalid
+}
+
+/** The route of [owner], a road or a [DrivingLine]; an empty one where it is neither. */
+func routeAlong(world: World!, owner: Entity, backwards: Bool): Route {
+    if world.has<SplineRoad>(owner) {
+        fin style = world.get<SplineRoad>(owner).clone()
+        fin points = roadPolyline(roadKnots(world, owner), style.closed, style.sampleSpacing)
+        fin line = trackLine(points, style.closed, 4.0)
+        fin left = max(roadLeft(style) - edgeRoom, 0.0)
+        return makeRoute(owner, take line, left, max(roadRight(style) - edgeRoom, 0.0), style.friction, backwards)
+    }
+    if world.has<DrivingLine>(owner) {
+        fin style = world.get<DrivingLine>(owner).clone()
+        fin line = trackLine(roadPolyline(roadKnots(world, owner), style.closed, 4.0), style.closed, 4.0)
+        fin side = max(style.width * 0.5 - edgeRoom, 0.0)
+        return makeRoute(owner, take line, side, side, style.grip, backwards)
+    }
+    return .(owner, backwards)
+}
+
+/** Takes the routes out of [world], for what makes them from it. Give them back with `insertResource`. */
+func takeRoutes(world: World!): Routes {
+    if hasResource<Routes>(world) then return takeResource<Routes>(world)
+    return .()
+}
+
+/** The number of the route of [owner] in [routes], made if nobody followed it yet. */
+func ensureRoute(world: World!, routes: Routes!, owner: Entity, backwards: Bool): Int {
+    fin known = routes.numberOf(owner, backwards)
+    if known >= 0 then return known
+    routes.list.add(routeAlong(world, owner, backwards))
+    return routes.list.size - 1
+}
+
+/**
+ * The number in [Routes] of the route along the road or [DrivingLine] called
+ * [name], made if nobody followed it yet; -1 where nobody has that name.
+ */
+@Experimental(since: "0.1")
+func routeNamed(world: World!, name: String, backwards: Bool = false): Int {
+    fin owner = namedEntity(world, name)
+    if !owner.isValid then return -1
+    var routes = takeRoutes(world)
+    fin number = ensureRoute(world, routes, owner, backwards)
+    insertResource(world, take routes)
+    return number
+}
+
+/**
+ * Forgets every route and the lanes, so that they are made again: for a game
+ * that changes its roads while it is played.
+ */
+@Experimental(since: "0.1")
+func forgetRoutes(world: World!) {
+    if hasResource<Routes>(world) then insertResource(world, Routes())
+    for driver in QueryOf<RouteFollower&>::provide(world).entities() then world.edit<RouteFollower>(driver).along = -1.0
+}
+
+/** Makes the routes that somebody follows and nobody made yet, and drops those whose road is gone. */
+@System(phase: .PreUpdate, inSet: "GatherRoutes")
+func gatherRoutes(world: World!, followers: @query [RouteFollower&]) {
+    fin drivers = followers.entities()
+    if drivers.size == 0 then return
+    // Taken out of the world while they are brought up to date from it.
+    var routes = takeRoutes(world)
+    fin count = routes.list.size
+    for i: Int in 1..(count) {
+        fin last = count - i
+        if !world.isAlive(routes.list[last].owner) then routes.list.remove(last)
+    }
+    for driver in drivers {
+        fin follower = world.get<RouteFollower>(driver).clone()
+        if follower.line == "" {
+            followLanes(world, routes, driver)
+            continue
+        }
+        if follower.route.isValid && routes.numberOf(follower.route, follower.backwards) >= 0 then continue
+        fin owner = namedEntity(world, follower.line)
+        if !owner.isValid then continue
+        ensureRoute(world, routes, owner, follower.backwards)
+        let edited = world.edit<RouteFollower>(driver)
+        edited.route = owner
+        edited.along = -1.0
+    }
+    insertResource(world, take routes)
+}
+
+/** Keeps enough lanes before [driver], and its own route along them. */
+func followLanes(world: World!, routes: Routes!, driver: Entity) {
+    if !world.has<LaneFollower>(driver) || !world.has<Transform3D>(driver) then return
+    if !routes.lanesMade {
+        routes.lanes = buildLaneGraph(world)
+        routes.lanesMade = true
+    }
+    fin follower = world.get<RouteFollower>(driver).clone()
+    var ahead = world.get<LaneFollower>(driver).clone()
+    fin number = routes.numberOf(driver)
+    if number >= 0 && follower.along >= 0.0 && ahead.lanes.size > 0 {
+        let line = routes.list[number].line.&
+        if line.closed || line.length - follower.along > laneShort then return
+        // One that has come to where the lanes end stays there.
+        if routes.lanes.lanes[ahead.lanes[ahead.lanes.size - 1]].next.size == 0 then return
+    }
+    fin body = world.get<Transform3D>(driver).&
+    fin forward = quatEuler(body.rotation.x, body.rotation.y, body.rotation.z).rotate(.(0.0, 0.0, -1.0))
+    fin here = routes.lanes.nearest(body.position, forward)
+    // What is behind is dropped: the lanes begin with the one the car is on.
+    while ahead.lanes.size > 1 && ahead.lanes[0] != here.lane then ahead.lanes.remove(0)
+    if ahead.lanes.size == 0 || (here.lane >= 0 && ahead.lanes[0] != here.lane) then ahead.lanes = [here.lane]
+    if ahead.lanes[0] < 0 {
+        ahead.lanes = []
+        world.insert(driver, take ahead)
+        return
+    }
+    goOn(routes.lanes, ahead)
+    let first = routes.lanes.lanes[ahead.lanes[0]].&
+    fin around = ahead.lanes.size == 1 && first.line.closed
+    fin side = max(first.width * 0.5 - edgeRoom, 0.0)
+    fin line = if around then first.line.clone() else routes.lanes.lineAlong(ahead.lanes, spacing: laneSpacing)
+    fin grip = laneGrip(world, routes.lanes, ahead.lanes)
+    fin made = if follower.cutsCorners then makeRoute(driver, take line, side, side, grip)
+        else middleRoute(driver, take line, side, side, grip)
+    if number >= 0 then routes.list[number] = take made else routes.list.add(take made)
+    world.insert(driver, take ahead)
+    let edited = world.edit<RouteFollower>(driver)
+    edited.route = driver
+    edited.along = -1.0
+}
+
+/** How well tyres hold on the worst of [lanes]. */
+func laneGrip(world: World!, net: LaneGraph&, lanes: Array<Int>&): Double {
+    var worst: Double = 2.0
+    for lane in lanes {
+        fin owner = net.lanes[lane].owner
+        if world.has<SplineRoad>(owner) then worst = min(worst, world.get<SplineRoad>(owner).friction)
+    }
+    return worst
+}
+
+/** Chooses ways on until the lanes of [ahead] are long enough or lead nowhere. */
+func goOn(net: LaneGraph&, ahead: LaneFollower!) {
+    var length: Double = 0.0
+    for lane in ahead.lanes then length += net.lanes[lane].line.length
+    for step: Int in 0..<64 {
+        let last = net.lanes[ahead.lanes[ahead.lanes.size - 1]].&
+        if length >= laneSight || last.next.size == 0 || last.line.closed then break
+        fin mixed = (ahead.seed * 73856093) ^ ((ahead.turns + 1) * 19349663)
+        fin next = last.next[(mixed % 9973 + 9973) % last.next.size]
+        ahead.turns++
+        ahead.lanes.add(next)
+        length += net.lanes[next].line.length
+    }
+}
+
+/** Finds where on its route everybody is. */
+@System(phase: .FixedUpdate, inSet: "SenseTraffic")
+func placeFollowers(world: World!, followers: @query [RouteFollower!, Transform3D&]) {
+    if !hasResource<Routes>(world) then return
+    let routes = borrowResource<Routes>(world)
+    followers.unpack { _, follower, body ->
+        fin number = routeOf(routes, follower)
+        if number >= 0 && !routes.list[number].line.empty {
+            let line = routes.list[number].line.&
+            var place = line.nearest(body.position, follower.along)
+            if place.distance > lostDistance && follower.along >= 0.0 then place = line.nearest(body.position)
+            follower.along = place.along
+            follower.beside = place.aside
+            follower.distance = place.distance
+        }
+    }
+}
+
+test scope {
+    /** Road Points under [owner], each an X and a Z. */
+    func testKnots(world: World!, owner: Entity, points: Array<Double>) {
+        for i: Int in 0..<(points.size / 2) {
+            fin knot = world.spawn()
+            world.insert(knot, Transform(translation: .(points[i * 2], 0.0, points[i * 2 + 1])))
+            world.insert(knot, RoadPoint(i))
+            world.setParent(knot, owner)
+        }
+    }
+
+    /** Somebody at ([x], [z]) who looks along -Z and follows a route as [follower] says. */
+    func testFollower(world: World!, x: Double, z: Double, follower: RouteFollower): Entity {
+        fin driver = world.spawn()
+        world.insert(driver, transform3d(.(x, 0.0, z)))
+        world.insert(driver, take follower)
+        return driver
+    }
+
+    func testRouteStep(world: World!) {
+        gatherRoutes(world, QueryOf<RouteFollower&>::provide(world))
+        placeFollowers(world, QueryOf<RouteFollower!, Transform3D&>::provide(world))
+    }
+}
+
+test "a line drawn across a field is a route, both ways" {
+    var world: World = .()
+    fin field = world.spawn()
+    world.insert(field, Name("Field"))
+    world.insert(field, Transform())
+    world.insert(field, DrivingLine(width: 12.0))
+    testKnots(world, field, [0.0, 0.0, 0.0, -100.0, 0.0, -200.0])
+    fin driver = testFollower(world, 2.0, -50.0, .(line: "Field"))
+    fin back = testFollower(world, 2.0, -50.0, .(line: "Field", backwards: true))
+    fin nowhere = testFollower(world, 0.0, 0.0, .(line: "Nobody"))
+    testRouteStep(world)
+    testRouteStep(world)
+    fin there = world.get<RouteFollower>(driver).&
+    assert absValue(there.along - 50.0) < 0.01 && absValue(there.beside - 2.0) < 0.01 panic "${there.along}"
+    fin other = world.get<RouteFollower>(back).&
+    assert absValue(other.along - 150.0) < 0.01 && absValue(other.beside + 2.0) < 0.01 panic "${other.along}"
+    assert !world.get<RouteFollower>(nowhere).route.isValid panic "a name that nobody has"
+    assert borrowResource<Routes>(world).list.size == 2 panic "one each way"
+    assert absValue(borrowResource<Routes>(world).list[0].left - 4.7) < 0.000001 panic "a car's half from the edge"
+    world.despawnTree(field)
+    testRouteStep(world)
+    assert borrowResource<Routes>(world).list.size == 0 panic "gone with the field"
+}
+
+test "whoever goes along lanes always has some before them" {
+    var world: World = .()
+    fin road = world.spawn()
+    world.insert(road, Transform())
+    world.insert(road, SplineRoad(closed: true))
+    testKnots(world, road, [200.0, 0.0, 0.0, 200.0, -200.0, 0.0, 0.0, -200.0])
+    fin long = world.spawn()
+    world.insert(long, Transform())
+    world.insert(long, SplineRoad())
+    testKnots(world, long, [900.0, 0.0, 900.0, -150.0])
+    fin around = testFollower(world, -198.0, 0.0, .(cutsCorners: false))
+    world.insert(around, LaneFollower())
+    fin ends = testFollower(world, 901.0, -20.0, .(cutsCorners: false))
+    world.insert(ends, LaneFollower())
+    testRouteStep(world)
+    fin number = borrowResource<Routes>(world).numberOf(around)
+    assert number >= 0 && borrowResource<Routes>(world).list[number].line.closed panic "around and around"
+    assert world.get<RouteFollower>(around).distance < 1.0 panic "on the lane that goes its way"
+    fin last = borrowResource<Routes>(world).numberOf(ends)
+    assert last >= 0 && borrowResource<Routes>(world).list[last].line.length < 151.0 panic "as far as the road goes"
+    for i: Int in 0..<3 then testRouteStep(world)
+    assert borrowResource<Routes>(world).list.size == 2 panic "each has one route"
+}

@@ -1,0 +1,301 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * Driving among others: keeping behind, keeping clear, and getting past.
+ *
+ * Each is a component of its own. A race has all of them, a queue of traffic
+ * only [KeepDistance], and one that means to ram has none:
+ *
+ * ```azora
+ * world.insert(rival, KeepDistance())
+ * world.insert(rival, Overtaking())
+ * ```
+ *
+ * They change a `DrivePlan` between `PlanDrive` and `ApplyDrive`, in the set
+ * `AdjustPlan`, first who passes and then who keeps away.
+ *
+ * @since 0.1.0
+ */
+module engine.driving.passing
+
+import std.container.array
+import std.math
+import std.serializer::SerialIgnore
+import std.traits::Clone
+import engine.core
+import engine.driving.drivers
+import engine.driving.routes
+import engine.driving.traffic
+import engine.ecs
+import engine.math
+import engine.math.vec
+import engine.roads.trackline
+import engine.scene
+import engine.vehicles
+
+/** Stays behind who is in its way, and leaves room to who is beside it. */
+@Experimental(since: "0.1")
+@Component
+@Inspectable(title: "Keep Distance", icon: "gamepad-2", category: "Driving", order: 46)
+pack KeepDistance derives Clone {
+    /** How far it stays behind one that stands, in metres; at speed its reaction adds to it. */
+    @Range(min: 0.0, max: 20.0, step: 0.1)
+    var clearance: Double = 1.5
+}
+
+/** Gets past who is slower, where the road is wide enough. */
+@Experimental(since: "0.1")
+@Component
+@Inspectable(title: "Overtaking", icon: "gamepad-2", category: "Driving", order: 47)
+pack Overtaking derives Clone {
+    /** How far before it, in seconds of driving, it looks for a way around another. */
+    @Range(min: 0.2, max: 5.0, step: 0.1)
+    var foresight: Double = 1.2
+    /** How much slower, in metres a second, another has to be than it could go itself. */
+    @Range(min: 0.0, max: 20.0, step: 0.1)
+    var advantage: Double = 0.5
+    /** Whom it is getting past, and on which side: -1 for the left and 1 for the right. */
+    @SerialIgnore
+    var target: Entity = ::invalid
+    @SerialIgnore
+    var side: Int = 0
+}
+
+/** How hard a driver swerves when it has to, in metres a second squared. */
+inline fin swerving = 4.0
+/** How long before two are side by side they mind each other, in seconds. */
+inline fin noticing = 1.2
+
+/** How fast [car] and [other] come to be side by side, in metres a second; 0 where they do not. */
+func approach(car: TrafficCar&, other: Neighbor&): Double =
+    max(if other.offset > 0.0 then car.speed - other.speed else other.speed - car.speed, 0.0)
+
+/** Whether [other] is beside [car], or soon will be. */
+func soonBeside(car: TrafficCar&, other: Neighbor&): Bool = other.gap < 1.0 + approach(car, other) * noticing
+
+/** Where across the road [other] will be when [car] is there, at most a second from now. */
+func laterAside(car: TrafficCar&, other: Neighbor&): Double =
+    other.aside + other.drift * min(max(other.gap, 0.0) / max(approach(car, other), 1.0), 1.0)
+
+/** How much room, in metres, [skill] leaves between itself and one it passes. */
+func sideRoom(skill: DriverSkill&): Double = 0.25 + 0.75 * (1.0 - clamp(skill.aggressiveness, 0.0, 1.0))
+
+/** Passes who is in the way. */
+@System(phase: .FixedUpdate, inSet: "AdjustPlan", runAfter: "PlanDrive")
+func passSlower(world: World!, drivers: @query [Overtaking!, DriverSkill&, Nearby&, DrivePlan!]) {
+    if !hasResource<Routes>(world) || !hasResource<Traffic>(world) then return
+    let routes = borrowResource<Routes>(world)
+    let traffic = borrowResource<Traffic>(world)
+    drivers.unpack { _, passing, skill, near, plan ->
+        if near.me >= 0 && traffic.cars[near.me].route >= 0 {
+            let car = traffic.cars[near.me].&
+            pass(routes.list[car.route], car, passing, skill, near, plan)
+        }
+    }
+}
+
+/** Has one driver choose its side of whoever is slower before it. */
+func pass(route: Route&, car: TrafficCar&, passing: Overtaking!, skill: DriverSkill&, near: Nearby&, plan: DrivePlan!) {
+    fin half = car.halfAcross(route.line.directionAt(car.along))
+    fin room = sideRoom(skill)
+    fin first = inTheWay(car, passing, near, plan, half + room)
+    if first < 0 {
+        passing.target = ::invalid
+        passing.side = 0
+        return
+    }
+    let other = near.cars[first].&
+    fin apart = half + other.half + room
+    fin there = laterAside(car, other)
+    fin left = there - apart
+    fin right = there + apart
+    fin leftCost = costOf(route, car, near, first, left, half + room * 0.5)
+    fin rightCost = costOf(route, car, near, first, right, half + room * 0.5)
+    // Whoever has begun to pass on one side stays there, unless it is shut.
+    fin same = passing.target == other.entity
+    fin leftKept: Double = if same && passing.side < 0 then leftCost - 4.0 else leftCost
+    fin rightKept: Double = if same && passing.side > 0 then rightCost - 4.0 else rightCost
+    if min(leftKept, rightKept) >= shut {
+        passing.side = 0
+        return
+    }
+    passing.target = other.entity
+    passing.side = if leftKept <= rightKept then -1 else 1
+    plan.aside = if passing.side < 0 then left else right
+}
+
+/** The nearest before [car] that it would run into on its way, slower than it could go; its number or -1. */
+func inTheWay(car: TrafficCar&, passing: Overtaking&, near: Nearby&, plan: DrivePlan&, half: Double): Int {
+    var first = -1
+    for i: Int in 0..<near.cars.size {
+        let other = near.cars[i].&
+        fin closing = max(car.speed - other.speed, 0.0)
+        fin reach = max(car.speed * 0.4, 6.0) + closing * passing.foresight * 2.0
+        if other.offset <= 0.0 || other.gap > reach then continue
+        if other.speed > plan.speed - passing.advantage then continue
+        if absValue(laterAside(car, other) - plan.aside) >= half + other.half then continue
+        if first < 0 || other.offset < near.cars[first].offset then first = i
+    }
+    return first
+}
+
+/** What a side costs that cannot be had. */
+inline fin shut = 1000.0
+
+/**
+ * How bad it is to pass number [passed] at [aside]: how far away that is, or
+ * [shut] where there is no road or somebody else.
+ */
+func costOf(route: Route&, car: TrafficCar&, near: Nearby&, passed: Int, aside: Double, half: Double): Double {
+    if aside < -route.left || aside > route.right then return shut
+    for i: Int in 0..<near.cars.size {
+        let other = near.cars[i].&
+        if i == passed || absValue(other.aside - aside) >= half + other.half then continue
+        // Beside it by then, or before the one it passes and no faster.
+        if soonBeside(car, other) then return shut
+        if other.offset > 0.0 && other.gap < near.cars[passed].gap + 8.0 then return shut
+    }
+    // The inside of the bend that comes is the shorter way past.
+    fin bend = route.line.bendAt(car.along + max(car.speed, 10.0) * 2.0)
+    return absValue(aside - car.beside) - clamp(bend * aside * 20.0, -2.0, 2.0)
+}
+
+/** Keeps each driver out of those before and beside it. */
+@System(phase: .FixedUpdate, inSet: "AdjustPlan", runAfter: "PlanDrive, passSlower")
+func keepAway(world: World!, drivers: @query [KeepDistance&, DriverSkill&, Nearby&, DrivePlan!]) {
+    if !hasResource<Routes>(world) || !hasResource<Traffic>(world) then return
+    let routes = borrowResource<Routes>(world)
+    let traffic = borrowResource<Traffic>(world)
+    drivers.unpack { _, keeping, skill, near, plan ->
+        if near.me >= 0 && traffic.cars[near.me].route >= 0 && plan.speed > 0.0 {
+            let car = traffic.cars[near.me].&
+            let route = routes.list[car.route].&
+            leaveRoom(route, car, skill, near, plan)
+            stayBehind(route, car, keeping, skill, near, plan)
+        }
+    }
+}
+
+/** Moves the place [plan] aims for away from who is beside. */
+func leaveRoom(route: Route&, car: TrafficCar&, skill: DriverSkill&, near: Nearby&, plan: DrivePlan!) {
+    fin half = car.halfAcross(route.line.directionAt(car.along))
+    for other in near.cars {
+        if !soonBeside(car, other) then continue
+        // Who is right before or behind it is not beside it: one of the two brakes, or goes around.
+        if other.gap > 0.0 && absValue(other.aside - car.beside) < half + other.half then continue
+        fin apart = half + other.half + sideRoom(skill)
+        if other.aside >= car.beside then plan.aside = min(plan.aside, other.aside - apart)
+        else plan.aside = max(plan.aside, other.aside + apart)
+        // Pressed against the edge of the road, whoever is behind gives way.
+        fin squeezed = plan.aside < -route.left || plan.aside > route.right
+        if squeezed && other.gap < 0.5 && other.offset > 0.0
+        then plan.speed = min(plan.speed, max(other.speed - 1.0, 2.0))
+    }
+    plan.aside = route.within(plan.aside)
+}
+
+/** Slows [plan] down to who is before it and in its way. */
+func stayBehind(
+    route: Route&
+    car: TrafficCar&
+    keeping: KeepDistance&
+    skill: DriverSkill&
+    near: Nearby&
+    plan: DrivePlan!
+) {
+    fin half = car.halfAcross(route.line.directionAt(car.along)) + 0.2
+    fin brakes = max(car.brakes * skill.braking, 0.5)
+    fin calm = 1.0 - 0.8 * clamp(skill.aggressiveness, 0.0, 1.0)
+    fin clear = keeping.clearance * (0.4 + 0.6 * calm) + max(car.speed, 0.0) * skill.reaction * calm
+    for other in near.cars {
+        if other.offset <= 0.0 || other.gap < -1.0 then continue
+        fin there = laterAside(car, other)
+        fin now = half + other.half - absValue(there - car.beside)
+        fin later = half + other.half - absValue(there - plan.aside)
+        if now <= 0.0 && later <= 0.0 then continue
+        // Out of its way in time, when it is on its way out.
+        fin leaving = 0.3 + sqrt(2.0 * max(now, 0.0) / swerving)
+        if later <= 0.0 && max(other.gap, 0.0) > leaving * max(car.speed - other.speed, 0.0) then continue
+        fin speed = max(other.speed, 0.0)
+        fin spare = other.gap - clear
+        fin allowed = if spare > 0.0
+            then sqrt(speed * speed + 2.0 * brakes * spare)
+            else max(speed + spare * 1.5, 0.0)
+        plan.speed = min(plan.speed, allowed)
+    }
+}
+
+test scope {
+    /** A car at [speed], [along] metres down a straight road along -Z and [beside] to the right of its middle. */
+    func testCar(id: Int, along: Double, beside: Double, speed: Double): TrafficCar = .(
+        Entity(id, 0), vehicleSpec(.Car), 9.81, 9.81, 0.0, 0.3, Vec3(beside, 0.0, -along), Vec3(0.0, 0.0, -speed)
+        Vec3(0.0, 0.0, -1.0), speed, 0.0, 0, along, beside
+    )
+
+    /** A straight road, [left] and [right] metres wide on both sides. */
+    func testRoad(left: Double, right: Double): Route {
+        fin line = trackLine([.(0.0, 0.0, 0.0), .(0.0, 0.0, -1000.0)])
+        return makeRoute(Entity(0, 0), take line, left, right)
+    }
+
+    /** What the first of [cars] means to do about the others, having wanted to go at 30 m/s in the middle. */
+    func testPlan(route: Route&, cars: Array<TrafficCar>, passes: Bool): DrivePlan {
+        fin traffic: Traffic = .(take cars)
+        var near: Nearby = .(me: 0)
+        lookAround(route, traffic, near)
+        var plan: DrivePlan = .(speed: 30.0)
+        fin skill: DriverSkill = .()
+        if passes {
+            var passing: Overtaking = .()
+            pass(route, traffic.cars[0], passing, skill, near, plan)
+        }
+        leaveRoom(route, traffic.cars[0], skill, near, plan)
+        stayBehind(route, traffic.cars[0], .(), skill, near, plan)
+        return plan
+    }
+}
+
+test "who is slower is passed where there is room, on the wider side" {
+    fin road = testRoad(5.0, 5.0)
+    fin plan = testPlan(road, [testCar(0, 100.0, 0.0, 28.0), testCar(1, 125.0, 1.0, 15.0)], true)
+    assert plan.aside < -1.0 && plan.speed == 30.0 panic "on the left, no slower: ${plan.aside} at ${plan.speed}"
+    fin other = testPlan(road, [testCar(0, 100.0, 0.0, 28.0), testCar(1, 125.0, -1.0, 15.0)], true)
+    assert other.aside > 1.0 panic "on the right: ${other.aside}"
+    // Somebody comes from behind on that side.
+    fin crowded = testPlan(road, [
+        testCar(0, 100.0, 0.0, 28.0), testCar(1, 125.0, 1.0, 15.0), testCar(2, 90.0, -2.5, 34.0)
+    ], true)
+    assert crowded.aside > -0.6 panic "not in front of who is faster: ${crowded.aside}"
+}
+
+test "where there is no room it stays behind" {
+    fin lane = testRoad(0.5, 0.5)
+    fin near = testPlan(lane, [testCar(0, 100.0, 0.0, 28.0), testCar(1, 110.0, 0.0, 15.0)], true)
+    assert near.aside == 0.0 && near.speed < 16.0 panic "right behind it: ${near.speed}"
+    fin far = testPlan(lane, [testCar(0, 100.0, 0.0, 28.0), testCar(1, 220.0, 0.0, 15.0)], true)
+    assert far.speed == 30.0 panic "far behind it is as fast as it likes"
+    fin faster = testPlan(lane, [testCar(0, 100.0, 0.0, 28.0), testCar(1, 130.0, 0.0, 35.0)], true)
+    assert faster.speed == 30.0 panic "one that pulls away is in nobody's way"
+}
+
+test "whoever is beside another leaves it room" {
+    fin road = testRoad(5.0, 5.0)
+    fin plan = testPlan(road, [testCar(0, 100.0, -2.0, 28.0), testCar(1, 101.0, 0.5, 28.0)], false)
+    assert plan.aside < -1.4 && plan.aside > -2.5 panic "it stays on its side: ${plan.aside}"
+    fin alone = testPlan(road, [testCar(0, 100.0, -2.0, 28.0)], false)
+    assert alone.aside == 0.0 panic "and goes where it wants without one"
+}

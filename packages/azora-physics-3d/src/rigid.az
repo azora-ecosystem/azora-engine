@@ -1,0 +1,375 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * Bodies that run into each other, and what each is left with.
+ *
+ * Whoever moves bodies gives them to [collide] once they have all moved: where
+ * each is, how far it came and how fast it goes. It finds who met whom, shares
+ * out the pushes among all of them, a few times over so that a row of bodies
+ * passes one on, and gives back new speeds and how far each is to be moved out
+ * of the others. It says nothing of what the bodies are: cars, crates, cones.
+ *
+ * A body of no inverse mass is pushed by nobody, such as a gate that a game
+ * moves by itself.
+ *
+ * @since 0.1.0
+ */
+module engine.physics.d3.rigid
+
+import std.container.array
+import std.math
+import std.traits::Clone
+import engine.core
+import engine.ecs
+import engine.math.quat
+import engine.math.vec
+import engine.physics.core
+import engine.physics.d3
+import engine.physics.d3.boxes
+import engine.physics.d3.pairs
+
+/** A box with mass, as it is at the end of a step and before anybody pushed it. */
+@Experimental(since: "0.1")
+pack RigidBox derives Clone {
+    var entity: Entity = ::invalid
+    /** Its center of mass at the end of the step, and how it is turned there. */
+    var position: Vec3 = ::zero
+    var rotation: Quat = quatIdentity()
+    /** How far it came in the step. */
+    var moved: Vec3 = ::zero
+    /** Where the middle of the box is from the center of mass, in the body's own axes. */
+    var offset: Vec3 = ::zero
+    /** Half the size of the box along each of its axes, in metres. */
+    var half: Vec3 = .(0.5, 0.5, 0.5)
+    /** In metres a second, and in radians a second about the world's axes. */
+    var velocity: Vec3 = ::zero
+    var angular: Vec3 = ::zero
+    /** One over its mass in kilograms; 0 for one that nobody moves. */
+    var inverseMass: Double = 1.0
+    /** One over its moments about its own axes; 0 about an axis it does not turn about. */
+    var inverseInertia: Vec3 = ::zero
+    /** How much of what presses it holds it back where it slides. */
+    var friction: Double = 0.4
+    /** How much of the speed of a hit it gives back. */
+    var bounce: Double = 0.1
+    var layers: CollisionLayers = allLayers()
+    /** What [collide] asks for: how far it is to be moved out of what it is in. */
+    var pushed: Vec3 = ::zero
+}
+
+impl RigidBox {
+    /** The box where the step began. */
+    prop &.start: TurnedBox =
+        turnedBox(self.position - self.moved + self.rotation.rotate(self.offset), self.rotation, self.half)
+
+    /** How much [turning], a push times its arm, turns the body. */
+    func &.turnedBy(turning: Vec3&): Vec3 {
+        fin own = self.rotation.conjugate().rotate(turning)
+        return self.rotation.rotate(
+            .(own.x * self.inverseInertia.x, own.y * self.inverseInertia.y, own.z * self.inverseInertia.z)
+        )
+    }
+
+    /** How fast the point at [arm] from the center of mass goes. */
+    func &.speedAt(arm: Vec3&): Vec3 = self.velocity + self.angular.cross(arm)
+
+    /** How easily a push along [direction], one long, moves the point at [arm]. */
+    func &.yieldAt(arm: Vec3&, direction: Vec3&): Double {
+        fin turning = arm.cross(direction)
+        return self.inverseMass + turning.dot(self.turnedBy(turning))
+    }
+
+    /** Takes [impulse], in newton seconds, at [arm]. */
+    func !.push(arm: Vec3&, impulse: Vec3&) {
+        self.velocity += impulse * self.inverseMass
+        self.angular += self.turnedBy(arm.cross(impulse))
+    }
+}
+
+/** How hard [collide] works, and what it lets pass. */
+@Experimental(since: "0.1")
+pack CollideSettings derives Clone {
+    /** How many times the pushes are shared out. A longer row of bodies needs more. */
+    var rounds: Int = 12
+    /** How deep two may stay in each other, in metres, so that they rest without trembling. */
+    var slack: Double = physicsContactSlop
+    /** How much of what is deeper is undone in a step, for two that did not come so far in this one. */
+    var correction: Double = 0.25
+    /** Up to this speed, in metres a second, a hit gives nothing back. */
+    var quiet: Double = 1.0
+}
+
+/** Two bodies that ran into each other, and how hard. */
+@Experimental(since: "0.1")
+pack BodyHit derives Clone {
+    /** Their places among the bodies. */
+    var a: Int
+    var b: Int
+    var point: Vec3
+    /** Out of [b] and into [a], one long. */
+    var normal: Vec3
+    /** How fast they closed, in metres a second; 0 for two that rest against each other. */
+    var speed: Double
+    /** What they pushed each other with, in newton seconds. */
+    var impulse: Double = 0.0
+    /** What there was to be spent in the hit, in joules, for both of them together. */
+    var energy: Double = 0.0
+}
+
+/** One point two bodies hold each other at. */
+pack HoldPoint {
+    var a: Int
+    var b: Int
+    /** The place of their hit. */
+    var hit: Int
+    var armA: Vec3
+    var armB: Vec3
+    var normal: Vec3
+    /** The two directions they may slide in. */
+    var slide: Vec3
+    var across: Vec3
+    /** The mass a push along each meets. */
+    var normalMass: Double
+    var slideMass: Double
+    var acrossMass: Double
+    var friction: Double
+    /** How fast they are to part. */
+    var parting: Double
+    /** What has been pushed so far along each, in newton seconds. */
+    var pushed: Double = 0.0
+    var slid: Double = 0.0
+    var crossed: Double = 0.0
+}
+
+/** Two bodies that are in each other. */
+pack Overlapped {
+    var a: Int
+    var b: Int
+    var normal: Vec3
+    /** How far they are still to be moved apart. */
+    var depth: Double
+}
+
+/**
+ * Has [bodies] push each other, all at the end of the same step. Their speeds
+ * are changed, and [RigidBox.pushed] says how far each is to be moved.
+ *
+ * The order of the bodies is the order they are asked in: the same bodies in
+ * the same order always end the same.
+ */
+@Experimental(since: "0.1")
+func collide(bodies: Array<RigidBox>!, settings: CollideSettings = .()): Array<BodyHit> {
+    var rooms: Array<Aabb3D> = []
+    for body in bodies then rooms.add(body.start.roomFor(body.moved, contactSkin))
+    var hits: Array<BodyHit> = []
+    var points: Array<HoldPoint> = []
+    var overlaps: Array<Overlapped> = []
+    for pair in touchingPairs(rooms) {
+        fin fixed = bodies[pair.a].inverseMass + bodies[pair.b].inverseMass <= 0.0
+        if fixed || !layersInteract(bodies[pair.a].layers, bodies[pair.b].layers) then continue
+        fin met = meetBoxes(bodies[pair.a].start, bodies[pair.b].start, bodies[pair.a].moved, bodies[pair.b].moved)
+        if met != null then hold(bodies, pair, met, settings, hits, points, overlaps)
+    }
+    if hits.size == 0 then return hits
+    for round: Int in 0..<settings.rounds {
+        for i: Int in 0..<points.size then shareOut(bodies, points[i])
+    }
+    for point in points then hits[point.hit].impulse += point.pushed
+    moveApart(bodies, overlaps, settings.rounds)
+    return hits
+}
+
+/** Has the two of [pair], which met as [met] says, hold each other. */
+func hold(
+    bodies: Array<RigidBox>&
+    pair: BodyPair
+    met: BoxMeeting&
+    settings: CollideSettings&
+    hits: Array<BodyHit>!
+    points: Array<HoldPoint>!
+    overlaps: Array<Overlapped>!
+) {
+    let a = bodies[pair.a].&
+    let b = bodies[pair.b].&
+    // Where each was at the moment they met.
+    fin placeA = a.position - a.moved * (1.0 - met.time)
+    fin placeB = b.position - b.moved * (1.0 - met.time)
+    fin friction = sqrt(realMaxOf(0.0, a.friction * b.friction))
+    var middle: Vec3 = ::zero
+    var fastest: Double = 0.0
+    for at in met.points {
+        fin armA = at - placeA
+        fin armB = at - placeB
+        fin speed = a.speedAt(armA) - b.speedAt(armB)
+        fin closing = -speed.dot(met.normal)
+        fin sideways = speed + met.normal * closing
+        fin slide = slideAlong(met.normal, sideways)
+        fin across = met.normal.cross(slide)
+        fin bounce = realMaxOf(a.bounce, b.bounce) * realClamp01((closing - settings.quiet) / 4.0)
+        points.add(HoldPoint(
+            pair.a, pair.b, hits.size, armA, armB, met.normal, slide, across
+            1.0 / (a.yieldAt(armA, met.normal) + b.yieldAt(armB, met.normal))
+            1.0 / (a.yieldAt(armA, slide) + b.yieldAt(armB, slide))
+            1.0 / (a.yieldAt(armA, across) + b.yieldAt(armB, across))
+            friction, realMaxOf(0.0, closing) * bounce
+        ))
+        middle += at
+        fastest = realMaxOf(fastest, closing)
+    }
+    fin reduced = 1.0 / (a.inverseMass + b.inverseMass)
+    hits.add(BodyHit(
+        pair.a, pair.b, middle / (met.points.size as Double), met.normal
+        fastest, 0.0, 0.5 * reduced * fastest * fastest
+    ))
+    fin deep = met.depth - settings.slack
+    if deep <= 0.0 then return
+    // What they came into each other in this step is taken back whole: it never happened.
+    overlaps.add(Overlapped(pair.a, pair.b, met.normal, if met.time > 0.0 then deep else deep * settings.correction))
+}
+
+/** The direction of [sideways], or any across [normal] where nothing slides. */
+func slideAlong(normal: Vec3&, sideways: Vec3&): Vec3 {
+    fin length = sideways.length
+    if length > 0.0001 then return sideways / length
+    fin aside: Vec3 = if absReal(normal.y) > 0.7 then .(1.0, 0.0, 0.0) else .(0.0, 1.0, 0.0)
+    fin across = normal.cross(aside)
+    return across / across.length
+}
+
+/** Has two bodies push each other at [point] until they part there as fast as they should. */
+func shareOut(bodies: Array<RigidBox>!, point: HoldPoint!) {
+    fin parting = speedBetween(bodies, point).dot(point.normal)
+    // All that was pushed so far may be taken back, but nothing is ever pulled.
+    fin pushed = realMaxOf(0.0, point.pushed + (point.parting - parting) * point.normalMass)
+    pushBoth(bodies, point, point.normal * (pushed - point.pushed))
+    point.pushed = pushed
+    fin limit = point.friction * pushed
+    fin sliding = speedBetween(bodies, point)
+    fin slid = realClampTo(point.slid - sliding.dot(point.slide) * point.slideMass, -limit, limit)
+    fin crossed = realClampTo(point.crossed - sliding.dot(point.across) * point.acrossMass, -limit, limit)
+    pushBoth(bodies, point, point.slide * (slid - point.slid) + point.across * (crossed - point.crossed))
+    point.slid = slid
+    point.crossed = crossed
+}
+
+/** How fast the first body goes from the second at [point]. */
+func speedBetween(bodies: Array<RigidBox>&, point: HoldPoint&): Vec3 =
+    bodies[point.a].speedAt(point.armA) - bodies[point.b].speedAt(point.armB)
+
+/** Gives the first body [impulse], and the second as much the other way. */
+func pushBoth(bodies: Array<RigidBox>!, point: HoldPoint&, impulse: Vec3&) {
+    bodies[point.a].push(point.armA, impulse)
+    bodies[point.b].push(point.armB, -impulse)
+}
+
+/** Moves bodies that are in each other apart, the lighter ones farther, and gives none of them speed. */
+func moveApart(bodies: Array<RigidBox>!, overlaps: Array<Overlapped>&, rounds: Int) {
+    for round: Int in 0..<rounds {
+        for overlap in overlaps {
+            fin apart = (bodies[overlap.a].pushed - bodies[overlap.b].pushed).dot(overlap.normal)
+            fin left = overlap.depth - apart
+            if left <= 0.0 then continue
+            fin inverseA = bodies[overlap.a].inverseMass
+            fin inverseB = bodies[overlap.b].inverseMass
+            fin share = overlap.normal * (left / (inverseA + inverseB))
+            bodies[overlap.a].pushed += share * inverseA
+            bodies[overlap.b].pushed -= share * inverseB
+        }
+    }
+}
+
+test scope {
+    /** A car of 1500 kg that came to ([x], [z]) at [speed] along Z in a step of [dt]. */
+    func testRigid(x: Double, z: Double, speed: Double, dt: Double = 0.0166666666667): RigidBox = RigidBox(
+        position: .(x, 0.5, z), moved: .(0.0, 0.0, speed * dt), half: .(0.9, 0.5, 2.0), velocity: .(0.0, 0.0, speed)
+        inverseMass: 1.0 / 1500.0, inverseInertia: .(1.0 / 2600.0, 1.0 / 2900.0, 1.0 / 720.0)
+    )
+
+    /** What [bodies] carry along Z together, in kilogram metres a second. */
+    func testMomentum(bodies: Array<RigidBox>&): Double {
+        var sum: Double = 0.0
+        for body in bodies then sum += body.velocity.z / body.inverseMass
+        return sum
+    }
+}
+
+test "a rear-end hit is shared, and none of it is lost" {
+    var bodies = [testRigid(0.0, 3.9, -30.0), testRigid(0.0, 0.0, -10.0)]
+    fin before = testMomentum(bodies)
+    fin hits = collide(bodies)
+    assert hits.size == 1 && absReal(hits[0].speed - 20.0) < 0.001 panic "how fast they closed"
+    assert absReal(testMomentum(bodies) - before) < 0.001 panic "momentum: ${testMomentum(bodies)} of ${before}"
+    // They part with a tenth of the twenty metres a second they closed with.
+    assert absReal(bodies[0].velocity.z + 19.0) < 0.05 panic "the one behind: ${bodies[0].velocity.z}"
+    assert absReal(bodies[1].velocity.z + 21.0) < 0.05 panic "the one in front: ${bodies[1].velocity.z}"
+    assert absReal(hits[0].impulse - 1500.0 * 11.0) < 50.0 panic "${hits[0].impulse} Ns"
+    assert absReal(bodies[0].angular.y) < 0.01 panic "neither turns: ${bodies[0].angular.y}"
+    assert absReal(hits[0].energy - 150000.0) < 20.0 panic "half of the reduced mass times the speed squared"
+}
+
+test "a head-on hit at three hundred and sixty kilometres an hour is not missed" {
+    fin dt: Double = 1.0 / 30.0
+    var bodies = [testRigid(0.0, 0.5, -50.0, dt), testRigid(0.0, -0.5, 50.0, dt)]
+    fin hits = collide(bodies)
+    assert hits.size == 1 && absReal(hits[0].speed - 100.0) < 0.001 panic "they ran into each other: ${hits.size}"
+    fin gap = (bodies[0].position.z + bodies[0].pushed.z) - (bodies[1].position.z + bodies[1].pushed.z)
+    assert gap > 3.99 && gap < 4.0 panic "each is back on its own side: ${gap}"
+    assert bodies[0].velocity.z >= 0.0 && bodies[1].velocity.z <= 0.0 panic "and none goes on"
+}
+
+test "a hit off the middle turns both" {
+    var bodies = [testRigid(1.2, 3.9, -20.0), testRigid(0.0, 0.0, 0.0)]
+    collide(bodies)
+    // Struck behind its center on the right, the car in front turns its nose to the right, away from the push.
+    assert bodies[1].angular.y > 0.5 panic "the one that was struck: ${bodies[1].angular.y}"
+    assert bodies[0].angular.y > 0.5 panic "the one that struck: ${bodies[0].angular.y}"
+}
+
+test "a push goes through a row of cars" {
+    var bodies: Array<RigidBox> = [testRigid(0.0, 19.98, -10.0)]
+    for i: Int in 1..<5 then bodies.add(testRigid(0.0, 20.0 - (i as Double) * 4.0, 0.0))
+    fin before = testMomentum(bodies)
+    collide(bodies, .(rounds: 40))
+    assert absReal(testMomentum(bodies) - before) < 0.01 panic "momentum: ${testMomentum(bodies)}"
+    assert bodies[4].velocity.z < -1.0 panic "the first of the row is pushed too: ${bodies[4].velocity.z}"
+    for i: Int in 1..<5 {
+        fin closing = bodies[i].velocity.z - bodies[i - 1].velocity.z
+        assert closing < 0.3 panic "car ${i} is still run into at ${closing} m/s"
+    }
+}
+
+test "cars placed into each other are moved apart, and get no speed of it" {
+    var bodies = [testRigid(0.0, 1.0, 0.0), testRigid(0.0, 0.0, 0.0)]
+    collide(bodies)
+    for body in bodies then assert body.velocity.length < 0.000001 panic "nobody is thrown: ${body.velocity.length}"
+    fin way = bodies[0].pushed.length
+    assert way > 0.1 && way < 1.0 panic "a part of the way: ${way}"
+    assert (bodies[0].pushed + bodies[1].pushed).length < 0.000001 panic "equals share alike"
+}
+
+test "layers and bodies that nobody moves" {
+    var ghosts = [testRigid(0.0, 3.9, -30.0), testRigid(0.0, 0.0, 0.0)]
+    ghosts[0].layers = collisionLayers(2, 2)
+    ghosts[1].layers = collisionLayers(1, 1)
+    assert collide(ghosts).size == 0 && ghosts[0].velocity.z == -30.0 panic "they pass through each other"
+    var gate = [testRigid(0.0, 3.9, -30.0), testRigid(0.0, 0.0, 0.0)]
+    gate[1].inverseMass = 0.0
+    gate[1].inverseInertia = ::zero
+    collide(gate)
+    assert gate[1].velocity.length == 0.0 && gate[1].pushed.length == 0.0 panic "the gate stays"
+    assert gate[0].velocity.z >= 0.0 panic "the car does not: ${gate[0].velocity.z}"
+}

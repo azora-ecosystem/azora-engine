@@ -1,0 +1,230 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/** Real cars on flat ground run into each other: momentum, a push at speed, a row, a wall, layers and rates. */
+
+import std.container.array
+import std.io
+import std.math
+import engine.core
+import engine.ecs
+import engine.io
+import engine.landscape.collision
+import engine.math
+import engine.physics.core
+import engine.physics.d3
+import engine.scene
+import engine.vehicles
+import engine.vehicles.crashes
+
+/** Cars on an endless flat floor, stepped together. */
+pack Range {
+    var world: World = .()
+    var cars: Array<Entity> = []
+    var inputs: Array<DriveInput> = []
+    var ground: Array<CollisionSurface> = []
+    var rate: Double = 60.0
+    /** The hardest hit so far, and how many there were. */
+    var hardest: Double = 0.0
+    var hits: Int = 0
+}
+
+impl Range {
+    /** Puts a car at ([x], [z]) that looks along -Z and goes [speed] that way. */
+    func !.car(x: Double, z: Double, speed: Double = 0.0, input: DriveInput = .()): Entity {
+        fin start = self.world.spawn()
+        self.world.insert(start, PlayerStart())
+        self.world.insert(start, VehicleSetup(flatGround: true))
+        fin config = configuredVehicle(self.world, start, .Car)
+        self.world.insert(start, Transform(translation: .(x, rideHeight(config), z)))
+        fin car = spawnVehicle(self.world, start, self.ground)
+        settleVehicle(self.world, car, self.ground, gravity3d())
+        self.world.insert(car, velocity3d(.(0.0, 0.0, -speed)))
+        for i: Int in 0..<self.world.get<Vehicle>(car).wheels.size
+        then self.world.edit<Vehicle>(car).wheels[i].omega = speed / config.wheelRadius
+        self.cars.add(car)
+        self.inputs.add(take input)
+        return car
+    }
+
+    func !.step() {
+        for i: Int in 0..<self.cars.size
+        then simulateVehicle(self.world, self.cars[i], self.ground, self.inputs[i], gravity3d(), 1.0 / self.rate)
+        fin found = collideVehicles(self.world, self.cars)
+        self.hits += found.size
+        for hit in found then self.hardest = max(self.hardest, hit.speed)
+    }
+
+    func !.run(seconds: Double) scope for i: Int in 0..<((seconds * self.rate) as Int) then self.step()
+
+    func &.at(car: Entity): Vec3 = self.world.get<Transform3D>(car).position.clone()
+
+    /** How fast [car] goes along -Z. */
+    func &.speed(car: Entity): Double = -self.world.get<Velocity3D>(car).linear.z
+
+    /** The least that is between two cars of the row, nose to tail; below zero they are in each other. */
+    func &.closest(): Double {
+        var least: Double = 1000.0
+        for i: Int in 1..<self.cars.size {
+            fin gap = self.at(self.cars[i - 1]).z - self.at(self.cars[i]).z - 2.0 * 2.02
+            least = min(least, gap)
+        }
+        return least
+    }
+
+    func &.upright(): Bool {
+        for car in self.cars {
+            fin up = vehicleQuat(self.world.get<Vehicle>(car)).rotate(.(0.0, 1.0, 0.0))
+            if up.y < 0.97 then return false
+        }
+        return true
+    }
+}
+
+/** One car runs into the rear of a slower one. What both carry together stays, step by step and hit by hit. */
+func rearEnd(rate: Double): Array<Double> {
+    var range: Range = .(rate: rate)
+    fin behind = range.car(0.0, 6.0, 25.0)
+    fin front = range.car(0.0, 0.0, 10.0)
+    var lost: Double = 0.0
+    for i: Int in 0..<((rate * 1.5) as Int) {
+        for k: Int in 0..<2
+        then simulateVehicle(range.world, range.cars[k], range.ground, range.inputs[k], gravity3d(), 1.0 / rate)
+        fin before = range.speed(behind) + range.speed(front)
+        fin found = collideVehicles(range.world, range.cars)
+        lost = max(lost, absValue(range.speed(behind) + range.speed(front) - before))
+        if found.size > 0 {
+            range.hits++
+            range.hardest = max(range.hardest, found[0].speed)
+            assert range.world.has<Impact3D>(behind) && range.world.has<Impact3D>(front) panic "both feel it"
+            fin impact = range.world.get<Impact3D>(front)
+            assert impact.target == behind && impact.normal.z < -0.99 panic "out of the one behind: ${impact.normal.z}"
+        }
+    }
+    assert range.hits > 0 && range.hits < 4 panic "one crash, not a rattle: ${range.hits}"
+    assert lost < 0.001 panic "momentum is kept: ${lost}"
+    assert range.upright() && range.speed(front) > range.speed(behind) panic "they part on their wheels"
+    return [range.speed(behind), range.speed(front), range.hardest, range.at(front).z]
+}
+
+func testRearEnd() {
+    fin slow = rearEnd(30.0)
+    fin usual = rearEnd(60.0)
+    fin fast = rearEnd(120.0)
+    fin again = rearEnd(60.0)
+    for i: Int in 0..<usual.size then assert usual[i] == again[i] panic "the same twice"
+    fin alike = absValue(slow[1] - fast[1]) < 0.8 && absValue(usual[1] - fast[1]) < 0.5
+    assert alike panic "whatever the rate: ${slow[1]}, ${usual[1]}, ${fast[1]}"
+    println("a rear-end crash keeps what both carried")
+}
+
+/** One car at full throttle shoves another, whose driver does nothing, out of the way for five seconds. */
+func testShove() {
+    var range: Range = .()
+    fin pushed = range.car(0.0, 0.0, 20.0)
+    fin pusher = range.car(0.2, 4.2, 20.0, .(1.0))
+    range.cars = [pusher, pushed]
+    range.inputs = [.(1.0), .()]
+    range.run(5.0)
+    assert range.closest() > -0.05 && range.closest() < 0.1 panic "nose to tail: ${range.closest()}"
+    assert range.upright() panic "all wheels down"
+    assert range.speed(pushed) > 22.0 panic "it is taken along: ${range.speed(pushed)}"
+    assert absValue(range.at(pushed).x) < 4.0 panic "and stays before it: ${range.at(pushed).x}"
+    println("a car pushes another at speed")
+}
+
+/** A car runs into the last of four that stand bumper to bumper. */
+func testRow() {
+    var range: Range = .()
+    range.car(0.0, 22.0, 18.0)
+    for i: Int in 0..<4 then range.car(0.0, 12.3 - (i as Double) * 4.1)
+    fin first = range.cars[4]
+    fin stood = range.at(first).z
+    range.run(3.0)
+    assert stood - range.at(first).z > 0.3 panic "the first is moved too: ${stood - range.at(first).z}"
+    assert range.closest() > -0.04 panic "none is left in another: ${range.closest()}"
+    assert range.upright() panic "all wheels down"
+    println("a push goes through a row")
+}
+
+/** A wall eight metres wide and four high across the way at [z]. */
+func wallAt(world: World!, z: Double) {
+    fin data = azAlloc(132)
+    defer { azFree(data) }
+    azPoke32(data, 0, 826497601)
+    azPoke32(data, 4, 65537)
+    azPoke32(data, 8, 2)
+    azPoke32(data, 12, 2)
+    azPokeF32(data, 16, -12.0)
+    azPokeF32(data, 20, -12.0)
+    azPokeF32(data, 24, 24.0)
+    azPokeF32(data, 28, -1.0)
+    azPokeF32(data, 32, 4.0)
+    azPoke32(data, 40, 2)
+    azPoke32(data, 48, 1)
+    fin left: Array<Double> = [-4.0, -1.0, 0.0, 4.0, -1.0, 0.0, 4.0, 4.0, 0.0, 1.0]
+    fin right: Array<Double> = [-4.0, -1.0, 0.0, 4.0, 4.0, 0.0, -4.0, 4.0, 0.0, 1.0]
+    for i: Int in 0..<10 {
+        azPokeF32(data, 52 + (i as Long) * 4, left[i])
+        azPokeF32(data, 92 + (i as Long) * 4, right[i])
+    }
+    fin asset = ".azora-build/vehicle-crashes.azcol"
+    assert writeBinaryFile(asset, data, 132) panic "write the wall"
+    fin wall = world.spawn()
+    world.insert(wall, Transform(translation: .(0.0, 0.0, z)))
+    world.insert(wall, Collision(asset: asset, reach: 12.0))
+    prepareSolidCollision(world, ".", .(0.0, 0.0, z))
+}
+
+/** A car stands a hand from a wall, and another drives into it and keeps its foot down. */
+func testWall() {
+    var range: Range = .()
+    wallAt(range.world, -2.4)
+    range.car(0.0, 12.0, 20.0, .(1.0))
+    fin caught = range.car(0.0, 0.0)
+    for i: Int in 0..<240 {
+        range.step()
+        fin nose = range.at(caught).z - 2.02
+        assert nose > -2.45 panic "no car is pushed through the wall: ${nose} after ${i} steps"
+    }
+    assert range.closest() > -0.15 panic "nor far into the other: ${range.closest()}"
+    println("a wall holds what is pushed into it")
+}
+
+/** Two on layers that do not meet, and one that meets nobody. */
+func testGhosts() {
+    var range: Range = .()
+    fin a = range.car(0.0, 6.0, 25.0)
+    fin b = range.car(0.0, 0.0)
+    range.world.insert(a, VehicleContact(memberships: 2, filters: 2))
+    range.world.insert(b, VehicleContact(memberships: 1, filters: 1))
+    range.run(1.0)
+    assert range.hits == 0 && range.at(a).z < range.at(b).z - 5.0 panic "through each other"
+    range.world.insert(a, VehicleContact(enabled: false))
+    range.world.remove<VehicleContact>(b)
+    range.car(0.0, range.at(a).z - 6.0)
+    range.run(1.0)
+    assert range.hits == 0 panic "one that is off meets nobody"
+    println("layers decide who meets whom")
+}
+
+func main() {
+    testRearEnd()
+    testShove()
+    testRow()
+    testWall()
+    testGhosts()
+}

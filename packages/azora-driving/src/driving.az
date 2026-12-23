@@ -1,0 +1,66 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * Driving: vehicles as systems, drivers that follow roads, and races.
+ *
+ * Importing this brings all of it. A game says what drives by components and
+ * nothing more:
+ *
+ * ```azora
+ * import engine.driving
+ *
+ * fin car = world.spawn()
+ * world.insert(car, Transform(translation: .(0.0, 1.0, 0.0)))
+ * world.insert(car, VehicleSetup(sport: true))
+ * world.insert(car, DrivenVehicle())
+ * world.insert(car, RouteFollower(line: "Race Course"))
+ * world.insert(car, DriverSkill())
+ * ```
+ *
+ * One fixed step goes through these sets, in this order:
+ *
+ * | Set | What happens |
+ * |---|---|
+ * | `RunRace` | races count down and begin |
+ * | `SenseTraffic` | where everybody is, and who is around whom |
+ * | `PlanDrive` | what each driver would do alone: a `DrivePlan` |
+ * | `AdjustPlan` | what changes that; a game's own rules go here |
+ * | `ApplyDrive` | the plan becomes a `DriveInput`, as a player's keys do |
+ * | `StepVehicles` | every vehicle moves by its `DriveInput` |
+ * | `SolveContacts` | they run into each other |
+ * | `RecoverDrivers` | who is lost is put back on its route |
+ * | `TrackRace` | gates, laps and places |
+ *
+ * @since 0.1.0
+ */
+module engine.driving
+
+exposed import engine.driving.controls
+exposed import engine.driving.drivers
+exposed import engine.driving.gates
+exposed import engine.driving.grid
+exposed import engine.driving.hands
+exposed import engine.driving.passing
+exposed import engine.driving.race
+exposed import engine.driving.racingline
+exposed import engine.driving.recovery
+exposed import engine.driving.routes
+exposed import engine.driving.standings
+exposed import engine.driving.stepping
+exposed import engine.driving.traffic
+exposed import engine.gameplay
+exposed import engine.vehicles.crashes

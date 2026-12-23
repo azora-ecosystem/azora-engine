@@ -302,8 +302,13 @@ func vehicleSound(motorcycle: Bool): VehicleSound {
  * the vehicle stands, then reverses (and forward does the same out of
  * reverse). [steer]: right positive. [brake]: the handbrake (the rear wheels).
  * [footBrake]: the brake pedal, 0 to 1, on every wheel and never a reverse.
+ *
+ * As a component it is where whoever drives a vehicle writes: a player's keys,
+ * an AI, a recording. The systems of `azora-driving` step every vehicle that has
+ * one; a game that calls [simulateVehicle] itself needs none.
  */
-pack DriveInput {
+@Component
+pack DriveInput derives Clone {
     var throttle: Double = 0.0
     var steer: Double = 0.0
     var brake: Bool = false
@@ -775,7 +780,19 @@ func setVehicleKind(world: World!, entity: Entity, kind: VehicleKind) {
     storageInsert<Vehicle>(ensureStorage(world),entity,take vehicle)
 }
 
+/** A new vehicle at [start], set up as it says, on [ground] or where it is. */
 func spawnVehicle(world: World!, start: Entity, ground: Array<CollisionSurface>&): Entity {
+    fin entity = world.spawn()
+    makeVehicle(world,entity,start,ground)
+    return entity
+}
+
+/**
+ * Makes [entity] a vehicle at [start], set up as it says. With itself as the
+ * start, what was placed in a scene becomes a vehicle where it stands, and keeps
+ * whatever else it has.
+ */
+func makeVehicle(world: World!, entity: Entity, start: Entity, ground: Array<CollisionSurface>&) {
     fin marker = storageGetOrDefault<PlayerStart>(ensureStorage(world),start,.())
     fin controller = storageGetOrDefault<PlayerController>(ensureStorage(world),start,.(slot: marker.slot))
     fin worldPose = worldMatrix(world,start)
@@ -787,7 +804,6 @@ func spawnVehicle(world: World!, start: Entity, ground: Array<CollisionSurface>&
     fin config = configuredVehicle(world,start,kind)
     fin hit = castLandscape(ground,pos.add(.(0.0,40.0,0.0)),.(0.0,-1.0,0.0),120.0)
     if hit.hit then pos.y = hit.py + rideHeight(config) + 0.05
-    fin entity = world.spawn()
     var vehicle: Vehicle = .(yaw: yaw,slot: controller.slot,motorcycle: setup.motorcycle)
     storeQuat(vehicle,headingQuat(yaw))
     vehicle.wheels = freshWheels(config)
@@ -802,9 +818,7 @@ func spawnVehicle(world: World!, start: Entity, ground: Array<CollisionSurface>&
         storageInsert<VehicleHandling>(ensureStorage(world),entity,take aids)
     }
     setVehicleKind(world,entity,kind)
-    return entity
 }
-
 
 /** Remove generated vehicle parts, leaving any authored children to their owner. */
 func despawnVehicle(world: World!, entity: Entity) {
@@ -889,6 +903,23 @@ func presentedPosition(world: World!, entity: Entity): Vec3 = storageGet<Transfo
 
 // ── Simulation ──────────────────────────────────────────────────────────
 
+/**
+ * How far, in radians, the front wheels turn at full steering and [speed].
+ *
+ * The lock shrinks with speed, and a steering assist (as driving games give a
+ * keyboard) turns the wheels no further than the angle that loads the front
+ * tyres to their peak at this speed: the turn's own angle for the grip there
+ * is, plus the tyre's peak slip. Full lock on a key no longer throws the car
+ * past its grip at motorway speed.
+ */
+func steeringLimit(config: VehicleSpec&, speed: Double): Double {
+    fin speedLock = config.maxSteer/(1.0+absReal(speed)/config.steerFalloff)
+    fin squared = speed*speed
+    if squared <= 4.0 then return speedLock
+    fin base = config.rearAxle-config.frontAxle
+    return realMinOf(speedLock,atan(base*config.tireGrip*9.81*0.9/squared)+tirePeakSlip)
+}
+
 /** Where a wheel's cast found the ground this step. */
 pack WheelContact {
     var hit: LandscapeGroundHit = .()
@@ -969,15 +1000,7 @@ func integrateVehicleStep(world: World!, entity: Entity, ground: Array<Collision
     fin input = DriveInput(if raw.footBrake > 0.0 then 0.0 else demand,steerTarget,raw.brake,raw.footBrake)
     fin steerStep = config.steerRate*dt*(if steerTarget*vehicle.steer < 0.0 || absReal(steerTarget) < 0.01 then 1.6 else 1.0)
     vehicle.steer += vehicleClamp(steerTarget-vehicle.steer,-steerStep,steerStep)
-    // The lock shrinks with speed, and a steering assist (as driving games give
-    // a keyboard) turns the wheels no further than the angle that loads the
-    // front tyres to their peak at this speed: the turn's own angle for the
-    // grip there is, plus the tyre's peak slip. Full lock on a key no longer
-    // throws the car past its grip at motorway speed.
-    fin speedLock = config.maxSteer/(1.0+absReal(forwardSpeed)/config.steerFalloff)
-    fin squared = forwardSpeed*forwardSpeed
-    fin gripLock = if squared > 4.0 then atan((config.rearAxle-config.frontAxle)*config.tireGrip*9.81*0.9/squared)+tirePeakSlip else speedLock
-    fin steerAngle = vehicle.steer*realMinOf(speedLock,gripLock)
+    fin steerAngle = vehicle.steer*steeringLimit(config,forwardSpeed)
     var drive: Double = 0.0
     var brake: Double = 0.0
     // The pedal against the gear's direction brakes all the way to a stop

@@ -1,0 +1,142 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * Which of many boxes touch, without asking every two of them.
+ *
+ * The boxes are put in order along the axis they are spread out most on, and
+ * each is compared only with those that begin before it ends. Whoever moves in a
+ * step gives the box that holds the whole of its way, so that nothing is missed
+ * between two steps.
+ *
+ * @since 0.1.0
+ */
+module engine.physics.d3.pairs
+
+import std.container.array
+import std.traits::{Copy, Clone}
+import engine.math.vec
+import engine.physics.core
+import engine.physics.d3
+
+/** Two of the boxes [touchingPairs] was given, by their places in the list. */
+@Experimental(since: "0.1")
+pack BodyPair derives (Copy, Clone) {
+    /** The earlier of the two in the list. */
+    var a: Int
+    var b: Int
+}
+
+/** Where the box begins along X, or along Z where [deep]. */
+func lowEnd(box: Aabb3D&, deep: Bool): Double = if deep then box.min.z else box.min.x
+
+func highEnd(box: Aabb3D&, deep: Bool): Double = if deep then box.max.z else box.max.x
+
+/** Whether two boxes share some room, or a face. */
+@Experimental(since: "0.1")
+func boxesMeet(a: Aabb3D&, b: Aabb3D&): Bool = a.min.x <= b.max.x && b.min.x <= a.max.x &&
+    a.min.y <= b.max.y && b.min.y <= a.max.y && a.min.z <= b.max.z && b.min.z <= a.max.z
+
+/** Whether [boxes] are spread out more along Z than along X. */
+func spreadDeep(boxes: Array<Aabb3D>&): Bool {
+    var low = boxes[0].min.clone()
+    var high = low.clone()
+    for box in boxes {
+        low = .(realMinOf(low.x, box.min.x), 0.0, realMinOf(low.z, box.min.z))
+        high = .(realMaxOf(high.x, box.min.x), 0.0, realMaxOf(high.z, box.min.z))
+    }
+    return high.z - low.z > high.x - low.x
+}
+
+/** The places of [boxes] from the one that begins first to the last, those that begin together as they came. */
+func orderedPlaces(boxes: Array<Aabb3D>&, deep: Bool): Array<Int> {
+    var order: Array<Int> = []
+    var merged: Array<Int> = []
+    for i: Int in 0..<boxes.size {
+        order.add(i)
+        merged.add(i)
+    }
+    var run = 1
+    while run < order.size {
+        for place: Int in 0..<order.size then merged[place] = order[place]
+        var start = 0
+        while start + run < order.size {
+            fin middle = start + run
+            fin end = if middle + run < order.size then middle + run else order.size
+            var left = start
+            var right = middle
+            for place: Int in start..<end {
+                fin takesRight = left == middle ||
+                    (right < end && lowEnd(boxes[order[right]], deep) < lowEnd(boxes[order[left]], deep))
+                merged[place] = order[if takesRight then right else left]
+                if takesRight then right++ else left++
+            }
+            start = end
+        }
+        for place: Int in 0..<order.size then order[place] = merged[place]
+        run *= 2
+    }
+    return order
+}
+
+/** Every two of [boxes] that share some room: each pair once, and in the same order for the same boxes. */
+@Experimental(since: "0.1")
+func touchingPairs(boxes: Array<Aabb3D>&): Array<BodyPair> {
+    var pairs: Array<BodyPair> = []
+    if boxes.size < 2 then return pairs
+    fin deep = spreadDeep(boxes)
+    fin order = orderedPlaces(boxes, deep)
+    for i: Int in 0..<order.size {
+        fin one = order[i]
+        fin end = highEnd(boxes[one], deep)
+        for k: Int in i + 1..<order.size {
+            fin other = order[k]
+            if lowEnd(boxes[other], deep) > end then break
+            if !boxesMeet(boxes[one], boxes[other]) then continue
+            pairs.add(if one < other then BodyPair(one, other) else BodyPair(other, one))
+        }
+    }
+    return pairs
+}
+
+test scope {
+    /** A box two metres wide around a point of the ground. */
+    func testBounds(x: Double, z: Double, y: Double = 0.0): Aabb3D =
+        aabbAround3d(.(x, y, z), .(2.0, 2.0, 2.0))
+}
+
+test "only those that share some room are pairs" {
+    assert touchingPairs([]).size == 0 && touchingPairs([testBounds(0.0, 0.0)]).size == 0 panic "nobody to touch"
+    fin found = touchingPairs([testBounds(9.0, 0.0), testBounds(0.0, 0.5), testBounds(1.5, 0.0), testBounds(1.0, 8.0)])
+    assert found.size == 1 && found[0].a == 1 && found[0].b == 2 panic "the two in the middle: ${found.size}"
+    assert touchingPairs([testBounds(0.0, 0.0), testBounds(0.0, 0.0, 3.0)]).size == 0 panic "one is above the other"
+}
+
+test "the sweep finds what asking everyone finds" {
+    var boxes: Array<Aabb3D> = []
+    var place = 7
+    for i: Int in 0..<60 {
+        place = (place * 1103 + 377) % 9973
+        boxes.add(testBounds((place % 20) as Double, ((place / 20) % 40) as Double))
+    }
+    var expected = 0
+    for a: Int in 0..<boxes.size {
+        for b: Int in a + 1..<boxes.size then if boxesMeet(boxes[a], boxes[b]) then expected++
+    }
+    fin found = touchingPairs(boxes)
+    assert expected > 10 && found.size == expected panic "${found.size} of ${expected}"
+    for pair in found then assert pair.a < pair.b && boxesMeet(boxes[pair.a], boxes[pair.b]) panic "a pair that is none"
+}

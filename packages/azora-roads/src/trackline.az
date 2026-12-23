@@ -1,0 +1,331 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * A line on the ground measured along itself: the middle of a lane, the way
+ * round a circuit, a path across a field.
+ *
+ * Every place on it is so many metres from its beginning. A line knows how it
+ * turns there, which is what a driver has to slow down for, and finds the place
+ * nearest to anything in the world. A closed line goes on where it began, so
+ * any number of metres is a place on it.
+ *
+ * Right is positive throughout: to the side, and for a bend.
+ *
+ * @since 0.1.0
+ */
+module engine.roads.trackline
+
+import std.container.array
+import std.math
+import std.traits::Clone
+import engine.core
+import engine.math
+import engine.math.vec
+
+/** Samples closer than this, in metres, are one. */
+inline fin leastStep = 0.05
+
+/** Where on a [TrackLine] something is. */
+@Experimental(since: "0.1")
+pack TrackPlace derives Clone {
+    /** Metres from the beginning of the line. */
+    var along: Double = 0.0
+    /** Metres to the right of the line, below zero to the left. */
+    var aside: Double = 0.0
+    /** Metres above the line. */
+    var above: Double = 0.0
+    /** Metres from the nearest point of the line. */
+    var distance: Double = 0.0
+}
+
+/** A line with samples as far apart as each other. Make one with [trackLine]. */
+@Experimental(since: "0.1")
+pack TrackLine derives Clone {
+    /** Whether it goes on from its end to its beginning. */
+    var closed: Bool = false
+    /** From the beginning to the end, or once around, in metres. */
+    var length: Double = 0.0
+    /** Metres from one sample to the next. */
+    var spacing: Double = 1.0
+    var x: Array<Double> = []
+    var y: Array<Double> = []
+    var z: Array<Double> = []
+    /** One over the radius the line turns with at each sample; right is positive, 0 is straight. */
+    var bend: Array<Double> = []
+}
+
+/**
+ * The line through [points], with a sample about every [spacing] metres. A
+ * [closed] one goes from the last point back to the first; it does not matter
+ * whether the first is there twice. Fewer than two points make a line of no
+ * length, which [TrackLine.empty] tells.
+ */
+@Experimental(since: "0.1")
+func trackLine(points: Array<Vec3>&, closed: Bool = false, spacing: Double = 3.0): TrackLine {
+    var line: TrackLine = .(closed: closed)
+    // How far along each point is, those on top of each other left out.
+    var kept: Array<Int> = []
+    var reached: Array<Double> = []
+    var length: Double = 0.0
+    for i: Int in 0..<points.size {
+        fin gap: Double = if kept.size == 0 then 0.0 else points[i].distanceTo(points[kept[kept.size - 1]])
+        if kept.size > 0 && gap < leastStep then continue
+        length += gap
+        kept.add(i)
+        reached.add(length)
+    }
+    if closed && kept.size > 2 {
+        fin gap = points[kept[0]].distanceTo(points[kept[kept.size - 1]])
+        if gap >= leastStep {
+            length += gap
+            kept.add(kept[0])
+            reached.add(length)
+        }
+    } else {
+        line.closed = false
+    }
+    if kept.size < 2 then return line
+    fin count = max(round(length / max(spacing, leastStep)) as Int, if line.closed then 3 else 1)
+    line.length = length
+    line.spacing = length / (count as Double)
+    var after = 1
+    for i: Int in 0..<(if line.closed then count else count + 1) {
+        fin along = min((i as Double) * line.spacing, length)
+        while after < kept.size - 1 && reached[after] < along then after++
+        fin from = points[kept[after - 1]].&
+        fin to = points[kept[after]].&
+        fin part = (along - reached[after - 1]) / (reached[after] - reached[after - 1])
+        line.x.add(from.x + (to.x - from.x) * part)
+        line.y.add(from.y + (to.y - from.y) * part)
+        line.z.add(from.z + (to.z - from.z) * part)
+    }
+    line.bend = bendsAlong(line.x, line.z, line.closed, line.spacing)
+    return line
+}
+
+impl TrackLine {
+    /** Whether there is no line to speak of. */
+    prop &.empty: Bool = self.x.size < 2
+
+    /** The place [along] stands for: within the line, or around it as often as it takes. */
+    func &.wrapped(along: Double): Double {
+        if !self.closed then return clamp(along, 0.0, self.length)
+        fin rest = along - (floor(along / self.length) as Double) * self.length
+        return if rest >= self.length then 0.0 else rest
+    }
+
+    /** How far [to] is ahead of [from]; around a closed line the shorter way, so below zero for one just behind. */
+    func &.ahead(from: Double, to: Double): Double {
+        fin way = to - from
+        if !self.closed then return way
+        fin rest = self.wrapped(way)
+        return if rest > self.length * 0.5 then rest - self.length else rest
+    }
+
+    /** The point [along] metres from the beginning. */
+    func &.pointAt(along: Double): Vec3 {
+        fin at = self.wrapped(along) / self.spacing
+        fin one = self.sampleBefore(at)
+        fin next = self.sampleAfter(one)
+        fin part = clamp(at - (one as Double), 0.0, 1.0)
+        return .(
+            self.x[one] + (self.x[next] - self.x[one]) * part
+            self.y[one] + (self.y[next] - self.y[one]) * part
+            self.z[one] + (self.z[next] - self.z[one]) * part
+        )
+    }
+
+    /** Which way the line goes at [along], one long. */
+    func &.directionAt(along: Double): Vec3 {
+        fin one = self.sampleBefore(self.wrapped(along) / self.spacing)
+        return self.directionFrom(one)
+    }
+
+    /** The point [aside] metres to the right of the line at [along]. */
+    func &.pointBeside(along: Double, aside: Double): Vec3 {
+        fin on = self.pointAt(along)
+        fin way = self.directionAt(along)
+        fin flat = sqrt(way.x * way.x + way.z * way.z)
+        return if flat < 0.000001 then on else .(on.x - way.z / flat * aside, on.y, on.z + way.x / flat * aside)
+    }
+
+    /** One over the radius the line turns with at [along]; right is positive. */
+    func &.bendAt(along: Double): Double {
+        fin at = self.wrapped(along) / self.spacing
+        fin one = self.sampleBefore(at)
+        fin next = self.sampleAfter(one)
+        return self.bend[one] + (self.bend[next] - self.bend[one]) * clamp(at - (one as Double), 0.0, 1.0)
+    }
+
+    /**
+     * The place on the line nearest to [point]. With [near] at zero or above
+     * only the [within] metres before and after that place are looked at, which
+     * is quicker, and keeps whoever follows the line from skipping to another
+     * part of it that comes close.
+     */
+    func &.nearest(point: Vec3&, near: Double = -1.0, within: Double = 30.0): TrackPlace {
+        var best: TrackPlace = .(distance: 1000000000.0)
+        fin spans = if self.closed then self.x.size else self.x.size - 1
+        fin reach = min((within / self.spacing) as Int + 1, spans / 2)
+        fin whole = near < 0.0 || reach * 2 + 1 >= spans
+        fin middle = if whole then 0 else self.sampleBefore(self.wrapped(near) / self.spacing)
+        fin first = if whole then 0 else middle - reach
+        fin last = if whole then spans - 1 else middle + reach
+        for step: Int in first..last {
+            if !self.closed && (step < 0 || step >= spans) then continue
+            self.consider((step + spans) % spans, point, best)
+        }
+        return best
+    }
+
+    /** Takes the place of span [one] nearest to [point] for [best], if it is nearer than that. */
+    func &.consider(one: Int, point: Vec3&, best: TrackPlace!) {
+        fin next = self.sampleAfter(one)
+        fin wayX = self.x[next] - self.x[one]
+        fin wayY = self.y[next] - self.y[one]
+        fin wayZ = self.z[next] - self.z[one]
+        fin fromX = point.x - self.x[one]
+        fin fromY = point.y - self.y[one]
+        fin fromZ = point.z - self.z[one]
+        fin square = wayX * wayX + wayY * wayY + wayZ * wayZ
+        fin part = clamp((fromX * wayX + fromY * wayY + fromZ * wayZ) / square, 0.0, 1.0)
+        fin offX = fromX - wayX * part
+        fin offY = fromY - wayY * part
+        fin offZ = fromZ - wayZ * part
+        fin distance = sqrt(offX * offX + offY * offY + offZ * offZ)
+        if distance >= best.distance then return
+        fin flat = sqrt(wayX * wayX + wayZ * wayZ)
+        best.along = ((one as Double) + part) * self.spacing
+        best.aside = if flat < 0.000001 then 0.0 else (offZ * wayX - offX * wayZ) / flat
+        best.above = offY
+        best.distance = distance
+    }
+
+    /** The same line [aside] metres to the right, as a lane beside another is. */
+    func &.beside(aside: Double): TrackLine {
+        var points: Array<Vec3> = []
+        for i: Int in 0..<self.x.size then points.add(self.pointBeside((i as Double) * self.spacing, aside))
+        return trackLine(points, self.closed, self.spacing)
+    }
+
+    /** The samples, for whoever makes another line of them. */
+    func &.points(): Array<Vec3> {
+        var points: Array<Vec3> = []
+        for i: Int in 0..<self.x.size then points.add(.(self.x[i], self.y[i], self.z[i]))
+        return points
+    }
+
+    /** The sample at or before [at], which counts samples. */
+    func &.sampleBefore(at: Double): Int = clamp(floor(at) as Int, 0, self.x.size - (if self.closed then 1 else 2))
+
+    func &.sampleAfter(one: Int): Int = if one + 1 < self.x.size then one + 1 else if self.closed then 0 else one
+
+    /** Which way the line goes from sample [one] to the next, one long. */
+    func &.directionFrom(one: Int): Vec3 {
+        fin next = self.sampleAfter(one)
+        fin way: Vec3 = .(self.x[next] - self.x[one], self.y[next] - self.y[one], self.z[next] - self.z[one])
+        fin length = way.length
+        return if length < 0.000001 then .(0.0, 0.0, -1.0) else way / length
+    }
+}
+
+/**
+ * How much the way through the samples ([x], [z]) turns at each: one over the
+ * radius, right positive. It is measured over some metres of the way, so that
+ * no single kink counts: fewer where the samples, [spacing] metres apart, are
+ * closer, so that a tight corner stays one.
+ */
+@Experimental(since: "0.1")
+func bendsAlong(x: Array<Double>&, z: Array<Double>&, closed: Bool, spacing: Double): Array<Double> {
+    var bends: Array<Double> = []
+    fin count = x.size
+    fin reach = max(round(clamp(spacing * 3.0, 4.0, 8.0) / spacing) as Int, 1)
+    for i: Int in 0..<count {
+        fin before = if closed then (i - reach + count * reach) % count else max(i - reach, 0)
+        fin after = if closed then (i + reach) % count else min(i + reach, count - 1)
+        fin inX = x[i] - x[before]
+        fin inZ = z[i] - z[before]
+        fin outX = x[after] - x[i]
+        fin outZ = z[after] - z[i]
+        fin way = (sqrt(inX * inX + inZ * inZ) + sqrt(outX * outX + outZ * outZ)) * 0.5
+        fin turned = atan2(inX * outZ - inZ * outX, inX * outX + inZ * outZ)
+        bends.add(if before == i || after == i || way < 0.000001 then 0.0 else turned / way)
+    }
+    // The ends of an open way have nothing on one side: they turn as their neighbours do.
+    if closed || count < 3 then return bends
+    bends[0] = bends[1]
+    bends[count - 1] = bends[count - 2]
+    return bends
+}
+
+test scope {
+    /** A circle of [radius] around the origin, as seen from above clockwise: a bend to the right all along. */
+    func testCircle(radius: Double, spacing: Double = 3.0): TrackLine {
+        var points: Array<Vec3> = []
+        for i: Int in 0..<90 {
+            fin turn: Double = (i as Double) * 0.0698131700797732
+            points.add(.(radius * cos(turn), 0.0, radius * sin(turn)))
+        }
+        return trackLine(points, true, spacing)
+    }
+}
+
+test "a line is as long as its points are apart" {
+    fin line = trackLine([.(0.0, 0.0, 0.0), .(0.0, 0.0, -40.0), .(0.0, 0.0, -40.0), .(30.0, 0.0, -40.0)], false, 5.0)
+    assert absValue(line.length - 70.0) < 0.000001 && line.x.size == 15 panic "${line.length} m in ${line.x.size}"
+    fin half = line.pointAt(35.0)
+    assert half.z == -35.0 && half.x == 0.0 panic "half way: ${half.z}"
+    assert line.pointAt(900.0).x == 30.0 && line.pointAt(-3.0).z == 0.0 panic "no farther than its ends"
+    assert line.directionAt(60.0).x > 0.999 panic "along X at the end"
+    assert line.bendAt(40.0) > 0.05 && absValue(line.bendAt(15.0)) < 0.000001 panic "a corner to the right"
+    assert trackLine([]).empty && trackLine([.(1.0, 0.0, 0.0), .(1.0, 0.0, 0.0)]).empty panic "no line of one point"
+}
+
+test "a circle turns the same all around" {
+    fin line = testCircle(50.0)
+    assert line.closed && absValue(line.length - 314.0) < 0.3 panic "once around: ${line.length}"
+    for i: Int in 0..<10 {
+        fin bend = line.bendAt((i as Double) * 31.4)
+        assert absValue(bend - 0.02) < 0.001 panic "one over fifty: ${bend}"
+    }
+    assert absValue(line.wrapped(line.length + 5.0) - 5.0) < 0.000001 && line.wrapped(-1.0) > 312.0 panic "around"
+    assert absValue(line.ahead(line.length - 4.0, 3.0) - 7.0) < 0.000001 panic "over the seam"
+    assert absValue(line.ahead(3.0, line.length - 4.0) + 7.0) < 0.000001 panic "and back"
+}
+
+test "the nearest place, and which side of it" {
+    fin line = testCircle(50.0)
+    // Inside a circle that turns right is to its right.
+    fin inside = line.nearest(.(45.0, 1.0, 0.0))
+    assert absValue(inside.aside - 5.0) < 0.05 && absValue(inside.above - 1.0) < 0.000001 panic "${inside.aside}"
+    fin outside = line.nearest(.(0.0, 0.0, 53.0))
+    assert absValue(outside.aside + 3.0) < 0.05 panic "${outside.aside}"
+    assert absValue(outside.along - line.length * 0.25) < 0.1 panic "a quarter around: ${outside.along}"
+    // Across the seam, from a place just before it.
+    fin over = line.nearest(line.pointAt(6.0), line.length - 6.0, 20.0)
+    assert absValue(over.along - 6.0) < 0.01 && over.distance < 0.01 panic "over the seam: ${over.along}"
+    // Another part of the line is nearer, but nobody jumps there.
+    fin kept = line.nearest(line.pointAt(150.0), 10.0, 20.0)
+    assert absValue(line.ahead(10.0, kept.along)) < 24.0 panic "stays where it was: ${kept.along}"
+}
+
+test "a line beside another keeps its side" {
+    fin line = testCircle(50.0)
+    fin inner = line.beside(5.0)
+    assert inner.closed && absValue(inner.length - 282.7) < 0.6 panic "shorter on the inside: ${inner.length}"
+    assert absValue(line.nearest(inner.pointAt(100.0)).aside - 5.0) < 0.05 panic "five metres to the right"
+}

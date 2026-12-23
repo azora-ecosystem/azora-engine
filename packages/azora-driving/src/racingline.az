@@ -1,0 +1,211 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * The best line through a road: the one that turns the least.
+ *
+ * Whoever goes fast uses the whole width, out at the entry of a bend, in at its
+ * middle and out again, because the wider the bend the faster it is driven.
+ * [bestLine] finds that line for any road or course by itself; nobody has to
+ * draw it.
+ *
+ * @since 0.1.0
+ */
+module engine.driving.racingline
+
+import std.container.array
+import std.math
+import engine.core
+import engine.math
+import engine.math.vec
+import engine.roads.trackline
+
+/** How many times each level of detail is gone over. */
+inline fin smoothingRounds = 60
+
+/**
+ * How far to the right of [line] the best line is at each of its samples, in
+ * metres. It stays within [left] metres to the left and [right] to the right.
+ *
+ * Points of the line are moved, across the road only, until each turns as much
+ * as those around it, so that no part of a bend is sharper than it has to be:
+ * first a few points far apart, then more and more between them.
+ */
+@Experimental(since: "0.1")
+func bestLine(line: TrackLine&, left: Double, right: Double): Array<Double> {
+    fin count = line.x.size
+    if count < 5 || left + right <= 0.0 then return .() * count
+    var acrossX: Array<Double> = []
+    var acrossZ: Array<Double> = []
+    for i: Int in 0..<count {
+        fin before = if line.closed then (i + count - 1) % count else max(i - 1, 0)
+        fin after = if line.closed then (i + 1) % count else min(i + 1, count - 1)
+        fin wayX = line.x[after] - line.x[before]
+        fin wayZ = line.z[after] - line.z[before]
+        fin length = max(sqrt(wayX * wayX + wayZ * wayZ), 0.000001)
+        acrossX.add(-wayZ / length)
+        acrossZ.add(wayX / length)
+    }
+    var levels = 0
+    while (count >> (levels + 1)) >= 12 then levels++
+    var aside: Array<Double> = []
+    for level: Int in 0..(levels) {
+        fin points = if level == levels then count else count >> (levels - level)
+        aside = spread(aside, points, line.closed)
+        var places: Array<Int> = []
+        // The last point of an open line is the end of the road, the last of a closed one is before its first.
+        for k: Int in 0..<points
+        then places.add(if line.closed then k * count / points else k * (count - 1) / (points - 1))
+        for round: Int in 0..<smoothingRounds {
+            for k: Int in 0..<points then ease(line, acrossX, acrossZ, places, k, left, right, aside)
+        }
+    }
+    return aside
+}
+
+/** [values] at [count] places, as even as they were, by the straight way between each two. */
+func spread(values: Array<Double>&, count: Int, closed: Bool): Array<Double> {
+    if values.size == 0 then return .() * count
+    var spreadOut: Array<Double> = []
+    for i: Int in 0..<count {
+        fin at: Double = if closed
+            then (i as Double) * (values.size as Double) / (count as Double)
+            else (i as Double) * ((values.size - 1) as Double) / ((count - 1) as Double)
+        fin one = min(floor(at) as Int, values.size - 1)
+        fin next = if one + 1 < values.size then one + 1 else if closed then 0 else one
+        spreadOut.add(values[one] + (values[next] - values[one]) * (at - (one as Double)))
+    }
+    return spreadOut
+}
+
+/**
+ * Moves point [k] of [places] across the road, to where the line turns at it as
+ * much as halfway between what it turns before and after.
+ */
+func ease(
+    line: TrackLine&
+    acrossX: Array<Double>&
+    acrossZ: Array<Double>&
+    places: Array<Int>&
+    k: Int
+    left: Double
+    right: Double
+    aside: Array<Double>!
+) {
+    fin count = places.size
+    // An open line begins and ends where the road does.
+    if !line.closed && (k == 0 || k == count - 1) then return
+    var x: Array<Double> = []
+    var z: Array<Double> = []
+    for step: Int in -2..2 {
+        fin other = if line.closed then (k + step + count) % count else clamp(k + step, 0, count - 1)
+        fin at = places[other]
+        x.add(line.x[at] + acrossX[at] * aside[other])
+        z.add(line.z[at] + acrossZ[at] * aside[other])
+    }
+    fin before = gapBetween(x, z, 1, 2)
+    fin after = gapBetween(x, z, 2, 3)
+    fin chord = max(gapBetween(x, z, 1, 3), 0.000001)
+    fin turned = (turnAt(x, z, 1) * after + turnAt(x, z, 3) * before) / max(before + after, 0.000001)
+    // The way a bent strip of metal lies: it turns a little more evenly than in between.
+    fin even = turned + 0.25 * turned * turned * turned * before * after
+    // To the right of the straight way from the point before to the one after; a bend to the right swings out left.
+    fin sideX = -(z[3] - z[1]) / chord
+    fin sideZ = (x[3] - x[1]) / chord
+    fin here = places[k]
+    fin slant = acrossX[here] * sideX + acrossZ[here] * sideZ
+    if absValue(slant) < 0.1 then return
+    fin middle = (line.x[here] - x[1]) * sideX + (line.z[here] - z[1]) * sideZ
+    aside[k] = clamp((-even * before * after * 0.5 - middle) / slant, -left, right)
+}
+
+func gapBetween(x: Array<Double>&, z: Array<Double>&, one: Int, other: Int): Double {
+    fin wayX = x[other] - x[one]
+    fin wayZ = z[other] - z[one]
+    return sqrt(wayX * wayX + wayZ * wayZ)
+}
+
+/** One over the radius of the circle through point [i] and those before and after it; right is positive. */
+func turnAt(x: Array<Double>&, z: Array<Double>&, i: Int): Double {
+    fin sides = gapBetween(x, z, i - 1, i) * gapBetween(x, z, i, i + 1) * gapBetween(x, z, i - 1, i + 1)
+    if sides < 0.000001 then return 0.0
+    return 2.0 * ((x[i] - x[i - 1]) * (z[i + 1] - z[i]) - (z[i] - z[i - 1]) * (x[i + 1] - x[i])) / sides
+}
+
+/** One over the radius the line turns with at each sample of [line], [aside] metres to the right of it there. */
+@Experimental(since: "0.1")
+func bendsBeside(line: TrackLine&, aside: Array<Double>&): Array<Double> {
+    var x: Array<Double> = []
+    var z: Array<Double> = []
+    for i: Int in 0..<line.x.size {
+        fin point = line.pointBeside((i as Double) * line.spacing, aside[i])
+        x.add(point.x)
+        z.add(point.z)
+    }
+    return bendsAlong(x, z, line.closed, line.spacing)
+}
+
+test scope {
+    /** A course around a square of [side] metres with corners of [radius] to the right. */
+    func testSquare(side: Double, radius: Double): TrackLine {
+        var points: Array<Vec3> = []
+        for corner: Int in 0..<4 {
+            fin way: Double = (corner as Double) * 1.5707963267948966
+            fin middle = side * 0.5 - radius
+            for i: Int in 0..<10 {
+                // Clockwise as seen from above, from the corner at -X and -Z on.
+                fin turn = way + 1.5707963267948966 * (i as Double) / 10.0
+                fin x = -middle - radius * cos(turn - way)
+                fin z = -middle - radius * sin(turn - way)
+                points.add(.(x * cos(way) - z * sin(way), 0.0, x * sin(way) + z * cos(way)))
+            }
+        }
+        return trackLine(points, true, 4.0)
+    }
+
+    /** The most any of [bends] turns. */
+    func testSharpest(bends: Array<Double>&): Double {
+        var most: Double = 0.0
+        for bend in bends then most = max(most, absValue(bend))
+        return most
+    }
+}
+
+test "the best line turns less than the road does" {
+    fin line = testSquare(300.0, 25.0)
+    fin aside = bestLine(line, 5.0, 5.0)
+    assert aside.size == line.x.size panic "one place for each sample"
+    var least: Double = 0.0
+    var most: Double = 0.0
+    for value in aside {
+        least = min(least, value)
+        most = max(most, value)
+    }
+    assert least >= -5.0 && most <= 5.0 && least < -4.0 && most > 4.0 panic "all of the road: ${least} to ${most}"
+    // The middle of a corner to the right is taken on the right.
+    fin apex = line.nearest(.(-142.0, 0.0, -142.0)).along
+    assert aside[(apex / line.spacing) as Int] > 3.0 panic "in at the middle: ${aside[(apex / line.spacing) as Int]}"
+    fin road = testSharpest(line.bend)
+    fin best = testSharpest(bendsBeside(line, aside))
+    assert best < road * 0.8 panic "a wider bend: ${1.0 / best} m for ${1.0 / road} m"
+}
+
+test "a straight road is driven straight, and a road of no width as it is" {
+    fin line = trackLine([.(0.0, 0.0, 0.0), .(0.0, 0.0, -300.0)], false, 4.0)
+    for value in bestLine(line, 4.0, 4.0) then assert absValue(value) < 0.001 panic "straight on: ${value}"
+    for value in bestLine(testSquare(200.0, 30.0), 0.0, 0.0) then assert value == 0.0 panic "no room"
+    assert bestLine(trackLine([]), 4.0, 4.0).size == 0 panic "no line"
+}

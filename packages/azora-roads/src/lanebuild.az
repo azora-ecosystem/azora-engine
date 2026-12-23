@@ -1,0 +1,530 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * Makes a [LaneGraph] of the roads and junctions of a scene.
+ *
+ * Every road is cut where it enters a `RoadJunction`, and each piece gets its
+ * lanes: the forward ones on the right in the order of its points, the reverse
+ * ones on the left against it. What a piece ends at is a [RoadMouth], and at a
+ * junction every mouth leads to every other. Which lane turns where is as
+ * drivers do it: the leftmost turns left, the rightmost right, and all go on.
+ * A roundabout is driven around its middle, to the right on entering.
+ *
+ * Roads whose ends meet without a junction go on into each other. A road above
+ * another, with no junction there, has nothing to do with it.
+ *
+ * @since 0.1.0
+ */
+module engine.roads.lanebuild
+
+import std.container.array
+import std.math
+import std.traits::Clone
+import engine.core
+import engine.ecs
+import engine.math
+import engine.math.vec
+import engine.roads
+import engine.roads.lanes
+import engine.roads.trackline
+import engine.scene
+import engine.scene.transforms
+
+/** How far above or below a junction, in metres, a road may pass and still be a part of it. */
+inline fin junctionRise = 5.0
+/** How far from the rim of a junction, in metres, the end of a road may be and still open into it. */
+inline fin rimReach = 1.9
+/** How far apart, in metres, the ends of two roads may be that go on into each other. */
+inline fin jointReach = 3.0
+/** Turned by less than this, in radians, a way across a junction goes straight on. */
+inline fin straightTurn = 0.6
+
+/** Where a piece of road ends: at a junction, or in the open. */
+pack RoadMouth derives Clone {
+    /** The junction's place among all, or -1. */
+    var junction: Int
+    var place: Vec3
+    /** From the end into the road, one long and level. */
+    var into: Vec3
+    /** The lanes that begin here and those that end here, from the leftmost each. */
+    var leaving: Array<Int> = []
+    var arriving: Array<Int> = []
+}
+
+/** A part of a road's middle between two cuts, in metres along it. */
+pack RoadPiece derives Clone {
+    var from: Double
+    var to: Double
+    var before: Int
+    var after: Int
+}
+
+/** What [buildLaneGraph] works with. */
+pack LaneBuild {
+    var made: LaneGraph = .()
+    var mouths: Array<RoadMouth> = []
+    var sites: Array<RoadJunctionSite> = []
+    var owners: Array<Entity> = []
+    var near: RoadJunctionGrid = .()
+}
+
+/** The lanes of every enabled and visible road of [world]. */
+@Experimental(since: "0.1")
+func buildLaneGraph(world: World!): LaneGraph {
+    var build: LaneBuild = .()
+    let junctions = ensureStorage<RoadJunction>(world)
+    for i: Int in 0..<junctions.count {
+        fin entity = storageEntityAt<RoadJunction>(junctions, i)
+        if !world.isAlive(entity) || !junctions.values[i].enabled || !visibleInWorld(world, entity) then continue
+        build.sites.add(.(worldPosition(world, entity), junctions.values[i].clone()))
+        build.owners.add(entity)
+    }
+    build.near = roadJunctionGrid(build.sites)
+    let roads = ensureStorage<SplineRoad>(world)
+    fin table = roadKnotTable(world)
+    for i: Int in 0..<roads.count {
+        fin entity = storageEntityAt<SplineRoad>(roads, i)
+        if !world.isAlive(entity) || !roads.values[i].enabled || !visibleInWorld(world, entity) then continue
+        fin knots = roadKnotsOf(table, i)
+        fin style = roads.values[i].clone()
+        fin line = trackLine(roadPolyline(knots, style.closed, style.sampleSpacing), style.closed && knots.size > 2)
+        if !line.empty then build.addRoad(entity, style, line)
+    }
+    for junction: Int in 0..<build.sites.size then build.join(junction)
+    build.joinEnds()
+    build.made.index()
+    return build.made.clone()
+}
+
+impl LaneBuild {
+    /** The junction that ([x], [y], [z]) is in, grown by [margin]; -1 for none. */
+    func &.junctionAt(point: Vec3&, margin: Double): Int {
+        if self.sites.size == 0 then return -1
+        fin x = floor(point.x / self.near.cell) as Int
+        fin z = floor(point.z / self.near.cell) as Int
+        for square: Int in 0..<9 {
+            fin bucket = roadJunctionBucket(x + square % 3 - 1, z + square / 3 - 1)
+            for i: Int in self.near.starts[bucket]..<self.near.starts[bucket + 1] {
+                fin number = self.near.sites[i]
+                fin site = self.sites[number].&
+                if absValue(site.center.y - point.y) > junctionRise then continue
+                if roadHorizontal(site.center, point) < site.config.radius + margin then return number
+            }
+        }
+        return -1
+    }
+
+    /** Cuts the road along [line] at its junctions, and gives each piece its lanes. */
+    func !.addRoad(owner: Entity, style: SplineRoad&, line: TrackLine&) {
+        var inside: Array<Int> = []
+        for i: Int in 0..<line.x.size then inside.add(self.junctionAt(.(line.x[i], line.y[i], line.z[i]), -0.1))
+        fin count = inside.size
+        var first = 0
+        while line.closed && first < count && inside[first] < 0 then first++
+        if line.closed && first == count {
+            self.addPiece(owner, style, line, .(0.0, line.length, -1, -1), true)
+            return
+        }
+        // Around a closed road from a junction to the same one; along an open one from end to end.
+        var began: Double = 0.0
+        var before = if inside[first] >= 0 then inside[first] else self.junctionAt(line.pointAt(0.0), rimReach)
+        var open = inside[first] < 0
+        for step: Int in 1..(if line.closed then count else count - 1) {
+            fin here = first + step
+            fin now = inside[here % count]
+            fin along = (here as Double) * line.spacing
+            if open && now >= 0 {
+                fin ends = self.rimBetween(now, line, along - line.spacing, along)
+                self.addPiece(owner, style, line, .(began, ends, before, now))
+                open = false
+            } else if !open && now < 0 {
+                before = inside[(here - 1) % count]
+                began = self.rimBetween(before, line, along - line.spacing, along)
+                open = true
+            }
+        }
+        if !open || line.closed then return
+        self.addPiece(
+            owner, style, line, .(began, line.length, before, self.junctionAt(line.pointAt(line.length), rimReach))
+        )
+    }
+
+    /** Where [line] crosses the rim of [junction], which is somewhere between [from] and [to]. */
+    func &.rimBetween(junction: Int, line: TrackLine&, from: Double, to: Double): Double {
+        fin site = self.sites[junction].&
+        fin near = roadHorizontal(site.center, line.pointAt(from)) - site.config.radius
+        fin far = roadHorizontal(site.center, line.pointAt(to)) - site.config.radius
+        if absValue(near - far) < 0.000001 then return to
+        return from + (to - from) * clamp(near / (near - far), 0.0, 1.0)
+    }
+
+    /** Gives [piece] of a road its lanes, and a mouth at each end unless it is all [around]. */
+    func !.addPiece(owner: Entity, style: SplineRoad&, line: TrackLine&, piece: RoadPiece, around: Bool = false) {
+        if piece.to - piece.from < 1.0 then return
+        fin width = roadLimit(style.laneWidth, 2.5, 5.0)
+        fin middle = roadLateralOffset(style)
+        fin fall = roadLimit(style.crossfall, 0.0, 6.0) * 0.01
+        fin steps = max(ceil((piece.to - piece.from) / line.spacing) as Int, 1)
+        var start: RoadMouth = .(piece.before, line.pointAt(piece.from), levelled(line.directionAt(piece.from + 0.01)))
+        var end: RoadMouth = .(piece.after, line.pointAt(piece.to), levelled(-line.directionAt(piece.to - 0.01)))
+        for side: Int in 0..<2 {
+            fin back = side == 1
+            fin lanes = roadLaneCount(if back then style.reverseLanes else style.forwardLanes)
+            fin begun = self.made.lanes.size
+            for i: Int in 0..<lanes {
+                fin aside = middle + width * ((i as Double) + 0.5) * (if back then -1.0 else 1.0)
+                var points: Array<Vec3> = []
+                for k: Int in 0..(steps) {
+                    fin part = ((if back then steps - k else k) as Double) / (steps as Double)
+                    fin on = line.pointBeside(piece.from + (piece.to - piece.from) * part, aside)
+                    points.add(.(on.x, on.y - absValue(aside) * fall, on.z))
+                }
+                fin number = begun + i
+                self.made.lanes.add(Lane(
+                    owner: owner
+                    index: i
+                    width: width
+                    line: trackLine(points, around, line.spacing)
+                    next: if around then [number] else []
+                    left: if i > 0 then number - 1 else -1
+                    right: if i + 1 < lanes then number + 1 else -1
+                ))
+                if back {
+                    start.arriving.add(number)
+                    end.leaving.add(number)
+                } else {
+                    start.leaving.add(number)
+                    end.arriving.add(number)
+                }
+            }
+        }
+        if around then return
+        self.mouths.add(take start)
+        self.mouths.add(take end)
+    }
+
+    /** Leads every mouth at [junction] to every other. */
+    func !.join(junction: Int) {
+        var here: Array<Int> = []
+        for i: Int in 0..<self.mouths.size then if self.mouths[i].junction == junction then here.add(i)
+        if self.sites[junction].config.kind == 2 {
+            self.joinRing(junction, here)
+        } else {
+            for from in here then self.leadOn(from, here, self.owners[junction])
+        }
+    }
+
+    /** Leads the lanes that arrive at mouth [from] to those that leave by the others of [mouths]. */
+    func !.leadOn(from: Int, mouths: Array<Int>&, owner: Entity) {
+        fin arriving = self.mouths[from].arriving.clone()
+        if arriving.size == 0 then return
+        var ways: Array<Turning> = []
+        var straight = false
+        var others = 0
+        for to in mouths {
+            fin turn = self.turnBetween(from, to)
+            ways.add(if turn > straightTurn then .Right else if turn < -straightTurn then .Left else .Straight)
+            if to == from || self.mouths[to].leaving.size == 0 then continue
+            others++
+            if ways[ways.size - 1] == .Straight then straight = true
+        }
+        for k: Int in 0..<mouths.size {
+            fin to = mouths[k]
+            if to == from || self.mouths[to].leaving.size == 0 then continue
+            fin leaving = self.mouths[to].leaving.clone()
+            for i: Int in 0..<arriving.size {
+                // Beside a way straight on only the outer lanes turn; without one the lanes share the turns.
+                fin turns = when ways[k] {
+                    .Straight -> true
+                    .Left -> if straight then i == 0 else i < (arriving.size + 1) / 2
+                    .Right -> if straight then i == arriving.size - 1 else i >= arriving.size / 2
+                }
+                if !turns && others > 1 then continue
+                fin into = if ways[k] == .Right then leaving.size - arriving.size + i else i
+                self.link(arriving[i], leaving[clamp(into, 0, leaving.size - 1)], owner, .Crossing, ways[k])
+            }
+        }
+    }
+
+    /** How much whoever comes out of mouth [from] and into [to] turns, in radians; right is positive. */
+    func &.turnBetween(from: Int, to: Int): Double {
+        fin came = -self.mouths[from].into
+        fin goes = self.mouths[to].into.&
+        return atan2(came.x * goes.z - came.z * goes.x, came.x * goes.x + came.z * goes.z)
+    }
+
+    /** Leads lane [from] on to lane [to]: at once where one ends as the other begins, else by a lane of its own. */
+    func !.link(from: Int, to: Int, owner: Entity, kind: LaneKind, turning: Turning) {
+        fin line = self.made.lanes[from].line.&
+        fin start = line.pointAt(line.length)
+        fin ahead = line.directionAt(line.length - 0.01)
+        fin goal = self.made.lanes[to].line.&
+        fin end = goal.pointAt(0.0)
+        fin after = goal.directionAt(0.01)
+        fin gap = start.distanceTo(end)
+        if gap < 1.0 {
+            self.made.lanes[from].next.add(to)
+            return
+        }
+        fin number = self.made.lanes.size
+        self.made.lanes.add(Lane(
+            owner: owner
+            kind: kind
+            turning: turning
+            width: self.made.lanes[from].width
+            line: trackLine(curveBetween(start, ahead, end, after), false, 1.5)
+            next: [to]
+        ))
+        self.made.lanes[from].next.add(number)
+    }
+
+    /** Lets roads that end where another does go on into it. */
+    func !.joinEnds() {
+        var ends: Array<Int> = []
+        for i: Int in 0..<self.mouths.size then if self.mouths[i].junction < 0 then ends.add(i)
+        for from in ends {
+            var others: Array<Int> = []
+            fin at = self.mouths[from].place.&
+            for to in ends {
+                fin there = self.mouths[to].place.&
+                if absValue(at.x - there.x) > jointReach || absValue(at.z - there.z) > jointReach then continue
+                if to != from && at.distanceTo(there) < jointReach then others.add(to)
+            }
+            self.leadOn(from, others, ::invalid)
+        }
+    }
+
+    /** Makes the ring of a roundabout, with the middle to the left, and leads its [mouths] into and out of it. */
+    func !.joinRing(junction: Int, mouths: Array<Int>&) {
+        if mouths.size == 0 then return
+        fin site = self.sites[junction].clone()
+        fin inner = roadLimit(site.config.radius - site.config.carriageway, 1.0, site.config.radius - 1.0)
+        fin radius = (site.config.radius + inner) * 0.5
+        // In the order they are passed: the angle, from X towards Z, falls on the way around.
+        var order: Array<Int> = []
+        var angles: Array<Double> = []
+        for mouth in mouths {
+            fin angle = atan2(self.mouths[mouth].place.z - site.center.z, self.mouths[mouth].place.x - site.center.x)
+            var place = order.size
+            order.add(mouth)
+            angles.add(angle)
+            while place > 0 && angles[place - 1] < angle {
+                order[place] = order[place - 1]
+                angles[place] = angles[place - 1]
+                order[place - 1] = mouth
+                angles[place - 1] = angle
+                place--
+            }
+        }
+        fin count = order.size
+        fin around: Double = 6.283185307179586
+        fin begun = self.made.lanes.size
+        // Before each mouth the ring is left, and after it entered. Between these lie two parts of it for each mouth.
+        var half: Array<Double> = []
+        for i: Int in 0..<count {
+            fin before = if i > 0 then angles[i - 1] - angles[i] else angles[count - 1] + around - angles[0]
+            fin after = if i + 1 < count then angles[i] - angles[i + 1] else angles[i] + around - angles[0]
+            fin room = if count > 1 then min(before, after) else around
+            half.add(min(room * 0.4, (site.config.carriageway * 0.5 + 2.0) / radius))
+        }
+        for i: Int in 0..<count {
+            fin following = if i + 1 < count then i + 1 else 0
+            fin leaves = angles[i] + half[i]
+            fin enters = angles[i] - half[i]
+            fin beyond = angles[following] + half[following] - (if following <= i then around else 0.0)
+            self.addArc(junction, radius, leaves, enters, begun + i * 2 + 1)
+            self.addArc(junction, radius, enters, beyond, begun + following * 2)
+        }
+        for i: Int in 0..<count {
+            fin mouth = self.mouths[order[i]].clone()
+            fin onto = begun + i * 2 + 1
+            fin leaving = begun + (if i > 0 then i * 2 - 1 else count * 2 - 1)
+            for lane in mouth.arriving then self.link(lane, onto, self.owners[junction], .Crossing, .Right)
+            for lane in mouth.leaving then self.link(leaving, lane, self.owners[junction], .Crossing, .Right)
+        }
+    }
+
+    /** Adds the part of a ring from angle [from] down to [to], which goes on into lane [next]. */
+    func !.addArc(junction: Int, radius: Double, from: Double, to: Double, next: Int) {
+        fin center = self.sites[junction].center.&
+        fin steps = max(ceil((from - to) * radius / 1.5) as Int, 2)
+        var points: Array<Vec3> = []
+        for i: Int in 0..(steps) {
+            fin angle = from + (to - from) * (i as Double) / (steps as Double)
+            points.add(.(center.x + radius * cos(angle), center.y, center.z + radius * sin(angle)))
+        }
+        self.made.lanes.add(Lane(
+            owner: self.owners[junction]
+            kind: .Ring
+            turning: .Left
+            line: trackLine(points, false, 1.5)
+            next: [next]
+        ))
+    }
+}
+
+/** [way] without its rise, one long. */
+func levelled(way: Vec3&): Vec3 {
+    fin length = sqrt(way.x * way.x + way.z * way.z)
+    return if length < 0.000001 then .(0.0, 0.0, -1.0) else .(way.x / length, 0.0, way.z / length)
+}
+
+/** Points of the curve that leaves [from] along [ahead] and comes to [to] along [after]. */
+func curveBetween(from: Vec3&, ahead: Vec3&, to: Vec3&, after: Vec3&): Array<Vec3> {
+    fin gap = from.distanceTo(to)
+    // With this much of the gap a quarter turn is as good as a circle.
+    fin first = from + ahead * (gap * 0.39)
+    fin second = to - after * (gap * 0.39)
+    fin steps = max(ceil(gap / 1.0) as Int, 4)
+    var points: Array<Vec3> = []
+    for i: Int in 0..(steps) {
+        fin part: Double = (i as Double) / (steps as Double)
+        fin rest = 1.0 - part
+        points.add(from * (rest * rest * rest) + first * (3.0 * rest * rest * part) +
+            second * (3.0 * rest * part * part) + to * (part * part * part))
+    }
+    return points
+}
+
+test scope {
+    /** A road through [points], each an X, a height and a Z. */
+    func testRoad(world: World!, points: Array<Double>, style: SplineRoad): Entity {
+        fin road = world.spawn()
+        world.insert(road, Transform())
+        world.insert(road, take style)
+        for i: Int in 0..<(points.size / 3) {
+            fin knot = world.spawn()
+            world.insert(knot, Transform(translation: .(points[i * 3], points[i * 3 + 1], points[i * 3 + 2])))
+            world.insert(knot, RoadPoint(i))
+            world.setParent(knot, road)
+        }
+        return road
+    }
+
+    func testJunction(world: World!, kind: Int, radius: Double) {
+        fin site = world.spawn()
+        world.insert(site, Transform())
+        world.insert(site, RoadJunction(kind: kind, radius: radius))
+    }
+
+    /** The lane of [net] nearest to ([x], [z]) that goes along ([wayX], [wayZ]). */
+    func testAt(net: LaneGraph&, x: Double, z: Double, wayX: Double, wayZ: Double): Int =
+        net.nearest(.(x, 0.0, z), .(wayX, 0.0, wayZ)).lane
+
+    /** How many lanes across junctions there are. */
+    func testCrossings(net: LaneGraph&): Int {
+        var count = 0
+        for lane in net.lanes then if lane.kind == .Crossing then count++
+        return count
+    }
+
+    /** That each lane begins where those that lead to it end. */
+    func testSeams(net: LaneGraph&) {
+        for lane in net.lanes {
+            for next in lane.next {
+                fin gap = lane.line.pointAt(lane.line.length).distanceTo(net.lanes[next].line.pointAt(0.0))
+                assert gap < 1.01 panic "a gap of ${gap} m to lane ${next}"
+            }
+        }
+    }
+}
+
+test "a road with two ways has a lane for each, and a circuit goes around" {
+    var world: World = .()
+    testRoad(world, [0.0, 0.0, 0.0, 0.0, 0.0, -200.0], .(forwardLanes: 2))
+    var net = buildLaneGraph(world)
+    assert net.lanes.size == 3 && net.lanes[0].right == 1 && net.lanes[1].left == 0 panic "two there and one back"
+    assert absValue(net.lanes[0].line.pointAt(50.0).x - 1.75) < 0.01 panic "to the right of the middle"
+    fin back = net.lanes[2].line.pointAt(50.0)
+    assert absValue(back.x + 1.75) < 0.01 && absValue(back.z + 150.0) < 0.01 panic "to the left, and back: ${back.z}"
+    var circuit: World = .()
+    testRoad(circuit, [100.0, 0.0, 0.0, 0.0, 0.0, 100.0, -100.0, 0.0, 0.0, 0.0, 0.0, -100.0],
+        .(closed: true, forwardLanes: 3, reverseLanes: 0, centeredOneWay: true))
+    net = buildLaneGraph(circuit)
+    assert net.lanes.size == 3 && net.lanes[1].next[0] == 1 && net.lanes[1].line.closed panic "around and around"
+    assert net.lanes[0].line.length > net.lanes[2].line.length + 20.0 panic "clockwise the right lane is the inner one"
+}
+
+test "a crossroads leads every way to every other" {
+    var world: World = .()
+    testJunction(world, 1, 12.0)
+    testRoad(world, [0.0, 0.0, 120.0, 0.0, 0.0, 0.0, 0.0, 0.0, -120.0], .())
+    testRoad(world, [-120.0, 0.0, 0.0, 0.0, 0.0, 0.0, 120.0, 0.0, 0.0], .())
+    // A bridge right above it, and not a part of it.
+    testRoad(world, [-90.0, 12.0, -90.0, 0.0, 12.0, 0.0, 90.0, 12.0, 90.0], .())
+    fin net = buildLaneGraph(world)
+    testSeams(net)
+    assert testCrossings(net) == 12 panic "three ways on from each of four: ${testCrossings(net)}"
+    fin from = testAt(net, 1.75, 60.0, 0.0, -1.0)
+    assert net.lanes[from].next.size == 3 panic "from the south: ${net.lanes[from].next.size}"
+    for next in net.lanes[from].next {
+        let across = net.lanes[next].&
+        fin to = net.lanes[across.next[0]].line.directionAt(5.0)
+        fin turned = when across.turning {
+            .Left -> to.x < -0.99
+            .Right -> to.x > 0.99
+            .Straight -> to.z < -0.99
+        }
+        assert turned panic "goes where it says: ${to.x}, ${to.z}"
+    }
+    fin route = net.route(from, testAt(net, -60.0, -1.75, -1.0, 0.0))
+    assert route.size == 3 && net.lanes[route[1]].turning == .Left panic "left to the west"
+    assert net.route(from, net.nearest(.(-60.0, 12.0, -60.0)).lane).size == 0 panic "nobody turns onto a bridge"
+}
+
+test "a T-junction, with two lanes that share the turns" {
+    var world: World = .()
+    testJunction(world, 0, 12.0)
+    testRoad(world, [-120.0, 0.0, 0.0, 0.0, 0.0, 0.0, 120.0, 0.0, 0.0], .())
+    testRoad(world, [0.0, 0.0, 0.0, 0.0, 0.0, 120.0], .(forwardLanes: 0, reverseLanes: 2))
+    fin net = buildLaneGraph(world)
+    testSeams(net)
+    fin right = testAt(net, 5.25, 60.0, 0.0, -1.0)
+    fin left = net.lanes[right].left
+    assert left >= 0 && net.lanes[left].next.size == 1 && net.lanes[right].next.size == 1 panic "one way on for each"
+    assert net.lanes[net.lanes[left].next[0]].turning == .Left panic "the left lane turns left"
+    assert net.lanes[net.lanes[right].next[0]].turning == .Right panic "the right one right"
+    assert net.lanes[testAt(net, -60.0, 1.75, 1.0, 0.0)].next.size == 1 panic "nobody turns into a road that only comes"
+}
+
+test "a roundabout is driven to the right, and left at every mouth" {
+    var world: World = .()
+    testJunction(world, 2, 20.0)
+    testRoad(world, [0.0, 0.0, 120.0, 0.0, 0.0, 20.0], .())
+    testRoad(world, [20.0, 0.0, 0.0, 120.0, 0.0, 0.0], .())
+    testRoad(world, [0.0, 0.0, -20.0, 0.0, 0.0, -120.0], .())
+    fin net = buildLaneGraph(world)
+    testSeams(net)
+    fin from = testAt(net, 1.75, 60.0, 0.0, -1.0)
+    fin east = net.route(from, testAt(net, 60.0, 1.75, 1.0, 0.0))
+    fin north = net.route(from, testAt(net, 1.75, -60.0, 0.0, -1.0))
+    fin back = net.route(from, testAt(net, -1.75, 60.0, 0.0, 1.0))
+    fin longer = east.size > 0 && north.size > east.size && back.size > north.size
+    assert longer panic "the first exit is the nearest: ${east.size}, ${north.size}, ${back.size}"
+    fin line = net.lineAlong(back)
+    assert absValue(line.nearest(.(-16.0, 0.0, 0.0)).distance) < 1.5 panic "all around the island to turn back"
+    assert net.lineAlong(east).nearest(.(-16.0, 0.0, 0.0)).distance > 10.0 panic "but not to turn right"
+}
+
+test "roads that end where another begins go on into it" {
+    var world: World = .()
+    testRoad(world, [0.0, 0.0, 0.0, 0.0, 0.0, -100.0], .())
+    testRoad(world, [0.0, 0.0, -100.0, 0.0, 0.0, -200.0], .())
+    fin net = buildLaneGraph(world)
+    testSeams(net)
+    assert net.lanes.size == 4 && net.route(0, 2).size == 2 && net.route(3, 1).size == 2 panic "there and back"
+}

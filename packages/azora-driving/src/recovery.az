@@ -1,0 +1,216 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * Getting going again: out of a wall, out of a ditch, off its roof.
+ *
+ * A driver with a [Recovery] that means to go and does not backs up, with its
+ * wheels turned so that it faces the road again. If that does not help, or it is
+ * too far from its route to drive back, it is put back on the route, as a player
+ * who presses a key for it would be. Whoever asks for [PutBack] is told.
+ *
+ * @since 0.1.0
+ */
+module engine.driving.recovery
+
+import std.container.array
+import std.math
+import std.serializer::SerialIgnore
+import std.traits::Clone
+import engine.core
+import engine.driving.drivers
+import engine.driving.routes
+import engine.driving.stepping
+import engine.driving.traffic
+import engine.ecs
+import engine.math
+import engine.math.vec
+import engine.roads.trackline
+import engine.scene
+import engine.vehicles
+
+/** Gets itself out of where it is stuck. */
+@Experimental(since: "0.1")
+@Component
+@Inspectable(title: "Recovery", icon: "gamepad-2", category: "Driving", order: 48)
+pack Recovery derives Clone {
+    /** How long, in seconds, it tries to go on before it backs up. */
+    @Range(min: 0.2, max: 10.0, step: 0.1)
+    var patience: Double = 1.5
+    /** How long it backs up, in seconds. */
+    @Range(min: 0.2, max: 5.0, step: 0.1)
+    var backing: Double = 1.4
+    /** How often it backs up before it is put back on its route; 0 for as often as it takes. */
+    @Range(min: 0.0, max: 10.0, step: 1.0)
+    var tries: Int = 2
+    /** Farther than this from its route, in metres, it is put back without a try, as it is when it lies on its roof. */
+    @Range(min: 5.0, max: 200.0, step: 1.0)
+    var lost: Double = 25.0
+    /** For how long it has been stuck, for how long it still backs up, and how often it has. */
+    @SerialIgnore
+    var stuck: Double = 0.0
+    @SerialIgnore
+    var left: Double = 0.0
+    @SerialIgnore
+    var tried: Int = 0
+    /** For how long it has been getting on well. */
+    @SerialIgnore
+    var fine: Double = 0.0
+    @SerialIgnore
+    var wantsBack: Bool = false
+}
+
+impl Recovery {
+    /** Forgets what it was stuck in: it was put somewhere else. */
+    func !.rest() {
+        self.stuck = 0.0
+        self.left = 0.0
+        self.tried = 0
+        self.fine = 0.0
+        self.wantsBack = false
+    }
+}
+
+/** A vehicle was put back on its route; an event of the world. */
+@Experimental(since: "0.1")
+pack PutBack derives Clone {
+    var who: Entity
+    var place: Vec3
+}
+
+/** Slower than this, in metres a second, is not getting on. */
+inline fin gettingOn = 1.0
+/** How fast a driver backs up, in metres a second. */
+inline fin backingSpeed = 4.0
+
+/** Backs up who is stuck. */
+@System(phase: .FixedUpdate, inSet: "AdjustPlan", runAfter: "PlanDrive, keepAway")
+func backOut(world: World!, drivers: @query [Recovery!, Nearby&, DrivePlan!, Vehicle&] without HeldVehicle) {
+    if !hasResource<Traffic>(world) || drivingPaused(world) then return
+    let traffic = borrowResource<Traffic>(world)
+    fin step = world.fixedTimestep
+    drivers.unpack { who, recovery, near, plan, state ->
+        if near.me >= 0 {
+            fin lost = traffic.cars[near.me].route >= 0 && farAway(world, who, recovery.lost)
+            fin over = vehicleQuat(state).rotate(.(0.0, 1.0, 0.0)).y < 0.3
+            decide(recovery, plan, traffic.cars[near.me].speed, lost || over, step)
+        }
+    }
+}
+
+/** Whether [who] is more than [far] metres from its route. */
+func farAway(world: World&, who: Entity, far: Double): Bool =
+    world.has<RouteFollower>(who) && world.get<RouteFollower>(who).distance > far
+
+/** Whether somebody who goes at [speed] and means [plan] is stuck, and what it does about it, for one [step]. */
+func decide(recovery: Recovery!, plan: DrivePlan!, speed: Double, helpless: Bool, step: Double) {
+    if recovery.left > 0.0 {
+        recovery.left -= step
+        plan.speed = -backingSpeed
+        return
+    }
+    fin still = plan.speed > gettingOn && absValue(speed) < gettingOn
+    recovery.stuck = if still || helpless then recovery.stuck + step else 0.0
+    recovery.fine = if still || helpless then 0.0 else recovery.fine + step
+    if recovery.fine > 3.0 then recovery.tried = 0
+    if recovery.stuck < recovery.patience then return
+    recovery.stuck = 0.0
+    if helpless || (recovery.tries > 0 && recovery.tried >= recovery.tries) {
+        recovery.wantsBack = true
+        return
+    }
+    recovery.tried++
+    recovery.left = recovery.backing
+}
+
+/** Puts back who asked for it, once there is room. */
+@System(phase: .FixedUpdate, inSet: "RecoverDrivers", runAfter: "SolveContacts")
+func putBackLost(world: World!, drivers: @query [Recovery&, RouteFollower&]) {
+    for driver in drivers.entities() {
+        if world.get<Recovery>(driver).wantsBack && putOnRoute(world, driver) then world.edit<Recovery>(driver).rest()
+    }
+}
+
+/**
+ * Puts [vehicle] on its route where it is nearest, facing along it, at rest.
+ * Answers whether it was: not while somebody is in that place, and never where it
+ * has no route. A game calls it for a player who asks to be put back, too.
+ */
+@Experimental(since: "0.1")
+func putOnRoute(world: World!, vehicle: Entity): Bool {
+    if !hasResource<Routes>(world) || !world.has<RouteFollower>(vehicle) then return false
+    fin follower = world.get<RouteFollower>(vehicle).clone()
+    fin number = routeOf(borrowResource<Routes>(world), follower)
+    if number < 0 || follower.along < 0.0 then return false
+    fin aside = borrowResource<Routes>(world).list[number].placeOf(follower, follower.along)
+    return putAlong(world, vehicle, number, follower.along, aside)
+}
+
+/**
+ * Puts [vehicle] on route [number] of [Routes], [along] metres from its beginning
+ * and [aside] to the right of its middle, facing along it, at rest. Answers
+ * whether it was: not while somebody is in that place.
+ */
+@Experimental(since: "0.1")
+func putAlong(world: World!, vehicle: Entity, number: Int, along: Double, aside: Double): Bool {
+    let route = borrowResource<Routes>(world).list[number].&
+    fin place = route.line.pointBeside(along, aside)
+    fin way = route.line.directionAt(along)
+    if !roomAt(world, place, vehicle) then return false
+    putVehicle(world, vehicle, place.clone(), headingOf(way))
+    world.send<PutBack>(.(vehicle, place))
+    return true
+}
+
+/** Whether nobody but [who] is within a car's length of [place], or about to be. */
+func roomAt(world: World!, place: Vec3&, who: Entity): Bool {
+    if !hasResource<Traffic>(world) then return true
+    for car in borrowResource<Traffic>(world).cars {
+        if car.entity == who then continue
+        fin soon = car.position + car.velocity.scale(1.0)
+        if car.position.distanceTo(place) < 8.0 || soon.distanceTo(place) < 8.0 then return false
+    }
+    return true
+}
+
+test "who is stuck backs up, twice, and then asks to be put back" {
+    var recovery: Recovery = .()
+    var plan: DrivePlan = .()
+    var backed = 0
+    var before = false
+    for step: Int in 0..<600 {
+        plan.speed = 20.0
+        decide(recovery, plan, 0.0, false, 1.0 / 60.0)
+        fin backs = plan.speed < 0.0
+        if backs && !before then backed++
+        before = backs
+        if recovery.wantsBack then break
+    }
+    assert backed == 2 && recovery.wantsBack panic "backed up ${backed} times"
+}
+
+test "who stands because it means to is not stuck" {
+    var recovery: Recovery = .()
+    var plan: DrivePlan = .()
+    for step: Int in 0..<600 {
+        plan.speed = 0.0
+        decide(recovery, plan, 0.0, false, 1.0 / 60.0)
+    }
+    assert plan.speed == 0.0 && !recovery.wantsBack && recovery.tried == 0 panic "left alone"
+    // On its roof it is, whatever it means.
+    for step: Int in 0..<120 then decide(recovery, plan, 0.0, true, 1.0 / 60.0)
+    assert recovery.wantsBack panic "helpless"
+}

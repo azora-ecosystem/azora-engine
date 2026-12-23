@@ -1,0 +1,306 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * How two boxes turned any way meet on their way through one step.
+ *
+ * [meetBoxes] looks at the whole way both have gone, not only at where they
+ * ended: two that were apart and passed through each other within the step have
+ * still met, at the moment and on the faces they really met on. That is what
+ * keeps a crash at three hundred kilometres an hour from being missed, or from
+ * throwing the cars out on the wrong side.
+ *
+ * Two boxes are apart as long as some direction shows a gap between them. It is
+ * enough to look along the faces of both and across their edges.
+ *
+ * @since 0.1.0
+ */
+module engine.physics.d3.boxes
+
+import std.container.array
+import std.math
+import std.traits::Clone
+import engine.core
+import engine.math.quat
+import engine.math.vec
+import engine.physics.core
+import engine.physics.d3
+
+/** How far an edge has to be ahead of the faces, in metres, before it is an edge that was hit. */
+inline fin edgeLead = 0.02
+
+/** A box in the world, turned any way. */
+@Experimental(since: "0.1")
+pack TurnedBox derives Clone {
+    var center: Vec3
+    /** Its own axes in the world, each one long. */
+    var right: Vec3
+    var up: Vec3
+    var back: Vec3
+    /** Half its size along each. */
+    var half: Vec3
+}
+
+/** A box of half the size [half] around [center], turned by [rotation]. */
+@Experimental(since: "0.1")
+func turnedBox(center: Vec3, rotation: Quat&, half: Vec3): TurnedBox = .(
+    center
+    rotation.rotate(.(1.0, 0.0, 0.0))
+    rotation.rotate(.(0.0, 1.0, 0.0))
+    rotation.rotate(.(0.0, 0.0, 1.0))
+    half
+)
+
+impl TurnedBox {
+    /** Its own axis [index]: 0 to the right, 1 up, 2 back. */
+    func &.axis(index: Int): Vec3 = if index == 0 then self.right else if index == 1 then self.up else self.back
+
+    /** Half its size along [index]. */
+    func &.halfAlong(index: Int): Double =
+        if index == 0 then self.half.x else if index == 1 then self.half.y else self.half.z
+
+    /** How far it reaches from its center along [direction], one long. */
+    func &.reachAlong(direction: Vec3&): Double = absReal(self.right.dot(direction)) * self.half.x +
+        absReal(self.up.dot(direction)) * self.half.y + absReal(self.back.dot(direction)) * self.half.z
+
+    /** The same box, gone [way] from here. */
+    func &.movedBy(way: Vec3&): TurnedBox = .(self.center + way, self.right, self.up, self.back, self.half)
+
+    /** The point of the box farthest along [direction]. */
+    func &.farthest(direction: Vec3&): Vec3 = self.center +
+        self.right * (if self.right.dot(direction) < 0.0 then -self.half.x else self.half.x) +
+        self.up * (if self.up.dot(direction) < 0.0 then -self.half.y else self.half.y) +
+        self.back * (if self.back.dot(direction) < 0.0 then -self.half.z else self.half.z)
+
+    /** What the box needs of the world while it goes [way], with [margin] around it. */
+    func &.roomFor(way: Vec3&, margin: Double = 0.0): Aabb3D {
+        fin reach: Vec3 = .(
+            self.reachAlong(.(1.0, 0.0, 0.0)) + margin
+            self.reachAlong(.(0.0, 1.0, 0.0)) + margin
+            self.reachAlong(.(0.0, 0.0, 1.0)) + margin
+        )
+        fin end = self.center + way
+        return .(
+            .(
+                realMinOf(self.center.x, end.x) - reach.x
+                realMinOf(self.center.y, end.y) - reach.y
+                realMinOf(self.center.z, end.z) - reach.z
+            ),
+            .(
+                realMaxOf(self.center.x, end.x) + reach.x
+                realMaxOf(self.center.y, end.y) + reach.y
+                realMaxOf(self.center.z, end.z) + reach.z
+            )
+        )
+    }
+}
+
+/** Two boxes that met. */
+@Experimental(since: "0.1")
+pack BoxMeeting derives Clone {
+    /** Out of the second box and into the first, one long. */
+    var normal: Vec3
+    /** How much of the step had gone by when they met; 0 where they touched before it. */
+    var time: Double
+    /** How far each is in the other at the end of the step, along the normal; below zero, how far apart. */
+    var depth: Double
+    /** Where they touch at that moment, in the world. */
+    var points: Array<Vec3>
+}
+
+/** The search for the direction two boxes met along. */
+pack MeetingSearch derives Clone {
+    /** Whether some direction shows a gap for the whole of the step. */
+    var apart: Bool = false
+    /** When the last gap closed, and when the first opens again, in parts of the step. */
+    var enter: Double = -1000000000.0
+    var exit: Double = 1000000000.0
+    /** The direction whose gap closed last, or the shortest way out for two already in each other. */
+    var normal: Vec3 = ::zero
+    var best: Double = -1000000000.0
+    var overlap: Double = 1000000000.0
+    /** Whose face it is: 0 to 2 the first box's axes, 3 to 5 the second's, 6 an edge of each. */
+    var face: Int = -1
+}
+
+impl MeetingSearch {
+    /**
+     * Looks along [direction], one long, for a gap. [apartness] is how far the
+     * first center is ahead of the second along it, [speed] how much that
+     * changes in the step, and [reach] where the boxes touch.
+     */
+    func !.along(direction: Vec3&, apartness: Double, speed: Double, reach: Double, face: Int) {
+        var from: Double = -1000000000.0
+        var until: Double = 1000000000.0
+        if absReal(speed) < 0.000000001 {
+            if absReal(apartness) > reach then self.apart = true
+        } else {
+            fin near = (-reach - apartness) / speed
+            fin far = (reach - apartness) / speed
+            from = realMinOf(near, far)
+            until = realMaxOf(near, far)
+        }
+        self.enter = realMaxOf(self.enter, from)
+        self.exit = realMinOf(self.exit, until)
+        if self.enter > self.exit || self.enter > 1.0 || self.exit < 0.0 then self.apart = true
+        if self.apart then return
+        // An edge has to lead by a clear distance: seen along one nearly parallel to a face, it is that face.
+        fin lead: Double = if face < 6 then 0.0 else edgeLead
+        fin side = if apartness < 0.0 then -direction else direction.clone()
+        fin overlap = reach - absReal(apartness)
+        if from > 0.0 {
+            if (from - self.best) * absReal(speed) > lead {
+                self.best = from
+                self.normal = side.clone()
+                self.face = face
+            }
+        } else if self.best <= 0.0 && overlap + lead < self.overlap {
+            self.overlap = overlap
+            self.normal = side.clone()
+            self.face = face
+        }
+    }
+}
+
+/**
+ * How [a], gone [moveA] in a step, meets [b], gone [moveB]; both are given where
+ * they began. Null where a gap stays between them all along.
+ */
+@Experimental(since: "0.1")
+func meetBoxes(a: TurnedBox&, b: TurnedBox&, moveA: Vec3&, moveB: Vec3&): BoxMeeting? {
+    fin between = a.center - b.center
+    fin motion = moveA - moveB
+    var search: MeetingSearch = .()
+    for i: Int in 0..<6 {
+        fin direction = if i < 3 then a.axis(i) else b.axis(i - 3)
+        search.along(direction, between.dot(direction), motion.dot(direction),
+            a.reachAlong(direction) + b.reachAlong(direction), i)
+        if search.apart then return null
+    }
+    for i: Int in 0..<9 {
+        fin across = a.axis(i / 3).cross(b.axis(i % 3))
+        fin length = across.length
+        // Two edges that run the same way show nothing the faces have not.
+        if length < 0.01 then continue
+        fin direction = across / length
+        search.along(direction, between.dot(direction), motion.dot(direction),
+            a.reachAlong(direction) + b.reachAlong(direction), 6)
+        if search.apart then return null
+    }
+    fin normal = search.normal.clone()
+    fin time = realClamp01(search.best)
+    fin depth = a.reachAlong(normal) + b.reachAlong(normal) - (between + motion).dot(normal)
+    fin hereA = a.movedBy(moveA * time)
+    fin hereB = b.movedBy(moveB * time)
+    var points: Array<Vec3> = []
+    if search.face < 3 then points = facePoints(hereA, search.face, -normal, hereB)
+    else if search.face < 6 then points = facePoints(hereB, search.face - 3, normal, hereA)
+    // An edge, or a corner that only just reaches: half way between what each has farthest into the other.
+    if points.size == 0 then points.add((hereA.farthest(-normal) + hereB.farthest(normal)) * 0.5)
+    return BoxMeeting(normal, time, depth, take points)
+}
+
+/**
+ * Where [other] lies against the face of [box] along its axis [index] that
+ * looks along [outward]: the corners of what the two faces share.
+ */
+func facePoints(box: TurnedBox&, index: Int, outward: Vec3&, other: TurnedBox&): Array<Vec3> {
+    // The face of the other box that looks back the most.
+    var facing = 0
+    for i: Int in 1..<3 {
+        if absReal(other.axis(i).dot(outward)) > absReal(other.axis(facing).dot(outward)) then facing = i
+    }
+    fin toward = other.axis(facing)
+    fin depth = other.halfAlong(facing)
+    fin middle = other.center + toward * (if toward.dot(outward) > 0.0 then -depth else depth)
+    fin wide = other.axis((facing + 1) % 3) * other.halfAlong((facing + 1) % 3)
+    fin tall = other.axis((facing + 2) % 3) * other.halfAlong((facing + 2) % 3)
+    var corners: Array<Vec3> = [middle + wide + tall, middle - wide + tall, middle - wide - tall, middle + wide - tall]
+    for turn: Int in 1..<3 {
+        fin side = box.axis((index + turn) % 3)
+        fin reach = box.halfAlong((index + turn) % 3)
+        fin at = box.center.dot(side)
+        corners = cutBelow(corners, side, at + reach)
+        corners = cutBelow(corners, -side, reach - at)
+    }
+    fin surface = box.center.dot(outward) + box.halfAlong(index)
+    var points: Array<Vec3> = []
+    for corner in corners {
+        fin gap = corner.dot(outward) - surface
+        // Half way between the two faces, where neither is favoured.
+        if gap < contactSkin then points.add(corner - outward * (gap * 0.5))
+    }
+    return points
+}
+
+/** How far apart two faces may be, in metres, and still hold each other there. */
+inline fin contactSkin = 0.02
+
+/** What is left of the outline [corners] below [limit] along [direction]. */
+func cutBelow(corners: Array<Vec3>&, direction: Vec3&, limit: Double): Array<Vec3> {
+    var kept: Array<Vec3> = []
+    for i: Int in 0..<corners.size {
+        fin next = if i + 1 == corners.size then 0 else i + 1
+        fin here = corners[i].dot(direction) - limit
+        fin there = corners[next].dot(direction) - limit
+        if here <= 0.0 then kept.add(corners[i].clone())
+        if (here < 0.0 && there > 0.0) || (here > 0.0 && there < 0.0)
+        then kept.add(corners[i] + (corners[next] - corners[i]) * (here / (here - there)))
+    }
+    return kept
+}
+
+test scope {
+    /** A box the size of a car around a point of the ground, its nose [degrees] to the left of -Z. */
+    func testCar(x: Double, z: Double, degrees: Double = 0.0): TurnedBox =
+        turnedBox(.(x, 0.5, z), quatAxisAngle(.(0.0, 1.0, 0.0), degrees * 0.017453292519943), .(0.9, 0.5, 2.0))
+
+    /** No meeting at all: nothing asked of it holds. */
+    func missed(): BoxMeeting = .(::zero, -1.0, 0.0, [])
+}
+
+test "boxes with a gap between them do not meet" {
+    assert meetBoxes(testCar(0.0, 0.0), testCar(1.9, 0.0), ::zero, ::zero) == null panic "ten centimetres apart"
+    assert meetBoxes(testCar(0.0, 0.0), testCar(2.6, 2.6, -45.0), ::zero, ::zero) == null panic "corner to corner"
+    assert meetBoxes(testCar(0.0, 0.0), testCar(5.0, 0.0), .(3.0, 0.0, 0.0), ::zero) == null panic "it stops short"
+}
+
+test "a car that runs into another in the step meets its rear" {
+    // It would end up beyond the other: 100 m/s for a thirtieth of a second.
+    fin hit = meetBoxes(testCar(0.0, 5.0), testCar(0.0, 0.0), .(0.0, 0.0, -3.3333), ::zero) ?? missed()
+    assert absReal(hit.normal.z - 1.0) < 0.000001 panic "out of the rear: ${hit.normal.z}"
+    assert absReal(hit.time - 0.3) < 0.0001 panic "after a metre: ${hit.time}"
+    assert absReal(hit.depth - 2.3333) < 0.0001 panic "how far it went on: ${hit.depth}"
+    assert hit.points.size == 4 panic "the corners of both bumpers: ${hit.points.size}"
+    for point in hit.points then assert absReal(point.z - 2.0) < 0.0001 panic "on the bumper: ${point.z}"
+}
+
+test "one that passes right through is still met on the side it came from" {
+    fin hit = meetBoxes(testCar(0.0, 5.0), testCar(0.0, 0.0), .(0.0, 0.0, -12.0), ::zero) ?? missed()
+    assert hit.normal.z > 0.99 && hit.depth > 10.9 panic "back where it came from: ${hit.depth}"
+}
+
+test "side by side is the shorter way out" {
+    fin hit = meetBoxes(testCar(0.0, 0.0), testCar(1.75, 0.8), ::zero, ::zero) ?? missed()
+    assert hit.normal.x < -0.99 && absReal(hit.depth - 0.05) < 0.0001 && hit.time == 0.0 panic "${hit.depth}"
+    for point in hit.points then assert point.z > -1.21 && point.z < 2.01 panic "where both have a side: ${point.z}"
+}
+
+test "a corner is hit at the corner" {
+    fin hit = meetBoxes(testCar(0.0, 4.6, 30.0), testCar(0.0, 0.0), .(0.0, 0.0, -1.0), ::zero) ?? missed()
+    assert hit.normal.z > 0.99 panic "on the flat face: ${hit.normal.x}, ${hit.normal.z}"
+    for point in hit.points then assert absReal(point.x) > 0.1 panic "one front corner only: ${point.x}"
+}

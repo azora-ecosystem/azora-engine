@@ -1,0 +1,332 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * A race: a course, those who take part, and how it begins and ends.
+ *
+ * ```azora
+ * fin race = world.spawnNamed("Grand Prix")
+ * world.insert(race, RaceCourse(line: "Race Course", laps: 3))
+ * world.insert(race, StartingGrid())
+ * for car in cars then world.insert(car, Racer())
+ * ```
+ *
+ * The racers are put on the grid and held there while the clock counts down,
+ * then let go. Whoever they are driven by, a player or a `DriverSkill`, counts
+ * the same. A racer that follows no route of its own follows the course.
+ *
+ * What happens is told by events: [RaceStarted], [GatePassed], [LapCompleted],
+ * [RacerFinished] and [RaceOver]. What a race is for - money, a next level, a
+ * pursuit - is the game's to say. A race round a circuit, one from here to there,
+ * and a time trial of one racer are all this.
+ *
+ * @since 0.1.0
+ */
+module engine.driving.race
+
+import std.container.array
+import std.math
+import std.serializer::SerialIgnore
+import std.traits::{Clone, Copy}
+import engine.core
+import engine.driving.drivers
+import engine.driving.gates
+import engine.driving.grid
+import engine.driving.recovery
+import engine.driving.routes
+import engine.driving.stepping
+import engine.driving.traffic
+import engine.ecs
+import engine.math
+import engine.roads.trackline
+import engine.scene
+import engine.vehicles
+
+/** What a race is doing. */
+@Experimental(since: "0.1")
+@SceneEnum
+enum RaceStage: Int {
+    /** Its racers are not lined up yet. */
+    Waiting(0)
+    /** They are held at the start while the clock counts down. */
+    Countdown(1)
+    Running(2)
+    /** All who still take part have finished. */
+    Over(3)
+}
+
+/** A race along a road or a `DrivingLine`. */
+@Experimental(since: "0.1")
+@Component
+@Inspectable(title: "Race Course", icon: "flag", category: "Racing", order: 60)
+pack RaceCourse derives Clone {
+    /** The name of what it goes along. */
+    var line: String = ""
+    var backwards: Bool = false
+    /** How often around. A road that is not closed is driven once, from its start to near its end. */
+    @Range(min: 1.0, max: 100.0, step: 1.0)
+    var laps: Int = 3
+    /** How many gates there are between the start and the finish, where the scene has no `RaceGate`. */
+    @Range(min: 0.0, max: 64.0, step: 1.0)
+    var gates: Int = 4
+    /** Where on the line it starts, in metres. */
+    @Range(min: 0.0, max: 100000.0, step: 1.0)
+    var start: Double = 0.0
+    /** How long the racers are held at the start, in seconds. */
+    @Range(min: 0.0, max: 60.0, step: 0.5)
+    var countdown: Double = 3.0
+    /** Whether it begins by itself; a game that begins it otherwise calls [startRace]. */
+    var begins: Bool = true
+    /** How fast those who drive themselves go on once they have finished, in metres a second. */
+    @Range(min: 0.0, max: 100.0, step: 1.0)
+    var afterwards: Double = 15.0
+    @SerialIgnore
+    var stage: RaceStage = .Waiting
+    /** Seconds since the start; below zero while they are held. */
+    @SerialIgnore
+    var clock: Double = 0.0
+    /** Where its gates are, in metres from the beginning of the route, the starting line first. */
+    @SerialIgnore
+    var posts: Array<Double> = []
+    /** How many have finished. */
+    @SerialIgnore
+    var finished: Int = 0
+}
+
+/** Takes part in a race. */
+@Experimental(since: "0.1")
+@Component
+@Inspectable(title: "Racer", icon: "flag", category: "Racing", order: 63)
+pack Racer derives Clone {
+    /** The name of the [RaceCourse]; empty for the first there is. */
+    var race: String = ""
+    /** Who stands before whom on the grid: the lower the farther in front. */
+    @Range(min: 0.0, max: 1000.0, step: 1.0)
+    var slot: Int = 0
+    /** Which one it is, counting from one. */
+    @SerialIgnore
+    var place: Int = 0
+    /** Which lap it is on, counting from one. */
+    @SerialIgnore
+    var lap: Int = 1
+    /** How many gates it has passed; the first is the starting line. */
+    @SerialIgnore
+    var passed: Int = 0
+    /** Where on the course it is: metres from its beginning, and to the right of its middle. */
+    @SerialIgnore
+    var along: Double = -1.0
+    @SerialIgnore
+    var beside: Double = 0.0
+    /** How much of the race it has done, in metres; what a gate was missed for does not count. */
+    @SerialIgnore
+    var covered: Double = 0.0
+    /** How far, in metres, the one before it is ahead; 0 for the first. */
+    @SerialIgnore
+    var behind: Double = 0.0
+    /** When it began the lap it is on, and how long its last and its best took, in seconds. */
+    @SerialIgnore
+    var lapBegan: Double = 0.0
+    @SerialIgnore
+    var lastLap: Double = 0.0
+    @SerialIgnore
+    var bestLap: Double = 0.0
+    /** When it finished, in seconds since the start; below zero until then. */
+    @SerialIgnore
+    var finishedAt: Double = -1.0
+    /** Whether it goes the wrong way, and whether it went past a gate and not through it. */
+    @SerialIgnore
+    var wrongWay: Bool = false
+    @SerialIgnore
+    var missedGate: Bool = false
+}
+
+impl RaceCourse {
+    /** How many gates a racer passes from start to finish, both counted. */
+    func &.allGates(closed: Bool): Int = if closed then self.laps * self.posts.size + 1 else self.posts.size
+}
+
+impl Racer {
+    prop &.finished: Bool = self.finishedAt >= 0.0
+}
+
+/** The racers of [race] were let go. */
+@Experimental(since: "0.1")
+pack RaceStarted { var race: Entity }
+
+/** [who] drove through a gate; the starting line is number 0. */
+@Experimental(since: "0.1")
+pack GatePassed {
+    var race: Entity
+    var who: Entity
+    var gate: Int
+    var lap: Int
+    /** When, in seconds since the start. */
+    var time: Double
+}
+
+/** [who] finished its lap number [lap], in [seconds]. */
+@Experimental(since: "0.1")
+pack LapCompleted {
+    var race: Entity
+    var who: Entity
+    var lap: Int
+    var seconds: Double
+    /** Whether it is the fastest of its own so far. */
+    var best: Bool
+}
+
+/** [who] finished the race. */
+@Experimental(since: "0.1")
+pack RacerFinished {
+    var race: Entity
+    var who: Entity
+    var place: Int
+    /** How long it took, in seconds since the start. */
+    var seconds: Double
+}
+
+/** Everybody who took part in [race] has finished. */
+@Experimental(since: "0.1")
+pack RaceOver { var race: Entity }
+
+/** The race [racer] takes part in, or invalid where there is no such race. */
+@Experimental(since: "0.1")
+func raceOf(world: World!, racer: Entity): Entity {
+    if !world.has<Racer>(racer) then return ::invalid
+    fin name = world.get<Racer>(racer).race
+    if name != "" {
+        fin named = namedEntity(world, name)
+        return if named.isValid && world.has<RaceCourse>(named) then named else ::invalid
+    }
+    for race in QueryOf<RaceCourse&>::provide(world).entities() then return race
+    return ::invalid
+}
+
+/** Those who take part in [race], who stands in front first. */
+@Experimental(since: "0.1")
+func racersOf(world: World!, race: Entity): Array<Entity> {
+    var racers: Array<Entity> = []
+    for racer in QueryOf<Racer&>::provide(world).entities() {
+        if raceOf(world, racer) != race then continue
+        fin slot = world.get<Racer>(racer).slot
+        // Those of one slot stay in the order they were made in.
+        var at = racers.size
+        racers.add(racer)
+        while at > 0 && world.get<Racer>(racers[at - 1]).slot > slot {
+            racers[at] = racers[at - 1]
+            at--
+        }
+        racers[at] = racer
+    }
+    return racers
+}
+
+/** The number in `Routes` of the route [race] goes along, or -1. */
+@Experimental(since: "0.1")
+func routeOfRace(world: World!, race: Entity): Int {
+    fin line = world.get<RaceCourse>(race).line
+    return if line == "" then -1 else routeNamed(world, line, world.get<RaceCourse>(race).backwards)
+}
+
+/**
+ * Has [race] begin again: its racers go back to the grid and are held, and the
+ * clock counts down. For a race that does not begin by itself, this begins it.
+ */
+@Experimental(since: "0.1")
+func startRace(world: World!, race: Entity) {
+    if !world.isAlive(race) || !world.has<RaceCourse>(race) then return
+    fin number = routeOfRace(world, race)
+    if number < 0 then return
+    fin racers = racersOf(world, race)
+    fin course = world.get<RaceCourse>(race).clone()
+    fin name = if world.has<Name>(race) then world.get<Name>(race).value else ""
+    fin route = borrowResource<Routes>(world).list[number].clone()
+    if route.line.empty then return
+    fin posts = gatesOn(world, route, name, course.start, course.gates)
+    for i: Int in 0..<racers.size {
+        fin racer = racers[i]
+        fin was = world.get<Racer>(racer).clone()
+        world.insert(racer, Racer(race: was.race, slot: was.slot, place: i + 1))
+        world.insert(racer, HeldVehicle())
+        if world.has<Recovery>(racer) then world.edit<Recovery>(racer).rest()
+        if !world.has<StartingGrid>(race) then continue
+        fin place = gridPlace(world.get<StartingGrid>(race).clone(), route, posts[0], i)
+        fin way = route.line.directionAt(place.along)
+        putVehicle(world, racer, route.line.pointBeside(place.along, place.aside), headingOf(way))
+        if world.has<RouteFollower>(racer) then world.edit<RouteFollower>(racer).along = -1.0
+    }
+    let edited = world.edit<RaceCourse>(race)
+    edited.posts = posts.clone()
+    edited.stage = .Countdown
+    edited.clock = -course.countdown
+    edited.finished = 0
+}
+
+/** Gives racers that follow nothing the course they race on. */
+@System(phase: .PreUpdate, inSet: "BindRacers", runAfter: "BringVehicles", runBefore: "GatherRoutes")
+func bindRacers(world: World!, racers: @query [Racer&, RouteFollower&] without LaneFollower) {
+    for racer in racers.entities() {
+        if world.get<RouteFollower>(racer).line != "" then continue
+        fin race = raceOf(world, racer)
+        if !race.isValid then continue
+        fin line = world.get<RaceCourse>(race).line
+        fin backwards = world.get<RaceCourse>(race).backwards
+        let follower = world.edit<RouteFollower>(racer)
+        follower.line = line
+        follower.backwards = backwards
+    }
+}
+
+/** Lines the racers up, counts down, and lets them go. */
+@System(phase: .FixedUpdate, inSet: "RunRace", runBefore: "SenseTraffic")
+func runRaces(world: World!, races: @query [RaceCourse&]) {
+    if drivingPaused(world) then return
+    for race in races.entities() {
+        fin stage = world.get<RaceCourse>(race).stage
+        if stage == .Waiting {
+            // Whoever is not a vehicle yet would miss the start.
+            if world.get<RaceCourse>(race).begins && allReady(world, race) then startRace(world, race)
+            continue
+        }
+        let course = world.edit<RaceCourse>(race)
+        course.clock += world.fixedTimestep
+        if stage != .Countdown || course.clock < 0.0 then continue
+        course.clock = 0.0
+        course.stage = .Running
+        for racer in racersOf(world, race) then world.remove<HeldVehicle>(racer)
+        world.send(RaceStarted(race))
+    }
+}
+
+/** Whether [race] has racers, and all of them are vehicles. */
+func allReady(world: World!, race: Entity): Bool {
+    fin racers = racersOf(world, race)
+    for racer in racers then if !world.has<Vehicle>(racer) then return false
+    return racers.size > 0
+}
+
+/** Has those who drive themselves slow down once they have finished. */
+@System(phase: .FixedUpdate, inSet: "AdjustPlan", runAfter: "PlanDrive", runBefore: "keepAway")
+func coolDown(world: World!, drivers: @query [Racer&, DrivePlan!]) {
+    for driver in drivers.entities() {
+        if !world.get<Racer>(driver).finished then continue
+        fin race = raceOf(world, driver)
+        if !race.isValid then continue
+        fin most = world.get<RaceCourse>(race).afterwards
+        let plan = world.edit<DrivePlan>(driver)
+        plan.speed = min(plan.speed, most)
+    }
+}

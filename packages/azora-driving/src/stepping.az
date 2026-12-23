@@ -1,0 +1,214 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * Vehicles as part of a scene: made, driven and drawn by systems.
+ *
+ * ```azora
+ * fin car = world.spawn()
+ * world.insert(car, Transform(translation: .(0.0, 1.0, 0.0)))
+ * world.insert(car, VehicleSetup(sport: true))
+ * world.insert(car, DrivenVehicle())
+ * …
+ * world.edit<DriveInput>(car).throttle = 1.0
+ * ```
+ *
+ * Whoever drives writes the vehicle's `DriveInput`: a player's keys, an AI, a
+ * recording. In every fixed step all vehicles are stepped by it, `StepVehicles`,
+ * and then run into each other, `SolveContacts`, which tells whoever asks for
+ * `VehicleHit`. They are drawn between the last two steps. The scene's `Gravity`
+ * pulls them down, and they stand on the `Ground` resource.
+ *
+ * A vehicle whose own system calls `simulateVehicle` has no [DriveInput]: with
+ * one it would be stepped twice.
+ *
+ * `Ground.around` stays empty in a game where vehicles drive themselves far from
+ * the player: the ground is loaded around one entity only, and there is none
+ * under who is far from it.
+ *
+ * @since 0.1.0
+ */
+module engine.driving.stepping
+
+import std.container.array
+import std.math
+import std.traits::Clone
+import engine.core
+import engine.ecs
+import engine.gameplay.ground
+import engine.gameplay.session
+import engine.landscape.collision::{CollisionSurface, castLandscape}
+import engine.landscape.staticcollision::prepareSolidCollision
+import engine.math
+import engine.math.vec
+import engine.physics.core::sceneGravity
+import engine.physics.d3
+import engine.scene
+import engine.scene.transforms
+import engine.vehicles
+import engine.vehicles.crashes
+
+/**
+ * Becomes a vehicle where it stands, as its `VehicleSetup` says, once the scene
+ * is played, and is driven by its `DriveInput` from then on.
+ */
+@Experimental(since: "0.1")
+@Component
+@Inspectable(title: "Driven Vehicle", icon: "gamepad-2", category: "Driving", order: 40)
+pack DrivenVehicle derives Clone {
+    /** Stands on its wheels from the first step on, in place of dropping onto them. */
+    var settled: Bool = true
+}
+
+/**
+ * The drawn body of the [DrivenVehicle] it is a child of, in place of the plain
+ * one; the wheels take these meshes and still turn and steer.
+ */
+@Experimental(since: "0.1")
+@Component
+@Inspectable(title: "Vehicle Body", icon: "gamepad-2", category: "Driving", order: 41)
+pack VehicleBody derives Clone {
+    var tire: String = ""
+    var rim: String = ""
+}
+
+/** Stands on its brakes whatever its driver does, as before a start. */
+@Experimental(since: "0.1")
+@Component
+pack HeldVehicle derives Clone
+
+/** Whether time stands still for whoever drives. */
+@Experimental(since: "0.1")
+func drivingPaused(world: World&): Bool =
+    hasResource<Session>(world) && borrowResource<Session>(world).state == .Paused
+
+/** Takes the ground out of [world], for what needs both. Give it back with `insertResource`. */
+func takeGround(world: World!): Ground {
+    if hasResource<Ground>(world) then return takeResource<Ground>(world)
+    return .()
+}
+
+/** Makes vehicles of what was placed as one. */
+@System(phase: .PreUpdate, inSet: "BringVehicles", runAfter: "GatherGround")
+func bringVehicles(world: World!, waiting: @query [DrivenVehicle&, Transform&] without Vehicle) {
+    fin placed = waiting.entities()
+    if placed.size == 0 then return
+    var ground = takeGround(world)
+    for entity in placed {
+        prepareSolidCollision(world, ground.root, worldPosition(world, entity), -1)
+        bringVehicle(world, entity, ground.surfaces)
+    }
+    insertResource(world, take ground)
+}
+
+/** Makes the vehicle [entity] was placed as. */
+func bringVehicle(world: World!, entity: Entity, surfaces: Array<CollisionSurface>&) {
+    fin named = world.has<Name>(entity)
+    fin name = if named then world.get<Name>(entity).value else ""
+    var bodies: Array<Entity> = []
+    for child in world.childrenOf(entity) then if world.has<VehicleBody>(child) then bodies.add(child)
+    makeVehicle(world, entity, entity, surfaces)
+    // It drives through the world, not along with what it was placed under.
+    world.removeParent(entity)
+    if named then world.insert(entity, Name(name))
+    for body in bodies {
+        fin look = world.get<VehicleBody>(body).clone()
+        mountVehicleBody(world, entity, body, look.tire, look.rim)
+    }
+    if !world.has<DriveInput>(entity) then world.insert(entity, DriveInput())
+    if world.get<DrivenVehicle>(entity).settled
+    then settleVehicle(world, entity, surfaces, gravity3d(sceneGravity(world)))
+}
+
+/** Loads what is solid around the vehicles, those of one vehicle in a frame. */
+@System(phase: .PreUpdate, runAfter: "BringVehicles")
+func surroundVehicles(world: World!, vehicles: @query [DriveInput&, Transform3D&]) {
+    fin driven = vehicles.entities()
+    if driven.size == 0 || !hasResource<Ground>(world) then return
+    fin root = borrowResource<Ground>(world).root
+    fin around = world.get<Transform3D>(driven[world.tick % driven.size]).position.clone()
+    prepareSolidCollision(world, root, around)
+}
+
+/** Steps every vehicle by what its driver does. */
+@System(phase: .FixedUpdate, inSet: "StepVehicles", runAfter: "ApplyDrive")
+func stepVehicles(world: World!, vehicles: @query [DriveInput&, Vehicle&]) {
+    fin driven = vehicles.entities()
+    if driven.size == 0 || drivingPaused(world) then return
+    var ground = takeGround(world)
+    fin gravity = gravity3d(sceneGravity(world))
+    for vehicle in driven {
+        fin input = if world.has<HeldVehicle>(vehicle)
+            then DriveInput(brake: true, footBrake: 1.0)
+            else world.get<DriveInput>(vehicle).clone()
+        simulateVehicle(world, vehicle, ground.surfaces, input, gravity, world.fixedTimestep)
+    }
+    insertResource(world, take ground)
+}
+
+/** Has the vehicles run into each other, and tells who did. */
+@System(phase: .FixedUpdate, inSet: "SolveContacts", runAfter: "StepVehicles")
+func solveContacts(world: World!, vehicles: @query [DriveInput&, Vehicle&]) {
+    if drivingPaused(world) then return
+    for hit in collideVehicles(world, vehicles.entities()) then world.send<VehicleHit>(hit.clone())
+}
+
+/** Draws the vehicles between their last two steps. */
+@System(phase: .Update, inSet: "PresentVehicles")
+func presentVehicles(world: World!, vehicles: @query [DriveInput&, Vehicle&]) {
+    fin blend = world.fixedAccumulator / world.fixedTimestep
+    for vehicle in vehicles.entities() then presentVehicle(world, vehicle, blend)
+}
+
+/** The yaw, in radians, of who faces along [way]. */
+@Experimental(since: "0.1")
+func headingOf(way: Vec3&): Double = atan2(-way.x, -way.z)
+
+/**
+ * Puts [vehicle] down at [position] on the ground there, facing [yaw] in
+ * radians, at rest.
+ */
+@Experimental(since: "0.1")
+func putVehicle(world: World!, vehicle: Entity, position: Vec3, yaw: Double) {
+    if !world.isAlive(vehicle) || !world.has<Vehicle>(vehicle) then return
+    var ground = takeGround(world)
+    fin parts = world.get<Vehicle>(vehicle).clone()
+    fin config = configuredVehicle(world, vehicle, if parts.motorcycle then .Motorcycle else .Car)
+    var at = position.clone()
+    fin under = castLandscape(ground.surfaces, at + Vec3(0.0, 2.0, 0.0), .(0.0, -1.0, 0.0), 60.0)
+    fin setup = world.get<VehicleSetup>(vehicle).clone()
+    if under.hit then at.y = under.py + rideHeight(config) + 0.05
+    else if ground.surfaces.size == 0 && setup.flatGround then at.y = setup.floorHeight + rideHeight(config) + 0.05
+    fin facing = headingQuat(yaw)
+    // Its drawn parts and its engine stay; how it moved does not.
+    var state = parts.clone()
+    storeQuat(state, facing)
+    state.yaw = yaw
+    state.pitch = 0.0
+    state.roll = 0.0
+    state.steer = 0.0
+    state.speed = 0.0
+    state.pedal = 0.0
+    state.rearSlip = 0.0
+    state.upsideDown = 0.0
+    state.gear = 1
+    state.wheels = freshWheels(config)
+    rememberPose(state, at + Vec3(0.0, config.centerOfMassDrop, 0.0), facing, true)
+    world.insert(vehicle, take state)
+    world.insert(vehicle, Transform3D(at.clone(), .(0.0, yaw, 0.0), .(1.0, 1.0, 1.0)))
+    world.insert(vehicle, velocity3d(.(0.0, 0.0, 0.0)))
+    insertResource(world, take ground)
+}

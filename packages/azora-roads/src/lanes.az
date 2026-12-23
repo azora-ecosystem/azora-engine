@@ -1,0 +1,289 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * The lanes of the scene's roads, and where each leads.
+ *
+ * A [LaneGraph] is what anybody drives by who is not steered by hand: traffic,
+ * a navigation arrow, a chase. Each [Lane] goes one way, knows which lanes
+ * follow it and which run beside it the same way, and is a [TrackLine], so its
+ * length, its bends and the place nearest to a car are there to ask for.
+ *
+ * `buildLaneGraph` of `engine.roads.lanebuild` makes one of the splines and
+ * junctions a scene already has. A game may as well put one together by hand.
+ *
+ * @since 0.1.0
+ */
+module engine.roads.lanes
+
+import std.container.array
+import std.math
+import std.traits::{Copy, Clone}
+import engine.core
+import engine.ecs
+import engine.math
+import engine.math.vec
+import engine.roads.trackline
+
+/** What part of the road a lane is. */
+@Experimental(since: "0.1")
+enum LaneKind {
+    /** Along a road, between its junctions. */
+    Road
+    /** Across a junction, from one road to another. */
+    Crossing
+    /** A part of the ring of a roundabout. */
+    Ring
+}
+
+/** Which way a lane across a junction turns off. */
+@Experimental(since: "0.1")
+enum Turning { Straight Left Right }
+
+/** One lane, in the direction it is driven. */
+@Experimental(since: "0.1")
+pack Lane derives Clone {
+    /** The road or the junction it is a part of. */
+    var owner: Entity = ::invalid
+    var kind: LaneKind = .Road
+    var turning: Turning = .Straight
+    /** Its place among those that go the same way: 0 for the leftmost. */
+    var index: Int = 0
+    /** From one side to the other, in metres. */
+    var width: Double = 3.5
+    /** Its middle, from where it begins to where it ends. */
+    var line: TrackLine = .()
+    /** The lanes that go on from its end; itself for one that goes around. */
+    var next: Array<Int> = []
+    /** The lane to its left and to its right that goes the same way, or -1. */
+    var left: Int = -1
+    var right: Int = -1
+}
+
+/** A place on a lane; [lane] is -1 for none. */
+@Experimental(since: "0.1")
+pack LanePlace derives Clone {
+    var lane: Int = -1
+    var place: TrackPlace = .()
+}
+
+/** What it costs a route, in metres, to change to the lane beside. */
+inline fin laneChangeCost = 25.0
+
+/** How wide, in metres, the squares are that samples of the lanes are filed under, and how many there are. */
+inline fin laneCell = 32.0
+inline fin laneCells = 4096
+
+/** Every lane there is, by number. */
+@Experimental(since: "0.1")
+pack LaneGraph derives Clone {
+    var lanes: Array<Lane> = []
+    /**
+     * The samples of the lanes by the square they are in: square s has those
+     * from [starts][s] up to [starts][s + 1], each a lane and a sample of it.
+     */
+    var starts: Array<Int> = []
+    var filedLane: Array<Int> = []
+    var filedSample: Array<Int> = []
+}
+
+/** The square of ([x], [z]) counted in squares. */
+func laneSquare(x: Int, z: Int): Int {
+    fin mixed = (x * 73856093) ^ (z * 19349663)
+    return (mixed % laneCells + laneCells) % laneCells
+}
+
+/** The square the place ([x], [z]) in the world is in. */
+func squareAt(x: Double, z: Double): Int = laneSquare(floor(x / laneCell) as Int, floor(z / laneCell) as Int)
+
+impl LaneGraph {
+    /** Files the samples of all lanes, for [nearest]. Whoever changes the lanes calls it again. */
+    func !.index() {
+        self.starts = .() * (laneCells + 1)
+        var squares: Array<Int> = []
+        for lane in self.lanes {
+            for i: Int in 0..<lane.line.x.size {
+                fin square = squareAt(lane.line.x[i], lane.line.z[i])
+                squares.add(square)
+                self.starts[square + 1]++
+            }
+        }
+        for square: Int in 0..<laneCells then self.starts[square + 1] += self.starts[square]
+        var next: Array<Int> = []
+        for square: Int in 0..<laneCells then next.add(self.starts[square])
+        self.filedLane = .() * squares.size
+        self.filedSample = .() * squares.size
+        var filed = 0
+        for number: Int in 0..<self.lanes.size {
+            for i: Int in 0..<self.lanes[number].line.x.size {
+                fin square = squares[filed]
+                self.filedLane[next[square]] = number
+                self.filedSample[next[square]] = i
+                next[square]++
+                filed++
+            }
+        }
+    }
+
+    /**
+     * The lane nearest to [point], and where on it; lane -1 where there is none
+     * within some thirty metres. With a [way], only lanes that go about that
+     * way are looked at: the side of the road a car is meant to be on.
+     */
+    func &.nearest(point: Vec3&, way: Vec3& = ::zero): LanePlace {
+        var best: LanePlace = .(-1, .(distance: laneCell))
+        if self.starts.size == 0 then return best
+        fin x = floor(point.x / laneCell) as Int
+        fin z = floor(point.z / laneCell) as Int
+        for square: Int in 0..<9 {
+            fin filed = laneSquare(x + square % 3 - 1, z + square / 3 - 1)
+            for i: Int in self.starts[filed]..<self.starts[filed + 1] {
+                fin number = self.filedLane[i]
+                let line = self.lanes[number].line.&
+                fin sample = self.filedSample[i]
+                if line.directionFrom(sample).dot(way) < 0.0 then continue
+                fin before = best.place.distance
+                line.consider(sample, point, best.place)
+                if best.place.distance < before then best.lane = number
+            }
+        }
+        return best
+    }
+
+    /**
+     * The shortest way from lane [from] to lane [to], both included, changing to
+     * a lane beside where that helps. Empty where no way leads there.
+     */
+    func &.route(from: Int, to: Int): Array<Int> {
+        if from < 0 || to < 0 || from >= self.lanes.size || to >= self.lanes.size then return []
+        var cost: Array<Double> = []
+        var before: Array<Int> = []
+        var closed: Array<Bool> = .() * self.lanes.size
+        for lane in self.lanes {
+            cost.add(1000000000000.0)
+            before.add(-1)
+        }
+        cost[from] = 0.0
+        var waiting: Array<Int> = [from]
+        while waiting.size > 0 {
+            var least = 0
+            for i: Int in 1..<waiting.size then if cost[waiting[i]] < cost[waiting[least]] then least = i
+            fin here = waiting[least]
+            waiting.remove(least)
+            if closed[here] then continue
+            closed[here] = true
+            if here == to then break
+            let lane = self.lanes[here].&
+            fin beyond = cost[here] + lane.line.length
+            for next in lane.next then self.reach(next, here, beyond, cost, before, waiting)
+            fin beside = cost[here] + laneChangeCost
+            if lane.left >= 0 then self.reach(lane.left, here, beside, cost, before, waiting)
+            if lane.right >= 0 then self.reach(lane.right, here, beside, cost, before, waiting)
+        }
+        if !closed[to] then return []
+        var back: Array<Int> = [to]
+        while before[back[back.size - 1]] >= 0 then back.add(before[back[back.size - 1]])
+        var way: Array<Int> = []
+        for i: Int in 1..(back.size) then way.add(back[back.size - i])
+        return way
+    }
+
+    /** Has a route come to [lane] from [here] for [total], if that is less than any before. */
+    func &.reach(
+        lane: Int
+        here: Int
+        total: Double
+        cost: Array<Double>!
+        before: Array<Int>!
+        waiting: Array<Int>!
+    ) {
+        if total >= cost[lane] then return
+        cost[lane] = total
+        before[lane] = here
+        waiting.add(lane)
+    }
+
+    /**
+     * One line along the lanes of [route], end to end. Where two of them run
+     * beside each other it moves over between them. A [closed] one goes around,
+     * for lanes the last of which leads back to the first.
+     */
+    func &.lineAlong(route: Array<Int>&, closed: Bool = false, spacing: Double = 3.0): TrackLine {
+        var points: Array<Vec3> = []
+        for i: Int in 0..<route.size {
+            let lane = self.lanes[route[i]].&
+            fin came = i > 0 && self.beside(route[i - 1], route[i])
+            fin leaves = i + 1 < route.size && self.beside(route[i], route[i + 1])
+            // Of two side by side the first gives its beginning and the second its end.
+            fin first = if came then lane.line.length * 0.6 else 0.0
+            fin last = if leaves then lane.line.length * 0.4 else lane.line.length
+            fin steps = max(ceil((last - first) / lane.line.spacing) as Int, 1)
+            for k: Int in 0..(steps)
+            then points.add(lane.line.pointAt(first + (last - first) * (k as Double) / (steps as Double)))
+        }
+        return trackLine(points, closed, spacing)
+    }
+
+    /** Whether the two run side by side the same way. */
+    func &.beside(one: Int, other: Int): Bool = self.lanes[one].left == other || self.lanes[one].right == other
+}
+
+test scope {
+    /** A straight lane from ([x], [z]) to ([toX], [toZ]) that goes on to [next]. */
+    func testLane(x: Double, z: Double, toX: Double, toZ: Double, next: Array<Int>): Lane = Lane(
+        line: trackLine([.(x, 0.0, z), .(toX, 0.0, toZ)])
+        next: take next
+    )
+
+    /** Two ways from the first lane to the last, one of them shorter, and a second lane beside the first. */
+    func testGraph(): LaneGraph {
+        var net: LaneGraph = .(lanes: [
+            testLane(0.0, 0.0, 0.0, -100.0, [1, 2])
+            testLane(0.0, -100.0, 200.0, -100.0, [3])
+            testLane(0.0, -100.0, 60.0, -100.0, [3])
+            testLane(60.0, -100.0, 60.0, 0.0, [])
+            testLane(3.5, 0.0, 3.5, -100.0, [])
+        ])
+        net.lanes[0].right = 4
+        net.lanes[4].left = 0
+        net.index()
+        return net
+    }
+}
+
+test "the nearest lane, and the nearest that goes the right way" {
+    fin net = testGraph()
+    fin at = net.nearest(.(1.0, 0.0, -50.0))
+    fin there = absValue(at.place.along - 50.0) < 0.01 && absValue(at.place.aside - 1.0) < 0.01
+    assert at.lane == 0 && there panic "lane ${at.lane} at ${at.place.along}"
+    assert net.nearest(.(58.0, 0.0, -50.0), .(0.0, 0.0, 1.0)).lane == 3 panic "the one that comes back"
+    assert net.nearest(.(58.0, 0.0, -50.0), .(0.0, 0.0, -1.0)).lane == -1 panic "none goes that way there"
+    assert net.nearest(.(900.0, 0.0, 900.0)).lane == -1 panic "nor is there any out there"
+}
+
+test "the shortest route, with a change of lanes" {
+    fin net = testGraph()
+    fin route = net.route(4, 3)
+    fin asked = [4, 0, 2, 3]
+    assert route.size == 4 panic "${route.size} lanes"
+    for i: Int in 0..<4 then assert route[i] == asked[i] panic "lane ${i} is ${route[i]}"
+    assert net.route(3, 0).size == 0 panic "no way back"
+    fin line = net.lineAlong(route)
+    assert absValue(line.pointAt(0.0).x - 3.5) < 0.01 panic "it begins on the lane beside"
+    assert absValue(line.length - 261.0) < 4.0 panic "and is as long as the way: ${line.length}"
+    fin last = line.pointAt(line.length)
+    assert absValue(last.x - 60.0) < 0.01 && absValue(last.z) < 0.01 panic "to the end of the last"
+}

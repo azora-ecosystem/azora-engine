@@ -1,0 +1,189 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * Vehicles that run into each other.
+ *
+ * [collideVehicles] is called once in a fixed step, after all of them were
+ * stepped. Each is a box of its body's size, mass and moments; they push each
+ * other with friction, turn when struck off the middle, and pass a push on
+ * through a row. None is pushed through a wall. Both of two that hit each other
+ * get an `Impact3D`, as from a wall, so that whatever dents, sounds or shakes
+ * the camera for one does for the other.
+ *
+ * A [VehicleContact] says how a vehicle takes part; without one it does as any
+ * car would.
+ *
+ * @since 0.1.0
+ */
+module engine.vehicles.crashes
+
+import std.container.array
+import std.traits::Clone
+import engine.core
+import engine.ecs
+import engine.math
+import engine.physics.core
+import engine.physics.d3
+import engine.physics.d3.fracture
+import engine.physics.d3.rigid
+import engine.render.destruction
+import engine.vehicles
+import engine.vehicles.contacts
+
+/** Slower than this, in metres a second, two that touch are leaning on each other: it is no impact. */
+inline fin leaningSpeed = 0.5
+
+/** How a vehicle meets the others. Leave it out for a car like any other. */
+@Component
+@Inspectable(title: "Vehicle Contact", serializedName: "VehicleContact", icon: "gamepad-2", category: "Vehicles")
+@Experimental(since: "0.1")
+pack VehicleContact derives Clone {
+    /** Off, it passes through all others, and they through it. */
+    var enabled: Bool = true
+    /** How much of the speed of a hit comes back: 0 for none. */
+    @Range(min: 0.0, max: 1.0, step: 0.01)
+    var bounce: Double = 0.15
+    /** How much of what presses two together holds them back as they scrape along each other. */
+    @Range(min: 0.0, max: 1.5, step: 0.01)
+    var friction: Double = 0.35
+    /**
+     * As how many times its own mass it counts against others. Above 1 it
+     * shoves them aside, below 1 it is shoved; only at 1 is momentum kept.
+     */
+    @Range(min: 0.1, max: 10.0, step: 0.1)
+    var weight: Double = 1.0
+    /** The layers it is in, a bit for each, and those it meets. Two touch where each is in a layer the other meets. */
+    var memberships: Int = physicsAllLayers
+    var filters: Int = physicsAllLayers
+}
+
+/** Two vehicles that ran into each other in this step; an event of the world. */
+@Experimental(since: "0.1")
+pack VehicleHit derives Clone {
+    var a: Entity
+    var b: Entity
+    var point: Vec3
+    /** Out of [b] and into [a], one long. */
+    var normal: Vec3
+    /** How fast they closed, in metres a second. */
+    var speed: Double
+    /** What they pushed each other with, in newton seconds. */
+    var impulse: Double
+}
+
+/** Adds [vehicle] to [bodies] as a box for others to run into, unless nobody meets it. */
+func addBody(world: World!, vehicle: Entity, bodies: Array<RigidBox>!) {
+    if !world.isAlive(vehicle) || !world.has<Vehicle>(vehicle) || !world.has<Transform3D>(vehicle) then return
+    fin contact = storageGetOrDefault<VehicleContact>(ensureStorage(world), vehicle, .())
+    if !contact.enabled then return
+    let state = world.get<Vehicle>(vehicle)
+    let motion = world.get<Velocity3D>(vehicle)
+    fin config = configuredVehicle(world, vehicle, if state.motorcycle then .Motorcycle else .Car)
+    fin low = config.bodyLow + config.centerOfMassDrop
+    fin high = config.bodyHigh + config.centerOfMassDrop
+    fin inverse: Double = 1.0 / realMaxOf(contact.weight, 0.01)
+    fin roll: Double = if config.lean then 0.0 else inverse / config.inertia.z
+    bodies.add(RigidBox(
+        entity: vehicle
+        position: world.get<Transform3D>(vehicle).position.clone()
+        rotation: vehicleQuat(state)
+        // What the last step did to the drawn body it did to the center of mass.
+        moved: .(state.x - state.lastX, state.y - state.lastY, state.z - state.lastZ)
+        offset: .(0.0, (low + high) * 0.5, 0.0)
+        half: .(config.bodyHalfWidth, (high - low) * 0.5, config.bodyHalfLength)
+        velocity: motion.linear.clone()
+        angular: motion.angular.clone()
+        inverseMass: inverse / config.mass
+        // The step keeps a two-wheeler upright; a push that rolled it would be lost there.
+        inverseInertia: .(inverse / config.inertia.x, inverse / config.inertia.y, roll)
+        friction: contact.friction
+        bounce: contact.bounce
+        layers: .(contact.memberships, contact.filters)
+    ))
+}
+
+/**
+ * Has [vehicles], all stepped and none of them since, run into each other.
+ * Returns who hit whom harder than leaning. The same vehicles in the same order
+ * always end the same.
+ */
+@Experimental(since: "0.1")
+func collideVehicles(world: World!, vehicles: Array<Entity>&, settings: CollideSettings = .()): Array<VehicleHit> {
+    var bodies: Array<RigidBox> = []
+    for vehicle in vehicles then addBody(world, vehicle, bodies)
+    fin met = collide(bodies, settings)
+    if met.size == 0 then return []
+    var touched: Array<Bool> = .() * bodies.size
+    for hit in met {
+        touched[hit.a] = true
+        touched[hit.b] = true
+    }
+    for i: Int in 0..<bodies.size then if touched[i] then giveBack(world, bodies[i])
+    var hits: Array<VehicleHit> = []
+    for hit in met {
+        if hit.speed < leaningSpeed || hit.impulse <= 0.0 then continue
+        let a = bodies[hit.a].&
+        let b = bodies[hit.b].&
+        // Both give way alike, so each takes half of what is spent, as it would from a wall at half the speed.
+        fin energy = hit.energy * 0.5
+        strike(world, a.entity, .(b.entity, hit.point, hit.normal, hit.speed, hit.impulse, energy))
+        strike(world, b.entity, .(a.entity, hit.point, -hit.normal, hit.speed, hit.impulse, energy))
+        hits.add(.(a.entity, b.entity, hit.point, hit.normal, hit.speed, hit.impulse))
+    }
+    return hits
+}
+
+/** Gives a vehicle the speeds others left it with, and moves it out of them, but through no wall. */
+func giveBack(world: World!, body: RigidBox&) {
+    var state = world.get<Vehicle>(body.entity).clone()
+    var place = body.position.clone()
+    if body.pushed.lengthSquared > 0.0 {
+        place = pushedPlace(world, body, state)
+        fin way = place - body.position
+        state.x += way.x
+        state.y += way.y
+        state.z += way.z
+    }
+    state.speed = body.velocity.dot(body.rotation.rotate(.(0.0, 0.0, -1.0)))
+    fin turned = world.get<Transform3D>(body.entity).rotation.clone()
+    storageInsert<Transform3D>(ensureStorage(world), body.entity, .(place, turned, .(1.0, 1.0, 1.0)))
+    storageInsert<Velocity3D>(ensureStorage(world), body.entity, .(body.velocity.clone(), body.angular.clone()))
+    storageInsert<Vehicle>(ensureStorage(world), body.entity, take state)
+}
+
+/** Where [body] comes to when it is pushed as asked: all the way, or as far as a wall lets it. */
+func pushedPlace(world: World!, body: RigidBox&, state: Vehicle&): Vec3 {
+    if storageLength<CollisionMesh>(ensureStorage(world)) == 0 then return body.position + body.pushed
+    fin config = configuredVehicle(world, body.entity, if state.motorcycle then .Motorcycle else .Car)
+    fin handling = storageGetOrDefault<VehicleHandling>(ensureStorage(world), body.entity, .())
+    fin front = body.rotation.rotate(.(0.0, 0.0, config.bodyHalfWidth - config.bodyHalfLength))
+    fin half = (config.bodyHigh - config.bodyLow) * 0.5
+    fin still: Vec3 = ::zero
+    return sweepVehicle(
+        world, body.position, still, body.pushed, front, config.bodyHalfWidth
+        config.bodyLow + half, half, config.mass, handling
+    ).position.clone()
+}
+
+/** Dents [vehicle] as [impact] asks, and leaves it there unless this step already held a harder one. */
+func strike(world: World!, vehicle: Entity, impact: Impact3D) {
+    applyMeshImpact(world, vehicle, impact)
+    let known = ensureStorage<Impact3D>(world)
+    fin place = storageIndexOf<Impact3D>(known, vehicle)
+    if place < 0 || known.values[place].energy < impact.energy
+    then storageInsert<Impact3D>(known, vehicle, take impact)
+}

@@ -1,0 +1,127 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * The gates of a race: where a racer has to go through, one after the other.
+ *
+ * They are what keeps a race honest: a lap counts for who passed them all, not
+ * for who found a shorter way. A course spreads as many as it is told to evenly
+ * along its route. Where a scene has [RaceGate]s of its own for it, those are the
+ * gates, wherever they stand.
+ *
+ * @since 0.1.0
+ */
+module engine.driving.gates
+
+import std.container.array
+import std.math
+import std.traits::Clone
+import engine.core
+import engine.driving.routes
+import engine.ecs
+import engine.math
+import engine.math.vec
+import engine.roads.trackline
+import engine.scene
+import engine.scene.transforms
+
+/** A gate of a race, across the route where it is nearest to this. */
+@Experimental(since: "0.1")
+@Component
+@Inspectable(title: "Race Gate", icon: "flag", category: "Racing", order: 62)
+pack RaceGate derives Clone {
+    /** The name of the race it belongs to; empty for every race there is. */
+    var race: String = ""
+}
+
+/** How far before the end of a road that is not closed its race ends, in metres: room to stop in. */
+inline fin runOff = 60.0
+/** How far beside the road, in metres, a gate still counts. */
+inline fin besideGate = 4.0
+
+/**
+ * Where on [route] the gates of the race called [race] are, in metres from its
+ * beginning, in the order they are passed. The first is the starting line at
+ * [start], which on a closed route is the finish, too.
+ */
+@Experimental(since: "0.1")
+func gatesOn(world: World!, route: Route&, race: String, start: Double, count: Int): Array<Double> {
+    let line = route.line.&
+    var gates: Array<Double> = [line.wrapped(start)]
+    fin length = if line.closed then line.length else max(line.length - runOff - gates[0], 1.0)
+    var rest: Array<Double> = []
+    for post in QueryOf<RaceGate&, Transform&>::provide(world).entities() {
+        fin named = world.get<RaceGate>(post).race
+        if named != "" && named != race then continue
+        fin away = line.nearest(worldPosition(world, post)).along - gates[0]
+        fin along = if line.closed then line.wrapped(away) else away
+        if along > 1.0 && along < length - 1.0 then addInOrder(rest, along)
+    }
+    if rest.size == 0 then for i: Int in 1..(count) then rest.add(length * (i as Double) / ((count + 1) as Double))
+    for away in rest then gates.add(line.wrapped(gates[0] + away))
+    if !line.closed then gates.add(gates[0] + length)
+    return gates
+}
+
+/** Adds [value] to [values], the least of which come first. */
+func addInOrder(values: Array<Double>!, value: Double) {
+    values.add(value)
+    for i: Int in 1..<values.size {
+        fin at = values.size - i
+        if values[at - 1] <= values[at] then return
+        fin lower = values[at]
+        values[at] = values[at - 1]
+        values[at - 1] = lower
+    }
+}
+
+/**
+ * How much of a step from [before] to [after] along [line] was done when it went
+ * through [gate], from 0 to 1; -1 where it did not.
+ */
+func crossed(line: TrackLine&, before: Double, after: Double, gate: Double): Double {
+    fin way = line.ahead(before, after)
+    fin left = line.ahead(before, gate)
+    // Nobody drives this far in one step: it was put somewhere else.
+    if way <= 0.0 || way > 20.0 || left < 0.0 || left > way then return -1.0
+    // A gate is passed on its line, not once more by who stands on it.
+    return if left == 0.0 then -1.0 else left / way
+}
+
+test "gates are spread along a course, or stand where the scene has them" {
+    var world: World = .()
+    fin route: Route = .(line: trackLine([.(0.0, 0.0, 0.0), .(0.0, 0.0, -460.0)]))
+    fin even = gatesOn(world, route, "race", 0.0, 3)
+    assert even.size == 5 && even[0] == 0.0 && even[1] == 100.0 && even[4] == 400.0 panic "a start, three, an end"
+    for z in [-300.0, -50.0] {
+        fin post = world.spawn()
+        world.insert(post, Transform(translation: .(6.0, 0.0, z as Double)))
+        world.insert(post, RaceGate("race"))
+    }
+    fin other = world.spawn()
+    world.insert(other, Transform(translation: .(0.0, 0.0, -200.0)))
+    world.insert(other, RaceGate("another"))
+    fin own = gatesOn(world, route, "race", 0.0, 3)
+    assert own.size == 4 && own[1] == 50.0 && own[2] == 300.0 panic "the scene's, in order: ${own.size}"
+}
+
+test "a gate is passed once, forwards, by who drives through it" {
+    fin line = trackLine([.(0.0, 0.0, 0.0), .(0.0, 0.0, -100.0)])
+    assert crossed(line, 9.0, 11.0, 10.0) == 0.5 panic "halfway through the step"
+    assert crossed(line, 11.0, 9.0, 10.0) < 0.0 panic "not backwards"
+    assert crossed(line, 9.0, 10.0, 10.0) == 1.0 && crossed(line, 10.0, 12.0, 10.0) < 0.0 panic "once"
+    assert crossed(line, 5.0, 60.0, 10.0) < 0.0 panic "not by who was put there"
+}

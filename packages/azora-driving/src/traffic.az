@@ -1,0 +1,238 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * Who drives around whom.
+ *
+ * [Traffic] is every vehicle there is, as it moves at the beginning of a fixed
+ * step. [Nearby] is what one driver sees of them: how far before or behind it
+ * each is along its own route, how far to the side, and how fast it goes that
+ * way. The rules that change a plan read it, those of a game as those of the
+ * engine:
+ *
+ * ```azora
+ * @System(phase: .FixedUpdate, inSet: "AdjustPlan", runAfter: "PlanDrive", runBefore: "ApplyDrive")
+ * func block(police: @query [Nearby&, DrivePlan!] with Police) {
+ *     police.unpack { _, near, plan ->
+ *         for other in near.cars then if other.offset < 0.0 then plan.aside = other.aside
+ *     }
+ * }
+ * ```
+ *
+ * @since 0.1.0
+ */
+module engine.driving.traffic
+
+import std.container.array
+import std.math
+import std.serializer::SerialIgnore
+import std.traits::Clone
+import engine.core
+import engine.driving.routes
+import engine.ecs
+import engine.math
+import engine.math.vec
+import engine.physics.core
+import engine.physics.d3
+import engine.roads.trackline
+import engine.scene
+import engine.vehicles
+import engine.vehicles.handling
+
+/** A vehicle, what it can do and what it is doing. */
+@Experimental(since: "0.1")
+pack TrafficCar {
+    var entity: Entity
+    var model: VehicleSpec
+    /** How fast its tyres can change its speed where it is, in metres a second squared. */
+    var grip: Double
+    /** The same for its brakes alone. */
+    var brakes: Double
+    /** How much more grip the air presses out of it, for each (m/s)² it goes. */
+    var pressed: Double
+    /** How far, in radians, its front wheels turn at this speed with the steering all the way over. */
+    var lock: Double
+    var position: Vec3
+    var velocity: Vec3
+    /** Which way it faces, over the ground and one long. */
+    var facing: Vec3
+    /** How fast it goes the way it faces; backwards is negative. */
+    var speed: Double
+    /** How fast it turns to the right, in radians a second. */
+    var turning: Double
+    /** The number of its route in [Routes], or -1, and where it is on it. */
+    var route: Int = -1
+    var along: Double = 0.0
+    var beside: Double = 0.0
+}
+
+/** Every vehicle there is, in the order they were made; a resource of the world. */
+@Experimental(since: "0.1")
+pack Traffic {
+    var cars: Array<TrafficCar> = []
+}
+
+/** Another vehicle as a driver sees it from its route. */
+@Experimental(since: "0.1")
+pack Neighbor derives Clone {
+    var entity: Entity
+    /** From middle to middle along the route: positive for who is ahead. */
+    var offset: Double
+    /** Between the two along the route, in metres; less than nothing where they are side by side. */
+    var gap: Double
+    /** How far to the right of the route's middle it is. */
+    var aside: Double
+    /** Half of the room it takes across the route. */
+    var half: Double
+    /** How fast it goes along the route, and to the right across it. */
+    var speed: Double
+    var drift: Double
+}
+
+/** Those a driver has to mind; kept by [senseTraffic]. */
+@Experimental(since: "0.1")
+@Component
+@Inspectable(title: "Nearby", icon: "gamepad-2", category: "Driving", order: 45)
+pack Nearby derives Clone {
+    /** How far before it, in metres, a driver sees others, and how far behind it. */
+    @Range(min: 10.0, max: 500.0, step: 5.0)
+    var sight: Double = 140.0
+    @Range(min: 0.0, max: 200.0, step: 5.0)
+    var mirror: Double = 30.0
+    /** Its own number in [Traffic], or -1. */
+    @SerialIgnore
+    var me: Int = -1
+    @SerialIgnore
+    var cars: Array<Neighbor> = []
+}
+
+/** Someone this far above or below a route, in metres, is on another road. */
+inline fin otherRoad = 3.5
+
+impl TrafficCar {
+    /** Half of the room it takes across a way that goes along [way], one long. */
+    func &.halfAcross(way: Vec3&): Double {
+        fin straight = absValue(self.facing.x * way.x + self.facing.z * way.z)
+        fin turned = absValue(self.facing.x * way.z - self.facing.z * way.x)
+        return self.model.bodyHalfWidth * straight + self.model.bodyHalfLength * turned
+    }
+
+    /** Half of the room it takes along a way that goes along [way], one long. */
+    func &.halfAlong(way: Vec3&): Double {
+        fin straight = absValue(self.facing.x * way.x + self.facing.z * way.z)
+        fin turned = absValue(self.facing.x * way.z - self.facing.z * way.x)
+        return self.model.bodyHalfLength * straight + self.model.bodyHalfWidth * turned
+    }
+}
+
+/** [vehicle] as it is now, on ground that holds tyres as well as [surface]. */
+func trafficCar(world: World!, vehicle: Entity, surface: Double): TrafficCar {
+    fin state = world.get<Vehicle>(vehicle).&
+    fin motorcycle = state.motorcycle
+    fin speed = state.speed
+    fin facing = vehicleForward(state.yaw)
+    fin model = configuredVehicle(world, vehicle, if motorcycle then .Motorcycle else .Car)
+    fin aids = storageGetOrDefault<VehicleHandling>(ensureStorage(world), vehicle, .())
+    fin upright = if model.lean then 0.0 else aids.rollLimit
+    fin mu = stableGrip(model.tireGrip * surface, upright, model.halfTrack, rideHeight(model))
+    // One caliper for each wheel of a car, one for each axle of a two-wheeler.
+    fin calipers: Double = if model.lean then 1.0 else 2.0
+    fin stopping = calipers * (model.brakeFront + model.brakeRear) / (model.wheelRadius * model.mass)
+    fin pressed = 0.5 * 1.225 * model.downforce * mu / model.mass
+    fin lock = steeringLimit(model, speed) * steeringDemand(aids, 1.0, speed)
+    fin motion = world.get<Velocity3D>(vehicle).&
+    return .(
+        vehicle, take model, mu * 9.81, min(stopping, mu * 9.81), pressed, lock
+        world.get<Transform3D>(vehicle).position.clone(), motion.linear.clone(), facing, speed, -motion.angular.y
+    )
+}
+
+/** Where a vehicle is on its route. */
+pack RoutePlace {
+    var route: Int = -1
+    var along: Double = 0.0
+    var beside: Double = 0.0
+    var grip: Double = 1.0
+}
+
+/** Where on its route [vehicle] is, with -1 for the route of who follows none. */
+func placeOn(world: World!, vehicle: Entity): RoutePlace {
+    if !hasResource<Routes>(world) || !world.has<RouteFollower>(vehicle) then return .()
+    let follower = world.get<RouteFollower>(vehicle)
+    let routes = borrowResource<Routes>(world)
+    fin number = routeOf(routes, follower)
+    if number < 0 || follower.along < 0.0 then return .()
+    return .(number, follower.along, follower.beside, routes.list[number].grip)
+}
+
+/** Sees where every vehicle is, and what each driver has around it. */
+@System(phase: .FixedUpdate, inSet: "SenseTraffic", runAfter: "placeFollowers")
+func senseTraffic(world: World!, vehicles: @query [Vehicle&, Transform3D&], watching: @query [Nearby!]) {
+    var traffic: Traffic = .()
+    for vehicle in vehicles.entities() {
+        fin place = placeOn(world, vehicle)
+        var car = trafficCar(world, vehicle, place.grip)
+        car.route = place.route
+        car.along = place.along
+        car.beside = place.beside
+        traffic.cars.add(take car)
+    }
+    if hasResource<Routes>(world) {
+        let routes = borrowResource<Routes>(world)
+        watching.unpack { who, near ->
+            near.cars.clear()
+            near.me = -1
+            for i: Int in 0..<traffic.cars.size then if traffic.cars[i].entity == who then near.me = i
+            if near.me >= 0 && traffic.cars[near.me].route >= 0
+            then lookAround(routes.list[traffic.cars[near.me].route], traffic, near)
+        }
+    }
+    insertResource(world, take traffic)
+}
+
+/** Fills [near] with those of [traffic] on [route] in its sight. */
+func lookAround(route: Route&, traffic: Traffic&, near: Nearby!) {
+    let me = traffic.cars[near.me].&
+    let line = route.line.&
+    fin far = max(near.sight, near.mirror) + 10.0
+    fin half = me.halfAlong(line.directionAt(me.along))
+    for i: Int in 0..<traffic.cars.size {
+        let car = traffic.cars[i].&
+        if i == near.me then continue
+        fin between = car.position - me.position
+        if absValue(between.x) > far || absValue(between.z) > far then continue
+        var along = car.along
+        var beside = car.beside
+        if car.route != me.route {
+            fin place = line.nearest(car.position, me.along, far)
+            if absValue(place.above) > otherRoad || place.distance > route.left + route.right + 12.0 then continue
+            along = place.along
+            beside = place.aside
+        }
+        fin offset = line.ahead(me.along, along)
+        if offset > near.sight || offset < -near.mirror then continue
+        fin way = line.directionAt(along)
+        near.cars.add(.(
+            car.entity
+            offset
+            absValue(offset) - half - car.halfAlong(way)
+            beside
+            car.halfAcross(way)
+            car.velocity.x * way.x + car.velocity.z * way.z
+            car.velocity.z * way.x - car.velocity.x * way.z
+        ))
+    }
+}
