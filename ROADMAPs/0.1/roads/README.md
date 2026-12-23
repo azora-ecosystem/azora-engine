@@ -2,7 +2,7 @@
 
 [Azora Engine + Studio 0.1](../../VERSION_0_1_ROADMAP.md) · May 2027 · [Release criteria](../../VERSION_0_1_ROADMAP.md#release-qualification)
 
-**Experimental** · [Geometry and queries](../../../packages/azora-roads/src/roads.az) · [Grading](../../../packages/azora-roads/src/grading.az) · [Current vegetation test](../../../packages/azora-foliage/src/gpu.az) · [Road design](../../../proposals/ROADS.MD)
+**Experimental** · [Geometry and queries](../../../packages/azora-roads/src/roads.az) · [Lanes](../../../packages/azora-roads/src/lanes.az) · [Lines along a road](../../../packages/azora-roads/src/trackline.az) · [Grading](../../../packages/azora-roads/src/grading.az) · [Current vegetation test](../../../packages/azora-foliage/src/gpu.az) · [Road design](../../../proposals/ROADS.MD)
 
 **Baseline.** `SplineRoad` and ordered `RoadPoint` children define the road. `RoadJunction` covers T, crossroads and roundabout presets. The engine already builds bridge geometry, grades heightfields, shares paved triangles with vehicle contact and buckets road spans. `foliagePaved` tests lateral span distance and circular junction regions with a vertical tolerance. The next step is a connected, editable network with exact coverage and local rebuilds.
 
@@ -18,12 +18,17 @@ Engine `buildRoadNetwork` builds spans and triangles. `gradeRoadTerrain` grades 
 
 Studio `worldtools.az` provides placement commands, `junctionSnap` and terrain picking. Inspection found no lane movement editor, longitudinal solver, tunnel workflow or signal phase editor. Existing signal geometry does not establish traffic logic.
 
-**Main gap** — Lane graph, tunnel excavation and reversible local updates.
+### Addition · 23 December 2026
+
+`buildLaneGraph` makes a `LaneGraph` of a scene's roads and junctions: directed lanes, what follows each, what runs beside it, and the movements across T-junctions, crossroads and roundabouts. It finds the nearest lane, with a direction if asked, and the shortest route with changes of lane. `TrackLine` measures a road along itself, with its bends and the place nearest to a point. Traffic in `azora-driving` drives by it. The graph is built whole, holds no speeds, turn restrictions or priorities, and does not follow the signals.
+
+**Main gap** — Lane graph that is edited and rebuilt locally, tunnel excavation and reversible local updates.
 
 **Checklist key** — Checked items are implemented at the scope stated. **Partial** marks existing work with remaining requirements. An unmarked empty box means missing implementation or outstanding verification.
 
 ### Verified capabilities
 
+- [x] Lead every permitted way from every lane across a T-junction, a crossroads and a roundabout, and never from a road onto the bridge above it. Unit tests in [`lanebuild.az`](../../../packages/azora-roads/src/lanebuild.az). [Racing drivers](../../../tests/racing-drivers/) lets traffic take turns at a crossing and stay in its lanes.
 - [x] Generate T-junction, crossroads and roundabout surfaces with an open island. [World driving](../../../tests/world-driving/) checked all three, second-lane coverage and asphalt contact.
 - [x] Keep a bridge deck driveable above the ravine. The same test cast from above and below and measured at least 20 m of separation.
 - [x] Filter vegetation at road height and preserve a point 5 m below it. The road probe passed on the Dolomites asphalt sample.
@@ -52,9 +57,9 @@ Studio `worldtools.az` provides placement commands, `junctionSnap` and terrain p
 
 - [ ] Detect candidate crossings with a spatial index and refine them against the curves. Test vertical separation, structure type and explicit connection intent. Offer snap, connect, split, merge or grade separation. Never create an at-grade turn just because two splines overlap in plan view.
 - [ ] **Partial** — Build T, Y, X, skewed and multi-arm intersections, roundabouts, merges, diverges and ramps from ordered approaches. Trim each approach at a solved mouth. Fit tangent curb returns to requested radii, interpolate elevations and triangulate the central polygon with islands as holes. Reuse shared boundary samples to avoid cracks or overlapping asphalt.
-- [ ] Generate permitted lane movements using direction, lane type and turn restrictions. Expose draggable connector handles, turning envelopes, priority, stop/yield rules and pedestrian crossings. Validate missing successors, impossible radii, disconnected islands and conflicting paths. Keep roundabout circulation and entries explicit.
+- [ ] **Partial** — Generate permitted lane movements using direction, lane type and turn restrictions. Direction and lane position decide today. Expose draggable connector handles, turning envelopes, priority, stop/yield rules and pedestrian crossings. Validate missing successors, impossible radii, disconnected islands and conflicting paths. Keep roundabout circulation and entries explicit.
 - [ ] **Partial** — Derive stop lines, zebra markings, arrows, sign placement and signal heads from the solved geometry. Support manual overrides anchored to lane and station. Run signal groups on fixed ticks with green, amber, all-red and pedestrian intervals. Reject incompatible greens using a movement conflict matrix. Publish the same aspect to rendering, scripts and driver logic.
-- [ ] Provide lane sampling, nearest compatible lane, look-ahead curvature, route cost, signal state and next legal movement to gameplay. Stream compact boundary connectivity even when detailed meshes are absent.
+- [ ] **Partial** — Provide lane sampling, nearest compatible lane, look-ahead curvature, route cost, signal state and next legal movement to gameplay. All but the signal state exist. Stream compact boundary connectivity even when detailed meshes are absent.
 
 ## Landscape adaptation, bridges and tunnels
 

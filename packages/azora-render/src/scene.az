@@ -752,10 +752,10 @@ impl App {
             fin row = self.gpu.sceneMeshes.rows[i]
             fin entity = storageEntityAt<Mesh3d>(store, row)
             fin color = sceneAlbedo(world, entity)
-            fin pipeline = self.scenePipeline(world, entity)
             fin turned = if store.values[row].shape == .Cylinder then mat4Mul(model, mat4RotationZ(1.5707963267948966))
                 else if storageHas<SpeechDisplacement>(responses,entity) then articulatedModel(world,entity,model)
                 else copyMat4(model)
+            fin pipeline = self.scenePipeline(world, entity)
             if storageHas<MeshGeometry>(sources,entity) {
                 fin path = storageGet<MeshGeometry>(sources,entity).name
                 fin edit = storageIndexOf<InstanceGeometry>(edits,entity)

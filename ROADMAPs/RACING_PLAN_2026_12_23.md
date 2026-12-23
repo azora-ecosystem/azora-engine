@@ -41,18 +41,21 @@ block of settings; games that exist today driving differently.
 | `azora-driving` (new) | `routes.az` | `RouteFollower`, `LaneFollower`, `DrivingLine`, the lines drivers share |
 | | `racingline.az` | The smoothest line between two edges |
 | | `drivers.az` | `DriverSkill`, `DrivePlan`; planning speed and place, turning a plan into pedals |
-| | `traffic.az` | `Nearby`; keeping a distance, `Overtaking` |
+| | `hands.az` | Pedals and steering for a plan |
+| | `traffic.az` · `passing.az` | `Nearby`; `KeepDistance`, `Overtaking` |
 | | `recovery.az` | `Recovery`: backing out, and being put back on the route |
 | | `stepping.az` | Builds the vehicles, steps and shows them; `HeldVehicle` |
 | | `controls.az` | The player's actions to the same `DriveInput` |
-| | `race.az` · `gates.az` · `grid.az` | `RaceCourse`, `Racer`, gates, places, the starting grid |
+| | `race.az` · `standings.az` | `RaceCourse`, `Racer`, the countdown and the end; laps, places, the wrong way |
+| | `gates.az` · `grid.az` | `RaceGate`, `StartingGrid` |
 
 `Ground` stays in `azora-gameplay`, so the systems that need it are in `azora-driving` and not in `azora-vehicles`:
 every game imports the latter, and would load colliders it never asked for.
 
 ## The order of a fixed step
 
-`RunRace` → `SenseTraffic` → `PlanDrive` → `AdjustPlan` → `ApplyDrive` → `StepVehicles` → `SolveContacts` → `TrackRace`
+`RunRace` → `SenseTraffic` → `PlanDrive` → `AdjustPlan` → `ApplyDrive` → `StepVehicles` → `SolveContacts` →
+`RecoverDrivers` → `TrackRace`
 
 A game's own rule runs after `PlanDrive` and before `ApplyDrive`, usually in the set `AdjustPlan`.
 
@@ -66,19 +69,46 @@ A game's own rule runs after `PlanDrive` and before `ApplyDrive`, usually in the
 
 ## Tasks
 
-- [ ] 1 `pairs.az`, `rigid.az` with tests: order of pairs, head-on at 100 m/s and 1/30 s, momentum kept, spin from an
+- [x] 1 `pairs.az`, `rigid.az` with tests: order of pairs, head-on at 100 m/s and 1/30 s, momentum kept, spin from an
   off-centre hit, chain of five, overlap at rest makes no speed.
-- [ ] 2 `DriveInput` a component; `steeringLimit` taken out of the step; `crashes.az`; project test of two real cars:
+- [x] 2 `DriveInput` a component; `steeringLimit` taken out of the step; `crashes.az`; project test of two real cars:
   rear-end momentum within 2 %, both `Impact3D`, a wall behind, layers that ignore each other.
-- [ ] 3 `trackline.az`, `lanes.az` with tests: length, bend of a circle, nearest on a closed line, two-way road, T-junction
+- [x] 3 `trackline.az`, `lanes.az` with tests: length, bend of a circle, nearest on a closed line, two-way road, T-junction
   and crossroads with every movement, roundabout one way round, a bridge over a road is no crossing, shortest route.
-- [ ] 4 `azora-driving`: routes, racing line, drivers, stepping, controls, with tests of each rule by itself.
-- [ ] 5 `traffic.az`, `recovery.az` with tests: closes no gap at speed, passes a slow car, backs off a wall, is put back.
-- [ ] 6 `race.az`, `gates.az`, `grid.az` with tests: a gate skipped counts nothing, places, a sprint, a car destroyed.
-- [ ] 7 `tests/racing-drivers`: eight AI cars finish laps, a rear-end collision, the same twice, 30/60/120 Hz.
-- [ ] 8 The `3d-racing` starter on these parts, with opponents and places on screen; played by a script in Studio.
-- [ ] 9 The cost of eight and of thirty cars, release build; the old vehicle tests; `vehicles` and `roads` READMEs.
+- [x] 4 `azora-driving`: routes, racing line, drivers, stepping, controls, with tests of each rule by itself.
+- [x] 5 `traffic.az`, `recovery.az` with tests: closes no gap at speed, passes a slow car, backs off a wall, is put back.
+- [x] 6 `race.az`, `gates.az`, `grid.az` with tests: a gate skipped counts nothing, places, a sprint, a car destroyed.
+- [x] 7 `tests/racing-drivers`: eight AI cars finish laps, a rear-end collision, the same twice, 30/60/120 Hz.
+- [x] 8 The `3d-racing` starter on these parts, with opponents and places on screen; played by a script in Studio.
+- [x] 9 The cost of eight and of thirty cars, release build; the old vehicle tests; `vehicles` and `roads` READMEs.
 
 ## Evidence
 
-Filled in as tasks end.
+All of it ran on 2026-12-23 on an Apple silicon desktop with ten cores that other work kept busy.
+
+| What | Result |
+| --- | --- |
+| Unit tests of the new modules | pass: contacts 8, lines and lanes 11, driving 12 |
+| `tests/vehicle-crashes` | a rear-end hit keeps the momentum within 0.1 %; push, row, wall and layers |
+| `tests/racing-drivers` | eight finish two laps at 30, 60 and 120 steps a second, twice with the same result |
+| `vehicle-impacts`, `-stability`, `-switch-sound`, `sport-vehicles`, `world-driving`, `gameplay`, `forge` | pass |
+| The `3d-racing` starter, headless | six cars finish three laps of 3 km; 12 touches, the hardest at 3.7 m/s; nobody put back |
+| The starter in its window and inside Studio | 115 to 120 frames a second with six cars; played and stopped by a script |
+
+What a fixed step costs, release build, flat ground, median of 3600 steps:
+
+| Vehicles | Racing: physics, drivers, contacts, standings | Standing: physics and contacts |
+| --- | --- | --- |
+| 1 | 0.03 ms | 0.01 ms |
+| 8 | 0.22 ms | 0.05 ms |
+| 30 | 0.86 ms | 0.16 ms |
+
+The starter's roads were laid anew at the same time. The course had 22 bends with a radius of about 12 m or less on a
+road 12 m wide, the flyover climbed at 67 %, and the walls of the side roads stood in their lanes. Its mesh tool,
+`azora-studio/native/tools/build-racing-meshes.py`, now refuses such a scene.
+
+## What comes next
+
+- A chase as a package of its own: roles, roadblocks and who is after whom, through `AdjustPlan`.
+- Traffic that obeys signals and priorities, which the `LaneGraph` does not hold yet.
+- Triggers of a gamepad as analog pedals: `GamepadAxis` has none, so they are buttons.

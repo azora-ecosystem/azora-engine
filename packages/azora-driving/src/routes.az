@@ -208,6 +208,12 @@ func makeRoute(
     return .(owner, false, take line, left, right, grip, take best, take bend)
 }
 
+/** The route along lanes that leave [side] metres on both sides of [line]. */
+func laneRoute(owner: Entity, line: TrackLine, side: Double, grip: Double, cutsCorners: Bool): Route {
+    if cutsCorners then return makeRoute(owner, take line, side, side, grip)
+    return middleRoute(owner, take line, side, side, grip)
+}
+
 /** A route whose best line is its middle: for who does not cut corners anyhow. */
 func middleRoute(owner: Entity, line: TrackLine, left: Double, right: Double, grip: Double): Route {
     fin bend = line.bend.clone()
@@ -350,8 +356,7 @@ func followLanes(world: World!, routes: Routes!, driver: Entity) {
     fin side = max(first.width * 0.5 - edgeRoom, 0.0)
     fin line = if around then first.line.clone() else routes.lanes.lineAlong(ahead.lanes, spacing: laneSpacing)
     fin grip = laneGrip(world, routes.lanes, ahead.lanes)
-    fin made = if follower.cutsCorners then makeRoute(driver, take line, side, side, grip)
-        else middleRoute(driver, take line, side, side, grip)
+    fin made = laneRoute(driver, take line, side, grip, follower.cutsCorners)
     if number >= 0 then routes.list[number] = take made else routes.list.add(take made)
     world.insert(driver, take ahead)
     let edited = world.edit<RouteFollower>(driver)

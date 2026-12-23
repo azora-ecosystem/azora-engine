@@ -2,9 +2,9 @@
 
 [Azora Engine + Studio 0.1](../../VERSION_0_1_ROADMAP.md) · May 2027 · [Release criteria](../../VERSION_0_1_ROADMAP.md#release-qualification)
 
-**Experimental** · [Vehicle physics](../../../packages/azora-vehicles/src/vehicles.az) · [Workshop](../../../packages/azora-vehicles/src/workshop.az) · [Boat](../../../packages/azora-vehicles/src/boat.az) · [Aircraft](../../../packages/azora-vehicles/src/aircraft.az)
+**Experimental** · [Vehicle physics](../../../packages/azora-vehicles/src/vehicles.az) · [Workshop](../../../packages/azora-vehicles/src/workshop.az) · [Boat](../../../packages/azora-vehicles/src/boat.az) · [Aircraft](../../../packages/azora-vehicles/src/aircraft.az) · [Crashes](../../../packages/azora-vehicles/src/crashes.az) · [Driving and racing](../../../packages/azora-driving/README.md)
 
-**Baseline.** Vehicle types cover cars, bicycles, motorcycles, boats, helicopters and planes. Existing work includes sprung wheel contacts, drivetrain, hull and aircraft simulation, pilot systems, collision and synthesized audio. `VehicleSetup` provides tuning presets.
+**Baseline.** Vehicle types cover cars, bicycles, motorcycles, boats, helicopters and planes. Existing work includes sprung wheel contacts, drivetrain, hull and aircraft simulation, pilot systems, collision and synthesized audio. `VehicleSetup` provides tuning presets. Vehicles run into each other, and drivers, traffic and races are components of `azora-driving`.
 
 **Related work** · [Full ECS with Relations](../ecs/README.md) · [Road System](../roads/README.md) · [Water Dynamics](../water/README.md) · [Destructions](../destructions/README.md) · [Procedural Audio](../procedural-audio/README.md)
 
@@ -18,12 +18,18 @@ Engine [vehicle dynamics](../../../packages/azora-vehicles/src/vehicles.az) appl
 
 Studio `forge.az` provides six vehicle kinds and wheel count, dimensions, power, grip and spring controls. Inspector fields and setup multipliers cover only part of the planned workshop.
 
-**Main gap** — Editable physical assemblies, curves and instrumentation.
+### Addition · 23 December 2026
+
+`DriveInput` is a component, written alike by a player and by a driver of `azora-driving`. That package steps every vehicle that has one, at the world's fixed rate, and holds drivers, traffic, recovery, gates, the starting grid and races. [`crashes.az`](../../../packages/azora-vehicles/src/crashes.az) lets vehicles collide with each other through the box solver of `azora-physics-3d` ([`rigid.az`](../../../packages/azora-physics-3d/src/rigid.az)). The [plan](../../RACING_PLAN_2026_12_23.md) has the design and the measurements.
+
+**Main gap** — Editable physical assemblies, curves and instrumentation. For racing games: rules of a chase and loose props.
 
 **Checklist key** — Checked items are implemented at the scope stated. **Partial** marks existing work with remaining requirements. An unmarked empty box means missing implementation or outstanding verification.
 
 ### Verified capabilities
 
+- [x] Vehicles hit each other with momentum, friction and spin, and both get an `Impact3D`. [Vehicle crashes](../../../tests/vehicle-crashes/) checks a rear-end hit within 0.1 %, a push at speed, a row of cars, a car held by a wall and layers.
+- [x] Drivers use the grip, brakes and `DriveInput` a player has. [Racing drivers](../../../tests/racing-drivers/) runs eight of them for two laps at 30, 60 and 120 fixed steps a second, twice with the same result, with one taken away in mid-race, and with a player among them.
 - [x] Verify flat-ground launch, weave and rollover behavior with [vehicle stability](../../../tests/vehicle-stability/). [Sport vehicles](../../../tests/sport-vehicles/) and [vehicle switching](../../../tests/vehicle-switch-sound/) also passed. Switching checks bound the audio signal only.
 - [x] Create a six-wheel vehicle from Studio and preserve its setup in the saved scene. The native assembly test used a local proposal fixture.
 
@@ -59,7 +65,7 @@ Studio `forge.az` provides six vehicle kinds and wheel count, dimensions, power,
 - [ ] **Partial** — Expose hull samples, draft, drag, rudder and planing curves.
 - [ ] Sample currents at the physics tick.
 - [ ] **Partial** — Edit lift/drag curves, control surfaces, landing gear and rotor response.
-- [ ] **Partial** — Share possession, cameras, contact events, damage hooks and audio state across types.
+- [ ] **Partial** — Share possession, cameras, contact events, damage hooks and audio state across types. Contact events and damage hooks cover all that touch each other; drivers exist for wheeled vehicles only.
 
 ## Studio workshop
 
@@ -73,7 +79,7 @@ Studio `forge.az` provides six vehicle kinds and wheel count, dimensions, power,
 - [ ] **Partial** — Run braking, slalom, split-grip, curb, landing, grade and bridge tests.
 - [ ] **Partial** — Switch vehicles under load without stuck controls or lingering sound.
 - [ ] Float and turn a boat, take off and land a plane, hover a helicopter and steer both two-wheel types.
-- [ ] Replay at 30, 60 and 120 Hz rendering with the same fixed input ticks.
+- [ ] **Partial** — Replay at 30, 60 and 120 Hz rendering with the same fixed input ticks. A race of eight repeats exactly at one rate and finishes at all three fixed rates; differing render rates over one fixed rate remain to be recorded.
 - [ ] **Partial** — Compare trajectories and peak loads against recorded tolerances.
 
 ## Release evidence
