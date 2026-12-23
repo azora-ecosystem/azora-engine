@@ -34,9 +34,19 @@ if [ "$MODE" = all ] || [ "$MODE" = foundation ]; then
     done
 fi
 if [ "$MODE" = all ] || [ "$MODE" = game ]; then
+    # Validate the shared sceneVertex binding on shadow draws, even when
+    # the driver tolerates a short uniform block without a visible error.
+    if [ "$(uname -s)" = Darwin ] && [ "${AZORA_RENDERER:-metal}" = metal ]; then
+        stages="$ENGINE_DIR/tests/render-stages"
+        "$ENGINE_DIR/tools/build.sh" "$stages" build
+        actual="$(cd "$stages" && MTL_DEBUG_LAYER=1 AZORA_RENDER_SHADOWS=virtual AZORA_FRAME_LIMIT=8 .azora-build/render-stages)"
+        diff -u "$stages/expected.txt" <(printf '%s\n' "$actual")
+        echo "PASS render-stages (Metal validation)"
+    fi
+
     scene_game="$ENGINE_DIR/tests/scene-game"
     "$ENGINE_DIR/tools/build.sh" "$scene_game" build
-    actual="$(cd "$scene_game" && AZORA_FRAME_LIMIT=6 .azora-build/scene-game)"
+    actual="$(cd "$scene_game" && AZORA_PHYSICS_RATE=120 AZORA_FRAME_LIMIT=6 .azora-build/scene-game)"
     [ "$actual" = "scene game passed" ]
     echo "$actual"
 

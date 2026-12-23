@@ -903,7 +903,8 @@ func drawMotion(gpu: AzGpu!): Bool {
     fin depth = gfxDepthAttachment(pass)
     gfxSetTexture(depth, gpu.scenePass.depth)
     gfxSetLoadAction(depth, 1)
-    gfxSetStoreAction(depth, 0)
+    // The temporal resolve samples this depth after the velocity pass.
+    gfxSetStoreAction(depth, 1)
     fin encoder = gfxRenderEncoder(gpu.cmd, pass)
     gfxSetRenderPipelineState(encoder, gpu.velocityPipeline)
     gfxSetDepthStencilState(encoder, gpu.velocityDepth)

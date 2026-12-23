@@ -289,7 +289,8 @@ impl App {
             azCopy(gpu.scratch, gpu.viewProj, 64)
             pokeMat4(gpu.scratch, 64, model)
             gfxSetVertexBuffer(gpu.enc, mesh.buffer, 0, 0)
-            gfxSetVertexBytes(gpu.enc, gpu.scratch, 224, 1)
+            // The depth pipeline shares sceneVertex and its full U3 binding.
+            gfxSetVertexBytes(gpu.enc, gpu.scratch, sceneUniformBytes, 1)
             if indices != 0 {
                 gfxDrawIndexed(gpu.enc, 3, indexCount as Long, 1, indices, 0)
             } else if gpu.mobilePerformance {
