@@ -20,7 +20,7 @@ Parents are a relation like any other, so children are found, moved and despawne
 
 Studio reads the world's own child lists for its hierarchy, duplicate, delete and reparenting. No relation or schedule inspector exists.
 
-**Main gap** — Systems on several threads, relation joins, and packs kept inside their arrays, which is what walking costs today.
+**Main gap** — Systems on several threads, relation joins, and spawning several components at once.
 
 **Checklist key** — Checked items are implemented at the scope stated. **Partial** marks existing work with remaining requirements. An unmarked empty box means missing implementation or outstanding verification.
 
@@ -87,22 +87,22 @@ A logical edge has a source, relation type, target and optional typed payload. A
 - [ ] **Partial** — Use identical input traces, equivalent observable work, release optimizations, hardware, thread counts and checksums. Report median and p95 ns/entity or ns/edge, throughput, peak bytes per entity and edge, allocations and scaling. Disclose adapters and unsupported comparisons. Include the current Azora implementation as a regression baseline. **Left:** p95, bytes and allocations.
 - [ ] **Performance objective** — beat both comparison baselines on the predeclared mixed relation workload and avoid a regression above 5% on Azora's existing dense iteration workload. Publish per-case results including losses, variance and reproduction commands. A comparative claim requires repeatable measurements. The Beta gate requires the evidence, correctness suite and a documented disposition for missed budgets.
 
-### Measured beside bevy_ecs · 23 December 2026
+### Measured beside bevy_ecs · 24 December 2026
 
-Nanoseconds for one entity, the middle of nine runs: Apple M1 Max, one thread, release builds, Azora 0.1.0-dev and bevy_ecs 0.20.0 with Rust 2024 at `opt-level = 3`. The same work was written for both. The Azora side is [the benchmark project](../../../tests/ecs-benchmark/src/main.az).
+Nanoseconds for one entity, the middle of nine runs: Apple M1 Max, one thread, release builds, Azora 0.1.0-dev and bevy_ecs 0.20.0 with Rust 2024 at `opt-level = 3`. The same work was written for both. bevy_ecs was measured on the same machine a day earlier. The Azora side is [the benchmark project](../../../tests/ecs-benchmark/src/main.az).
 
 | 100,000 entities | Azora | bevy_ecs | |
 |---|---:|---:|---|
-| Link and unlink two entities | 153 | 667 | Azora 4.3 times faster |
-| Add and remove a component | 86 | 67 sparse, 121 table | Between the two |
-| Spawn, then two inserts | 211 | 127, or 35 as a bundle | 1.7 times slower; no bundles yet |
-| The same add and remove through commands | 144 | 86 | 1.7 times slower |
-| Walk where one in a hundred matches | 9.6 | 4.7 | 2 times slower |
-| Walk two components | 5.2 | 2.0 | 2.6 times slower |
-| Spawn and despawn through commands | 285 | 109 | 2.6 times slower |
-| Read by entity, in no order | 33 | 11 | 3 times slower |
+| Link and unlink two entities | 102 | 667 | Azora 6.5 times faster |
+| Add and remove a component | 62 | 67 sparse, 121 table | Azora slightly faster |
+| Read by entity, in no order | 10.7 | 11 | Level |
+| Spawn, then two inserts | 140 | 127, or 35 as a bundle | 1.1 times slower; no bundles yet |
+| The same add and remove through commands | 101 | 86 | 1.2 times slower |
+| Walk two components | 2.9 | 2.0 | 1.5 times slower |
+| Spawn and despawn through commands | 188 | 109 | 1.7 times slower |
+| Walk where one in a hundred matches | 10.7 | 4.7 | 2.3 times slower |
 
-At 10,000 entities, reading by entity (9.0 and 9.2), adding and removing (63 and 72 sparse) and the thin walk (12.8 and 12.2) are level. What is slower has one cause: a pack in an array is a heap block of its own, so each value is reached through a pointer and each spawn asks the allocator. Keeping plain packs inside their arrays is a change to the compiler, and comes before archetype tables.
+At 10,000 entities, reading by entity (8.8 and 9.2), adding and removing (59 and 72 sparse) and the thin walk (11.0 and 12.2) are level or better. Plain components now stand in the pages of their storage instead of a heap block each, which made the walk, spawning and commands 1.4 to 1.9 times faster than the day before. Two walks did not gain: `for row in` (12.2, was 11.8) and the thin walk (10.7, was 9.7). Spawning as a bundle is the largest difference left.
 
 ## Release evidence
 

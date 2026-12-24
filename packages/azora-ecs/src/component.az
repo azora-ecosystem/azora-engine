@@ -109,9 +109,9 @@ func<T> registerStorageNamed(world: World!, name: String, store: Storage<T>): Bo
     fin place = world.components.place(keyOf(name), name)
     // What it came with was put there just now.
     store.now = world.clock
-    for i: Int in 0..<store.size {
-        store.addedAt[i] = store.now
-        store.changedAt[i] = store.now
+    for cell in store.values.order {
+        store.addedAt[cell] = store.now
+        store.changedAt[cell] = store.now
     }
     if known < 0 then world.storages.add(take store) else world.storages[place] = take store
     return known >= 0
@@ -156,24 +156,24 @@ func<T> removeComponent(world: World!, key: Long, entity: Entity): Bool {
 
 func<T> componentOf(world: World&, key: Long, name: String, entity: Entity): T& {
     let store: Storage<T>& = storageKeyed<T>(world, key)
-    fin index = storageIndexOf<T>(store, entity)
-    if index < 0 then panic "entity ${entity.id} has no '${name}'"
-    return store.values[index]
+    fin cell = storageCellOf<T>(store, entity)
+    if cell < 0 then panic "entity ${entity.id} has no '${name}'"
+    return store.values.at(cell)
 }
 
 func<T> componentToEdit(world: World!, key: Long, name: String, entity: Entity): T! {
     let store: Storage<T>! = ensureStorageKeyed<T>(world, key, name)
-    fin index = storageIndexOf<T>(store, entity)
-    if index < 0 then panic "entity ${entity.id} has no '${name}'"
-    store.changedAt[index] = store.now
+    fin cell = storageCellOf<T>(store, entity)
+    if cell < 0 then panic "entity ${entity.id} has no '${name}'"
+    store.changedAt[cell] = store.now
     store.revision++
-    return store.values[index]
+    return store.values.at(cell)
 }
 
 func<T> componentIfAny(world: World&, key: Long, entity: Entity): T&? {
     let store: Storage<T>& = storageKeyed<T>(world, key)
-    fin index = storageIndexOf<T>(store, entity)
-    return if index < 0 then null else store.values[index]
+    fin cell = storageCellOf<T>(store, entity)
+    return if cell < 0 then null else store.values.at(cell)
 }
 
 /** An entity with nothing yet: `World.spawn`, for code that only passes a world through. */

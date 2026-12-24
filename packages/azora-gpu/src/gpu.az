@@ -90,7 +90,10 @@ pack AzGpu {
     var shadowsActive: Bool = true
     var skyPipeline: Long = 0
     var terrains: Array<TerrainMesh> = []
-    var roads: RoadRenderCache = .()
+    /** What stands on the land stays where it is: only what is added, changed or removed is looked for. */
+    var groundSettled: Bool = false
+    /** Whether the land was looked over once since then. */
+    var groundLooked: Bool = false
     /** The clip transform of the view being drawn, as `beginView` set it. */
     var view: Mat4 = .(0.0)
     var terrainIndices: TerrainIndices = .()
@@ -542,8 +545,7 @@ func peekMat4(buf: Long, offset: Long): Mat4 = Mat4(
     peekFloat32(buf, offset + 12), peekFloat32(buf, offset + 28), peekFloat32(buf, offset + 44), peekFloat32(buf, offset + 60))
 
 func releaseTerrains(gpu: AzGpu!) {
-    releaseRoadBuffers(gpu.roads)
-    gpu.roads = RoadRenderCache()
+    gpu.groundSettled = false
     releaseTerrainMesh(gpu.pendingTerrain)
     gpu.pendingTerrain = TerrainMesh()
     for terrain in gpu.terrains then releaseTerrainMesh(terrain)

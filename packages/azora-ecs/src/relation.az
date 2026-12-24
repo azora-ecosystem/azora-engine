@@ -30,6 +30,7 @@ module engine.ecs.relation
 
 import std.container.array
 import engine.core::RelationPolicy
+import engine.ecs.pages
 import engine.ecs.presence
 
 /** What a relation may hold; the same for every link in it. */
@@ -246,7 +247,7 @@ impl RelationIndex {
 /** A relation and what each of its links carries, by the link's number. */
 pack Links<R> {
     var index: RelationIndex = .()
-    var values: Array<R> = []
+    var values: Pages<R> = .()
 }
 
 /**
@@ -257,7 +258,8 @@ pack Links<R> {
 func<R> linkWith(links: Links<R>!, source: Int, target: Int, value: R): Bool {
     fin link = links.index.link(source, target)
     if link < 0 then return false
-    if link == links.values.size then links.values.add(take value) else links.values[link] = take value
+    links.values.reach(link + 1)
+    links.values[link] = take value
     return true
 }
 
@@ -326,6 +328,6 @@ test "a link carries a value of its own" {
     assert roads.values[roads.index.linkBetween(1, 2)] == "stone" && roads.index.count == 2 panic "a road is relaid"
     roads.index.unlink(roads.index.linkBetween(2, 3))
     linkWith(roads, 7, 1, "sand")
-    assert roads.values.size == 2 &&
+    assert roads.index.sources.size == 2 &&
         roads.values[roads.index.linkBetween(7, 1)] == "sand" panic "and its number used again"
 }

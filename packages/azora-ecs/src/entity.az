@@ -52,41 +52,36 @@ impl Display for Entity {
     }
 }
 
-/**
- * Entities in a row, their ids and their generations each packed together: what
- * walks a million of them reads numbers side by side, not a million handles.
- */
-pack EntityList {
-    var ids: Array<Int> = []
-    var generations: Array<Int> = []
+/** An entity as an [EntityList] keeps it: a row is no `Entity` that somebody may have borrowed. */
+pack EntityRow {
+    var id: Int
+    var generation: Int
 }
 
+/**
+ * Entities in a row, their numbers side by side: what walks a million of them
+ * reads one stretch of memory, not a million handles.
+ */
+pack EntityList { var rows: Array<EntityRow> = [] }
+
 impl EntityList {
-    prop &.size: Int = self.ids.size
+    prop &.size: Int = self.rows.size
 
-    oper[] &.(index: Int): Entity = .(self.ids[index], self.generations[index])
+    oper[] &.(index: Int): Entity = .(self.rows[index].id, self.rows[index].generation)
 
-    func !.add(entity: Entity) {
-        self.ids.add(entity.id)
-        self.generations.add(entity.generation)
-    }
+    /** The id of the entity at [index]. */
+    func &.idAt(index: Int): Int = self.rows[index].id
+
+    func !.add(entity: Entity) scope self.rows.add(.(entity.id, entity.generation))
 
     /** Takes out the entity at [index]; those after it move down one place. */
-    func !.remove(index: Int) {
-        self.ids.remove(index)
-        self.generations.remove(index)
-    }
+    func !.remove(index: Int) scope self.rows.remove(index)
 
     /** Puts the entity at [from] at [to] too. */
-    func !.copyRow(from: Int, to: Int) {
-        self.ids[to] = self.ids[from]
-        self.generations[to] = self.generations[from]
-    }
+    func !.copyRow(from: Int, to: Int)
+    scope self.rows[to] = .(self.rows[from].id, self.rows[from].generation)
 
-    func !.clear() {
-        self.ids.clear()
-        self.generations.clear()
-    }
+    func !.clear() scope self.rows.clear()
 
     /** The entities as handles, in an array of the caller's own. */
     func &.clone(): Array<Entity> {

@@ -2,9 +2,9 @@
 
 [Azora Engine + Studio 0.1](../../VERSION_0_1_ROADMAP.md) · May 2027 · [Release criteria](../../VERSION_0_1_ROADMAP.md#release-qualification)
 
-**Experimental** · [Geometry and queries](../../../packages/azora-roads/src/roads.az) · [Lanes](../../../packages/azora-roads/src/lanes.az) · [Lines along a road](../../../packages/azora-roads/src/trackline.az) · [Grading](../../../packages/azora-roads/src/grading.az) · [Current vegetation test](../../../packages/azora-foliage/src/gpu.az) · [Road design](../../../proposals/ROADS.MD)
+**Experimental** · [Geometry and queries](../../../packages/azora-roads/src/roads.az) · [Lanes](../../../packages/azora-roads/src/lanes.az) · [Lines along a road](../../../packages/azora-roads/src/trackline.az) · [Grading](../../../packages/azora-scene/src/ground.az) · [Current vegetation test](../../../packages/azora-foliage/src/gpu.az) · [Road design](../../../proposals/ROADS.MD)
 
-**Baseline.** `SplineRoad` and ordered `RoadPoint` children define the road. `RoadJunction` covers T, crossroads and roundabout presets. The engine already builds bridge geometry, grades heightfields, shares paved triangles with vehicle contact and buckets road spans. `foliagePaved` tests lateral span distance and circular junction regions with a vertical tolerance. The next step is a connected, editable network with exact coverage and local rebuilds.
+**Baseline.** `SplineRoad` and ordered `RoadPoint` children define the road. `RoadJunction` covers T, crossroads and roundabout presets. The engine already builds bridge geometry, grades heightfields, shares paved triangles with vehicle contact and buckets road spans. `groundCovered` tests lateral span distance and junction rings with a vertical tolerance. The next step is a connected, editable network with exact coverage and local rebuilds.
 
 **Related work** · [Non-Heightfield Terrain](../terrain/README.md) · [Vehicle System](../vehicles/README.md) · [Foliage and Vegetation Builder](../vegetation/README.md) · [Procedural Generation](../procedural-generation/README.md) · [World Partition](../world-partition/README.md)
 
@@ -14,7 +14,7 @@
 
 **Engine — Partial** · **Studio — Partial** · [Test record and scope](../AUDIT.md)
 
-Engine `buildRoadNetwork` builds spans and triangles. `gradeRoadTerrain` grades the heightfield against those spans. A terrain edit driving a constrained road re-solve was not confirmed. `foliagePaved` also rejected the open roundabout center at rim height. Its circular approximation loses the planting island.
+Engine `buildRoadNetwork` builds spans and triangles. `gradeGround` grades the heightfield against the strips those spans lay on the ground. A terrain edit driving a constrained road re-solve was not confirmed. The open roundabout center was rejected at rim height, which lost the planting island. Fixed on 24 December 2026.
 
 Studio `worldtools.az` provides placement commands, `junctionSnap` and terrain picking. Inspection found no lane movement editor, longitudinal solver, tunnel workflow or signal phase editor. Existing signal geometry does not establish traffic logic.
 

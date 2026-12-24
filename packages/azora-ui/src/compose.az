@@ -239,7 +239,9 @@ impl Composition {
 
         fin created = spawnEntity(self.world)
         self.placeChild(parent, created, position)
-        storageInsert<Key>(self.keys(), created, .(key))
+        // The node keeps a key of its own: the one asked with is built again for
+        // every composition, and goes with it while nothing holds it.
+        storageInsert<Key>(self.keys(), created, .("" + key))
         storageInsert<Child>(self.children(), created, .(parent))
         storageInsert<Owned>(self.owned(), created, .(self.owner, true))
         storageInsert<SiblingOrder>(self.order(), created, .(self.nextChildIndex(parent)))

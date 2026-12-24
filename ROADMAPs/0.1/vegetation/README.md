@@ -14,7 +14,7 @@
 
 **Engine — Partial** · **Studio — Partial** · [Test record and scope](../AUDIT.md)
 
-Engine `populateFoliage` projects candidates onto terrain and calls `foliagePaved`. The [foliage shader](../../../packages/azora-foliage/shaders/foliage.az) animates blades and trees with a wind uniform. Per-plant evaluation of local zones and exact paved polygons was not established.
+Engine `populateFoliage` projects candidates onto terrain and calls `groundCovered`. The [foliage shader](../../../packages/azora-foliage/shaders/foliage.az) animates blades and trees with a wind uniform. Per-plant evaluation of local zones and exact paved polygons was not established.
 
 Studio `foliagetool.az` provides the paint panel and `worldtools.az` places groves. These controls manipulate existing vegetation. No reusable species graph authoring workflow was located.
 

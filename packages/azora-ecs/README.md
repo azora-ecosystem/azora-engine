@@ -155,14 +155,16 @@ An event stays for the frame it was sent in and the next, so a reader sees it wh
 
 ## How it stores things
 
-Each component type has a [storage](src/storage.az) of its own: its values side by side, the entities they belong to, and a table from entity to place. Beside it stands a [set](src/presence.az) of who has it, one bit each. A query is the `and` of such sets, sixty-four entities at a time, so nothing has to be kept for each query and giving or taking a component moves no other.
+Each component type has a [storage](src/storage.az) of its own. A value gets a cell there and stays in it: values are never moved, so what a query or `world.edit` lends stays good while others come and go. The cells follow the ids, eight at a time, sixty-four to a page: entities spawned one after another have their values side by side, in every storage. Beside the storage stands a [set](src/presence.az) of who has it, one bit each. A query is the `and` of such sets, sixty-four entities at a time, so nothing has to be kept for each query, and giving or taking a component moves no other.
 
-A storage keeps the order things came in, which costs a pass over what follows when one leaves. Where the order means nothing, `ensureStorage<Burning>(world).unordered()` puts the last value in the gap.
+A component that owns nothing and takes at most 128 bytes (numbers, enums, text, and packs of these) stands in its page itself. One that owns something, such as an array, is a block of its own, and the page holds its address.
+
+A storage also keeps the order things came in, which costs a pass over what follows when one leaves. Where the order means nothing, `ensureStorage<Burning>(world).unordered()` gives it up, and taking one out costs the same however many there are.
 
 | File | What is in it |
 | --- | --- |
 | [world.az](src/world.az) · [entity.az](src/entity.az) | Entities, names, parents, the clock, the commit of commands |
-| [storage.az](src/storage.az) · [component.az](src/component.az) · [presence.az](src/presence.az) · [rows.az](src/rows.az) | Where components live, and who has them |
+| [storage.az](src/storage.az) · [component.az](src/component.az) · [pages.az](src/pages.az) · [presence.az](src/presence.az) · [rows.az](src/rows.az) | Where components live, and who has them |
 | [query.az](src/query.az) · [filter.az](src/filter.az) | Queries, `Single`, and what narrows them |
 | [relation.az](src/relation.az) · [link.az](src/link.az) · [copy.az](src/copy.az) | Links both ways, and copies that keep them |
 | [schedule.az](src/schedule.az) · [access.az](src/access.az) | The plan, its order, and who may run beside whom |
@@ -171,21 +173,23 @@ A storage keeps the order things came in, which costs a pass over what follows w
 
 ## What it costs
 
-Nanoseconds for one entity, the middle of nine runs: Apple M1 Max, macOS, release build, 23 December 2026.
+Nanoseconds for one entity, the middle of nine runs: Apple M1 Max, macOS, release build, 24 December 2026. "Before" is the day before, when every component was a heap block of its own; both were measured in turn on the same quiet machine.
 
-| Operation | 10,000 entities | 100,000 entities |
-| --- | --- | --- |
-| Walk two components, `unpack` | 5.2 | 5.2 |
-| Walk two components, `for row in` | 12.1 | 11.9 |
-| Walk where one in a hundred matches | 12.8 | 9.6 |
-| Read by entity, in no order | 9.0 | 32.9 |
-| Spawn with two components | 192 | 211 |
-| Add and remove a component | 63 | 86 |
-| The same through `Commands` | 131 | 144 |
-| Link and unlink two entities | 105 | 153 |
-| Spawn and despawn through `Commands` | 216 | 285 |
+| Operation | 10,000 entities | before | 100,000 entities | before |
+| --- | --- | --- | --- | --- |
+| Walk two components, `unpack` | 2.8 | 5.0 | 2.9 | 5.5 |
+| Walk two components, `for row in` | 12.1 | 11.3 | 12.2 | 11.8 |
+| Walk where one in a hundred matches | 11.0 | 12.7 | 10.7 | 9.7 |
+| Read by entity, in no order | 8.8 | 9.1 | 10.7 | 17.0 |
+| Spawn with two components | 110 | 191 | 140 | 221 |
+| Add and remove a component | 59 | 61 | 62 | 74 |
+| The same through `Commands` | 92 | 127 | 101 | 143 |
+| Link and unlink two entities | 76 | 101 | 102 | 145 |
+| Spawn and despawn through `Commands` | 140 | 235 | 188 | 300 |
 
-Run it on your machine with `bash tools/build.sh tests/ecs-benchmark release` and then `tests/ecs-benchmark/.azora-build/ecs-benchmark`. A component is a heap block of its own today, which is most of what a walk, a spawn and a command cost. The [plan](../../ROADMAPs/0.1/ecs/README.md) says what comes next.
+`for row in` did not gain: it is slightly slower than it was, and four times slower than `unpack`, so use `unpack` where the walk is long. The thin walk over 100,000 entities is slightly slower too.
+
+Run it on your machine with `bash tools/build.sh tests/ecs-benchmark release` and then `tests/ecs-benchmark/.azora-build/ecs-benchmark`. The [plan](../../ROADMAPs/0.1/ecs/README.md) says what comes next.
 
 ## Verification
 

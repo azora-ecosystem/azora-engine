@@ -36,8 +36,7 @@ exposed import engine.render.skinning
 import engine.scene
 exposed import engine.scene.transforms
 exposed import engine.scene.terrain
-import engine.roads
-import engine.roads.grading
+import engine.scene.ground
 import engine.landscape.surface
 import engine.landscape.volume
 import engine.foliage
@@ -395,7 +394,7 @@ impl App {
                         asset = self.gpu.terrainIndexIncremental(surface.image, self.framesRun)
                     if asset < 0 then asset = self.gpu.terrainIndex(surface.overviewImage)
                 } else {
-                    asset = self.sceneTerrainIndex(entity, surface, model)
+                    asset = self.sceneTerrainIndex(world, entity, surface, model)
                 }
                 self.gpu.terrains[asset].lastUsed = self.gpu.terrainFrame
                 // Outside the view (behind the camera, beyond the sun's cascade): neither its chunks nor its foliage.
@@ -550,21 +549,20 @@ impl App {
         self.drawSceneOpaque(world, meshes, sculpted)
     }
 
-    /** What a frame's scene draws gather first: the lamps nearest the eye and the road network. */
+    /** What a frame's scene draws gather first: the lamps nearest the eye and what stands on the land. */
     func !.prepareSceneDraw(world: World!) {
         if self.gpu.localLights != 0 {
             // The eye setMaterialEye left in the uniforms picks the nearest lights.
             fin eye: Vec3 = .(peekFloat32(self.gpu.viewProj, 64), peekFloat32(self.gpu.viewProj, 68), peekFloat32(self.gpu.viewProj, 72))
             gatherLocalLights(world, eye, self.gpu.localLights)
         }
-        self.prepareRoads(world)
+        self.prepareGround(world)
     }
 
-    /** The built-in opaque scene: meshes, terrain, roads, sculpted landscapes ([sculpted]) and skinned meshes. */
+    /** The built-in opaque scene: meshes, terrain, sculpted landscapes ([sculpted]) and skinned meshes. */
     func !.drawSceneOpaque(world: World!, meshes: PrimitiveMeshes&, sculpted: Bool = true) {
         self.drawSceneMeshes(world, meshes)
         self.drawHeightfields(world)
-        self.drawRoads()
         if sculpted then self.drawSculptedLandscapes(world)
         self.drawSkinnedMeshes(world, self.gpu.fusion.root)
     }
@@ -1079,7 +1077,7 @@ impl App {
 
     /** Rebuilds demanded pages when light, geometry, or the focus page changes. */
     func !.updateScenePhotons(world: World!, focus: Vec3&, elapsed: Double = 0.0, previewIndirect: Bool = false) {
-        self.prepareRoads(world)
+        self.prepareGround(world)
         self.gpu.photonUpdates++
         self.gpu.focusX = focus.x
         self.gpu.focusY = focus.y
@@ -1178,7 +1176,7 @@ impl App {
                 fin u = model.m03 * basis.x.x + model.m13 * basis.x.y + model.m23 * basis.x.z
                 fin v = model.m03 * basis.y.x + model.m13 * basis.y.y + model.m23 * basis.y.z
                 fin over = needStatic || u + radius >= lowU && u - radius < lowU + span && v + radius >= lowV && v - radius < lowV + span
-                fin asset = if over then self.sceneTerrainIndex(terrainEntity, surface, model) else -1
+                fin asset = if over then self.sceneTerrainIndex(world, terrainEntity, surface, model) else -1
                 if asset >= 0 && self.gpu.terrains[asset].image.samples != 0 {
                     fin terrain = self.gpu.terrains[asset].&
                     var caster = photonCaster(4, model, self.photonAlbedo(world, terrainEntity), basis)
@@ -1230,217 +1228,30 @@ func clampAmbient(value: Double): Double {
     }
 }
 
-func roadMaterialAsset(world: World!, entity: Entity): String {
-    let materials = ensureStorage<FusionMaterial>(world)
-    return if !storageHas<FusionMaterial>(materials,entity) then "" else storageGet<FusionMaterial>(materials,entity).asset
-}
-
-func roadKeyPart(key: Long, value: Long): Long = (key ^ value ^ (value >> 32)) * 1099511628211
-
-func roadKeyReal(key: Long, value: Double, scratch: Long): Long {
-    azPokeF64(scratch, 0, value)
-    return roadKeyPart(key, azPeek64(scratch, 0))
-}
-
-func roadKeyMaterial(key: Long, path: String): Long {
-    fin chars = toChars(path)
-    var result = roadKeyPart(key, chars.size as Long)
-    for c in chars then result = roadKeyPart(result, (c as Int) as Long)
-    return result
-}
-
-func roadKeyPlacement(key: Long, pose: Mat4&, scratch: Long): Long {
-    var result = roadKeyReal(key, pose.m00, scratch)
-    result = roadKeyReal(result, pose.m01, scratch)
-    result = roadKeyReal(result, pose.m02, scratch)
-    result = roadKeyReal(result, pose.m03, scratch)
-    result = roadKeyReal(result, pose.m10, scratch)
-    result = roadKeyReal(result, pose.m11, scratch)
-    result = roadKeyReal(result, pose.m12, scratch)
-    result = roadKeyReal(result, pose.m13, scratch)
-    result = roadKeyReal(result, pose.m20, scratch)
-    result = roadKeyReal(result, pose.m21, scratch)
-    result = roadKeyReal(result, pose.m22, scratch)
-    return roadKeyReal(result, pose.m23, scratch)
-}
-
-/**
- * Fingerprints the authored inputs without formatting them into strings each
- * frame, in one pass over the roads and one over their knots (a pass over every
- * knot per road was quadratic in a streamed world's thousands of knots).
- */
-func roadLayout(world: World!, scratch: Long): Long {
-    var layout: Long = 0
-    let roads = ensureStorage<SplineRoad>(world)
-    let points = ensureStorage<RoadPoint>(world)
-    let transforms = ensureStorage<Transform>(world)
-    // Knots are direct children. Their local translation and the road's world
-    // transform determine the same positions that roadKnots uses; each road's
-    // knots fold into a key of its own, in storage order.
-    var knots: Array<Long> = []
-    for i: Int in 0..<storageLength<SplineRoad>(roads) then knots.add(0)
-    for j: Int in 0..<storageLength<RoadPoint>(points) {
-        fin point = storageEntityAt<RoadPoint>(points, j)
-        if !world.isAlive(point) then continue
-        fin road = storageIndexOf<SplineRoad>(roads, world.getParent(point))
-        if road < 0 then continue
-        var key = roadKeyPart(roadKeyPart(knots[road], 2), points.values[j].order as Long)
-        fin at = storageIndexOf<Transform>(transforms, point)
-        if at >= 0 {
-            fin translation = transforms.values[at].translation.&
-            key = roadKeyReal(roadKeyReal(roadKeyReal(key, translation.x, scratch), translation.y, scratch), translation.z, scratch)
-        } else {
-            key = roadKeyPart(roadKeyPart(roadKeyPart(key, 0), 0), 0)
-        }
-        knots[road] = key
-    }
-    var i = 0
-    while i < storageLength<SplineRoad>(roads) {
-        fin entity = storageEntityAt<SplineRoad>(roads,i)
-        fin s = roads.values[i].&
-        if s.enabled && world.isAlive(entity) && visibleInWorld(world,entity) {
-            layout = roadKeyPart(layout, 1)
-            layout = roadKeyPart(layout, entity.id as Long)
-            layout = roadKeyPart(layout, if s.closed then 1 else 0)
-            layout = roadKeyPart(layout, s.forwardLanes as Long)
-            layout = roadKeyPart(layout, s.reverseLanes as Long)
-            layout = roadKeyReal(layout, s.laneWidth, scratch)
-            layout = roadKeyReal(layout, s.shoulder, scratch)
-            layout = roadKeyReal(layout, s.crossfall, scratch)
-            layout = roadKeyReal(layout, s.gradingWidth, scratch)
-            layout = roadKeyReal(layout, s.friction, scratch)
-            layout = roadKeyPart(layout, if s.markings then 1 else 0)
-            layout = roadKeyPart(layout, if s.yellowCenterline then 1 else 0)
-            layout = roadKeyPart(layout, if s.centeredOneWay then 1 else 0)
-            layout = roadKeyReal(layout, s.sampleSpacing, scratch)
-            layout = roadKeyPart(layout, if s.isBridge then 1 else 0)
-            layout = roadKeyReal(layout, s.pierDepth, scratch)
-            layout = roadKeyReal(layout, s.pierSpacing, scratch)
-            layout = roadKeyMaterial(layout, roadMaterialAsset(world, entity))
-            layout = roadKeyPlacement(layout, worldMatrix(world, entity), scratch)
-            layout = roadKeyPart(layout, knots[i])
-        }
-        i++
-    }
-    let sites = ensureStorage<RoadJunction>(world)
-    i = 0
-    while i < storageLength<RoadJunction>(sites) {
-        fin entity = storageEntityAt<RoadJunction>(sites,i)
-        fin site = sites.values[i].&
-        if site.enabled && world.isAlive(entity) && visibleInWorld(world,entity) {
-            fin pose = worldMatrix(world,entity)
-            layout = roadKeyPart(layout, 3)
-            layout = roadKeyPart(layout, entity.id as Long)
-            layout = roadKeyPart(layout, site.kind as Long)
-            layout = roadKeyReal(layout, site.radius, scratch)
-            layout = roadKeyReal(layout, site.carriageway, scratch)
-            layout = roadKeyPart(layout, if site.crosswalks then 1 else 0)
-            layout = roadKeyPart(layout, if site.trafficLights then 1 else 0)
-            layout = roadKeyPlacement(layout, pose, scratch)
-            layout = roadKeyMaterial(layout, roadMaterialAsset(world, entity))
-        }
-        i++
-    }
-    return layout
-}
-
-func uploadRoadMesh(device: Long, network: RoadNetwork&, asset: String, material: Int, first: Int, limit: Int): RoadSurfaceMesh {
-    var count = 0
-    for i in first..<limit {
-        if network.triangles[i].material == material then count += 3
-    }
-    fin bytes = if count == 0 then 0 else azAlloc((count as Long)*24)
-    if bytes == 0 then return RoadSurfaceMesh(asset,0,0)
-    defer { azFree(bytes) }
-    var cursor: Long = 0
-    for i in first..<limit {
-        fin tri = network.triangles[i].&
-        if tri.material == material {
-            fin n = roadNormal(tri)
-            cursor = writeMeshVertex(bytes,cursor,tri.x0,tri.y0,tri.z0,n.x,n.y,n.z)
-            cursor = writeMeshVertex(bytes,cursor,tri.x1,tri.y1,tri.z1,n.x,n.y,n.z)
-            cursor = writeMeshVertex(bytes,cursor,tri.x2,tri.y2,tri.z2,n.x,n.y,n.z)
-        }
-    }
-    fin buffer = gfxUploadBuffer(device, bytes,cursor,0)
-    return .(asset,buffer,count)
-}
-
 impl App {
     /** Opt in for games that move actors but leave the authored road hierarchies in place. */
     func !.cacheStaticRoadTransforms() {
-        self.gpu.roads.staticTransforms = true
-        self.gpu.roads.checkedStamp = -1
+        self.gpu.groundSettled = true
+        self.gpu.groundLooked = false
     }
 
-    func !.prepareRoads(world: World!) {
-        fin frozen = self.gpu.roads.staticTransforms
-        fin stamp = (if frozen then 0 else world.revision) + ensureStorage<SplineRoad>(world).revision * 7 + ensureStorage<RoadPoint>(world).revision * 13 +
-            ensureStorage<RoadJunction>(world).revision * 17 + (if frozen then 0 else ensureStorage<Transform>(world).revision * 19) +
-            ensureStorage<FusionMaterial>(world).revision * 23 + ensureStorage<Visibility>(world).revision * 29
-        if (frozen || self.gpu.roads.checkedFrame == self.framesRun) && self.gpu.roads.checkedStamp == stamp then return
-        self.gpu.roads.checkedFrame = self.framesRun
-        self.gpu.roads.checkedStamp = stamp
-        fin layout = roadLayout(world, self.gpu.scratch)
-        if layout == self.gpu.roads.layout then return
-        releaseRoadBuffers(self.gpu.roads)
-        self.gpu.roads.network = buildRoadNetwork(world, .Render)
-        self.gpu.roads.layout = layout
-        self.gpu.roads.revision++
-        fin ranges = self.gpu.roads.network.surfaceRanges.&
-        var start = 0
-        while start < ranges.size {
-            fin asset = roadMaterialAsset(world,ranges[start].owner)
-            var end = start + 1
-            while end < ranges.size && roadMaterialAsset(world,ranges[end].owner) == asset then end++
-            self.gpu.roads.surfaces.add(uploadRoadMesh(self.gpu.device,self.gpu.roads.network,asset,0,ranges[start].first,ranges[end-1].limit))
-            start = end
-        }
-        var materials = 5
-        for junction in self.gpu.roads.network.junctions {
-            if junction.config.trafficLights then materials = 12
-        }
-        for material: Int in 1..<materials {
-            fin mesh = uploadRoadMesh(self.gpu.device,self.gpu.roads.network,"",material,0,self.gpu.roads.network.triangles.size)
-            self.gpu.roads.buffers.add(mesh.buffer)
-            self.gpu.roads.counts.add(mesh.count)
-        }
-    }
-
-    func !.drawRoads() {
-        if self.gpu.roads.layout == 0 || self.gpu.roads.buffers.size == 0 then return
-        fin model = mat4Identity()
-        for surface in self.gpu.roads.surfaces {
-            fin pipeline = self.gpu.fusion.resolve(self.gpu.device,surface.asset)
-            self.drawMeshPipeline(.(surface.buffer,surface.count),model,0.115,0.122,0.13,pipeline)
-        }
-        self.drawMesh(.(self.gpu.roads.buffers[0],self.gpu.roads.counts[0]),model,0.83,0.81,0.73)
-        self.drawMesh(.(self.gpu.roads.buffers[1],self.gpu.roads.counts[1]),model,0.93,0.73,0.25)
-        self.drawMesh(.(self.gpu.roads.buffers[2],self.gpu.roads.counts[2]),model,0.37,0.39,0.4)
-        self.drawMesh(.(self.gpu.roads.buffers[3],self.gpu.roads.counts[3]),model,0.53,0.56,0.57)
-        if self.gpu.roads.buffers.size < 11 then return
-        self.drawMesh(.(self.gpu.roads.buffers[4],self.gpu.roads.counts[4]),model,0.115,0.14,0.17)
-        // The through route has priority, closed side streets stay red.
-        for lens: Int in 0..<6 {
-            fin lit = lens == 2 || lens == 3
-            fin tint = if lens % 3 == 0 then Vec3(1.0,0.085,0.035) else
-                if lens % 3 == 1 then Vec3(1.0,0.62,0.08) else Vec3(0.035,1.0,0.55)
-            fin gain: Double = if lit then 1.0 else 0.19
-            fin i = 5+lens
-            self.drawMeshPipeline(.(self.gpu.roads.buffers[i],self.gpu.roads.counts[i]),model,
-                tint.x*gain,tint.y*gain,tint.z*gain,0,lighting: !lit,emission: if lit then 0.7 else 0.0)
-        }
+    /** Brings what stands on the land up to date, once a frame. */
+    func !.prepareGround(world: World!) {
+        fin settled = self.gpu.groundSettled && self.gpu.groundLooked
+        refreshGround(world, .(frame: if settled then -1 else self.framesRun))
+        self.gpu.groundLooked = true
     }
 
     /** Shares the exact cut and fill algorithm used by vehicle contact. */
-    func !.sceneTerrainIndex(entity: Entity, surface: HeightfieldTerrain&, model: Mat4&): Int {
+    func !.sceneTerrainIndex(world: World!, entity: Entity, surface: HeightfieldTerrain&, model: Mat4&): Int {
         // A tile its generator already graded (a world partition cell) is not graded again.
-        if self.gpu.roads.layout == 0 || !self.gpu.roads.network.bucketed || !terrainFile(surface.image) || !surface.gradeRoads then return self.gpu.terrainIndex(surface.image)
+        fin layout = groundLayout(world)
+        if layout == 0 || !terrainFile(surface.image) || !surface.gradeRoads then return self.gpu.terrainIndex(surface.image)
         var found = 0
         while found < self.gpu.terrains.size && self.gpu.terrains[found].gradedEntity != entity.id then found += 1
         if found < self.gpu.terrains.size {
             fin cached = self.gpu.terrains[found].&
-            if cached.path == surface.image && cached.layout == self.gpu.roads.revision &&
+            if cached.path == surface.image && cached.layout == layout &&
                 sameTerrainPlacement(cached.placement, model) then return found
         }
         if self.gpu.terrainIndices.buffers.size == 0 then self.gpu.terrainIndices = buildTerrainIndices(self.gpu.device)
@@ -1448,10 +1259,10 @@ impl App {
         // Which samples lie under the pavement, so far chunks keep the road in view.
         fin paved = if image.samples == 0 then 0 else azAlloc((image.columns as Long)*(image.rows as Long))
         defer { if paved != 0 then azFree(paved) }
-        gradeRoadTerrain(image,model,self.gpu.roads.network,paved)
+        gradeGround(image, model, groundOf(world), paved)
         var mesh = if image.samples == 0 then TerrainMesh(surface.image) else buildTerrainMesh(self.gpu.device,surface.image,image,paved)
         mesh.gradedEntity = entity.id
-        mesh.layout = self.gpu.roads.revision
+        mesh.layout = layout
         mesh.placement = copyMat4(model)
         if found < self.gpu.terrains.size {
             releaseTerrainMesh(self.gpu.terrains[found])

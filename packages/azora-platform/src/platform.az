@@ -109,10 +109,8 @@ pack App {
      * .azora-build/input-trace-<time>.log. [traceEvents] is a raw block the
      * event pump fills - a count, then type, key code, mapped key, repeat per event.
      */
-    var traceText: String = ""
     var traceEvents: Long = 0
     var tracePath: String = ""
-    var traceSaved: Double = 0.0
     /** Play In Editor: the link to the editor this game draws into, when it runs inside one (AZORA_EMBED). */
     var embed: AzEmbed = .()
 }
@@ -461,15 +459,19 @@ impl App {
         return if rate > 0 && rate < 1000 then 1.0 / (rate as Double) else 0.0
     }
 
-    /** DIAGNOSTIC: adds a timed line to the trace for the first minute and saves it about once a second. */
+    /** DIAGNOSTIC: adds a timed line of plain letters to the trace file, for the first minute. */
     func !.diagnose(line: String) {
         fin now = self.timeNow()
         if self.traceEvents == 0 || now > 60.0 then return
-        self.traceText = "${self.traceText}${(now * 1000.0) as Long} ${line}\n"
-        if now - self.traceSaved > 1.0 {
-            self.traceSaved = now
-            fin written = send4(nsString(self.traceText), sel("writeToFile:atomically:encoding:error:"), nsString(self.tracePath), 1, 4, 0)
-        }
+        fin stream = fopen(self.tracePath, "ab")
+        if stream == 0 then return
+        // Written as bytes: a text kept from line to line would be lost at each new one.
+        fin letters = toChars("${(now * 1000.0) as Long} ${line}\n")
+        fin bytes = azAlloc(letters.size as Long)
+        for i: Int in 0..<letters.size then azPoke8(bytes, i as Long, letters[i] as Int)
+        fwrite(bytes, 1, letters.size as Long, stream)
+        azFree(bytes)
+        fclose(stream)
     }
 
     /** DIAGNOSTIC: the key events this frame's pump saw, and every 30 frames who has the keyboard. */

@@ -23,7 +23,8 @@ func main() {
     assert source.columns == 1025 && source.rows == 1025 panic "load the full 16-bit heightmap"
     assert absValue(item.width/1167.49258-10.0) < 0.001 && absValue(item.length/1076.83579-10.0) < 0.001 panic "scale both landscape axes"
     azFree(source.samples)
-    fin roads = buildRoadNetwork(world)
+    var network = buildRoadNetwork(world, .Collision)
+    fin roads = roadPaving(network)
     assert roadSurfaceAt(roads,0.0,313.0).found panic "crossroads has a north approach"
     assert !roadSurfaceAt(roads,1650.0,286.0).found panic "T-junction has no fourth approach"
     assert roadSurfaceAt(roads,3350.0,327.0).found && !roadSurfaceAt(roads,3350.0,300.0).found panic "roundabout has a paved ring and open island"

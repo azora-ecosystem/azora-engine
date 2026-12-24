@@ -50,6 +50,7 @@ import engine.ecs.component
 import engine.ecs.entity
 import engine.ecs.filter
 import engine.ecs.key
+import engine.ecs.pages
 import engine.ecs.rows
 import engine.ecs.storage
 import engine.ecs.world
@@ -61,18 +62,28 @@ pack QueryWhere<F, ...T> {
     var rows: Rows
     /** The clock as the query was made: when what it writes is written. */
     var now: Long
-    /** The word of rows after the one being walked, and who of that one is left. */
+    /** How many had left the storages by then: while no more have, everybody found is still there. */
+    var gone: Int
+    /** The word of rows after the one being walked, and who of that one is still to come. */
     var at: Int
     var left: Long
-    /** The next to be answered, once looked for, or -1. */
-    var upcoming: Int
+    /**
+     * Who is still to come of the eight being walked: ids that follow one another
+     * have their values side by side in every storage, so what leads to them is
+     * found for eight at once.
+     */
+    var eight: Long
+    /** The first id of that eight. */
+    var first: Int
+    /** How many had left the storages when that eight was looked at. */
+    var departures: Int
     /** Where each component's storage is among the world's. */
     inline for Ty in ...T with index {
         inline "place$index: Int"
     }
-    /** Where in that storage the next to be answered is. */
+    /** The cell in it of the first of the eight. */
     inline for Ty in ...T with index {
-        inline "row$index: Int"
+        inline "cell$index: Int"
     }
 }
 
@@ -130,13 +141,18 @@ impl QueryWhere<F, ...T> {
             if place$index != fewest then rows.keep(world.storages[place$index].present)
         }
         F::narrow(world, rows)
+        var gone = 0
+        inline for Ty in ...T with index then gone += world.storages[place$index].present.departures
         return QueryWhere(
             world
             take rows
             world.clock
+            gone
             0
             0
-            -1
+            0
+            0
+            0
             inline for Ty in ...T with index then place$index
             inline for Ty in ...T then -1
         )
@@ -156,41 +172,82 @@ impl QueryWhere<F, ...T> {
         return total
     }
 
-    /** Finds where what [id] has of each of `T` is. Who was found may have left since, or lost a part. */
-    func !.finds(id: Int): Bool {
-        var whole = true
-        inline for Ty in ...T with index {
-            self.row$index = self.world.storages[self.place$index].sparse[id] - 1
-            whole = whole && self.row$index >= 0
+    /** Goes on to the next eight with anybody found in it, answering false where there is none. */
+    func !.nextEight(): Bool {
+        if self.eight != 0 then self.lookAgain()
+        while self.eight == 0 {
+            while self.left == 0 {
+                if self.at >= self.rows.words.size then return false
+                self.left = self.rows.bits[self.at]
+                self.at++
+            }
+            fin shift = trailingZeros(self.left) & 56
+            self.first = (self.rows.words[self.at - 1] << 6) + shift
+            self.eight = (self.left >> shift) & 255
+            self.left ^= self.eight << shift
+            self.lookAgain()
+            inline for Ty in ...T with index then self.cell$index = self.world.storages[self.place$index].cellOf(self.first)
         }
-        return whole
+        return true
+    }
+
+    /** Leaves out of the eight who has left since the query was made, or lost a part. */
+    func !.lookAgain() {
+        self.departures = self.departed()
+        inline for Ty in ...T with index
+        then self.eight &= self.world.storages[self.place$index].present.words[self.first >> 6] >> (self.first & 63)
+    }
+
+    /** How many ever left the storages. */
+    inline func &.departed(): Int {
+        var total = 0
+        inline for Ty in ...T with index then total += self.world.storages[self.place$index].present.departures
+        return total
     }
 
     /** Runs [body] for each entity, with what it has of each of `T`, in their order. */
     func !.unpack(body: inline (Entity, ...T) -> Unit) {
         inline for Ty in ...T with index then let store$index: Storage<Ty>! = storageIn<Ty>(self.world, self.place$index)
         for i: Int in 0..<self.rows.words.size {
+            fin word = self.rows.words[i]
             var bits = self.rows.bits[i]
-            fin first = self.rows.words[i] << 6
             while bits != 0 {
-                fin id = first + trailingZeros(bits)
-                bits &= bits - 1
-                // Everyone found was in every storage, so there is a place to read for each,
-                // or 0 for who has left since.
-                inline for Ty in ...T with index then fin row$index = store$index.sparse[id] - 1
-                var whole = true
-                inline for Ty in ...T with index then whole = whole && row$index >= 0
-                if !whole then continue
+                // Eight ids that follow one another have their values side by side in every storage.
+                fin shift = trailingZeros(bits) & 56
+                fin first = (word << 6) + shift
+                var eight = (bits >> shift) & 255
+                bits ^= eight << shift
+                var departures = 0
                 inline for Ty in ...T with index {
-                    inline if reflect<Ty>.mutability == ParamMutability.Exclusive {
-                        store$index.changedAt[row$index] = self.now
-                    }
-                    let value$index: Ty = store$index.values[row$index]
+                    fin cell$index = store$index.cellOf(first)
+                    let page$index: Array<Ty>! = store$index.values.pages[cell$index >> 6].!
+                    assert page$index.size == 64 panic "a page is made whole"
+                    departures += store$index.present.departures
                 }
-                body(
-                    self.world.holder(id)
-                    inline for Ty in ...T with index then value$index
-                )
+                if departures != self.gone {
+                    // Who was found may have left since, or lost a part.
+                    inline for Ty in ...T with index then eight &= store$index.present.words[word] >> shift
+                }
+                inline for Ty in ...T with index {
+                    inline if reflect<Ty>.mutability == ParamMutability.Exclusive
+                    then stampEight(store$index.changedAt, cell$index, eight, self.now)
+                }
+                while eight != 0 {
+                    fin at = trailingZeros(eight)
+                    eight &= eight - 1
+                    inline for Ty in ...T with index then let value$index: Ty = page$index[(cell$index & 56) + (at & 7)]
+                    body(
+                        self.world.holder(first + at)
+                        inline for Ty in ...T with index then value$index
+                    )
+                    var since = 0
+                    inline for Ty in ...T with index then since += store$index.present.departures
+                    if since != departures {
+                        // Somebody has left meanwhile: perhaps one whose turn was to come.
+                        departures = since
+                        inline for Ty in ...T with index then eight &= store$index.present.words[word] >> shift
+                    }
+                }
             }
         }
     }
@@ -214,27 +271,19 @@ impl QueryWhere<F, ...T> {
     prop &.isEmpty: Bool = self.rows.count == 0
 
     /** The next entity, where only who it is is wanted; [hasNext] says whether there is one. */
-    func !.nextEntity(): Entity {
-        fin id = self.nextId()
-        self.mark()
-        return self.world.holder(id)
-    }
+    func !.nextEntity(): Entity = self.world.holder(self.first + self.nextPlace())
 
-    /** The id of the next, which is not met again. */
-    func !.nextId(): Int {
-        if self.upcoming < 0 && !self.hasNext() then panic "the query is at its end"
-        fin id = self.upcoming
-        self.upcoming = -1
-        return id
-    }
-
-    /** Has what is written in the one found last counted as written. */
-    func !.mark() {
+    /** Which of the eight is next. It is not met again, and what is written in it counts as written. */
+    func !.nextPlace(): Int {
+        if !self.hasNext() then panic "the query is at its end"
+        fin place = trailingZeros(self.eight)
+        self.eight &= self.eight - 1
         inline for Ty in ...T with index {
             inline if reflect<Ty>.mutability == ParamMutability.Exclusive {
-                self.world.storages[self.place$index].changedAt[self.row$index] = self.now
+                self.world.storages[self.place$index].changedAt[self.cell$index + place] = self.now
             }
         }
+        return place
     }
 }
 
@@ -261,32 +310,18 @@ impl Iterator for QueryWhere<F, ...T> assoc Item = Tuple<Entity, ...T> {
     func !.reset() {
         self.at = 0
         self.left = 0
-        self.upcoming = -1
+        self.eight = 0
     }
 
-    func !.hasNext(): Bool {
-        while self.upcoming < 0 {
-            if self.left == 0 {
-                if self.at >= self.rows.words.size then return false
-                self.left = self.rows.bits[self.at]
-                self.at++
-            } else {
-                fin id = (self.rows.words[self.at - 1] << 6) + trailingZeros(self.left)
-                self.left &= self.left - 1
-                if self.finds(id) then self.upcoming = id
-            }
-        }
-        return true
-    }
+    inline func !.hasNext(): Bool = (self.eight != 0 && self.departures == self.departed()) || self.nextEight()
 
     /** The next entity, and what it has of each of `T`. */
     @ProvidesAccess
     func !.next(): Tuple<Entity, ...T> {
-        fin id = self.nextId()
-        self.mark()
+        fin place = self.nextPlace()
         return Tuple(
-            self.world.holder(id)
-            inline for Ty in ...T with index then valueIn<Ty>(self.world, self.place$index, self.row$index)
+            self.world.holder(self.first + place)
+            inline for Ty in ...T with index then valueIn<Ty>(self.world, self.place$index, self.cell$index + place)
         )
     }
 
@@ -297,11 +332,24 @@ impl Iterator for QueryWhere<F, ...T> assoc Item = Tuple<Entity, ...T> {
     }
 }
 
-/** The value at [row] of the storage at [place]. */
-func<T> valueIn(world: World!, place: Int, row: Int): T! = (world.storages[place] as Storage<T>!).values[row]
+/** Writes [now] in those of the eight places from [first] on whose bit is in [eight]. */
+func stampEight(times: Array<Long>!, first: Int, eight: Long, now: Long) {
+    if eight == 255 {
+        for place: Int in first..<(first + 8) then times[place] = now
+        return
+    }
+    var left = eight
+    while left != 0 {
+        times[first + trailingZeros(left)] = now
+        left &= left - 1
+    }
+}
+
+/** The value in [cell] of the storage at [place]. */
+func<T> valueIn(world: World!, place: Int, cell: Int): T! = (world.storages[place] as Storage<T>!).values.at(cell)
 
 /** What the entity with [id] has in [store], which it has. */
-func<T> storageAt(store: Storage<T>&, id: Int): T& = store.values[store.sparse[id] - 1]
+func<T> storageAt(store: Storage<T>&, id: Int): T& = store.values.at(store.cellOf(id))
 
 /**
  * The one entity that has every one of `T`: a player, a camera, a course.
@@ -393,6 +441,23 @@ test "a query walks those who have what it reads" {
     assert walked == 80 panic "walked again, there are as many"
 }
 
+test "what a row holds is what the world has" {
+    var world: World = .()
+    for i: Int in 0..<20 {
+        fin entity = world.spawn()
+        world.insert(entity, TestAt(i as Double))
+        world.insert(entity, TestSpeed(2))
+    }
+    for row in QueryOf<TestAt!, TestSpeed&>::provide(world) then row.1.x += row.2.x
+    var query = QueryOf<TestAt!>::provide(world)
+    while query.hasNext() {
+        let at: TestAt! = query.next().1
+        at.x += 100
+    }
+    query.forEach { row -> row.1.x += 1000 }
+    for i: Int in 0..<20 then assert world.get<TestAt>(world.entityAt(i)).x == (1102 + i) as Double panic "${i} was not written"
+}
+
 test "a query over nobody walks nobody" {
     var world: World = .()
     world.spawn()
@@ -420,6 +485,23 @@ test "what a query walks over may change meanwhile" {
     assert seen == 50 panic "those gone before their turn are passed over, and newcomers not met: ${seen}"
     world.endSystem(outer)
     assert world.leavingIds.size == 0 && world.freeIds.size == 50 panic "and then their ids are free"
+}
+
+test "what a query lends stays where it is" {
+    var world: World = .()
+    fin outer = world.beginSystem(0)
+    for i: Int in 0..<20 then world.insert(world.spawn(), TestAt(i as Double))
+    var query = QueryOf<TestAt!>::provide(world)
+    query.unpack { entity, at ->
+        for i: Int in 0..<30 then world.insert(world.spawn(), TestAt(-1))
+        if entity.id > 0 then world.despawn(world.entityAt(entity.id - 1))
+        at.x += 100
+    }
+    assert world.get<TestAt>(world.entityAt(19)).x == 119 && world.count == 601 panic "it was written elsewhere"
+    var sum: Double = 0
+    for row in QueryOf<TestAt&>::provide(world) then sum += row.1.x
+    assert sum == -481 panic "and every other is as it was: ${sum}"
+    world.endSystem(outer)
 }
 
 test "what a query may write is written" {

@@ -1,0 +1,82 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * Values that stay where they were put.
+ *
+ * An array that grows moves what it holds, and a value somebody was lent is then
+ * elsewhere. A component is lent to a system while others are given to other
+ * entities, an event while more are sent, so neither is kept in an array that
+ * grows: [Pages] holds them in arrays of one length, and adds another when they
+ * are full. The values of one page stand side by side, so a walk over them reads
+ * memory in order.
+ *
+ * @since 0.1.0
+ */
+module engine.ecs.pages
+
+import std.container.array
+
+/** Cells for values, by number. One nobody put a value in has none to give. */
+pack Pages<T> {
+    /** Each of sixty-four, which neither grows nor moves. */
+    var pages: Array<Array<T>> = []
+}
+
+impl Pages<T> {
+    /** How many cells there are. */
+    prop &.size: Int = self.pages.size << 6
+
+    /** Makes [count] cells, or leaves the more there are. */
+    func !.reach(count: Int)
+    scope while self.size < count then self.pages.add(.() * 64)
+
+    oper[] &.(cell: Int): T& = self.pages[cell >> 6][cell & 63]
+
+    /** Puts [value] in [cell], and destroys the one it held. */
+    oper[]= !.(cell: Int, value: T) scope self.pages[cell >> 6][cell & 63] = take value
+
+    /** Destroys the value in [cell], which is left without one. */
+    func !.clear(cell: Int) scope take self.pages[cell >> 6][cell & 63]
+
+    /** Takes the value out of [cell]. */
+    func !.takeFrom(cell: Int): T = take self.pages[cell >> 6][cell & 63]
+}
+
+test scope {
+    pack TestTrail { var steps: Array<Int> = [] }
+}
+
+test "every value is in its cell" {
+    var trails: Pages<TestTrail> = .()
+    for cell: Int in 0..<200 {
+        trails.reach(cell + 1)
+        trails[cell] = TestTrail([cell])
+    }
+    trails[0].steps.add(3)
+    assert trails[0].steps.size == 2 && trails[199].steps[0] == 199 && trails.size == 256 panic "found another"
+}
+
+test "a cell is emptied and used again" {
+    var trails: Pages<TestTrail> = .()
+    trails.reach(70)
+    trails[65] = TestTrail([1])
+    trails[66] = TestTrail([2])
+    trails.clear(65)
+    assert trails[66].steps[0] == 2 panic "the others stay"
+    trails[65] = TestTrail([3])
+    assert trails[65].steps[0] == 3 panic "and it takes another"
+}

@@ -7,7 +7,9 @@ import engine.math
 import engine.scene
 import engine.scene.transforms
 import engine.procedural
+import engine.scene.ground
 import engine.scene.terrain
+import engine.landscape
 import engine.io
 import engine.roads
 import engine.foliage
@@ -18,6 +20,7 @@ import engine.world.partition
 
 func main() {
     testAuthoredCells()
+    testRoadsComeWithCells()
     var world: World = .()
     fin owner = world.spawn()
     storageInsert<WorldRecipe>(ensureStorage(world), owner, .())
@@ -134,4 +137,70 @@ func testAuthoredCells() {
     assert streamWorld(world, ".", far) == 2 && !world.isAlive(road) panic "cells present only in a supplemental layer still stream"
     assert storageLength<Mesh3d>(ensureStorage(world)) == 1 panic "the supplemental object is present"
     assert storageLength<HeightfieldTerrain>(ensureStorage(world)) == 1 && world.isAlive(ground) panic "terrain survives cell eviction"
+}
+
+/** A road that comes with a cell cuts the land and carries wheels, and takes both with it when the cell goes. */
+func testRoadsComeWithCells() {
+    fin folder = ".azora-build/road-cells"
+    makeFolders(folder)
+    writeCellIndex("${folder}/cells.azindex", 0, 0)
+    writeLevelImage("${folder}/level.pgm")
+    fin start = "{\"parent\":0,\"components\":{\"RoadPoint\":{\"order\":0},\"Transform\":{\"translation\":[-60,0,0]}}}"
+    fin end = "{\"parent\":0,\"components\":{\"RoadPoint\":{\"order\":1},\"Transform\":{\"translation\":[60,0,0]}}}"
+    assert writeTextFile("${folder}/0-0.azscene", "{\"format\":\"azora-scene\",\"version\":2,\"entities\":[" +
+        "{\"parent\":-1,\"components\":{\"SplineRoad\":{},\"Transform\":{\"translation\":[-1000,-4,-1000]}}}," +
+        start + "," + end + "]}") panic "write the cell with a road"
+
+    var world: World = .()
+    fin land = world.spawn()
+    storageInsert<Transform>(ensureStorage(world), land, .(translation: .(-1000.0, 0.0, -1000.0)))
+    storageInsert<HeightfieldTerrain>(ensureStorage(world), land,
+        .(image: "${folder}/level.pgm", width: 256.0, length: 256.0, elevation: 100.0))
+    storageInsert<LandscapeCollision>(ensureStorage(world), land, .())
+    fin owner = world.spawn()
+    storageInsert<WorldRecipe>(ensureStorage(world), owner, .(width: 4000.0, length: 4000.0, cellSize: 2000.0))
+    storageInsert<WorldPartition>(ensureStorage(world), owner, .(loadRadius: 25.0, unloadRadius: 200.0, folder: folder))
+    var surfaces: Array<CollisionSurface> = []
+    var sync: ColliderSync = .()
+    fin over: Vec3 = .(-1000.0, 20.0, -1000.0)
+    fin down: Vec3 = .(0.0, -1.0, 0.0)
+    syncLandscapeColliders(world, ".", surfaces, sync)
+    assert groundLayout(world) == 0 panic "no road at first"
+    assert absValue(castLandscape(surfaces, over, down, 60.0).py) < 0.01 panic "only bare land"
+    for lap: Int in 0..<3 {
+        streamWorld(world, ".", .(-1000.0, 0.0, -1000.0))
+        syncLandscapeColliders(world, ".", surfaces, sync)
+        fin wheel = castLandscape(surfaces, over, down, 60.0)
+        assert wheel.hit && absValue(wheel.py + 4.0) < 0.01 && wheel.grip > 1.15 panic "the cell's road carries wheels"
+        fin beside = castLandscape(surfaces, .(-1000.0, 20.0, -993.0), down, 60.0)
+        assert beside.py < -3.5 && surfaces.size == 2 panic "in the cut it makes"
+        streamWorld(world, ".", .(1000.0, 0.0, 1000.0))
+        syncLandscapeColliders(world, ".", surfaces, sync)
+        assert surfaces.size == 1 && groundLayout(world) == 0 panic "the road goes with its cell"
+        assert absValue(castLandscape(surfaces, over, down, 60.0).py) < 0.01 panic "and the land comes back"
+    }
+}
+
+/** A `cells.azindex` that lists one cell: its column and row as 16 bits each. */
+func writeCellIndex(path: String, column: Int, row: Int) {
+    fin index = azAlloc(11)
+    defer { azFree(index) }
+    fin signature = "AZCELL1"
+    for i: Int in 0..<7 then azPoke8(index, i as Long, charAt(signature, i) as Int)
+    azPoke8(index, 7, column)
+    azPoke8(index, 8, 0)
+    azPoke8(index, 9, row)
+    azPoke8(index, 10, 0)
+    assert writeBinaryFile(path, index, 11) panic "write the cell index"
+}
+
+/** An image of 129 by 129 heights, all in the middle of its range: level land at height zero. */
+func writeLevelImage(path: String) {
+    fin header = "P5\n129 129\n254\n"
+    fin start = stringLength(header)
+    fin size = start + 129 * 129
+    fin bytes = azAlloc(size as Long)
+    defer { azFree(bytes) }
+    for i: Int in 0..<size then azPoke8(bytes, i as Long, if i < start then charAt(header, i) as Int else 127)
+    assert writeBinaryFile(path, bytes, size as Long) panic "write the level image"
 }

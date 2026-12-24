@@ -37,6 +37,8 @@ pack Presence {
     var summary: Array<Long> = []
     /** How many ids are in the set. */
     var count: Int = 0
+    /** Moves whenever an id is taken out: while it stays the same, so does everybody who was there. */
+    var departures: Int = 0
 }
 
 impl Presence {
@@ -71,6 +73,7 @@ impl Presence {
         self.words[word] ^= bitAt(id)
         if self.words[word] == 0 then self.summary[word >> 6] ^= bitAt(word)
         self.count--
+        self.departures++
         return true
     }
 
@@ -86,6 +89,7 @@ impl Presence {
             self.summary[group] = 0
         }
         self.count = 0
+        self.departures++
     }
 
     /** The next id at or after [from], or -1. */

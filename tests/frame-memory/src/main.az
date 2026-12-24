@@ -1,0 +1,182 @@
+import std.io
+import std.math
+import engine.core
+import engine.ecs
+import engine.math
+import engine.scene
+import engine.scene.io
+import engine.atmosphere
+import engine.weather
+import engine.game
+import engine.platform
+import engine.audio.output
+import engine.landscape
+import engine.physics.d3
+import engine.ui.compose
+import engine.ui.node
+import engine.vehicles
+import engine.gizmos
+import engine.gpu.draw
+import engine.input
+import engine.io
+import engine.render.scene
+import engine.render.skinning
+import engine.atmosphere.legacy
+import engine.ui.systems
+import engine.ui.paint
+import std.container.tuple
+
+// What a game does each frame gives back all the memory it took: a session of
+// hours holds as many blocks as its first minute. Each part of a frame runs
+// without a window, first until its caches are full, then while the blocks the
+// C library has handed out are counted (harness.env asks for every block to be
+// one of the C library's). Only macOS's can say how many: the test runs there.
+
+bridge .C {
+    /** What the C library has handed out in [zone], 0 for every zone, written to [statistics]: the blocks first. */
+    func @foreignName("malloc_zone_statistics")(zone: Long, statistics: Long)
+}
+
+/** The blocks in use now. */
+func blocksInUse(statistics: Long): Int {
+    mallocZoneStatistics(0, statistics)
+    return azPeek32(statistics, 0)
+}
+
+fin settling: Int = 300
+fin counted: Int = 600
+
+/** Says whether [name] holds as many blocks as before, give or take what a list that grew once more takes. */
+func report(name: String, before: Int, after: Int) {
+    fin kept = after - before
+    println(if kept < counted / 20 then "${name} keeps no block" else "${name} keeps ${kept} blocks of ${counted} frames")
+}
+
+/** Rain, wind and lightning over a sky with clouds. */
+react func weather(statistics: Long) {
+    var world: World = .()
+    var app = appFailed()
+    // The keys, all up, for the systems that ask for them.
+    app.inp.state = azAlloc(4656)
+    defer { azFree(app.inp.state) }
+    var ui: World = .()
+    var overlay = Composition::of(ui, "frame-memory")
+    var audio: AudioOutput = .()
+    audio.frames = 128
+    audio.mix = azAlloc(128 * 16)
+    defer { azFree(audio.mix) }
+    var frame: Game = .(world, app, overlay, audio)
+    fin plan = systemPlan()
+    fin sky = world.spawn()
+    storageInsert<AetherSky>(ensureStorage(world), sky, .())
+    storageInsert<AetherClouds>(ensureStorage(world), sky, .(coverage: 0.8))
+    storageInsert<Wind>(ensureStorage(world), sky, .(speed: 10.0))
+    storageInsert<Rain>(ensureStorage(world), sky, .(intensity: 0.8))
+    storageInsert<Thunder>(ensureStorage(world), sky, .(strikesPerMinute: 30.0))
+    var before = 0
+    for tick: Int in 0..<settling + counted {
+        if tick == settling then before = blocksInUse(statistics)
+        frame.time.deltaSecs = 1.0 / 60.0
+        frame.time.elapsedSecs += frame.time.deltaSecs
+        dispatchGame(plan, .PreUpdate, frame)
+        dispatchGame(plan, .PostUpdate, frame)
+        dispatchGame(plan, .Audio, frame)
+    }
+    report("the weather", before, blocksInUse(statistics))
+}
+
+/** A car on flat ground, its throttle and steering held. */
+func driving(statistics: Long) {
+    var world: World = .()
+    fin surface = world.spawn()
+    storageInsert<HeightfieldTerrain>(ensureStorage(world), surface,
+        .(image: "Terrain/flat.pgm", width: 4000.0, length: 4000.0, elevation: 1.0))
+    storageInsert<LandscapeCollision>(ensureStorage(world), surface, .())
+    fin start = world.spawn()
+    storageInsert<PlayerStart>(ensureStorage(world), start, .())
+    storageInsert<Transform>(ensureStorage(world), start, .(translation: .(0.0, 2.0, 0.0)))
+    storageInsert<VehicleSetup>(ensureStorage(world), start, .(sport: true))
+    var ground = loadLandscapeColliders(world, ".")
+    defer { releaseLandscapeColliders(ground) }
+    fin car = spawnVehicle(world, start, ground)
+    fin input: DriveInput = .(0.6, 0.3, false)
+    var before = 0
+    for tick: Int in 0..<settling + counted {
+        if tick == settling then before = blocksInUse(statistics)
+        simulateVehicle(world, car, ground, input, gravity3d(), 1.0 / 120.0)
+        presentVehicle(world, car, 0.5)
+    }
+    report("the driving", before, blocksInUse(statistics))
+}
+
+impl pack Panel {
+    react ctor (anchor: Anchor!).(speed: Double): Entity {
+        fin panel = Modifier::rounded(9.0).background(0.045, 0.07, 0.075, 0.88).padding(all: 10.0)
+        return Row(modifier: ::fillMaxSize().padding(all: 16.0), horizontalArrangement: .SpaceBetween, key: "panel") {
+            Column(modifier: panel.width(560.0).height(76.0)) {
+                Text(if speed < 10.0 then "N" else "D", modifier: ::height(22.0).fontSize(16.0).semibold().textAlign(.Start))
+                Text("driver", modifier: ::height(18.0).fontSize(12.0).textColor(0.86, 0.9, 0.95).textAlign(.Start))
+            }
+        }
+    }
+}
+
+react func showPanel(ui: Anchor, speed: Double) {
+    using ui { Panel(speed) }
+}
+
+/**
+ * An interface composed again every frame. The texts it shows are constants: one
+ * built for a component is kept by it, and a text kept there has no owner yet.
+ */
+react func interface(statistics: Long) {
+    var ui: World = .()
+    var overlay = Composition::of(ui, "frame-memory")
+    var before = 0
+    for tick: Int in 0..<settling + counted {
+        if tick == settling then before = blocksInUse(statistics)
+        overlay.begin()
+        showPanel(.(overlay, overlay.root), (tick % 200) as Double)
+        overlay.commit()
+    }
+    report("the interface", before, blocksInUse(statistics))
+    overlay.dispose()
+}
+
+/** An animated character looked up each time it is drawn. */
+func character(statistics: Long) {
+    var world: World = .()
+    fin app = appFailed()
+    fin actor: SkinnedMesh = .(mesh: "Characters/none.azskin", texture: "Characters/none.png")
+    var before = 0
+    for tick: Int in 0..<settling + counted {
+        if tick == settling then before = blocksInUse(statistics)
+        assert skinAssetIndex(app, world, ".", actor) == 0 panic "the character is found again"
+    }
+    report("the character", before, blocksInUse(statistics))
+}
+
+/** The lines the window's input trace writes in a game's first minute. */
+func inputTrace(statistics: Long) {
+    var app = appFailed()
+    app.clk.start = app.timeNow()
+    app.traceEvents = 1
+    app.tracePath = ".azora-build/frame-memory.log"
+    var before = 0
+    for tick: Int in 0..<settling + counted {
+        if tick == settling then before = blocksInUse(statistics)
+        app.diagnose("frame ${tick}")
+    }
+    report("the input trace", before, blocksInUse(statistics))
+    remove(app.tracePath)
+}
+
+react func main() {
+    fin statistics = azAlloc(32)
+    weather(statistics)
+    driving(statistics)
+    interface(statistics)
+    character(statistics)
+    inputTrace(statistics)
+    azFree(statistics)
+}

@@ -8,7 +8,6 @@ import engine.math
 import engine.math.mat
 import engine.objc.device
 import engine.scene.terrain
-import engine.roads
 
 // A heightfield is drawn as square chunks of 32 x 32 cells, each with its own
 // vertex buffer of 33 x 33 full-resolution vertices. A chunk draws at one of six
@@ -206,7 +205,7 @@ inline fin terrainRoadStrictness: Double = 8.0
 
 /**
  * The chunked, levelled mesh of [image]. [paved] (one byte per sample, see
- * `gradeRoadTerrain`) marks samples under the pavement: a level's rise above
+ * `gradeGround`) marks samples under the pavement: a level's rise above
  * them weighs [terrainRoadStrictness] times its error in choosing the level.
  */
 func buildTerrainMesh(device: Long, path: String, image: TerrainImage, paved: Long = 0): TerrainMesh {
@@ -358,37 +357,4 @@ func releaseTerrainIndices(indices: TerrainIndices!) {
     indices.holedKeys.clear()
     indices.holedBuffers.clear()
     indices.holedCounts.clear()
-}
-
-
-pack RoadSurfaceMesh {
-    var asset: String
-    var buffer: Long
-    var count: Int
-}
-
-/** The road mesh buffers and shared CPU network for one rendered scene. */
-pack RoadRenderCache {
-    var layout: Long = 0
-    /** The frame and scene revisions [layout] was last checked at, so a frame checks it once. */
-    var checkedFrame: Int = -1
-    var checkedStamp: Long = -1
-    var staticTransforms: Bool = false
-    var revision: Long = 0
-    var network: RoadNetwork = .()
-    var buffers: Array<Long> = []
-    var counts: Array<Int> = []
-    var surfaces: Array<RoadSurfaceMesh> = []
-}
-
-func releaseRoadBuffers(cache: RoadRenderCache!) {
-    for buffer in cache.buffers {
-        if buffer != 0 then gfxRelease(buffer)
-    }
-    for surface in cache.surfaces {
-        if surface.buffer != 0 then gfxRelease(surface.buffer)
-    }
-    cache.surfaces.clear()
-    cache.buffers.clear()
-    cache.counts.clear()
 }

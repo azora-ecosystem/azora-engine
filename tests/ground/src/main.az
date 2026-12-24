@@ -1,0 +1,145 @@
+/**
+ * What roads ask of the land, and what the land makes of it, in worlds of a few
+ * entities: cut and filled where a road is, back as it was where one no longer is.
+ */
+import std.io
+import engine.core
+import engine.ecs
+import engine.landscape
+import engine.math
+import engine.roads
+import engine.scene
+import engine.scene.ground
+import engine.scene.terrain
+import engine.scene.transforms
+
+/** A level field 256 m a side, a sample every two metres. */
+func field(world: World!) {
+    fin land = world.spawn()
+    storageInsert<Transform>(ensureStorage(world), land, .())
+    storageInsert<HeightfieldTerrain>(ensureStorage(world), land,
+        .(image: "Terrain/level.pgm", width: 256.0, length: 256.0, elevation: 100.0))
+    storageInsert<LandscapeCollision>(ensureStorage(world), land, .())
+}
+
+/** A straight road along x at [height], 8.6 m wide. */
+func road(world: World!, height: Double, isBridge: Bool = false): Entity {
+    fin road = world.spawn()
+    storageInsert<Transform>(ensureStorage(world), road, .(translation: Vec3(0.0, height, 0.0)))
+    storageInsert<SplineRoad>(ensureStorage(world), road, .(gradingWidth: 20.0, isBridge: isBridge))
+    for i: Int in 0..<5 {
+        fin point = world.spawn()
+        fin at: Vec3 = .((i as Double) * 50.0 - 100.0, 0.0, 0.0)
+        storageInsert<Transform>(ensureStorage(world), point, .(translation: at))
+        storageInsert<RoadPoint>(ensureStorage(world), point, .(order: i))
+        world.setParent(point, road)
+    }
+    return road
+}
+
+/** The height of the land alone at a place. */
+func landAt(surfaces: Array<CollisionSurface>&, x: Double, z: Double): Double {
+    for surface in surfaces {
+        if surface.pavement then continue
+        fin local = collisionLocal(surface, Vec3(x, 0.0, z))
+        return collisionWorld(surface, local.x, sampleTerrain(surface.terrain, local.x, local.z), local.z).y
+    }
+    return -1000.0
+}
+
+func pavements(surfaces: Array<CollisionSurface>&): Int {
+    var count = 0
+    for surface in surfaces then if surface.pavement then count++
+    return count
+}
+
+func near(a: Double, b: Double): Bool = absValue(a - b) < 0.001
+
+func layout(world: World!): Long {
+    refreshGround(world)
+    return groundLayout(world)
+}
+
+func followsRoads() {
+    var world: World = .()
+    field(world)
+    fin first = road(world, -4.0)
+    var surfaces: Array<CollisionSurface> = []
+    var sync: ColliderSync = .()
+    syncLandscapeColliders(world, ".", surfaces, sync)
+    assert near(landAt(surfaces, 10.0, 0.0), -4.35) panic "the land is cut under a road"
+    assert near(landAt(surfaces, 10.0, 60.0), 0.0) panic "and stays beyond it"
+    fin wheel = castLandscape(surfaces, .(10.0, 3.0, 0.0), .(0.0, -1.0, 0.0), 20.0)
+    assert wheel.hit && near(wheel.py, -4.0) && near(wheel.grip, 1.2) panic "wheels stand on the road, not in its bed"
+
+    fin before = groundLayout(world)
+    for i: Int in 0..<50 then syncLandscapeColliders(world, ".", surfaces, sync)
+    refreshGround(world, .(frame: 7))
+    assert groundLayout(world) == before panic "nothing is made again while nothing changes"
+
+    fin place = storageIndexOf<Transform>(ensureStorage(world), first)
+    ensureStorage<Transform>(world).values[place].translation.y = -8.0
+    refreshGround(world, .(frame: 8))
+    assert groundLayout(world) != before panic "a road that was only moved is noticed by whoever draws"
+    syncLandscapeColliders(world, ".", surfaces, sync)
+    assert near(landAt(surfaces, 10.0, 0.0), -8.35) && pavements(surfaces) == 1 panic "and wheels follow it"
+
+    storageInsert<Visibility>(ensureStorage(world), first, .(false))
+    refreshGround(world, .(frame: 9))
+    syncLandscapeColliders(world, ".", surfaces, sync)
+    assert near(landAt(surfaces, 10.0, 0.0), 0.0) && pavements(surfaces) == 0 panic "a hidden road asks for nothing"
+    println("land and wheels follow the roads")
+}
+
+func givesBack() {
+    var world: World = .()
+    field(world)
+    fin only = road(world, 3.0)
+    var mine = loadLandscapeColliders(world, ".")
+    var yours = loadLandscapeColliders(world, ".")
+    assert pavements(mine) == 1 && pavements(yours) == 1 panic "each of two colliders has the paving"
+    assert near(landAt(mine, 0.0, 0.0), 2.65) && near(landAt(yours, 0.0, 0.0), 2.65) panic "and the bank under it"
+
+    var sync: ColliderSync = .()
+    var kept: Array<CollisionSurface> = []
+    syncLandscapeColliders(world, ".", kept, sync)
+    assert pavements(kept) == 1 panic "a third one too, where nothing changed since"
+    world.despawn(only)
+    syncLandscapeColliders(world, ".", kept, sync)
+    assert pavements(kept) == 0 && near(landAt(kept, 0.0, 0.0), 0.0) panic "without roads the land is its own again"
+    println("the land comes back")
+}
+
+func leavesRoomForPlants() {
+    var world: World = .()
+    field(world)
+    fin ring = world.spawn()
+    storageInsert<Transform>(ensureStorage(world), ring, .(translation: Vec3(0.0, 1.0, 0.0)))
+    storageInsert<RoadJunction>(ensureStorage(world), ring, .(kind: 2, radius: 20.0, carriageway: 8.0))
+    fin deck = road(world, 30.0, isBridge: true)
+    refreshGround(world)
+    let ground: Ground& = borrowResource<Ground>(world)
+    assert groundCovered(ground, 16.0, 1.0, 0.0, 0.5) panic "nothing grows on the ring"
+    assert !groundCovered(ground, 0.0, 1.0, 0.0, 0.5) panic "the island is green"
+    assert !groundCovered(ground, 60.0, 0.0, 0.0, 0.5) panic "and so is the land under a bridge"
+    assert groundCovered(ground, 60.0, 30.0, 0.0, 0.5) panic "not its deck"
+    var surfaces = loadLandscapeColliders(world, ".")
+    assert near(landAt(surfaces, 0.0, 0.0), 0.65) && near(landAt(surfaces, 90.0, 0.0), 0.0) panic "only the ring is cut"
+    println("plants have their room")
+}
+
+func stillThere() {
+    var world: World = .()
+    assert layout(world) == 0 panic "an empty world has bare ground"
+    field(world)
+    var surfaces = loadLandscapeColliders(world, ".")
+    assert surfaces.size == 1 && near(landAt(surfaces, 0.0, 0.0), 0.0) panic "land without roads is only land"
+    println("bare ground is no trouble")
+}
+
+func main() {
+    followsRoads()
+    givesBack()
+    leavesRoomForPlants()
+    stillThere()
+}

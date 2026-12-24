@@ -35,14 +35,15 @@
 module engine.ecs.events
 
 import std.container.array
+import engine.ecs.pages
 
 /** The events of one type, this frame's and last frame's. */
 pack Events<T> {
     /** What was sent this frame, oldest first, and when on the world's clock. */
-    var current: Array<T> = []
+    var current: Pages<T> = .()
     var currentAt: Array<Long> = []
     /** What was sent the frame before. */
-    var previous: Array<T> = []
+    var previous: Pages<T> = .()
     var previousAt: Array<Long> = []
     /** How many were ever sent: the number the next one takes. */
     var sent: Long = 0
@@ -52,26 +53,27 @@ pack Events<T> {
 
 impl Events<T> {
     /** How many events are kept, over both frames. */
-    prop &.size: Int = self.current.size + self.previous.size
+    prop &.size: Int = self.currentAt.size + self.previousAt.size
 
     /** The number of the oldest event still kept. */
     prop &.oldest: Long = self.sent - (self.size as Long)
 
     func !.send(event: T) {
-        self.current.add(take event)
+        self.current.reach(self.currentAt.size + 1)
+        self.current[self.currentAt.size] = take event
         self.currentAt.add(self.now)
         self.sent++
     }
 
     /** The event at [index], counting from the oldest kept. */
     func &.at(index: Int): T& {
-        fin older = self.previous.size
+        fin older = self.previousAt.size
         return if index < older then self.previous[index] else self.current[index - older]
     }
 
     /** When the event at [index] was sent, on the world's clock. */
     func &.sentAt(index: Int): Long {
-        fin older = self.previous.size
+        fin older = self.previousAt.size
         return if index < older then self.previousAt[index] else self.currentAt[index - older]
     }
 
@@ -81,16 +83,17 @@ impl Events<T> {
 
     /** Ends a frame: this frame's events are last frame's, and last frame's are gone. */
     func !.endFrame() {
+        if self.size == 0 then return
         self.previous = take self.current
         self.previousAt = take self.currentAt
-        self.current = []
+        self.current = .()
         self.currentAt = []
     }
 
     func !.clear() {
-        self.previous.clear()
+        self.previous = .()
         self.previousAt.clear()
-        self.current.clear()
+        self.current = .()
         self.currentAt.clear()
     }
 }

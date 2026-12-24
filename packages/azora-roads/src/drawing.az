@@ -1,0 +1,160 @@
+module engine.roads.drawing
+
+import engine.core
+import engine.ecs
+import engine.gpu
+import engine.gpu.draw
+import engine.io
+import engine.math
+import engine.math.mat
+import engine.objc.device
+import engine.platform
+import engine.roads
+import engine.scene
+import engine.scene.ground
+
+/** Triangles of one look in a GPU buffer. */
+pack RoadMesh {
+    /** The material of its asphalt; empty for paint, concrete and lamps. */
+    var asset: String = ""
+    var buffer: Long = 0
+    var count: Int = 0
+}
+
+/** The roads of a world as they are drawn. They belong to it, and go when it goes. */
+@Resource
+pack RoadMeshes {
+    /** What they were made from: [GroundLayer.layout], and the asphalt of each of [owners]. */
+    var layout: Long = 0
+    var looks: Long = 0
+    /** The [FusionMaterial] revision [looks] was last read at. */
+    var materials: Long = -1
+    /** Whose asphalt it is, in the order it was laid. */
+    var owners: Array<Entity> = []
+    var asphalt: Array<RoadMesh> = []
+    /** By [PavedTriangle.material], from 1 on. */
+    var fittings: Array<RoadMesh> = []
+}
+
+impl RoadMeshes {
+    dtor .() {
+        for mesh in self.asphalt then if mesh.buffer != 0 then gfxRelease(mesh.buffer)
+        for mesh in self.fittings then if mesh.buffer != 0 then gfxRelease(mesh.buffer)
+    }
+}
+
+/** How a fitting is drawn: its colour, and how much light it gives of its own. */
+pack RoadPaint {
+    var color: Vec3
+    var glow: Double = 0.0
+}
+
+/** White and centre paint, concrete, barriers, signal boxes, then red, amber and green of side and through road. */
+func roadPaint(material: Int): RoadPaint = when material {
+    1 -> .(.(0.83, 0.81, 0.73))
+    2 -> .(.(0.93, 0.73, 0.25))
+    3 -> .(.(0.37, 0.39, 0.4))
+    4 -> .(.(0.53, 0.56, 0.57))
+    5 -> .(.(0.115, 0.14, 0.17))
+    else -> signalPaint(material - 6)
+}
+
+/** The through route has priority, closed side streets stay red. */
+func signalPaint(lens: Int): RoadPaint {
+    fin tint: Vec3 = when lens % 3 {
+        0 -> .(1.0, 0.085, 0.035)
+        1 -> .(1.0, 0.62, 0.08)
+        else -> .(0.035, 1.0, 0.55)
+    }
+    return if lens == 2 || lens == 3 then .(take tint, 0.7) else .(tint.scale(0.19))
+}
+
+/** Draws the world's roads with the opaque scene, in the game and in the editor. */
+@System(phase: .RenderOpaque, editor: true)
+func drawRoads(app: App!, world: World!) {
+    fin layout = roadsLaid(world)
+    if layout == 0 {
+        removeResource<RoadMeshes>(world)
+        return
+    }
+    var meshes: RoadMeshes = if hasResource<RoadMeshes>(world) then takeResource<RoadMeshes>(world) else .()
+    fin materials = ensureStorage<FusionMaterial>(world).revision
+    if meshes.layout != layout || !app.gpu.groundSettled || meshes.materials != materials {
+        if meshes.layout != layout || roadLooks(world, meshes.owners) != meshes.looks
+            then meshes = roadMeshes(world, app.gpu.device, layout)
+        meshes.materials = materials
+    }
+    fin place = mat4Identity()
+    for mesh in meshes.asphalt {
+        fin pipeline = app.gpu.fusion.resolve(app.gpu.device, mesh.asset)
+        app.drawMeshPipeline(.(mesh.buffer, mesh.count), place, 0.115, 0.122, 0.13, pipeline)
+    }
+    for i: Int in 0..<meshes.fittings.size {
+        fin mesh = meshes.fittings[i].&
+        fin paint = roadPaint(i + 1)
+        fin color = paint.color.&
+        if paint.glow == 0.0 then app.drawMesh(.(mesh.buffer, mesh.count), place, color.x, color.y, color.z)
+        else app.drawMeshPipeline(.(mesh.buffer, mesh.count), place, color.x, color.y, color.z, 0,
+            lighting: false, emission: paint.glow)
+    }
+    insertResource(world, take meshes)
+}
+
+/** The [GroundLayer.layout] of the world's roads; 0 where it has none. */
+func roadsLaid(world: World!): Long {
+    for layer in groundOf(world).layers then if layer.name == roadLayer then return layer.layout
+    return 0
+}
+
+func roadMeshes(world: World!, device: Long, layout: Long): RoadMeshes {
+    var meshes: RoadMeshes = .(layout)
+    fin network = buildRoadNetwork(world, .Render)
+    for range in network.surfaceRanges then meshes.owners.add(range.owner)
+    meshes.looks = roadLooks(world, meshes.owners)
+    // Neighbours of one material are one buffer.
+    var start = 0
+    while start < meshes.owners.size {
+        fin asset = roadAsphalt(world, meshes.owners[start])
+        var end = start + 1
+        while end < meshes.owners.size && roadAsphalt(world, meshes.owners[end]) == asset then end++
+        meshes.asphalt.add(uploadRoadMesh(device, network, asset, 0,
+            network.surfaceRanges[start].first, network.surfaceRanges[end - 1].limit))
+        start = end
+    }
+    var signals = false
+    for junction in network.junctions then if junction.config.trafficLights then signals = true
+    for material: Int in 1..<(if signals then 12 else 5)
+    then meshes.fittings.add(uploadRoadMesh(device, network, "", material, 0, network.triangles.size))
+    return take meshes
+}
+
+func roadAsphalt(world: World!, entity: Entity): String {
+    let materials = ensureStorage<FusionMaterial>(world)
+    if !storageHas<FusionMaterial>(materials, entity) then return ""
+    return storageGet<FusionMaterial>(materials, entity).asset
+}
+
+func roadLooks(world: World!, owners: Array<Entity>&): Long {
+    var print: Fingerprint = .()
+    for owner in owners then print.addText(roadAsphalt(world, owner))
+    return print.value
+}
+
+func uploadRoadMesh(device: Long, network: RoadNetwork&, asset: String, material: Int,
+    first: Int, limit: Int): RoadMesh {
+    var count = 0
+    for i: Int in first..<limit then if network.triangles[i].material == material then count += 3
+    fin bytes = if count == 0 then 0 else azAlloc((count as Long) * 24)
+    if bytes == 0 then return .(asset)
+    defer { azFree(bytes) }
+    var cursor: Long = 0
+    for i: Int in first..<limit {
+        fin tri = network.triangles[i].&
+        if tri.material != material then continue
+        fin n = pavedNormal(tri)
+        cursor = writeMeshVertex(bytes, cursor, tri.x0, tri.y0, tri.z0, n.x, n.y, n.z)
+        cursor = writeMeshVertex(bytes, cursor, tri.x1, tri.y1, tri.z1, n.x, n.y, n.z)
+        cursor = writeMeshVertex(bytes, cursor, tri.x2, tri.y2, tri.z2, n.x, n.y, n.z)
+    }
+    return .(asset, gfxUploadBuffer(device, bytes, cursor, 0), count)
+}

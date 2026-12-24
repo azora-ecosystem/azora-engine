@@ -199,7 +199,8 @@ func roadAhead(network: RoadNetwork&, span: Int, at: Vec3&, forward: Bool, ahead
 func followRoad(scene: String, bike: Bool, target: Double, steps: Int): Drive {
     var run = course(scene, bike)
     defer { releaseLandscapeColliders(run.ground) }
-    fin network = buildRoadNetwork(run.world)
+    var network = buildRoadNetwork(run.world, .Collision)
+    fin paving = roadPaving(network)
     var seen: Drive = .()
     var offRoad = 0
     var travelled: Double = 0.0
@@ -224,7 +225,7 @@ func followRoad(scene: String, bike: Bool, target: Double, steps: Int): Drive {
             fin sharp = absValue(atan2(sin(bend), cos(bend)))
             fin speed = target / 3.6 * roadLimit(1.0 - sharp * 1.2, 0.35, 1.0)
             input.throttle = roadLimit((speed - state.speed) * 0.4, -1.0, 1.0)
-            fin surface = roadSurfaceAt(network, at.x, at.z)
+            fin surface = roadSurfaceAt(paving, at.x, at.z)
             if !surface.found then offRoad++
         }
         simulateVehicle(run.world, run.vehicle, run.ground, input, gravity3d(), dt)

@@ -186,8 +186,8 @@ func<T> keepSince(store: Storage<T>&, rows: Rows!, since: Long, written: Bool) {
         while bits != 0 {
             fin bit = bits & -bits
             bits ^= bit
-            fin place = store.sparse[(rows.words[i] << 6) + trailingZeros(bit)] - 1
-            if (if written then store.changedAt[place] else store.addedAt[place]) <= since then rows.bits[i] ^= bit
+            fin cell = store.cellOf((rows.words[i] << 6) + trailingZeros(bit))
+            if (if written then store.changedAt[cell] else store.addedAt[cell]) <= since then rows.bits[i] ^= bit
         }
     }
 }

@@ -32,7 +32,7 @@ Read in the sources on 2026-12-23.
 | Part | Today | What GeoForge needs |
 | --- | --- | --- |
 | Non-heightfield landscape | `Field` in `azora-landscape`: signed distances on one dense grid, at most 6.5 million samples. At 5 m cells that is about 2 km x 2 km x 200 m. Found only through a Studio plugin's id | Many small fields side by side, coarser with distance, in a binary file |
-| Roads on it | Cut and fill work on heightfield images only (`grading.az`) | The same for fields, and tunnels |
+| Roads on it | Cut and fill work on heightfield images only (`gradeGround` in `ground.az`) | The same for fields, and tunnels |
 | Plants on it | Foliage stands on heightfields only; the plants are grass and fir | Any ground, and broadleaf trees |
 | Junctions | `RoadJunction` draws a T, a crossroads at right angles or a roundabout | Any number of arms at any angle |
 | Rivers and lakes | `River`, `RiverPoint` and `Lake` are declared. No system draws them and no query finds them | Both, in the water package itself |
