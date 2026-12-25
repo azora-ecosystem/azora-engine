@@ -1,0 +1,128 @@
+/**
+ * A car on a sculpted land, driven as a player drives: along a road that goes through a hill and over a hollow, and
+ * across hills with no road at all. The land under it comes and goes with the car, as it does in a game.
+ */
+module landDriving
+
+import std.io
+import std.math
+import engine.core
+import engine.ecs
+import engine.landscape
+import engine.landscape.brushes
+import engine.landscape.field
+import engine.math
+import engine.physics.d3
+import engine.roads
+import engine.scene
+import engine.scene.transforms
+import engine.vehicles
+
+/** Where the program keeps the land it makes. */
+fin landRoot: String = ".azora-build/lands"
+
+/** What was seen of a drive. */
+pack Drive {
+    /** Where along x it ended, and how far the car ever was from the line it was to follow. */
+    var end: Double = 0.0
+    var astray: Double = 0.0
+    var low: Double = 1000.0
+    var high: Double = -1000.0
+    /** Steps with no wheel on the ground. */
+    var airborne: Int = 0
+    var rollovers: Int = 0
+    var speed: Double = 0.0
+}
+
+/** 800 m of land: a hill 24 m high around (0, 0), a hollow around (160, 0), and rolling hills along z = 200. */
+func makeLand() {
+    var field = startingField(800, 128, 800, 1.0, bottom: false)
+    for i: Int in 0..<24
+        then brushField(field, "raise", .(0.0, i as Double, 0.0), 40.0, 1.0, 1.0, 0.0, .(), .(0.0, 1.0, 0.0))
+    for i: Int in 0..<8
+        then brushField(field, "dig", .(160.0, 0.0, 0.0), 24.0, 1.0, 1.0, 0.0, .(), .(0.0, 1.0, 0.0))
+    for i: Int in 0..<7
+        then brushField(field, "raise", .((i as Double) * 90.0 - 270.0, 0.0, 200.0), 60.0, 6.0, 1.0, 0.0, .(),
+            .(0.0, 1.0, 0.0))
+    var land = landFrom(1, "Hill", landRoot, take field)
+    assert land.save() panic "the land cannot be written"
+}
+
+/** A level road at height 1 from [x0] to [x1] along x. */
+func way(world: World!, x0: Double, x1: Double, isTunnel: Bool = false) {
+    fin road = world.spawn()
+    storageInsert<Transform>(ensureStorage(world), road, .(translation: .(0.0, 1.0, 0.0)))
+    storageInsert<SplineRoad>(ensureStorage(world), road, .(gradingWidth: 20.0, isTunnel: isTunnel))
+    for i: Int in 0..<3 {
+        fin point = world.spawn()
+        storageInsert<Transform>(ensureStorage(world), point,
+            .(translation: .(x0 + (x1 - x0) * (i as Double) * 0.5, 0.0, 0.0)))
+        storageInsert<RoadPoint>(ensureStorage(world), point, .(order: i))
+        world.setParent(point, road)
+    }
+}
+
+/** Drives along x at [z] for [seconds], aiming at [speed] km/h. */
+func drive(z: Double, height: Double, speed: Double, seconds: Int): Drive {
+    var world: World = .()
+    fin land = world.spawn()
+    storageInsert<Transform>(ensureStorage(world), land, .())
+    storageInsert<PluginObject>(ensureStorage(world), land, .(landPlugin, 1, ""))
+    storageInsert<LandscapeCollision>(ensureStorage(world), land, .())
+    way(world, -300.0, -60.0)
+    way(world, -60.0, 60.0, isTunnel: true)
+    way(world, 60.0, 300.0)
+
+    // It faces along x.
+    fin start = world.spawn()
+    storageInsert<PlayerStart>(ensureStorage(world), start, .())
+    storageInsert<Transform>(ensureStorage(world), start,
+        .(translation: .(-250.0, height, z), rotation: .(0.0, -90.0, 0.0)))
+    storageInsert<VehicleSetup>(ensureStorage(world), start, .(sport: true))
+
+    var ground: Array<CollisionSurface> = []
+    var sync: ColliderSync = .()
+    syncLandscapeColliders(world, landRoot, ground, sync, .(-250.0, height, z), 120.0)
+    fin car = spawnVehicle(world, start, ground)
+    var seen: Drive = .()
+    for step: Int in 0..<seconds * 120 {
+        fin at = storageGet<Transform3D>(ensureStorage(world), car).position.clone()
+        if step % 10 == 0 then syncLandscapeColliders(world, landRoot, ground, sync, at, 120.0)
+        fin before = storageGet<Vehicle>(ensureStorage(world), car)
+        fin wanted = atan2(-20.0, at.z - z)
+        fin turn = atan2(sin(wanted - before.yaw), cos(wanted - before.yaw))
+        fin input: DriveInput = .(clamp((speed / 3.6 - before.speed) * 0.4, -1.0, 1.0), clamp(-turn * 2.5, -1.0, 1.0))
+        simulateVehicle(world, car, ground, input, gravity3d(), 1.0 / 120.0)
+        fin after = storageGet<Vehicle>(ensureStorage(world), car)
+        fin place = storageGet<Transform3D>(ensureStorage(world), car).position.clone()
+        // It drops to the ground first.
+        if step >= 120 {
+            if after.grounded == 0 then seen.airborne++
+            seen.low = min(seen.low, place.y)
+            seen.high = max(seen.high, place.y)
+        }
+        if vehicleQuat(after).rotate(.(0.0, 1.0, 0.0)).y < 0.5 then seen.rollovers++
+        seen.astray = max(seen.astray, absValue(place.z - z))
+        seen.end = place.x
+        seen.speed = after.speed * 3.6
+    }
+    releaseLandscapeColliders(ground)
+    return take seen
+}
+
+func tell(seen: Drive&): String = "to ${seen.end}, astray ${seen.astray}, from ${seen.low} to ${seen.high}, " +
+    "${seen.airborne} steps in the air, ${seen.rollovers} rolled over, ${seen.speed} km/h"
+
+func main() {
+    makeLand()
+    fin road = drive(0.0, 2.5, 90.0, 22)
+    assert road.end > 240.0 && road.speed > 85.0 panic "the car stopped on its way: ${tell(road)}"
+    assert road.astray < 0.1 && road.airborne == 0 && road.rollovers == 0 panic "it left the road: ${tell(road)}"
+    assert road.high - road.low < 0.25 panic "the road is not level through the hill and over the hollow: ${tell(road)}"
+    println("a car drives through a hill and over a hollow")
+    fin hills = drive(200.0, 12.0, 50.0, 36)
+    assert hills.end > 200.0 && hills.astray < 0.5 panic "the car stopped on its way: ${tell(hills)}"
+    assert hills.airborne == 0 && hills.rollovers == 0 panic "it left the ground: ${tell(hills)}"
+    assert hills.high - hills.low > 3.0 panic "there are no hills under it: ${tell(hills)}"
+    println("a car drives across the hills")
+}

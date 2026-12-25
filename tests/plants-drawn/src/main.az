@@ -1,0 +1,173 @@
+/**
+ * Plants are seen where they stand, on each kind of land: a picture of the land with them is held against one without.
+ * A level land is looked at from above the trees, so nothing of them may reach the sky.
+ */
+module plantsDrawn
+
+import std.io
+import std.math
+import engine.atmosphere.view
+import engine.core
+import engine.ecs
+import engine.foliage
+import engine.game
+import engine.landscape
+import engine.landscape.field
+import engine.io
+import engine.math
+import engine.objc
+import engine.objc.device
+import engine.platform
+import engine.scene
+import engine.scene.terrain
+import engine.scene.transforms
+
+fin game: GameConfig = .(title: "Plants", width: 320, height: 240)
+
+/** What stands on the land in a picture. */
+enum Planting { Nothing Grass Trees }
+
+/** The frame of each picture's [shown] it is taken at, its land and plants long there; it is read at the last one. */
+fin settling: Int = 110
+fin shown: Int = 120
+
+/** The picture being looked at, and the one of the bare land. */
+@Component
+pack Pictures {
+    var texture: Long = 0
+    var bare: Long = 0
+    var land: Entity
+}
+
+/** The land the test looks at: the heightfield first, then the landscape, each once with each planting. */
+func isSculpted(picture: Int): Bool = picture >= 3
+func planting(picture: Int): Planting = when picture % 3 {
+    0 -> .Nothing
+    1 -> .Grass
+    else -> .Trees
+}
+
+/**
+ * A level land at height 0. The heightfield is one at the top of its 1000 m, set that much lower: a plant that does
+ * not find the triangle it stands on is far below.
+ */
+func makeLand(world: World!, sculpted: Bool): Entity {
+    fin land = world.spawn()
+    storageInsert<Transform>(ensureStorage(world), land, .(translation: .(0.0, if sculpted then 0.0 else -500.0, 0.0)))
+    if sculpted then storageInsert<PluginObject>(ensureStorage(world), land, .(landPlugin, 1, ""))
+    else storageInsert<HeightfieldTerrain>(ensureStorage(world), land,
+        .(image: "Terrain/high.pgm", width: 256.0, length: 256.0, elevation: 1000.0))
+    return land
+}
+
+@System(phase: .Startup)
+func setup(frame: Game!) {
+    var level = landFrom(1, "Level", ".", startingField(256, 64, 256, 1.0, bottom: false))
+    assert level.save() panic "the land cannot be written"
+    fin land = makeLand(frame.world, false)
+    storageInsert<Pictures>(ensureStorage(frame.world), frame.world.spawn(), .(land: land))
+    fin grove = frame.world.spawn()
+    storageInsert<Transform>(ensureStorage(frame.world), grove, .())
+    storageInsert<ForestGrove>(ensureStorage(frame.world), grove, .(enabled: false, radius: 60.0, trees: 200))
+}
+
+@System(phase: .PreUpdate)
+func plant(frame: Game!, pictures: @query [Pictures!], groves: @query [ForestGrove!]) {
+    // Without the shake of temporal upscaling two pictures of the same are the same.
+    frame.window.gpu.upscale = false
+    frame.camera.yaw = 0.0
+    frame.camera.pitch = -20.0
+    frame.camera.distance = 10.0
+    fin forward = frame.camera.forward()
+    frame.camera.target = v3add(.(0.0, 40.0, 60.0), v3scale(forward, 10.0))
+    fin picture = frame.window.framesRun / shown
+    if frame.window.framesRun % shown != 1 || picture >= 6 then return
+    let world = frame.world.!
+    pictures.unpack { owner, seen ->
+        if picture == 3 {
+            world.despawn(seen.land)
+            seen.land = makeLand(world, true)
+        }
+        fin grass: Double = if planting(picture) == .Grass then 3.0 else 0.0
+        storageInsert<FoliagePaint>(ensureStorage(world), seen.land,
+            .(grassDensity: grass, grassHeight: 1.0, grassDistance: 200.0))
+    }
+    groves.unpack { owner, grove -> grove.enabled = planting(picture) == .Trees }
+}
+
+/** The pixels of [texture], a word each. */
+func pixelsOf(texture: Long): Long {
+    fin width = gfxWidth(texture)
+    fin height = send0(texture, sel("height"))
+    fin pixels = azAlloc(width * height * 4)
+    // MTLRegion: origin (0, 0, 0), size (width, height, 1); larger than 16 bytes, so it goes by address.
+    fin region = azAlloc(48)
+    azPoke64(region, 24, width)
+    azPoke64(region, 32, height)
+    azPoke64(region, 40, 1)
+    send4(texture, sel("getBytes:bytesPerRow:fromRegion:mipmapLevel:"), pixels, width * 4, region, 0)
+    azFree(region)
+    return pixels
+}
+
+/** How far apart the colours of two pixels are, in their widest part. */
+func difference(a: Int, b: Int): Int {
+    var widest = 0
+    for part: Int in 0..<3 {
+        fin apart = ((a >> (part * 8)) & 255) - ((b >> (part * 8)) & 255)
+        widest = max(widest, max(apart, -apart))
+    }
+    return widest
+}
+
+/** Has the GPU copy the scene as it is drawn so far to where it can be read. */
+@System(phase: .RenderVolumes)
+func takePicture(frame: Game!, pictures: @query [Pictures!]) {
+    if frame.window.framesRun % shown != settling then return
+    pictures.unpack { owner, seen ->
+        if seen.texture == 0 {
+            fin form = gfxTexture2D(gfxPixelFormat(frame.view.color), frame.view.width as Long,
+                frame.view.height as Long, 0)
+            // Shared with the CPU, which reads it.
+            gfxSetStorageMode(form, 0)
+            seen.texture = gfxCreateTexture(frame.window.gpu.device, form)
+        }
+        fin copy = gfxBlitCommandEncoder(frame.view.commands)
+        gfxCopyTexture(copy, frame.view.color, seen.texture)
+        gfxEndEncoding(copy)
+    }
+}
+
+/** Holds the picture with plants against the bare one, once the GPU is long done with it. */
+@System(phase: .Last)
+func compare(frame: Game!, pictures: @query [Pictures!]) {
+    if frame.window.framesRun % shown != shown - 1 then return
+    fin picture = frame.window.framesRun / shown
+    pictures.unpack { owner, seen ->
+        assert gfxPixelFormat(seen.texture) == 80 panic "four bytes a pixel"
+        fin pixels = pixelsOf(seen.texture)
+        fin width = gfxWidth(seen.texture) as Int
+        fin count = width * (send0(seen.texture, sel("height")) as Int)
+        if planting(picture) == .Nothing {
+            if seen.bare != 0 then azFree(seen.bare)
+            seen.bare = pixels
+        } else {
+            var changed = 0
+            var highest = count
+            for at: Int in 0..<count {
+                if difference(azPeek32(pixels, (at as Long) * 4), azPeek32(seen.bare, (at as Long) * 4)) > 12 {
+                    if changed == 0 then highest = at
+                    changed++
+                }
+            }
+            azFree(pixels)
+            fin name = if planting(picture) == .Grass then "grass is" else "trees are"
+            fin land = if isSculpted(picture) then "a landscape" else "a heightfield"
+            // A quarter of the picture is plants; the far edge of the land is a little over a third of the way down.
+            fin isSeen = changed > count / 10 && highest / width > count / width / 3
+            println(if isSeen then "${name} drawn on ${land}"
+                else "${name} not drawn on ${land}: ${changed} of ${count} pixels, from row ${highest / width}")
+        }
+    }
+    if picture == 5 then frame.window.quit()
+}

@@ -1,0 +1,232 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0.
+ */
+
+/**
+ * The blocks a sculpted land is made of.
+ *
+ * A land is the distance to its surface, sampled on a grid. Nearly all of a grid is far
+ * from the surface: all air, or all earth. So samples are kept in blocks of 16 a side,
+ * and only for the blocks the surface passes through or near. The others are one number.
+ *
+ * Blocks are shared and never written to once somebody else holds them too. A copy of a
+ * land costs a table and no samples, and two lands that differ in one place differ in the
+ * blocks of that place. Blocks are counted without locks: only one thread may copy or
+ * drop them, while any number read their samples.
+ */
+module engine.landscape.block
+
+import std.traits::Clone
+import engine.io
+
+/** Samples along a block's side, and in a block. */
+inline fin blockCells: Int = 16
+inline fin blockSamples: Int = 4096
+
+/** Stored steps in one cell of distance: a quarter of a millimetre where a cell is a metre. */
+inline fin landUnits: Int = 4096
+
+/** How far from the surface a distance is kept: 4 cells, in stored steps. Farther is all ground or all air. */
+inline fin landBand: Int = 16384
+
+/** A block with no samples: all of it farther from the surface than [landBand]. */
+inline fin airBlock: Long = 0
+inline fin earthBlock: Long = 1
+
+/** Before the samples: how many hold the block, what [blockError] answers, and [blockPrint]. */
+inline fin blockHeader: Long = 16
+
+/** One block of a land: [airBlock], [earthBlock], or where its samples are. */
+pack Block {
+    var at: Long = airBlock
+}
+
+impl Block {
+    dtor .() { dropBlock(self.at) }
+}
+
+impl Clone for Block {
+    /** The same block, held once more. */
+    func &.clone(): Block {
+        keepBlock(self.at)
+        return Block(self.at)
+    }
+}
+
+func blockHolders(at: Long): Int^ = at as* Int^
+
+/** A block's samples, x first, then y, then z, in [landUnits]; only for blocks that have some. */
+func blockData(at: Long): Short^ = (at + blockHeader) as* Short^
+
+/** How far, in cells, the surface in this block is from the finest one: see [engine.landscape.levels]. */
+func blockError(at: Long): Double = if at <= earthBlock then 0.0 else ((at + 4) as* Float^)[0] as Double
+
+func setBlockError(at: Long, cells: Double) {
+    if at <= earthBlock then return
+    let stored = (at + 4) as* Float^
+    stored[0] = cells as Float
+}
+
+/** The same for blocks with the same samples and error and, but for chance, for no others. */
+func blockPrint(at: Long): Long = if at <= earthBlock then at else ((at + 8) as* Long^)[0]
+
+func keepBlock(at: Long) {
+    if at <= earthBlock then return
+    let holders = blockHolders(at)
+    holders[0] = holders[0] + 1
+}
+
+func dropBlock(at: Long) {
+    if at <= earthBlock then return
+    let holders = blockHolders(at)
+    holders[0] = holders[0] - 1
+    if holders[0] == 0 then azFree(at)
+}
+
+/** A block of one's own, its samples not yet written: [settledBlock] ends the writing. */
+func newBlock(): Block {
+    fin at = azAlloc(blockHeader + (blockSamples as Long) * 2)
+    assert at != 0 panic "Out of memory for the land"
+    let holders = blockHolders(at)
+    holders[0] = 1
+    setBlockError(at, 0.0)
+    return Block(at)
+}
+
+/** Two numbers in one, no bit of either lost to the other. */
+func mixed(first: Long, second: Long): Long {
+    var value = (first ^ (first >>> 31)) * -4658895280553007687 + second
+    value = (value ^ (value >>> 29)) * -7723592293110705685
+    return value ^ (value >>> 32)
+}
+
+/** [block] once it is written: marked with its [blockPrint], or without samples where it is all air or all earth. */
+func settledBlock(block: Block): Block {
+    if block.at <= earthBlock then return take block
+    fin data = blockData(block.at)
+    fin first = data[0] as Int
+    if first <= -landBand || first >= landBand {
+        var same = 1
+        while same < blockSamples && (data[same] as Int) == first then same++
+        if same == blockSamples then return Block(if first > 0 then airBlock else earthBlock)
+    }
+    fin words = (block.at + blockHeader) as* Long^
+    var print: Long = 0
+    for i: Int in 0..<blockSamples / 4 then print = (print ^ words[i] ^ (words[i] >>> 32)) * 1099511628211
+    let header = (block.at + 8) as* Long^
+    header[0] = mixed(print, ((block.at + 4) as* Int^)[0] as Long)
+    return take block
+}
+
+/** Stored steps for a distance of [cells], kept within the band. */
+func bandedUnits(cells: Double): Int {
+    fin units = cells * (landUnits as Double)
+    return when {
+        units >= landBand as Double -> landBand
+        units <= -(landBand as Double) -> -landBand
+        units >= 0.0 -> (units + 0.5) as Int
+        else -> -((0.5 - units) as Int)
+    }
+}
+
+// ── Regions ─────────────────────────────────────────────────────────────
+
+/** Blocks along a region's side, and cells: what is loaded, saved and shared at once. */
+inline fin regionBlocks: Int = 16
+inline fin regionCells: Int = 256
+
+/** The blocks over a square of the land, from its lowest to its highest; 0 where it is not loaded. */
+pack Region {
+    var at: Long = 0
+}
+
+impl Region {
+    dtor .() { dropRegion(self.at) }
+}
+
+impl Clone for Region {
+    /** The same region, held once more. */
+    func &.clone(): Region {
+        if self.at != 0 {
+            let holders = blockHolders(self.at)
+            holders[0] = holders[0] + 1
+        }
+        return Region(self.at)
+    }
+}
+
+/** A region's table: its layers from the lowest up, each row by row; see [regionSlot]. */
+func regionTable(at: Long): Long^ = (at + blockHeader) as* Long^
+
+/** Where block ([a], [b], [c]) of the land stands in its region's table. */
+func regionSlot(a: Int, b: Int, c: Int): Int = (a & 15) + 16 * ((c & 15) + 16 * b)
+
+/** The blocks in a region [layers] high. */
+func regionSize(layers: Int): Int = 256 * layers
+
+/** The same for regions with the same blocks in the same places; 0 where the region is not loaded. */
+func regionPrint(at: Long): Long = if at == 0 then 0 else ((at + 8) as* Long^)[0]
+
+/** What block [at] adds to its region's print in place [slot]. */
+func slotPrint(slot: Int, at: Long): Long = mixed(blockPrint(at), (slot + 1) as Long)
+
+/** A region [layers] blocks high, all air. */
+func newRegion(layers: Int): Region {
+    fin size = regionSize(layers)
+    fin at = azAlloc(blockHeader + (size as Long) * 8)
+    assert at != 0 panic "Out of memory for the land"
+    let header = blockHolders(at)
+    header[0] = 1
+    header[1] = layers
+    let table = regionTable(at)
+    var print: Long = 1
+    for i: Int in 0..<size {
+        table[i] = airBlock
+        print += slotPrint(i, airBlock)
+    }
+    let prints = (at + 8) as* Long^
+    prints[0] = print
+    return Region(at)
+}
+
+func dropRegion(at: Long) {
+    if at == 0 then return
+    let header = blockHolders(at)
+    header[0] = header[0] - 1
+    if header[0] > 0 then return
+    fin table = regionTable(at)
+    for i: Int in 0..<regionSize(header[1]) then dropBlock(table[i])
+    azFree(at)
+}
+
+impl Region {
+    /** Makes this region nobody else's, so its table can be written to. */
+    func !.own() {
+        if self.at == 0 || blockHolders(self.at)[0] == 1 then return
+        fin layers = blockHolders(self.at)[1]
+        fin copy = newRegion(layers)
+        fin from = regionTable(self.at)
+        let into = regionTable(copy.at)
+        for i: Int in 0..<regionSize(layers) {
+            keepBlock(from[i])
+            into[i] = from[i]
+        }
+        let print = (copy.at + 8) as* Long^
+        print[0] = regionPrint(self.at)
+        self = take copy
+    }
+
+    /** Puts [block] in place [slot] of a region that is one's own: see [own]. */
+    func !.put(slot: Int, block: Block&) {
+        let table = regionTable(self.at)
+        fin old = table[slot]
+        if old == block.at then return
+        let print = (self.at + 8) as* Long^
+        print[0] = print[0] - slotPrint(slot, old) + slotPrint(slot, block.at)
+        keepBlock(block.at)
+        table[slot] = block.at
+        dropBlock(old)
+    }
+}

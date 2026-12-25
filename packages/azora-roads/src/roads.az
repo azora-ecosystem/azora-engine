@@ -38,6 +38,11 @@ pack SplineRoad derives Clone {
     var pierDepth: Double = 35.0
     @Range(min: 12.0, max: 100.0, step: 1.0)
     var pierSpacing: Double = 34.0
+    /** A road through the land: what is above it stays, and only the room it needs is taken out. */
+    var isTunnel: Bool = false
+    /** From the road to the highest point of a tunnel. */
+    @Range(min: 4.0, max: 14.0, step: 0.1)
+    var tunnelHeight: Double = 6.5
     var yellowCenterline: Bool = true
     /** Places a one-way carriageway symmetrically on its spline. */
     var centeredOneWay: Bool = false
@@ -692,9 +697,14 @@ func layRoads(world: World!, ground: Ground!, ask: GroundAsk&) {
     if changed {
         layer.strips.clear()
         layer.discs.clear()
-        for span in network.spans then layer.strips.add(roadStripOf(span))
+        layer.tubes.clear()
+        for span in network.spans {
+            layer.strips.add(roadStripOf(span))
+            if span.style.isTunnel then layer.tubes.add(roadTubeOf(span))
+        }
         for site in network.junctions then layer.discs.add(roadDiscOf(site))
         indexStrips(layer)
+        indexTubes(layer)
     }
     layer.paving = if ask.paving then roadPaving(network) else .()
     layer.paved = ask.paving
@@ -706,7 +716,19 @@ func roadStripOf(span: RoadSpan&): GroundStrip {
     fin style = span.style.&
     return .(a.x, a.y, a.z, b.x, b.y, b.z, span.start.right.x, span.start.right.z, roadLeft(style), roadRight(style),
         fall: roadLimit(style.crossfall, 0.0, 6.0) * 0.01, blend: roadLimit(style.gradingWidth, 4.0, 120.0),
-        cuts: !style.isBridge)
+        cuts: !style.isBridge && !style.isTunnel)
+}
+
+/** How far a tunnel's walls are from the edges of its road. */
+inline fin tunnelRoom: Double = 0.75
+
+/** The room a tunnel's road needs in the land. */
+func roadTubeOf(span: RoadSpan&): GroundTube {
+    fin a = span.start.center.&
+    fin b = span.end.center.&
+    fin style = span.style.&
+    return .(a.x, a.y, a.z, b.x, b.y, b.z, span.start.right.x, span.start.right.z, roadLeft(style) + tunnelRoom,
+        roadRight(style) + tunnelRoom, height: roadLimit(style.tunnelHeight, 4.0, 14.0))
 }
 
 func roadDiscOf(site: RoadJunctionSite&): GroundDisc {
@@ -763,6 +785,8 @@ func roadLayout(world: World!): Long {
         print.addBool(road.centeredOneWay)
         print.addReal(road.sampleSpacing)
         print.addBool(road.isBridge)
+        print.addBool(road.isTunnel)
+        print.addReal(road.tunnelHeight)
         print.addReal(road.pierDepth)
         print.addReal(road.pierSpacing)
         addPlacement(print, worldMatrix(world, entity))

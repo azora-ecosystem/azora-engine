@@ -6,6 +6,7 @@ import std.traits::Clone
 import engine.core
 import engine.ecs
 import engine.foliage
+import engine.foliage.land
 import engine.gpu
 import engine.gpu.terrain
 import engine.io
@@ -17,38 +18,28 @@ import engine.scene.ground
 import engine.scene.terrain
 import engine.scene.transforms
 
-pack FoliageGrid {
-    var columns: Int
-    var rows: Int
-    var splitX: Int
-    var splitZ: Int
-    var stepX: Double
-    var stepZ: Double
-    var width: Double
-    var length: Double
-}
-
-pack FoliageBounds derives Clone {
-    var x0: Double
-    var z0: Double
-    var x1: Double
-    var z1: Double
-}
-
 /** A tile of one shape's plants: where they stand, in a buffer the GPU draws. */
 pack FoliageTile {
     /** Its cell in its shape's grid; -1 when the place is free. */
     var id: Int
     var shape: Int = 0
     var revision: Int = -1
-    /** The fingerprint of the stamps and settings its plants were made from. */
+    /** The fingerprint of the stamps, settings and land its plants were made from. */
     var surface: Long = 0
+    var made: Bool = false
     var buffer: Long = 0
     var count: Int = 0
     /** Its centre in the world and half its diagonal: how far from the eye it is, to drop it. */
     var x: Double = 0.0
     var z: Double = 0.0
     var reach: Double = 0.0
+    /** The land under it as of [land]: which form of it, its mark and print, how high its middle is and how far it rises. */
+    var land: Int = -1
+    var form: Int = -1
+    var mark: Long = 0
+    var print: Long = 0
+    var height: Double = 0.0
+    var rise: Double = 0.0
 }
 
 impl FoliageTile {
@@ -65,9 +56,13 @@ inline fin foliageKeepBeyond: Double = 1.3
 @Component
 pack FoliageGpu {
     var pipeline: Long = 0
-    var terrainPath: String = ""
-    var terrainLayout: Long = 0
-    var terrainPlacement: Mat4 = mat4Identity()
+    /** Which land that is, and where: once either is another, every tile goes. */
+    var source: Long = 0
+    var plan: Mat4 = mat4Identity()
+    /** What the land and the ground on it were last seen as; [land] counts how often the first was another. */
+    var landRevision: Long = -1
+    var land: Int = 0
+    var groundLayout: Long = 0
     /** The fingerprint of the groves [groves] was read from. */
     var groveLayout: Long = 0
     var stampText: String = ""
@@ -120,27 +115,67 @@ func foliagePipeline(device: Long): Long {
     return gfxRenderPipeline(device, descriptor,diagnostic)
 }
 
-func foliageTransform(m: Mat4&, x: Double, y: Double, z: Double): Vec3 =
-    Vec3(m.m00*x+m.m01*y+m.m02*z+m.m03,m.m10*x+m.m11*y+m.m12*z+m.m13,m.m20*x+m.m21*y+m.m22*z+m.m23)
+/** A heightfield, as its triangles show it. */
+impl FoliageLand for TerrainMesh {
+    /** Each tile lies in one of the terrain's chunks: they are what its plants find their height in. */
+    func &.foliageGrid(plan: Mat4&, spacing: Double): FoliageGrid {
+        fin width = foliageWidth(plan)
+        fin length = foliageLength(plan)
+        fin sizeX = 32.0/((self.image.columns-1) as Double)
+        fin sizeZ = 32.0/((self.image.rows-1) as Double)
+        fin splitX = foliageClamp(ceil(sizeX*width/spacing) as Double,1.0,64.0) as Int
+        fin splitZ = foliageClamp(ceil(sizeZ*length/spacing) as Double,1.0,64.0) as Int
+        return .(self.chunksX*splitX,self.chunksZ*splitZ,sizeX/(splitX as Double),sizeZ/(splitZ as Double),width,length)
+    }
 
-func foliageGrid(mesh: TerrainMesh&, model: Mat4&, spacing: Double): FoliageGrid {
-    fin width = sqrt(model.m00*model.m00+model.m10*model.m10+model.m20*model.m20)
-    fin length = sqrt(model.m02*model.m02+model.m12*model.m12+model.m22*model.m22)
-    fin sizeX = 32.0/((mesh.image.columns-1) as Double)
-    fin sizeZ = 32.0/((mesh.image.rows-1) as Double)
-    fin splitX = foliageClamp(ceil(sizeX*width/spacing) as Double,1.0,64.0) as Int
-    fin splitZ = foliageClamp(ceil(sizeZ*length/spacing) as Double,1.0,64.0) as Int
-    return FoliageGrid(mesh.chunksX*splitX,mesh.chunksZ*splitZ,splitX,splitZ,
-        sizeX/(splitX as Double),sizeZ/(splitZ as Double),width,length)
+    func &.foliageSource(): Long {
+        var print: Fingerprint = .()
+        print.addText(self.path)
+        print.add(self.layout)
+        return print.value
+    }
+
+    func &.foliageRevision(): Long = 0
+    func &.foliageForm(tile: FoliageBounds&): Int = 0
+    func &.foliageMark(tile: FoliageBounds&, form: Int): Long = 0
+    func &.foliagePrint(tile: FoliageBounds&, form: Int): Long = 0
+
+    func &.foliagePlace(form: Int, x: Double, z: Double): FoliagePlace {
+        fin dx = 0.5/((self.image.columns-1) as Double)
+        fin dz = 0.5/((self.image.rows-1) as Double)
+        return .(sampleTerrain(self.image,x,z),
+            (sampleTerrain(self.image,x+dx,z)-sampleTerrain(self.image,x-dx,z))/(2.0*dx),
+            (sampleTerrain(self.image,x,z+dz)-sampleTerrain(self.image,x,z-dz))/(2.0*dz))
+    }
+
+    func &.foliageRise(tile: FoliageBounds&, form: Int): Double {
+        fin chunk = self.chunks[foliageChunk(self,tile)].&
+        return absValue(chunk.high-chunk.low)
+    }
+
+    func &.foliageFollows(): Bool = true
+
+    func &.foliageBind(gpu: AzGpu!, tile: FoliageBounds&): Bool {
+        fin chunk = self.chunks[foliageChunk(self,tile)].&
+        if chunk.buffer == 0 then return false
+        fin sx = 1.0/((self.image.columns-1) as Double)
+        fin sz = 1.0/((self.image.rows-1) as Double)
+        azPokeF32(gpu.scratch,224,(chunk.column as Double)*sx-0.5)
+        azPokeF32(gpu.scratch,228,(chunk.row as Double)*sz-0.5)
+        azPokeF32(gpu.scratch,232,sx)
+        azPokeF32(gpu.scratch,236,sz)
+        azPokeF32(gpu.scratch,240,chunk.level as Double)
+        azPokeF32(gpu.scratch,244,chunk.edgeMask as Double)
+        gfxSetVertexBuffer(gpu.enc,chunk.buffer,0,2)
+        return true
+    }
 }
 
-func foliageCell(index: Double, step: Double, count: Int): Int =
-    foliageClamp(floor((index+0.5)/step) as Double,0.0,(count-1) as Double) as Int
-
-func foliageBounds(grid: FoliageGrid&, x: Int, z: Int): FoliageBounds {
-    fin x0 = (x as Double)*grid.stepX-0.5
-    fin z0 = (z as Double)*grid.stepZ-0.5
-    return .(x0,z0,foliageMinimum(x0+grid.stepX,0.5),foliageMinimum(z0+grid.stepZ,0.5))
+/** The chunk [tile] is in. */
+func foliageChunk(terrain: TerrainMesh&, tile: FoliageBounds&): Int {
+    fin x = floor(((tile.x0+tile.x1)*0.5+0.5)*((terrain.image.columns-1) as Double)/32.0) as Int
+    fin z = floor(((tile.z0+tile.z1)*0.5+0.5)*((terrain.image.rows-1) as Double)/32.0) as Int
+    return min(x,terrain.chunksX-1)+min(z,terrain.chunksZ-1)*terrain.chunksX
 }
 
 func foliageOverlaps(mark: FoliageStamp&, tile: FoliageBounds&, grid: FoliageGrid&): Bool {
@@ -197,12 +232,12 @@ func addFirTiles(keys: Array<Int>!, seen: Array<Bool>!, grid: FoliageGrid&, stam
 }
 
 /**
- * Brings [cache] up to date with the landscape, its strokes, the groves and
- * the [types]: a moved landscape or a new tile size drops every tile, and a
- * change to what plants are made from marks the tiles to be checked again.
+ * Brings [cache] up to date with the landscape, its strokes, the groves, the
+ * roads and the [types]: a moved landscape or a new tile size drops every tile,
+ * and a change to what plants are made from marks the tiles to be checked again.
  */
-func refreshFoliage(cache: FoliageGpu!, world: World!, landscape: Entity, paint: FoliagePaint&, terrain: TerrainMesh&,
-                    model: Mat4&, inv: Mat4&, grass: FoliageGrid&, firs: FoliageGrid&, types: Array<FoliageType>&) {
+func<L: FoliageLand> refreshFoliage(cache: FoliageGpu!, world: World!, paint: FoliagePaint&, land: L&, model: Mat4&,
+                    inv: Mat4&, grass: FoliageGrid&, firs: FoliageGrid&, types: Array<FoliageType>&) {
     var groveLayout: Fingerprint = .()
     var groves = foliageGroves(world,inv,groveLayout)
     var typeLayout: Fingerprint = .()
@@ -212,22 +247,27 @@ func refreshFoliage(cache: FoliageGpu!, world: World!, landscape: Entity, paint:
         typeLayout.addReal(kind.maxSlope)
         typeLayout.addReal(kind.roadMargin)
     }
-    fin moved = cache.terrainPath != terrain.path || cache.terrainLayout != terrain.layout ||
-        !sameTerrainPlacement(cache.terrainPlacement, model) ||
+    fin source = land.foliageSource()
+    fin moved = cache.source != source || !sameTerrainPlacement(cache.plan, model) ||
         cache.grassSlots.size != grass.columns*grass.rows || cache.firSlots.size != firs.columns*firs.rows
     if moved {
         cache.tiles.clear()
         cache.free.clear()
         cache.grassSlots = .() * (grass.columns*grass.rows)
         cache.firSlots = .() * (firs.columns*firs.rows)
-        cache.terrainPath = terrain.path
-        cache.terrainLayout = terrain.layout
-        cache.terrainPlacement = copyMat4(model)
+        cache.source = source
+        cache.plan = copyMat4(model)
     }
-    if !moved && cache.groveLayout == groveLayout.value && cache.stampText == paint.strokes && cache.seed == paint.seed &&
+    if cache.landRevision != land.foliageRevision() {
+        cache.landRevision = land.foliageRevision()
+        cache.land++
+    }
+    fin layout = groundLayout(world)
+    if !moved && cache.groundLayout == layout && cache.groveLayout == groveLayout.value && cache.stampText == paint.strokes && cache.seed == paint.seed &&
        cache.grassDensity == paint.grassDensity && cache.grassHeight == paint.grassHeight && cache.typeLayout == typeLayout.value then return
 
     cache.revision++
+    cache.groundLayout = layout
     cache.seed = paint.seed
     cache.grassDensity = paint.grassDensity
     cache.grassHeight = paint.grassHeight
@@ -266,16 +306,18 @@ func treeCover(result: FoliageCoverage!, groves: Array<FoliageStamp>&, x: Double
     }
 }
 
-func foliageSlope(terrain: TerrainImage&, grid: FoliageGrid&, model: Mat4&, x: Double, z: Double): Double {
-    fin du = 0.5/((terrain.columns-1) as Double)
-    fin dv = 0.5/((terrain.rows-1) as Double)
-    fin gx = (sampleTerrain(terrain,x+du,z)-sampleTerrain(terrain,x-du,z))*model.m11/(2.0*du*grid.width)
-    fin gz = (sampleTerrain(terrain,x,z+dv)-sampleTerrain(terrain,x,z-dv))*model.m11/(2.0*dv*grid.length)
+/** How steep a land drawn by [model] is at a place: its rise over its run, squared. */
+func foliageSlope(place: FoliagePlace&, grid: FoliageGrid&, model: Mat4&): Double {
+    fin gx = place.riseX*model.m11/grid.width
+    fin gz = place.riseZ*model.m11/grid.length
     return gx*gx+gz*gz
 }
 
-func populateFoliage(tile: FoliageTile!, device: Long, id: Int, kind: FoliageType&, grid: FoliageGrid&, bounds: FoliageBounds&,
-                      terrain: TerrainImage&, model: Mat4&, ground: Ground&
+/** What a plant that comes with its height has in its last number: its size in steps of 4 mm, and its turn after the point. */
+func foliagePacked(size: Double, turn: Double): Double = (floor(size*256.0) as Double)+turn*0.998
+
+func<L: FoliageLand> populateFoliage(tile: FoliageTile!, device: Long, id: Int, kind: FoliageType&, grid: FoliageGrid&
+                      bounds: FoliageBounds&, land: L&, model: Mat4&, ground: Ground&
                       marks: Array<FoliageStamp>&, groves: Array<FoliageStamp>&, seed: Int
                       baseDensity: Double, defaultHeight: Double) {
     fin species = kind.shape.value
@@ -293,6 +335,7 @@ func populateFoliage(tile: FoliageTile!, device: Long, id: Int, kind: FoliageTyp
     defer { azFree(bytes) }
     // Slopes are compared squared, as the gradient comes.
     fin steepest = kind.maxSlope*kind.maxSlope
+    fin follows = land.foliageFollows()
     var random: FoliageRandom = .(foliageSeed(seed as Long,id,species))
     var result: FoliageCoverage = .()
     var count = 0
@@ -313,16 +356,16 @@ func populateFoliage(tile: FoliageTile!, device: Long, id: Int, kind: FoliageTyp
             foliageCover(result,marks,x,z,grid.width,grid.length,baseDensity,defaultHeight)
         }
         if choice*upper >= result.density*thickness then continue
-        fin y = sampleTerrain(terrain,x,z)
-        fin world = foliageTransform(model,x,y,z)
+        fin place = land.foliagePlace(tile.form,x,z)
+        if !place.found || foliageSlope(place,grid,model) > steepest then continue
+        fin world = foliageTransform(model,x,place.height,z)
         if groundCovered(ground,world.x,world.y,world.z,kind.roadMargin) then continue
-        if foliageSlope(terrain,grid,model,x,z) > steepest then continue
         fin scale = result.height*kind.height*(0.68+variance*0.64)
         fin offset = (count as Long)*16
         azPokeF32(bytes,offset,x)
         azPokeF32(bytes,offset+4,z)
-        azPokeF32(bytes,offset+8,scale)
-        azPokeF32(bytes,offset+12,turn)
+        azPokeF32(bytes,offset+8,if follows then scale else place.height)
+        azPokeF32(bytes,offset+12,if follows then turn else foliagePacked(scale,turn))
         count++
     }
     if count > 0 {
@@ -331,22 +374,68 @@ func populateFoliage(tile: FoliageTile!, device: Long, id: Int, kind: FoliageTyp
     }
 }
 
-/**
- * The place in [cache] of [kind]'s tile [id], made when it has none or its
- * stamps changed - unless this frame already made [foliageTilesPerFrame]
- * tiles: then -1, and it is made in a later frame.
- */
-func cachedFoliageTile(cache: FoliageGpu!, gpu: AzGpu&, ground: Ground&, terrain: TerrainImage&, model: Mat4&, grid: FoliageGrid&,
-                       bounds: FoliageBounds&, id: Int, kind: FoliageType&, center: Vec3&, reach: Double): Int {
-    fin species = kind.shape.value
-    var at = (if species == grassFoliage then cache.grassSlots[id] else cache.firSlots[id]) - 1
-    if at >= 0 && cache.tiles[at].revision == cache.revision then return at
+/** Finds a place in [cache] for a shape's tile [id], which has no plants yet. */
+func foliageTileAt(cache: FoliageGpu!, species: Int, id: Int): Int {
+    var at = 0
+    if cache.free.size > 0 {
+        at = cache.free[cache.free.size-1]
+        cache.free.removeAt(cache.free.size-1)
+        cache.tiles[at] = FoliageTile(id,species)
+    } else {
+        at = cache.tiles.size
+        cache.tiles.add(FoliageTile(id,species))
+    }
+    if species == grassFoliage then cache.grassSlots[id] = at+1 else cache.firSlots[id] = at+1
+    return at
+}
 
+/** Looks at the land under [tile] again, if it may be another by now: [seen] is [FoliageGpu.land]. */
+func<L: FoliageLand> measureFoliage(tile: FoliageTile!, seen: Int, land: L&, bounds: FoliageBounds&) {
+    if tile.land == seen then return
+    tile.land = seen
+    fin form = land.foliageForm(bounds)
+    fin mark = land.foliageMark(bounds,form)
+    if form < 0 || (form == tile.form && mark == tile.mark) then return
+    tile.form = form
+    tile.mark = mark
+    fin print = land.foliagePrint(bounds,form)
+    if print == tile.print && tile.made then return
+    tile.print = print
+    tile.height = land.foliagePlace(form,(bounds.x0+bounds.x1)*0.5,(bounds.z0+bounds.z1)*0.5).height
+    tile.rise = land.foliageRise(bounds,form)
+    tile.revision = -1
+}
+
+/** What of [ground] keeps plants off [bounds]: another value once something else does. */
+func foliageGroundPrint(ground: Ground&, model: Mat4&, bounds: FoliageBounds&, margin: Double): Long {
+    if ground.layers.size == 0 then return 0
+    fin a = foliageTransform(model,bounds.x0,0.0,bounds.z0)
+    fin b = foliageTransform(model,bounds.x1,0.0,bounds.z0)
+    fin c = foliageTransform(model,bounds.x0,0.0,bounds.z1)
+    fin d = foliageTransform(model,bounds.x1,0.0,bounds.z1)
+    return groundPrint(ground,.(
+        foliageMinimum(foliageMinimum(a.x,b.x),foliageMinimum(c.x,d.x))-margin,
+        foliageMinimum(foliageMinimum(a.z,b.z),foliageMinimum(c.z,d.z))-margin,
+        foliageMaximum(foliageMaximum(a.x,b.x),foliageMaximum(c.x,d.x))+margin,
+        foliageMaximum(foliageMaximum(a.z,b.z),foliageMaximum(c.z,d.z))+margin))
+}
+
+/**
+ * Makes the plants of [kind]'s tile [at] anew where they are not as they should
+ * be - unless this frame already made [foliageTilesPerFrame] tiles: then the
+ * ones there are stay until a later frame.
+ */
+func<L: FoliageLand> makeFoliage(cache: FoliageGpu!, gpu: AzGpu&, ground: Ground&, land: L&, model: Mat4&, grid: FoliageGrid&,
+                       bounds: FoliageBounds&, at: Int, kind: FoliageType&) {
+    if cache.tiles[at].revision == cache.revision || cache.tiles[at].form < 0 then return
+    fin species = kind.shape.value
     var zones: Array<FoliageStamp> = []
     var marks: Array<FoliageStamp> = []
     var layout: Fingerprint = .()
     layout.addInt(cache.seed)
     layout.add(cache.typeLayout)
+    layout.add(cache.tiles[at].print)
+    layout.add(foliageGroundPrint(ground,model,bounds,kind.roadMargin))
     if species == firFoliage {
         for grove in cache.groves {
             if foliageOverlaps(grove,bounds,grid) {
@@ -364,27 +453,21 @@ func cachedFoliageTile(cache: FoliageGpu!, gpu: AzGpu&, ground: Ground&, terrain
             foliageStampPrint(layout,stamp)
         }
     }
-    if at >= 0 && layout.value == cache.tiles[at].surface {
-        cache.tiles[at].revision = cache.revision
-        return at
+    let tile: FoliageTile! = cache.tiles[at]
+    if tile.made && layout.value == tile.surface {
+        tile.revision = cache.revision
+        return
     }
-    if cache.made >= foliageTilesPerFrame then return -1
+    if cache.made >= foliageTilesPerFrame then return
     cache.made++
-    var tile: FoliageTile = .(id, species, cache.revision, layout.value, x: center.x, z: center.z, reach: reach)
-    populateFoliage(tile,gpu.device,id,kind,grid,bounds,terrain,model,ground,
+    if tile.buffer != 0 then gfxRelease(tile.buffer)
+    tile.buffer = 0
+    tile.count = 0
+    populateFoliage(tile,gpu.device,tile.id,kind,grid,bounds,land,model,ground,
         marks,zones,cache.seed,foliageClamp(cache.grassDensity,0.0,4.0),cache.grassHeight)
-    if at < 0 {
-        if cache.free.size > 0 {
-            at = cache.free[cache.free.size-1]
-            cache.free.removeAt(cache.free.size-1)
-        } else {
-            at = cache.tiles.size
-            cache.tiles.add(FoliageTile(-1))
-        }
-        if species == grassFoliage then cache.grassSlots[id] = at+1 else cache.firSlots[id] = at+1
-    }
-    cache.tiles[at] = take tile
-    return at
+    tile.surface = layout.value
+    tile.revision = cache.revision
+    tile.made = true
 }
 
 /** Drops the tiles the eye left far behind ([foliageKeepBeyond] past their type's view distance). */
@@ -441,27 +524,29 @@ func foliageUniforms(gpu: AzGpu&, model: Mat4&, grassDistance: Double) {
  * making it first if need be; at most [remaining] plants. Answers how many it
  * drew.
  */
-func drawFoliageTile(gpu: AzGpu!, cache: FoliageGpu!, ground: Ground&, terrain: TerrainMesh&, model: Mat4&, eye: Vec3&,
+func<L: FoliageLand> drawFoliageTile(gpu: AzGpu!, cache: FoliageGpu!, ground: Ground&, land: L&, model: Mat4&, eye: Vec3&,
                     grid: FoliageGrid&, id: Int, kind: FoliageType&, spread: Double, remaining: Int): Int {
     fin species = kind.shape.value
-    fin x = id % grid.columns
-    fin z = id / grid.columns
-    fin cell = foliageBounds(grid,x,z)
+    fin cell = foliageBounds(grid,id % grid.columns,id / grid.columns)
     if cell.x0 >= cell.x1 || cell.z0 >= cell.z1 then return 0
-    fin chunk = terrain.chunks[x/grid.splitX+(z/grid.splitZ)*terrain.chunksX].&
-    if chunk.buffer == 0 then return 0
     fin u = (cell.x0+cell.x1)*0.5
     fin v = (cell.z0+cell.z1)*0.5
-    fin center = foliageTransform(model,u,sampleTerrain(terrain.image,u,v),v)
+    fin horizontal = (cell.x1-cell.x0)*grid.width+(cell.z1-cell.z0)*grid.length
+    fin known = (if species == grassFoliage then cache.grassSlots[id] else cache.firSlots[id]) - 1
+    var center = foliageTransform(model,u,if known < 0 then 0.0 else cache.tiles[known].height,v)
     fin dx = eye.x-center.x
     fin dz = eye.z-center.z
-    fin horizontal = (cell.x1-cell.x0)*grid.width+(cell.z1-cell.z0)*grid.length
     fin distance = sqrt(dx*dx+dz*dz)
     if distance >= kind.viewDistance+horizontal*0.5 then return 0
-    fin height = foliageMaximum(absValue(chunk.high-chunk.low)*absValue(model.m11),1.0)
+    fin at = if known < 0 then foliageTileAt(cache,species,id) else known
+    measureFoliage(cache.tiles[at],cache.land,land,cell)
+    center = foliageTransform(model,u,cache.tiles[at].height,v)
+    cache.tiles[at].x = center.x
+    cache.tiles[at].z = center.z
+    cache.tiles[at].reach = horizontal*0.5
+    fin height = foliageMaximum(cache.tiles[at].rise*absValue(model.m11),1.0)
     if !foliageVisible(gpu.view,center,horizontal*0.55+height+(if species == firFoliage then 42.0 else 2.0)) then return 0
-    fin at = cachedFoliageTile(cache,gpu,ground,terrain.image,model,grid,cell,id,kind,center,horizontal*0.5)
-    if at < 0 then return 0
+    makeFoliage(cache,gpu,ground,land,model,grid,cell,at,kind)
     fin tile = cache.tiles[at].&
     if tile.count == 0 then return 0
 
@@ -480,14 +565,10 @@ func drawFoliageTile(gpu: AzGpu!, cache: FoliageGpu!, ground: Ground&, terrain: 
         gpu.mode = -4
         gpu.meshPipeline = 0
     }
-    fin sx = 1.0/((terrain.image.columns-1) as Double)
-    fin sz = 1.0/((terrain.image.rows-1) as Double)
-    azPokeF32(gpu.scratch,224,(chunk.column as Double)*sx-0.5)
-    azPokeF32(gpu.scratch,228,(chunk.row as Double)*sz-0.5)
-    azPokeF32(gpu.scratch,232,sx)
-    azPokeF32(gpu.scratch,236,sz)
-    azPokeF32(gpu.scratch,240,chunk.level as Double)
-    azPokeF32(gpu.scratch,244,chunk.edgeMask as Double)
+    // Below zero: the plants come with their height.
+    azPokeF32(gpu.scratch,240,-1.0)
+    gfxSetVertexBuffer(gpu.enc, tile.buffer,0,2)
+    if !land.foliageBind(gpu,cell) then return 0
     azPokeF32(gpu.scratch,248,species as Double)
     azPokeF32(gpu.scratch,252,lod as Double)
     // The type's view distance and the share of it plants shrink away over.
@@ -496,7 +577,6 @@ func drawFoliageTile(gpu: AzGpu!, cache: FoliageGpu!, ground: Ground&, terrain: 
     gfxSetVertexBuffer(gpu.enc, tile.buffer,0,0)
     gfxSetVertexBytes(gpu.enc, gpu.scratch,foliageUniformBytes,1)
     gfxSetFragmentBytes(gpu.enc, gpu.scratch,foliageUniformBytes,1)
-    gfxSetVertexBuffer(gpu.enc, chunk.buffer,0,2)
     gfxDrawInstanced(gpu.enc, 3,0,vertices as Long,count as Long)
     return count
 }
@@ -544,7 +624,7 @@ func foliageTileDistance(grid: FoliageGrid&, id: Int, local: Vec3&): Double {
 }
 
 /** Draws every shape's tiles near the eye, nearest first, within each type's budget. */
-func drawFoliageGrids(gpu: AzGpu!, cache: FoliageGpu!, ground: Ground&, terrain: TerrainMesh&, model: Mat4&, eye: Vec3&,
+func<L: FoliageLand> drawFoliageGrids(gpu: AzGpu!, cache: FoliageGpu!, ground: Ground&, land: L&, model: Mat4&, eye: Vec3&,
                       local: Vec3&, grass: FoliageGrid&, firs: FoliageGrid&, types: Array<FoliageType>&, spread: Double) {
     var ids: Array<Int> = []
     var keys: Array<Double> = []
@@ -557,7 +637,7 @@ func drawFoliageGrids(gpu: AzGpu!, cache: FoliageGpu!, ground: Ground&, terrain:
     var trees = types[firFoliage].budget
     for id in ids {
         if trees <= 0 then break
-        trees -= drawFoliageTile(gpu,cache,ground,terrain,model,eye,firs,id,types[firFoliage],spread,trees)
+        trees -= drawFoliageTile(gpu,cache,ground,land,model,eye,firs,id,types[firFoliage],spread,trees)
     }
     if cache.grassDensity <= 0.0 && cache.stamps.size == 0 then return
     // Grass: the cells around the eye.
@@ -578,13 +658,23 @@ func drawFoliageGrids(gpu: AzGpu!, cache: FoliageGpu!, ground: Ground&, terrain:
     var left = types[grassFoliage].budget
     for id in ids {
         if left <= 0 then break
-        left -= drawFoliageTile(gpu,cache,ground,terrain,model,eye,grass,id,types[grassFoliage],spread,left)
+        left -= drawFoliageTile(gpu,cache,ground,land,model,eye,grass,id,types[grassFoliage],spread,left)
     }
 }
 
-/** Draws [landscape]'s foliage, each shape with the scene's type for it (see [foliageTypeFor]). */
+/** Draws the foliage of a heightfield whose image is terrain [asset]: see [drawFoliage]. */
 func drawSceneFoliage(gpu: AzGpu!, world: World!, landscape: Entity, asset: Int, model: Mat4&, spread: Double) {
-    if !gpu.hasEncoder || gpu.terrains[asset].image.samples == 0 then return
+    if gpu.terrains[asset].image.samples == 0 then return
+    fin terrain = gpu.terrains[asset].&
+    drawFoliage(gpu,world,landscape,terrain,model,spread)
+}
+
+/**
+ * Draws the foliage of [landscape], whose surface is [land] and whose plan [model] takes into the world: each shape
+ * with the scene's type for it (see [foliageTypeFor]).
+ */
+func<L: FoliageLand> drawFoliage(gpu: AzGpu!, world: World!, landscape: Entity, land: L&, model: Mat4&, spread: Double) {
+    if !gpu.hasEncoder then return
     fin groveCount = storageLength<ForestGrove>(ensureStorage(world))
     fin paint = storageGetOrDefault<FoliagePaint>(ensureStorage(world),landscape,.())
     if !paint.enabled || (paint.grassDensity <= 0.0 && paint.strokes == "" && groveCount == 0) then return
@@ -593,8 +683,9 @@ func drawSceneFoliage(gpu: AzGpu!, world: World!, landscape: Entity, asset: Int,
 
     // A landscape farther than its plants reach shows no foliage: it is neither refreshed nor drawn.
     fin viewer: Vec3 = .(peekFloat32(gpu.viewProj,64),peekFloat32(gpu.viewProj,68),peekFloat32(gpu.viewProj,72))
-    fin across = sqrt(model.m00*model.m00+model.m10*model.m10+model.m20*model.m20)
-    fin along = sqrt(model.m02*model.m02+model.m12*model.m12+model.m22*model.m22)
+    fin across = foliageWidth(model)
+    fin along = foliageLength(model)
+    if across < 0.1 || along < 0.1 then return
     fin dx = viewer.x-model.m03
     fin dz = viewer.z-model.m23
     var reach: Double = 0.0
@@ -609,14 +700,12 @@ func drawSceneFoliage(gpu: AzGpu!, world: World!, landscape: Entity, asset: Int,
     if cache.pipeline == 0 then return
     cache.frame++
     cache.made = 0
-    fin terrain = gpu.terrains[asset].&
-    fin firs = foliageGrid(terrain,model,foliageClamp(types[firFoliage].tileSize,4.0,400.0))
-    fin grass = foliageGrid(terrain,model,foliageClamp(types[grassFoliage].tileSize,4.0,400.0))
-    if grass.width < 0.1 || grass.length < 0.1 then return
+    fin firs = land.foliageGrid(model,foliageClamp(types[firFoliage].tileSize,4.0,400.0))
+    fin grass = land.foliageGrid(model,foliageClamp(types[grassFoliage].tileSize,4.0,400.0))
     fin inv = mat4Inverse(model)
-    refreshFoliage(cache,world,landscape,paint,terrain,model,inv,grass,firs,types)
+    refreshFoliage(cache,world,paint,land,model,inv,grass,firs,types)
     dropFarFoliage(cache,viewer,types)
     fin local = foliageTransform(inv,viewer.x,viewer.y,viewer.z)
-    drawFoliageGrids(gpu,cache,groundOf(world),terrain,model,viewer,local,grass,firs,types,spread)
+    drawFoliageGrids(gpu,cache,groundOf(world),land,model,viewer,local,grass,firs,types,spread)
     if gpu.mode == -4 then gpu.mode = -1
 }

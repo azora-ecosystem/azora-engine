@@ -1,222 +1,593 @@
-module engine.landscape.surface
-import std.math
-import engine.landscape.field
-import engine.landscape.lod
-
-// The surface of a field, as triangles, one chunk of 16³ cells at a time so a
-// brush rebuilds only what it touched. Surface nets: every cell the surface
-// passes through gets one vertex, the mean of the points where the surface
-// crosses the cell's edges; every grid edge the surface crosses joins the four
-// cells around it into a quad. Unlike marching cubes this needs no case
-// table, and the vertices it places are smooth.
-
-inline fin chunkCells: Int = 16
-
-func chunkCount(cells: Int): Int = (cells + chunkCells - 1) / chunkCells
-
-func chunkTotal(field: Field&): Int = chunkCount(field.cellsX) * chunkCount(field.cellsY) * chunkCount(field.cellsZ)
-
-/** Chunk (a, b, c) as one number. */
-func chunkIndex(field: Field&, a: Int, b: Int, c: Int): Int =
-    a + chunkCount(field.cellsX) * (b + chunkCount(field.cellsY) * c)
-
-/** Whether bit [bit] (1, 2 or 4) of corner number [corner] is set. */
-func hasBit(corner: Int, bit: Int): Bool = (corner / bit) % 2 == 1
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0.
+ */
 
 /**
- * Extracts chunk (a, b, c), with optional reduced levels of detail.
+ * The surface of a field, as triangles, one node of 32³ cells at a time: a change makes
+ * only the nodes it touched anew, and what is far away is drawn from a coarser field.
+ *
+ * Surface nets: every cell the surface passes through gets one vertex, the mean of the
+ * points where the surface crosses the cell's edges; every grid edge the surface crosses
+ * joins the four cells around it into a quad. Unlike marching cubes this needs no case
+ * table, and the vertices it places are smooth.
+ *
+ * The vertices are inside the cells, so a node's own triangles end half a cell from its
+ * sides, and the next node of its level goes on from there. A coarser one would leave a gap:
+ * so every node goes on over the first cells of the next, where the two are the same if
+ * their levels are. If they are not, their heights differ a little, and each has a hem: a
+ * strip hanging from its edge into the ground, seen only through the gap.
  */
-func meshChunk(field: Field&, a: Int, b: Int, c: Int, levels: Bool = true): SurfaceChunk {
-    var mesh: SurfaceChunk = .()
-    fin x0 = a * chunkCells
-    fin y0 = b * chunkCells
-    fin z0 = c * chunkCells
-    fin x1 = clampInt(x0 + chunkCells, 0, field.cellsX)
-    fin y1 = clampInt(y0 + chunkCells, 0, field.cellsY)
-    fin z1 = clampInt(z0 + chunkCells, 0, field.cellsZ)
-    if !crossesSurface(field, x0, y0, z0, x1, y1, z1) then return take mesh
-    // The cells whose vertices this chunk's quads use: its own, and one layer
-    // before it on each axis, since a quad joins the cells around an edge.
-    fin sx = x1 - x0 + 1
-    fin sy = y1 - y0 + 1
-    fin sz = z1 - z0 + 1
-    var slots: Array<Int> = .() * (sx * sy * sz)
-    var cells: Array<SurfaceCell> = []
-    var positions: Array<Double> = []
-    var normals: Array<Double> = []
-    var corner: Array<Double> = .() * 8
-    var ck = z0 - 1
-    while ck < z1 {
-        var cj = y0 - 1
-        while cj < y1 {
-            var ci = x0 - 1
-            while ci < x1 {
-                if ci >= 0 && cj >= 0 && ck >= 0 {
-                    var inside = 0
-                    for n: Int in 0..<8 {
-                        corner[n] = field.value(ci + (if hasBit(n, 1) then 1 else 0), cj + (if hasBit(n, 2) then 1 else 0), ck + (if hasBit(n, 4) then 1 else 0))
-                        if corner[n] <= 0.0 then inside = inside + 1
-                    }
-                    if inside > 0 && inside < 8 {
-                        // The mean of the edge crossings, in the cell's own units.
-                        var sumX: Double = 0.0
-                        var sumY: Double = 0.0
-                        var sumZ: Double = 0.0
-                        var crossings: Double = 0.0
-                        for from: Int in 0..<8 {
-                            var bit = 1
-                            while bit <= 4 {
-                                if !hasBit(from, bit) {
-                                    fin to = from + bit
-                                    fin d0 = corner[from]
-                                    fin d1 = corner[to]
-                                    if (d0 <= 0.0) != (d1 <= 0.0) {
-                                        fin t = d0 / (d0 - d1)
-                                        fin ax = if hasBit(from, 1) then 1.0 else 0.0
-                                        fin ay = if hasBit(from, 2) then 1.0 else 0.0
-                                        fin az = if hasBit(from, 4) then 1.0 else 0.0
-                                        sumX += ax + (if bit == 1 then t else 0.0)
-                                        sumY += ay + (if bit == 2 then t else 0.0)
-                                        sumZ += az + (if bit == 4 then t else 0.0)
-                                        crossings += 1.0
-                                    }
-                                }
-                                bit *= 2
-                            }
-                        }
-                        fin wx = field.worldX(ci) + sumX / crossings * field.cell
-                        fin wy = field.worldY(cj) + sumY / crossings * field.cell
-                        fin wz = field.worldZ(ck) + sumZ / crossings * field.cell
-                        fin normal = field.gradient(wx, wy, wz)
-                        cells.add(sharedCell(ci-x0,cj-y0,ck-z0,x1-x0,y1-y0,z1-z0))
-                        positions.add(wx)
-                        positions.add(wy)
-                        positions.add(wz)
-                        normals.add(normal.x)
-                        normals.add(normal.y)
-                        normals.add(normal.z)
-                        slots[(ci - x0 + 1) + sx * ((cj - y0 + 1) + sy * (ck - z0 + 1))] = positions.size / 3
-                    }
-                }
-                ci++
-            }
-            cj++
-        }
-        ck++
-    }
+module engine.landscape.surface
 
-    // Every grid edge this chunk owns that the surface crosses is one quad.
-    var triangles: Array<Int> = []
-    for k in z0..<z1 {
-        for j in y0..<y1 {
-            for i in x0..<x1 {
-                fin here = field.value(i, j, k) <= 0.0
-                if j >= 1 && k >= 1 && here != (field.value(i + 1, j, k) <= 0.0) {
-                    quad(triangles, slots, positions, normals, sx, sy, x0, y0, z0,
-                        i, j - 1, k - 1, i, j, k - 1, i, j, k, i, j - 1, k)
-                }
-                if i >= 1 && k >= 1 && here != (field.value(i, j + 1, k) <= 0.0) {
-                    quad(triangles, slots, positions, normals, sx, sy, x0, y0, z0,
-                        i - 1, j, k - 1, i - 1, j, k, i, j, k, i, j, k - 1)
-                }
-                if i >= 1 && j >= 1 && here != (field.value(i, j, k + 1) <= 0.0) {
-                    quad(triangles, slots, positions, normals, sx, sy, x0, y0, z0,
-                        i - 1, j - 1, k, i, j - 1, k, i, j, k, i - 1, j, k)
-                }
-            }
-        }
-    }
+import std.math
+import std.container.map
+import engine.io
+import engine.landscape.brushes
+import engine.landscape.block
+import engine.landscape.field
 
-    if triangles.size == 0 then return take mesh
-    fin center = Point((field.worldX(x0-1)+field.worldX(x1))*0.5,
-        (field.worldY(y0-1)+field.worldY(y1))*0.5,(field.worldZ(z0-1)+field.worldZ(z1))*0.5)
-    fin radius = sqrt(((x1-x0+1)*(x1-x0+1)+(y1-y0+1)*(y1-y0+1)+(z1-z0+1)*(z1-z0+1)) as Double)*field.cell*0.5
-    mesh.center = center.clone()
-    mesh.radius = radius
-    if !addSurfaceLevel(mesh,triangles,positions,normals,0.0) || !levels then return take mesh
-    var count = triangles.size
-    var step = 2
-    var maxDeviation: Double = 0.0
-    while step <= 8 && count >= 24 {
-        fin reduced = reduceSurface(cells,positions,normals,triangles,step,field.cell*0.02)
-        // Small, boundary-dominated or steep chunks need no extra GPU copy.
-        if reduced.triangles.size >= 3 && reduced.triangles.size*10 <= count*9 {
-            maxDeviation = higher(maxDeviation,reduced.maxDeviation)
-            if addSurfaceLevel(mesh,reduced.triangles,reduced.positions,reduced.normals,maxDeviation) then count = reduced.triangles.size
-        }
-        step *= 2
-    }
-    return take mesh
+/** Cells along a node's side: two blocks. */
+inline fin nodeCells: Int = 32
+
+/** Points looked at each way: a node's own, two before it and two after. */
+inline fin nodeWindow: Int = 37
+
+/** Bytes to a vertex: its place and its normal, as 32-bit reals. */
+inline fin vertexBytes: Long = 24
+
+/** Bytes that grow as they are written. */
+pack Growing {
+    var at: Long = 0
+    var used: Long = 0
+    var room: Long = 0
 }
 
-/** Flat or solid chunks do not need vertex extraction. */
-func crossesSurface(field: Field&, x0: Int, y0: Int, z0: Int, x1: Int, y1: Int, z1: Int): Bool {
-    fin sign = field.value(x0, y0, z0) <= 0.0
-    for k in z0..z1 {
-        for j in y0..y1 {
-            for i in x0..x1 {
-                if (field.value(i, j, k) <= 0.0) != sign then return true
+impl Growing {
+    dtor .() { if self.at != 0 then azFree(self.at) }
+
+    /** Where the next [bytes] go. */
+    func !.next(bytes: Long): Long {
+        if self.used + bytes > self.room {
+            fin larger = (self.used + bytes) * 2 + 4096
+            fin moved = azAlloc(larger)
+            assert moved != 0 panic "Out of memory for the land's surface"
+            if self.at != 0 {
+                azCopy(moved, self.at, self.used)
+                azFree(self.at)
             }
+            self.at = moved
+            self.room = larger
+        }
+        self.used += bytes
+        return self.at + self.used - bytes
+    }
+}
+
+/** The triangles of a node, in the land's own metres. */
+pack SurfaceMesh {
+    /** Places and normals: [vertexBytes] each. */
+    var vertices: Growing = .()
+    /** 32 bits each, three to a triangle. */
+    var indices: Growing = .()
+    /**
+     * How many of the indices are of the node's own surface, and with what goes on over the next; then come the hems.
+     */
+    var own: Int = 0
+    var surface: Int = 0
+    var low: Point = .(1.0e30, 1.0e30, 1.0e30)
+    var high: Point = .(-1.0e30, -1.0e30, -1.0e30)
+}
+
+impl SurfaceMesh {
+    func &.vertexCount(): Int = (self.vertices.used / vertexBytes) as Int
+    func &.indexCount(): Int = (self.indices.used / 4) as Int
+
+    func !.addVertex(x: Double, y: Double, z: Double, normal: Point&): Int {
+        fin index = self.vertexCount()
+        let put = self.vertices.next(vertexBytes) as* Float^
+        put[0] = x as Float
+        put[1] = y as Float
+        put[2] = z as Float
+        put[3] = normal.x as Float
+        put[4] = normal.y as Float
+        put[5] = normal.z as Float
+        self.low = .(lower(self.low.x, x), lower(self.low.y, y), lower(self.low.z, z))
+        self.high = .(higher(self.high.x, x), higher(self.high.y, y), higher(self.high.z, z))
+        return index
+    }
+
+    /** Coordinate [axis] of vertex [index]; 3 to 5 are its normal's. */
+    func &.at(index: Int, axis: Int): Double =
+        ((self.vertices.at + (index as Long) * vertexBytes) as* Float^)[axis] as Double
+
+    func !.addQuad(a: Int, b: Int, c: Int, d: Int) {
+        // Use the shorter diagonal to keep stretched quads from making long slivers.
+        if self.apart(b, d) < self.apart(a, c) then self.addTriangles(b, c, d, a) else self.addTriangles(a, b, c, d)
+    }
+
+    func !.addTriangles(a: Int, b: Int, c: Int, d: Int) {
+        let put = self.indices.next(24) as* Int^
+        put[0] = a
+        put[1] = b
+        put[2] = c
+        put[3] = a
+        put[4] = c
+        put[5] = d
+    }
+
+    /** The square of how far vertices [a] and [b] are apart. */
+    func &.apart(a: Int, b: Int): Double {
+        fin x = self.at(a, 0) - self.at(b, 0)
+        fin y = self.at(a, 1) - self.at(b, 1)
+        fin z = self.at(a, 2) - self.at(b, 2)
+        return x * x + y * y + z * z
+    }
+}
+
+/** How many nodes the longer and the shorter side and the height of a field are cut into. */
+func nodeCount(cells: Int): Int = max((cells + nodeCells - 1) / nodeCells, 1)
+
+/** Whether node ([a], [b], [c]) can have a surface: whether any of its blocks has samples. */
+func nodeHasSurface(field: Field&, a: Int, b: Int, c: Int): Bool {
+    for z: Int in c * 2..min(c * 2 + 2, field.blocksZ() - 1) {
+        for x: Int in a * 2..min(a * 2 + 2, field.blocksX() - 1) {
+            for y: Int in b * 2..min(b * 2 + 2, field.blocksY() - 1) then if field.blockAt(x, y, z) > earthBlock
+                then return true
         }
     }
     return false
 }
 
+/** The same as long as nothing changes that the mesh of node ([a], [b], [c]) is made from. */
+func nodePrint(field: Field&, a: Int, b: Int, c: Int): Long {
+    var print: Long = 1
+    for z: Int in max(c * 2 - 1, 0)..min(c * 2 + 2, field.blocksZ() - 1) {
+        for y: Int in max(b * 2 - 1, 0)..min(b * 2 + 2, field.blocksY() - 1) {
+            for x: Int in max(a * 2 - 1, 0)..min(a * 2 + 2, field.blocksX() - 1)
+                then print = mixed(print, blockPrint(field.blockAt(x, y, z)))
+        }
+    }
+    return print
+}
+
+/** How far the surface in node ([a], [b], [c]) is from the finest level's, in metres. */
+func nodeError(field: Field&, a: Int, b: Int, c: Int): Double {
+    var most: Double = 0.0
+    for z: Int in c * 2..min(c * 2 + 1, field.blocksZ() - 1) {
+        for y: Int in b * 2..min(b * 2 + 1, field.blocksY() - 1) {
+            for x: Int in a * 2..min(a * 2 + 1, field.blocksX() - 1)
+                then most = higher(most, blockError(field.blockAt(x, y, z)))
+        }
+    }
+    return most * field.cell
+}
+
+/** What a node is made in: used again for the next one. */
+pack NodeRoom {
+    /** The samples: [nodeWindow] each way, from two before the node's first. */
+    var samples: Long = 0
+    /** The vertex of each cell the surface crosses: from one before the node's first to one after its last. */
+    var slots: Long = 0
+}
+
+inline fin slotSide: Int = 34
+
+impl NodeRoom {
+    ctor .() {
+        self.samples = azAlloc((nodeWindow * nodeWindow * nodeWindow * 2) as Long)
+        self.slots = azAlloc((slotSide * slotSide * slotSide * 4) as Long)
+    }
+
+    dtor .() {
+        azFree(self.samples)
+        azFree(self.slots)
+    }
+}
+
+/** The surface in node ([a], [b], [c]) of [field], with its hems; no triangles if there is none. */
+func meshNode(field: Field&, a: Int, b: Int, c: Int, room: NodeRoom&): SurfaceMesh {
+    var mesh: SurfaceMesh = .()
+    if !nodeHasSurface(field, a, b, c) then return take mesh
+    fin i0 = a * nodeCells
+    fin j0 = b * nodeCells
+    fin k0 = c * nodeCells
+    let samples = room.samples as* Short^
+    let slots = room.slots as* Int^
+    field.window(i0 - 2, j0 - 2, k0 - 2, nodeWindow, samples)
+    // Cells from one before the node's first to one after its last, as far as there are any.
+    var node: NodeCells = .([i0, j0, k0], [min(nodeCells, field.cellsX - i0), min(nodeCells, field.cellsY - j0),
+        min(nodeCells, field.cellsZ - k0)])
+    for axis: Int in 0..<3 {
+        fin cells = when axis {
+            0 -> field.cellsX
+            1 -> field.cellsY
+            else -> field.cellsZ
+        }
+        node.last.add(node.end[axis] + (if node.first[axis] + node.end[axis] < cells then 1 else 0))
+    }
+    fin up = nodeWindow
+    fin on = nodeWindow * nodeWindow
+    for z: Int in (if k0 > 0 then -1 else 0)..<node.last[2] {
+        for y: Int in (if j0 > 0 then -1 else 0)..<node.last[1] {
+            fin row = 2 + nodeWindow * ((y + 2) + nodeWindow * (z + 2))
+            for x: Int in (if i0 > 0 then -1 else 0)..<node.last[0] {
+                fin at = row + x
+                // One bit for each corner in the ground: 1 along x, 2 along y, 4 along z.
+                fin near = solid(samples[at]) | (solid(samples[at + up]) << 2) |
+                    (solid(samples[at + on]) << 4) | (solid(samples[at + up + on]) << 6)
+                fin far = solid(samples[at + 1]) | (solid(samples[at + 1 + up]) << 2) |
+                    (solid(samples[at + 1 + on]) << 4) | (solid(samples[at + 1 + up + on]) << 6)
+                fin corners = near | (far << 1)
+                if corners == 0 || corners == 255 then continue
+                fin slot = (x + 1) + slotSide * ((y + 1) + slotSide * (z + 1))
+                slots[slot] = placeVertex(mesh, field, samples, at, i0 + x, j0 + y, k0 + z)
+                if x < 0 || y < 0 || z < 0 || x == node.end[0] || y == node.end[1] || z == node.end[2] then continue
+                // The three edges from this cell's first corner, each with the four cells around it.
+                fin here = corners & 1
+                if ((corners >> 1) & 1) != here && j0 + y > 0 && k0 + z > 0 then joinCells(mesh, slots, here,
+                    slot - slotSide - slotSide * slotSide, slot - slotSide * slotSide, slot, slot - slotSide)
+                if ((corners >> 2) & 1) != here && i0 + x > 0 && k0 + z > 0 then joinCells(mesh, slots, here,
+                    slot - 1 - slotSide * slotSide, slot - 1, slot, slot - slotSide * slotSide)
+                if ((corners >> 4) & 1) != here && i0 + x > 0 && j0 + y > 0 then joinCells(mesh, slots, here,
+                    slot - 1 - slotSide, slot - slotSide, slot, slot - 1)
+            }
+        }
+    }
+    mesh.own = mesh.indexCount()
+    if mesh.own == 0 then return .()
+    for axis: Int in 0..<3 then if node.last[axis] > node.end[axis] then goOn(mesh, samples, slots, axis, node)
+    mesh.surface = mesh.indexCount()
+    for axis: Int in 0..<3 then addHems(mesh, samples, slots, axis, node, field.cell)
+    return take mesh
+}
+
+/** Which cells a node has, on every axis. */
+pack NodeCells {
+    /** The first of the field's. */
+    var first: Array<Int>
+    /** How many are its own. */
+    var end: Array<Int>
+    /** How many it looks at: one more where the land goes on. */
+    var last: Array<Int> = []
+}
+
+/** The quads in the plane of grid points at the node's far side across [axis]: they are the next node's first. */
+func goOn(mesh: SurfaceMesh!, samples: Short^, slots: Int^, axis: Int, node: NodeCells&) {
+    for turn: Int in 1..2 {
+        fin along = (axis + turn) % 3
+        fin over = (axis + 3 - turn) % 3
+        fin step = strideOf(along, nodeWindow)
+        // What is in two such planes at once is made for the first of them.
+        fin limit = if axis < over then node.last[over] else node.end[over]
+        for q: Int in (if node.first[over] == 0 then 1 else 0)..<limit {
+            for p: Int in 0..<node.end[along] {
+                fin at = (node.end[axis] + 2) * strideOf(axis, nodeWindow) + (p + 2) * step +
+                    (q + 2) * strideOf(over, nodeWindow)
+                fin here = solid(samples[at])
+                if here == solid(samples[at + step]) then continue
+                fin cell = (node.end[axis] + 1) * strideOf(axis, slotSide) + (p + 1) * strideOf(along, slotSide) +
+                    (q + 1) * strideOf(over, slotSide)
+                // Around an edge the four cells come in the order that its axis gives the other two.
+                fin one = strideOf((along + 1) % 3, slotSide)
+                fin other = strideOf((along + 2) % 3, slotSide)
+                joinCells(mesh, slots, here, cell - one - other, cell - other, cell, cell - one)
+            }
+        }
+    }
+}
+
+/** 1 for a sample in the ground. */
+func solid(units: Short): Int = if units <= 0 then 1 else 0
+
+/** The vertex of the cell whose first corner is sample [at], grid point ([i], [j], [k]). */
+func placeVertex(mesh: SurfaceMesh!, field: Field&, samples: Short^, at: Int, i: Int, j: Int, k: Int): Int {
+    // The mean of the edge crossings, in the cell's own units.
+    var x: Double = 0.0
+    var y: Double = 0.0
+    var z: Double = 0.0
+    var crossings: Double = 0.0
+    for edge: Int in 0..<4 {
+        fin first = (edge & 1) as Double
+        fin second = (edge >> 1) as Double
+        fin alongX = crossing(samples, at + nodeWindow * (edge & 1) + nodeWindow * nodeWindow * (edge >> 1), 1)
+        if alongX >= 0.0 {
+            x += alongX
+            y += first
+            z += second
+            crossings += 1.0
+        }
+        fin alongY = crossing(samples, at + (edge & 1) + nodeWindow * nodeWindow * (edge >> 1), nodeWindow)
+        if alongY >= 0.0 {
+            x += first
+            y += alongY
+            z += second
+            crossings += 1.0
+        }
+        fin alongZ = crossing(samples, at + (edge & 1) + nodeWindow * (edge >> 1), nodeWindow * nodeWindow)
+        if alongZ >= 0.0 {
+            x += first
+            y += second
+            z += alongZ
+            crossings += 1.0
+        }
+    }
+    x /= crossings
+    y /= crossings
+    z /= crossings
+    // The way the field grows there, between what it is at the cell's corners.
+    fin nx = slopeInside(samples, at, 1, x, y, z)
+    fin ny = slopeInside(samples, at, nodeWindow, x, y, z)
+    fin nz = slopeInside(samples, at, nodeWindow * nodeWindow, x, y, z)
+    fin size = length(nx, ny, nz)
+    fin normal = if size < 1.0 then Point(0.0, 1.0, 0.0) else Point(nx / size, ny / size, nz / size)
+    if !field.closed {
+        // The land goes as far as its grid does, at every level: not to the middle of the last cell.
+        fin alongX = toEnd(i, field.cellsX, x)
+        fin alongZ = toEnd(k, field.cellsZ, z)
+        x += alongX
+        z += alongZ
+        if normal.y > 0.25 then y -= clampReal((alongX * normal.x + alongZ * normal.z) / normal.y, -1.0, 1.0)
+    }
+    return mesh.addVertex(field.worldX(i) + x * field.cell, field.worldY(j) + y * field.cell,
+        field.worldZ(k) + z * field.cell, normal)
+}
+
+/** How far it is from [at], in cell [cell] of a row of [cells], to the end of the row; 0 in all but the outermost. */
+func toEnd(cell: Int, cells: Int, at: Double): Double = when {
+    cell == 0 -> -at
+    cell == cells - 1 -> 1.0 - at
+    else -> 0.0
+}
+
+/** Where along the edge from sample [at] the surface crosses it, 0 to 1; -1 if it does not. */
+func crossing(samples: Short^, at: Int, step: Int): Double {
+    fin from = samples[at] as Int
+    fin to = samples[at + step] as Int
+    if (from <= 0) == (to <= 0) then return -1.0
+    return (from as Double) / ((from - to) as Double)
+}
+
+/** How much the field grows along the axis of [step], at a point of the cell whose first corner is [at]. */
+func slopeInside(samples: Short^, at: Int, step: Int, x: Double, y: Double, z: Double): Double {
+    fin near = lerp(lerp(growth(samples, at, step), growth(samples, at + 1, step), x),
+        lerp(growth(samples, at + nodeWindow, step), growth(samples, at + nodeWindow + 1, step), x), y)
+    fin next = at + nodeWindow * nodeWindow
+    fin far = lerp(lerp(growth(samples, next, step), growth(samples, next + 1, step), x),
+        lerp(growth(samples, next + nodeWindow, step), growth(samples, next + nodeWindow + 1, step), x), y)
+    return lerp(near, far, z)
+}
+
+func growth(samples: Short^, at: Int, step: Int): Double =
+    ((samples[at + step] as Int) - (samples[at - step] as Int)) as Double
+
+/** The quad through the vertices of four cells around an edge, facing the air. */
+func joinCells(mesh: SurfaceMesh!, slots: Int^, solidFirst: Int, a: Int, b: Int, c: Int, d: Int) {
+    if solidFirst == 1 then mesh.addQuad(slots[a], slots[b], slots[c], slots[d])
+    else mesh.addQuad(slots[a], slots[d], slots[c], slots[b])
+}
+
 /**
- * The quad through the vertices of four cells, as two triangles turned to
- * face the way the surface does there.
+ * The hems along the two sides of a node across [axis]: x, y or z, each at a plane of grid points. Where the land goes
+ * on, a quad in that plane is the node's last, and its far edge is open. Where the land ends there is no such quad:
+ * open is what the one beyond the side would go on from.
  */
-func quad(triangles: Array<Int>!, slots: Array<Int>&, positions: Array<Double>&, normals: Array<Double>&,
-    sx: Int, sy: Int, x0: Int, y0: Int, z0: Int
-    ai: Int, aj: Int, ak: Int, bi: Int, bj: Int, bk: Int
-    ci: Int, cj: Int, ck: Int, di: Int, dj: Int, dk: Int) {
-    var a = slots[(ai - x0 + 1) + sx * ((aj - y0 + 1) + sy * (ak - z0 + 1))] - 1
-    var b = slots[(bi - x0 + 1) + sx * ((bj - y0 + 1) + sy * (bk - z0 + 1))] - 1
-    var c = slots[(ci - x0 + 1) + sx * ((cj - y0 + 1) + sy * (ck - z0 + 1))] - 1
-    var d = slots[(di - x0 + 1) + sx * ((dj - y0 + 1) + sy * (dk - z0 + 1))] - 1
-    if a < 0 || b < 0 || c < 0 || d < 0 then return
-    // Use the shorter diagonal to keep stretched quads from making long slivers.
-    if diagonalSquared(positions, b, d) < diagonalSquared(positions, a, c) {
-        fin first = a
-        a = b
-        b = c
-        c = d
-        d = first
-    }
-    // The face's own normal against the surface's at its corners.
-    fin ux = positions[b * 3] - positions[a * 3]
-    fin uy = positions[b * 3 + 1] - positions[a * 3 + 1]
-    fin uz = positions[b * 3 + 2] - positions[a * 3 + 2]
-    fin vx = positions[c * 3] - positions[a * 3]
-    fin vy = positions[c * 3 + 1] - positions[a * 3 + 1]
-    fin vz = positions[c * 3 + 2] - positions[a * 3 + 2]
-    fin fx = uy * vz - uz * vy
-    fin fy = uz * vx - ux * vz
-    fin fz = ux * vy - uy * vx
-    fin sx2 = normals[a * 3] + normals[b * 3] + normals[c * 3] + normals[d * 3]
-    fin sy2 = normals[a * 3 + 1] + normals[b * 3 + 1] + normals[c * 3 + 1] + normals[d * 3 + 1]
-    fin sz2 = normals[a * 3 + 2] + normals[b * 3 + 2] + normals[c * 3 + 2] + normals[d * 3 + 2]
-    if fx * sx2 + fy * sy2 + fz * sz2 >= 0.0 {
-        triangles.add(a)
-        triangles.add(b)
-        triangles.add(c)
-        triangles.add(a)
-        triangles.add(c)
-        triangles.add(d)
-    } else {
-        triangles.add(a)
-        triangles.add(c)
-        triangles.add(b)
-        triangles.add(a)
-        triangles.add(d)
-        triangles.add(c)
+func addHems(mesh: SurfaceMesh!, samples: Short^, slots: Int^, axis: Int, node: NodeCells&, depth: Double) {
+    for side: Int in 0..1 {
+        fin plane = if side == 0 then 0 else node.end[axis]
+        fin begins = side == 0 && node.first[axis] == 0
+        fin ends = side == 1 && node.last[axis] == node.end[axis]
+        // The cells that have the open edges.
+        fin beside = if side == 0 then (if begins then 0 else -1) else (if ends then plane - 1 else plane)
+        for turn: Int in 1..2 {
+            // The edges of the plane along one of its axes: a pair of cells differs on the other.
+            fin along = (axis + turn) % 3
+            fin over = (axis + 3 - turn) % 3
+            fin step = strideOf(along, nodeWindow)
+            fin inward = strideOf(axis, nodeWindow) * (if begins then 1 else -1)
+            for q: Int in (if node.first[over] == 0 then 1 else 0)..<node.last[over] {
+                for p: Int in 0..<node.end[along] {
+                    fin at = (plane + 2) * strideOf(axis, nodeWindow) + (p + 2) * step +
+                        (q + 2) * strideOf(over, nodeWindow)
+                    if solid(samples[at]) == solid(samples[at + step]) then continue
+                    if begins || ends {
+                        // How many quads of this node have that common edge: all but the one beyond the side.
+                        var quads = solid(samples[at + inward]) ^ solid(samples[at + inward + step])
+                        if node.first[along] + p > 0 then quads += solid(samples[at]) ^ solid(samples[at + inward])
+                        if p + 1 < node.last[along]
+                            then quads += solid(samples[at + step]) ^ solid(samples[at + inward + step])
+                        if quads % 2 == 0 then continue
+                    }
+                    fin cell = (beside + 1) * strideOf(axis, slotSide) + (p + 1) * strideOf(along, slotSide) +
+                        (q + 1) * strideOf(over, slotSide)
+                    addHem(mesh, slots, cell - strideOf(over, slotSide), cell, depth)
+                }
+            }
+        }
     }
 }
 
-func diagonalSquared(positions: Array<Double>&, a: Int, b: Int): Double {
-    fin x = positions[a * 3] - positions[b * 3]
-    fin y = positions[a * 3 + 1] - positions[b * 3 + 1]
-    fin z = positions[a * 3 + 2] - positions[b * 3 + 2]
-    return x * x + y * y + z * z
+func strideOf(axis: Int, side: Int): Int = when axis {
+    0 -> 1
+    1 -> side
+    else -> side * side
 }
 
+/** A strip from the edge between the vertices of two cells, [depth] into the ground, seen from both sides. */
+func addHem(mesh: SurfaceMesh!, slots: Int^, one: Int, other: Int, depth: Double) {
+    fin a = slots[one]
+    fin b = slots[other]
+    fin c = hang(mesh, b, depth)
+    fin d = hang(mesh, a, depth)
+    mesh.addTriangles(a, b, c, d)
+    mesh.addTriangles(a, d, c, b)
+}
+
+/** A vertex [depth] under vertex [index], lit as that one is. */
+func hang(mesh: SurfaceMesh!, index: Int, depth: Double): Int {
+    fin normal = Point(mesh.at(index, 3), mesh.at(index, 4), mesh.at(index, 5))
+    return mesh.addVertex(mesh.at(index, 0) - normal.x * depth, mesh.at(index, 1) - normal.y * depth,
+        mesh.at(index, 2) - normal.z * depth, normal)
+}
+
+test scope {
+    /** A body of land with a hill, a dent and a cave, 96 cells a side. */
+    func sculptedBody(): Field {
+        var field = startingField(96, 80, 96, 0.5)
+        for i: Int in 0..<12 {
+            brushField(field, "raise", .(3.0, 2.0, -2.0), 9.0, 0.5, 0.8, 0.0, .(), .(0.0, 1.0, 0.0))
+            brushField(field, "dig", .(-10.0, 0.0, 8.0), 6.0, 0.4, 0.8, 0.0, .(), .(0.0, 1.0, 0.0))
+            brushField(field, "cave", .(5.0, -10.0, 6.0), 3.0, 0.3, 0.8, 0.6, .(), .(0.0, 1.0, 0.0))
+        }
+        return take field
+    }
+
+    /** One number for a vertex's place, the same in every node that has it. */
+    func placeOf(mesh: SurfaceMesh&, index: Int): Long {
+        var print: Fingerprint = .()
+        for axis: Int in 0..<3 then print.addInt(round(mesh.at(index, axis) * 4096.0))
+        return print.value
+    }
+
+    func vertexOf(mesh: SurfaceMesh&, at: Int): Int = (mesh.indices.at as* Int^)[at]
+
+    /** Counts the edges of the surface in [mesh]: one way up, the other way down, so a shared one ends at 0. */
+    func countEdges(edges: HashMap<Long, Int>!, mesh: SurfaceMesh&, count: Int) {
+        for at: Int in 0..<count {
+            fin next = if at % 3 == 2 then at - 2 else at + 1
+            fin one = placeOf(mesh, vertexOf(mesh, at))
+            fin other = placeOf(mesh, vertexOf(mesh, next))
+            fin key = mixed(min(one, other), max(one, other))
+            edges.put(key, edges.getOrDefault(key, 0) + (if one < other then 1 else -1))
+        }
+    }
+
+    func openEdges(edges: HashMap<Long, Int>&): Int {
+        var count = 0
+        edges.forEach([count.!] { key, sum -> if sum != 0 then count++ })
+        return count
+    }
+}
+
+test "an open land's surface goes to the end of its grid at every level" {
+    fin room: NodeRoom = .()
+    for level: Int in 0..<3 {
+        fin cell = (1 << level) as Double
+        var field = startingField(256 >> level, 64 >> level, 256 >> level, cell, bottom: false)
+        brushField(field, "raise", .(128.0, 0.0, 20.0), 40.0, 9.0, 1.0, 0.0, .(), .(0.0, 1.0, 0.0))
+        var low: Point = .(1000.0, 0.0, 1000.0)
+        var high: Point = .(-1000.0, 0.0, -1000.0)
+        for c: Int in 0..<nodeCount(field.cellsZ) then for b: Int in 0..<nodeCount(field.cellsY)
+            then for a: Int in 0..<nodeCount(field.cellsX) {
+            fin mesh = meshNode(field, a, b, c, room)
+            if mesh.own == 0 then continue
+            for at: Int in 0..<mesh.own {
+                fin vertex = vertexOf(mesh, at)
+                fin x = mesh.at(vertex, 0)
+                fin z = mesh.at(vertex, 2)
+                low = .(lower(low.x, x), 0.0, lower(low.z, z))
+                high = .(higher(high.x, x), 0.0, higher(high.z, z))
+                fin off = field.sample(x, mesh.at(vertex, 1), z)
+                assert magnitude(off) < field.cell * 0.12 panic "Level ${level} is ${off} m off the land"
+            }
+        }
+        fin whole = low.x == -128.0 && low.z == -128.0 && high.x == 128.0 && high.z == 128.0
+        assert whole panic "Level ${level} goes from ${low.x}, ${low.z} to ${high.x}, ${high.z}"
+    }
+}
+
+test "the nodes of a body close it without a gap, and face the air" {
+    fin field = sculptedBody()
+    fin room: NodeRoom = .()
+    var edges: HashMap<Long, Int> = .()
+    var volume: Double = 0.0
+    var triangles = 0
+    for c: Int in 0..<nodeCount(field.cellsZ) then for b: Int in 0..<nodeCount(field.cellsY)
+        then for a: Int in 0..<nodeCount(field.cellsX) {
+        fin mesh = meshNode(field, a, b, c, room)
+        countEdges(edges, mesh, mesh.own)
+        var at = 0
+        while at < mesh.own {
+            fin p = vertexOf(mesh, at)
+            fin q = vertexOf(mesh, at + 1)
+            fin r = vertexOf(mesh, at + 2)
+            fin nx = mesh.at(q, 1) * mesh.at(r, 2) - mesh.at(q, 2) * mesh.at(r, 1)
+            fin ny = mesh.at(q, 2) * mesh.at(r, 0) - mesh.at(q, 0) * mesh.at(r, 2)
+            fin nz = mesh.at(q, 0) * mesh.at(r, 1) - mesh.at(q, 1) * mesh.at(r, 0)
+            volume += (mesh.at(p, 0) * nx + mesh.at(p, 1) * ny + mesh.at(p, 2) * nz) / 6.0
+            at += 3
+        }
+        triangles += mesh.own / 3
+    }
+    assert triangles > 20000 panic "There are only ${triangles} triangles"
+    assert openEdges(edges) == 0 panic "${openEdges(edges)} edges have a triangle on one side only"
+    // 47.5 m by 47.5 m by 23.5 m of ground, a hill more and a cave less.
+    assert volume > 50000.0 && volume < 57000.0 panic "It holds ${volume} cubic metres"
+}
+
+test "a node goes on over the next one's first cells, just as that one has them" {
+    fin field = sculptedBody()
+    fin room: NodeRoom = .()
+    fin left = meshNode(field, 0, 1, 1, room)
+    fin right = meshNode(field, 1, 1, 1, room)
+    // It ends half a cell or more beyond its side, and has nothing there that the next node has not.
+    assert left.own < left.surface panic "It ends at its side"
+    var places: HashMap<Long, Int> = .()
+    for index: Int in 0..<right.vertexCount() then places.put(placeOf(right, index), index)
+    var beyond = 0
+    fin side = field.worldX(nodeCells)
+    for at: Int in left.own..<left.surface {
+        fin index = vertexOf(left, at)
+        fin y = left.at(index, 1)
+        fin z = left.at(index, 2)
+        // Its other sides' neighbours have the rest.
+        if left.at(index, 0) <= side || y >= field.worldY(nodeCells * 2) || z >= field.worldZ(nodeCells * 2)
+            then continue
+        assert places.containsKey(placeOf(left, index)) panic "The next node has another surface there"
+        beyond++
+    }
+    assert beyond > 50 panic "Only ${beyond} corners are beyond its side"
+}
+
+test "every open edge of a node has its hem" {
+    fin field = sculptedBody()
+    fin room: NodeRoom = .()
+    for c: Int in 0..<nodeCount(field.cellsZ) then for b: Int in 0..<nodeCount(field.cellsY)
+        then for a: Int in 0..<nodeCount(field.cellsX) {
+        fin mesh = meshNode(field, a, b, c, room)
+        var edges: HashMap<Long, Int> = .()
+        countEdges(edges, mesh, mesh.surface)
+        var hems = 0
+        var at = mesh.surface
+        while at < mesh.indexCount() {
+            fin one = placeOf(mesh, vertexOf(mesh, at))
+            fin other = placeOf(mesh, vertexOf(mesh, at + 1))
+            fin key = mixed(min(one, other), max(one, other))
+            assert edges.getOrDefault(key, 0) != 0 panic "Node ${a}, ${b}, ${c} has a hem where its surface goes on"
+            edges.put(key, 0)
+            at += 12
+        }
+        assert openEdges(edges) == 0 panic "Node ${a}, ${b}, ${c} has ${openEdges(edges)} open edges without a hem"
+    }
+}
+
+test "an open land's surface ends in hems, and its vertices lie on it" {
+    var field = startingField(70, 60, 70, 1.0, bottom: false)
+    for i: Int in 0..<10 then brushField(field, "raise", .(30.0, 0.0, 30.0), 14.0, 0.5, 0.8, 0.0, .(), .(0.0, 1.0, 0.0))
+    fin room: NodeRoom = .()
+    for c: Int in 0..<nodeCount(70) then for b: Int in 0..<nodeCount(60) then for a: Int in 0..<nodeCount(70) {
+        fin mesh = meshNode(field, a, b, c, room)
+        var at = 0
+        while at < mesh.surface {
+            fin index = vertexOf(mesh, at)
+            fin far = field.sample(mesh.at(index, 0), mesh.at(index, 1), mesh.at(index, 2))
+            assert magnitude(far) < 0.2 panic "A vertex is ${far} m from the surface"
+            at++
+        }
+        for vertex: Int in 0..<mesh.vertexCount() {
+            fin inside = field.contains(mesh.at(vertex, 0), mesh.at(vertex, 1), mesh.at(vertex, 2))
+            assert inside panic "A vertex is outside the land"
+        }
+    }
+}

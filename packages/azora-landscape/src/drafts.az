@@ -1,0 +1,76 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0.
+ */
+
+/**
+ * Lands that somebody works on and has not saved.
+ *
+ * A land that comes into a world with drafts is opened from its draft, not from disk. So what was sculpted outlives the
+ * entity it was sculpted on: deleted and brought back, or let go of while another scene is open, it is the same land.
+ * A draft holds only what is not on disk.
+ */
+module engine.landscape.drafts
+
+import std.traits::Clone
+import engine.core
+import engine.ecs
+import engine.landscape.block
+import engine.landscape.field
+import engine.landscape.files
+
+/** What of a land is not on disk. */
+pack LandDraft derives Clone {
+    /** The land as it is on disk, without prints if it is not; its id is the land's. */
+    var file: LandFile = .()
+    /** The sculpted levels, the finest first, of which only the regions that are not on disk are here. */
+    var levels: Array<Field> = []
+}
+
+/** The drafts of a world. */
+@Resource
+pack LandDrafts {
+    var drafts: Array<LandDraft> = []
+}
+
+impl LandDraft {
+    /** Whether there is anything to save. */
+    func &.unsaved(): Bool {
+        for level in self.levels then for region in level.regions then if region.at != 0 then return true
+        return false
+    }
+
+    /** Writes it below [root]; false, with nothing lost, if it could not be. */
+    func !.save(root: String): Bool {
+        fin after = saveLand(root, self.file.id, self.file.name, self.levels, self.file)
+        if after.id == 0 then return false
+        self.file = after.clone()
+        for level: Int in 0..<self.levels.size {
+            let one: Field! = self.levels[level]
+            for at: Int in 0..<one.regions.size then one.regions[at] = .()
+        }
+        return true
+    }
+}
+
+/** Which of the drafts of [world] is that of land [id]; -1 for none. */
+func draftOf(world: World&, id: Int): Int {
+    if !hasResource<LandDrafts>(world) then return -1
+    fin all = borrowResource<LandDrafts>(world)
+    for i: Int in 0..<all.drafts.size then if all.drafts[i].file.id == id then return i
+    return -1
+}
+
+/** Keeps [draft] for [world], in place of the one before of the same land. */
+func keepDraft(world: World!, draft: LandDraft) {
+    if !hasResource<LandDrafts>(world) then insertResource(world, LandDrafts())
+    fin at = draftOf(world, draft.file.id)
+    let all = editResource<LandDrafts>(world)
+    if at < 0 then all.drafts.add(take draft) else all.drafts[at] = take draft
+}
+
+/** Gives all the drafts of [from] to [to], which had none. */
+func passDrafts(from: World!, to: World!) {
+    if hasResource<LandDrafts>(from) then insertResource(to, takeResource<LandDrafts>(from))
+}

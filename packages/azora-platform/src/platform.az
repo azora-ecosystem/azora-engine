@@ -198,7 +198,9 @@ func appInit(title: String, width: Int, height: Int): App {
 
     // NSApplication as a regular, activatable app.
     fin nsapp = send0(cls("NSApplication"), sel("sharedApplication"))
-    send1(nsapp, sel("setActivationPolicy:"), 0)
+    // AZORA_WINDOW_BEHIND=1 opens behind all other windows and leaves them the keyboard: for tests on a desk in use.
+    fin behind = envVar("AZORA_WINDOW_BEHIND") == "1"
+    send1(nsapp, sel("setActivationPolicy:"), if behind then 1 else 0)
 
     // Window: titled | closable | miniaturizable | resizable, buffered.
     fin winAlloc = send0(cls("NSWindow"), sel("alloc"))
@@ -235,8 +237,10 @@ func appInit(title: String, width: Int, height: Int): App {
     // the request could be lost, and the game's window opened while the
     // keyboard stayed with the app that started it - the car would not drive.
     send0(nsapp, sel("finishLaunching"))
-    send1(window, sel("makeKeyAndOrderFront:"), 0)
-    requestActivation(nsapp)
+    if behind then send1(window, sel("orderBack:"), 0) else {
+        send1(window, sel("makeKeyAndOrderFront:"), 0)
+        requestActivation(nsapp)
+    }
 
     fin now = CACurrentMediaTime()
     var app = App(
@@ -252,7 +256,7 @@ func appInit(title: String, width: Int, height: Int): App {
     )
     // About five seconds at 120 Hz. Only the cooperative request is repeated: the
     // forcing one would pull the window back from an app the user switched to.
-    if responds(nsapp, "activate") then app.seekingFocus = 600
+    if responds(nsapp, "activate") && !behind then app.seekingFocus = 600
     app.traceEvents = azAlloc(8 + 64 * 32)
     app.tracePath = ".azora-build/input-trace-${azSendD0(send0(cls("NSDate"), sel("date")), sel("timeIntervalSince1970")) as Long}.log"
     app.frameLimit = leadingNumber(envVar("AZORA_FRAME_LIMIT"))

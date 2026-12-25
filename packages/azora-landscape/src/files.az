@@ -1,0 +1,360 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0.
+ */
+
+/**
+ * A land on disk.
+ *
+ * `Landscapes/landscape-7.azon` says how large it is, and lists the regions of every
+ * level by their prints. Each region is a file of its own, `Landscapes/landscape-7/`
+ * and its print, so only what is near has to be read, only what changed is written, and
+ * places that look alike are one file. The list is written last: until it is whole, the
+ * land is what it was when it was last saved.
+ *
+ * Neighbours in a block differ by nearly the same from one height to the next, so what
+ * is written is how that difference changes: a few bits a sample instead of 16.
+ */
+module engine.landscape.files
+
+import std.container.map
+import std.math
+import std.string
+import std.traits::Clone
+import engine.io
+import engine.landscape.block
+import engine.landscape.field
+
+/** "AZLAND2" and a zero, read as one number. */
+inline fin regionMagic: Long = 14148851729193537
+
+/** Bytes that a row's widths take at the front of a block: four bits for each of 256 rows. */
+inline fin widthBytes: Int = 128
+
+/** What is known of a land without reading its samples. */
+pack LandFile derives Clone {
+    /** 0 where there is none. */
+    var id: Int = 0
+    var name: String = ""
+    /** The finest level, with nothing loaded. */
+    var field: Field = .()
+    /** The regions' prints, by level and then as in [Field.regions]. */
+    var prints: Array<Array<Long>> = []
+}
+
+func landscapeFile(id: Int): String = "Landscapes/landscape-${id}.azon"
+func landscapeFolder(id: Int): String = "Landscapes/landscape-${id}"
+
+/** Where a region is: named by its print, in sixteen digits of sixteen. */
+func regionFile(id: Int, print: Long): String {
+    var name = ""
+    for i: Int in 0..<16 {
+        fin digit = ((print >>> ((15 - i) * 4)) & 15) as Int
+        name = name + substring("0123456789abcdef", digit, digit + 1)
+    }
+    return "${landscapeFolder(id)}/${name}.azland"
+}
+
+// ── A block's samples ───────────────────────────────────────────────────
+
+/** The bits that hold every one of 16 numbers, of which [all] has the bits of. */
+func bitsOf(all: Int): Int {
+    var bits = 0
+    while bits < 16 && (all >> bits) != 0 then bits++
+    return if bits == 15 then 16 else bits
+}
+
+/** Small numbers of either sign as small ones without: 0, -1, 1, -2, … become 0, 1, 2, 3, … */
+func folded(value: Int): Int = ((value << 1) ^ (value >> 31)) & 65535
+
+func unfolded(value: Int): Int = (value >> 1) ^ -(value & 1)
+
+/** 16 bits of a number, with their sign. */
+func wrapped(value: Int): Int = (value << 16) >> 16
+
+/** Writes the samples of a block to [into], and answers how many bytes they took. */
+func packBlock(data: Short^, into: Long): Long {
+    let widths = into as* Byte^
+    for i: Int in 0..<widthBytes then widths[i] = 0
+    var used: Long = widthBytes as Long
+    var steps: Array<Int> = .() * 16
+    var row: Array<Int> = .() * 16
+    for z: Int in 0..<16 {
+        for y: Int in 0..<16 {
+            fin at = 16 * (y + 16 * z)
+            var last = 0
+            var all = 0
+            for x: Int in 0..<16 {
+                fin step = wrapped((data[at + x] as Int) - before(data, x, y, z))
+                fin change = wrapped(step - (if x == 0 then steps[y] else last))
+                if x == 0 then steps[y] = step
+                last = step
+                row[x] = folded(change)
+                all = all | row[x]
+            }
+            // One height's first step is most like that of the same height a row on, or of the one below.
+            if z == 0 && y > 0 && y < 15 then steps[y + 1] = steps[y]
+            fin bits = bitsOf(all)
+            fin index = y + 16 * z
+            fin code = if bits == 16 then 15 else bits
+            widths[index >> 1] = ((widths[index >> 1] as Int) | (code << ((index & 1) * 4))) as Byte
+            var held: Long = 0
+            var count = 0
+            for x: Int in 0..<16 {
+                held = held | ((row[x] as Long) << count)
+                count += bits
+                while count >= 8 {
+                    azPoke8(into, used, (held & 255) as Int)
+                    used++
+                    held = held >>> 8
+                    count -= 8
+                }
+            }
+        }
+    }
+    return used
+}
+
+/** What a sample is told from: the one below it, or in the lowest row the one before it. */
+func before(data: Short^, x: Int, y: Int, z: Int): Int = when {
+    y > 0 -> data[x + 16 * (y - 1 + 16 * z)] as Int
+    z > 0 -> data[x + 256 * (z - 1)] as Int
+    else -> 0
+}
+
+/** Reads what [packBlock] wrote from [bytes], of which there are [room]; answers how many it took, or -1. */
+func unpackBlock(bytes: Long, room: Long, data: Short^): Long {
+    if room < widthBytes as Long then return -1
+    fin widths = bytes as* Byte^
+    var used: Long = widthBytes as Long
+    var steps: Array<Int> = .() * 16
+    for z: Int in 0..<16 {
+        for y: Int in 0..<16 {
+            fin index = y + 16 * z
+            fin code = ((widths[index >> 1] as Int) >> ((index & 1) * 4)) & 15
+            fin bits = if code == 15 then 16 else code
+            if used + ((bits * 2) as Long) > room then return -1
+            fin mask = (1 << bits) - 1
+            fin at = 16 * (y + 16 * z)
+            var held: Long = 0
+            var count = 0
+            var step = steps[y]
+            for x: Int in 0..<16 {
+                while count < bits {
+                    held = held | (((azPeek8(bytes, used) as Long) & 255) << count)
+                    used++
+                    count += 8
+                }
+                step = wrapped(step + unfolded((held & (mask as Long)) as Int))
+                held = held >>> bits
+                count -= bits
+                if x == 0 then steps[y] = step
+                data[at + x] = (before(data, x, y, z) + step) as Short
+            }
+            if z == 0 && y > 0 && y < 15 then steps[y + 1] = steps[y]
+        }
+    }
+    return used
+}
+
+// ── A region ────────────────────────────────────────────────────────────
+
+/**
+ * Writes a region to [path]. The file: [regionMagic], how many layers and how many blocks it has, how many runs
+ * its table is written in, those runs (a length and a block: 0 air, 1 earth, 2 the first of the file's), and the
+ * blocks, each with its error first.
+ */
+func writeRegion(path: String, region: Region&): Bool {
+    fin layers = blockHolders(region.at)[1]
+    fin table = regionTable(region.at)
+    fin size = regionSize(layers)
+    var blocks: Array<Long> = []
+    var numbers: Array<Int> = .() * size
+    var known: HashMap<Long, Int> = .()
+    for i: Int in 0..<size {
+        fin at = table[i]
+        if at <= earthBlock {
+            numbers[i] = at as Int
+            continue
+        }
+        fin print = blockPrint(at)
+        fin number = known.getOrDefault(print, -1)
+        numbers[i] = if number >= 0 then number else blocks.size + 2
+        if number >= 0 then continue
+        known.put(print, blocks.size + 2)
+        blocks.add(at)
+    }
+    // At most every place of the table is a run, and every sample 16 bits.
+    fin bytes = azAlloc(32 + (size as Long) * 8 + (blocks.size as Long) * ((widthBytes + 4 + blockSamples * 2) as Long))
+    if bytes == 0 then return false
+    defer { azFree(bytes) }
+    var used: Long = 24
+    var runs = 0
+    var i = 0
+    while i < size {
+        // Up a column first: most of it is earth, then a block or two, then air.
+        fin number = numbers[slotUp(i, layers)]
+        var run = 1
+        while i + run < size && numbers[slotUp(i + run, layers)] == number then run++
+        azPoke32(bytes, used, run)
+        azPoke32(bytes, used + 4, number)
+        used += 8
+        runs++
+        i += run
+    }
+    azPoke64(bytes, 0, regionMagic)
+    azPoke32(bytes, 8, layers)
+    azPoke32(bytes, 12, blocks.size)
+    azPoke32(bytes, 16, runs)
+    azPoke32(bytes, 20, 0)
+    for at in blocks {
+        azPoke32(bytes, used, azPeek32(at, 4))
+        used += 4
+        used += packBlock(blockData(at), bytes + used)
+    }
+    return writeBinaryFile(path, bytes, used)
+}
+
+/** The place in a region's table of the [i]th block, counted up one column after the other. */
+func slotUp(i: Int, layers: Int): Int = i / layers + 256 * (i % layers)
+
+/** A region on its way from disk, some blocks at a time: see [read]. */
+pack RegionReader {
+    var file: Blob = .(0, 0)
+    var layers: Int = 0
+    /** How many blocks the file has, and how many runs its table. */
+    var count: Int = 0
+    var runs: Int = 0
+    var used: Long = 0
+    var blocks: Array<Block> = []
+    /** What was read, once [read] says it is done; empty if it could not be. */
+    var region: Region = .()
+}
+
+impl RegionReader {
+    dtor .() { self.file.release() }
+
+    /** Reads up to [most] more blocks; true when there is nothing more to read. */
+    func !.read(most: Int): Bool {
+        if self.count < 0 then return true
+        fin size = self.file.size as Long
+        fin end = min(self.blocks.size + most, self.count + 2)
+        while self.blocks.size < end {
+            let block = newBlock()
+            fin took = if self.used + 4 > size then -1
+                else unpackBlock(self.file.data + self.used + 4, size - self.used - 4, blockData(block.at))
+            if took < 0 {
+                self.count = -1
+                return true
+            }
+            azPoke32(block.at, 4, azPeek32(self.file.data, self.used))
+            self.used += took + 4
+            self.blocks.add(settledBlock(take block))
+        }
+        if self.blocks.size < self.count + 2 then return false
+        self.region = self.table()
+        self.count = -1
+        return true
+    }
+
+    /** The region with the blocks that were read, by the runs its table is written in. */
+    func &.table(): Region {
+        fin size = regionSize(self.layers)
+        let region = newRegion(self.layers)
+        var i = 0
+        for run: Int in 0..<self.runs {
+            fin length = self.file.i32(24 + run * 8)
+            fin number = self.file.i32(28 + run * 8)
+            if length < 1 || i + length > size || number < 0 || number >= self.blocks.size then return .()
+            if number > 0 then for n: Int in i..<i + length then region.put(slotUp(n, self.layers), self.blocks[number])
+            i += length
+        }
+        return if i == size then take region else Region()
+    }
+}
+
+/** Starts to read the region at [path], [layers] high. */
+func openRegion(path: String, layers: Int): RegionReader {
+    var reader: RegionReader = .(mapBinaryFile(path), layers, -1)
+    if reader.file.size < 24 || azPeek64(reader.file.data, 0) != regionMagic || reader.file.i32(8) != layers
+        then return take reader
+    fin count = reader.file.i32(12)
+    fin runs = reader.file.i32(16)
+    fin size = regionSize(layers)
+    if count < 0 || count > size || runs < 1 || runs > size || 24 + runs * 8 > reader.file.size then return take reader
+    reader.count = count
+    reader.runs = runs
+    reader.used = (24 + runs * 8) as Long
+    reader.blocks.add(Block(airBlock))
+    reader.blocks.add(Block(earthBlock))
+    return take reader
+}
+
+// ── A land ──────────────────────────────────────────────────────────────
+
+func quoted(text: String): String = "\"${replace(replace(text, "\\", "\\\\"), "\"", "\\\"")}\""
+
+/** The first file of a land. */
+func landText(file: LandFile&): String {
+    fin field = file.field.&
+    var text: StringBuilder = .()
+    text.append("{\"format\": \"flex-landscape\", \"version\": 2, \"id\": ${file.id}, \"name\": ${quoted(file.name)}, ")
+    text.append("\"cells\": [${field.cellsX}, ${field.cellsY}, ${field.cellsZ}], \"cell\": ${field.cell}, ")
+    text.append("\"closed\": ${if field.closed then "true" else "false"}, ")
+    text.append("\"origin\": [${field.originX}, ${field.originY}, ${field.originZ}], \"levels\": ${file.prints.size}, ")
+    text.append("\"regions\": [")
+    var first = true
+    for level in file.prints then for print in level {
+        text.append(if first then "${print}" else ", ${print}")
+        first = false
+    }
+    text.append("]}\n")
+    return text.build()
+}
+
+/** Takes back the regions [written] by a save that could not be finished, which no land names. */
+func givenUp(root: String, id: Int, written: Array<Long>&): LandFile {
+    for print in written then removeFile("${root}/${regionFile(id, print)}")
+    return .()
+}
+
+/**
+ * Saves a land: [levels], the finest first, of which regions that are not loaded are as in [before]. What it answers
+ * is what is on disk now; its id is 0, and nothing of [before] is lost, if it could not be written.
+ */
+func saveLand(root: String, id: Int, name: String, levels: Array<Field>&, before: LandFile&): LandFile {
+    makeFolders("${root}/${landscapeFolder(id)}")
+    var after: LandFile = .(id, name)
+    var there: HashMap<Long, Int> = .()
+    for level in before.prints then for print in level then there.put(print, 0)
+    var written: Array<Long> = []
+    for level: Int in 0..<levels.size {
+        fin field = levels[level].&
+        if level == 0 then after.field = emptyField(field.cellsX, field.cellsY, field.cellsZ, field.cell,
+            .(field.originX, field.originY, field.originZ), field.closed)
+        var prints: Array<Long> = []
+        for at: Int in 0..<field.regions.size {
+            fin region = field.regions[at].&
+            fin print = if region.at != 0 then regionPrint(region.at)
+                else if level < before.prints.size && at < before.prints[level].size then before.prints[level][at]
+                    else 0
+            prints.add(print)
+            if region.at == 0 || there.containsKey(print) then continue
+            if !writeRegion("${root}/${regionFile(id, print)}", region) then return givenUp(root, id, written)
+            there.put(print, 0)
+            written.add(print)
+        }
+        after.prints.add(take prints)
+    }
+    if !writeTextFile("${root}/${landscapeFile(id)}", landText(after)) then return givenUp(root, id, written)
+    // What only the last land was made of has no one left that needs it.
+    var kept: HashMap<Long, Int> = .()
+    for level in after.prints then for print in level then kept.put(print, 0)
+    for level in before.prints then for print in level {
+        if kept.containsKey(print) then continue
+        kept.put(print, 0)
+        removeFile("${root}/${regionFile(id, print)}")
+    }
+    return take after
+}

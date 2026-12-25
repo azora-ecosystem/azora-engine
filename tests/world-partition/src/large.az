@@ -1,0 +1,167 @@
+/** A sculpted land of three kilometres under a world that comes in cell by cell. */
+module large
+
+import std.io
+import std.os
+import engine.core
+import engine.ecs
+import engine.io
+import engine.landscape
+import engine.landscape.block
+import engine.landscape.brushes
+import engine.landscape.field
+import engine.math
+import engine.procedural
+import engine.roads
+import engine.scene
+import engine.scene.ground
+import engine.scene.transforms
+import engine.world.partition
+
+fin largeRoot: String = ".azora-build/large"
+
+bridge .C {
+    /** What the C library has handed out in [zone], 0 for every zone: the blocks (Int), then at 8 their bytes (Long). */
+    func @foreignName("malloc_zone_statistics")(zone: Long, statistics: Long)
+}
+
+/** Bytes in use now (harness.env asks for every block to be one of the C library's). */
+func bytesInUse(): Long {
+    fin statistics = azAlloc(32)
+    defer { azFree(statistics) }
+    mallocZoneStatistics(0, statistics)
+    return azPeek64(statistics, 8)
+}
+
+/**
+ * 3 km of level land with a low hill every 200 m along z = 40, and a road along z = 0 that is cut into cells of 250 m.
+ */
+func makeLargeWorld() {
+    var field = startingField(3000, 64, 3000, 1.0, bottom: false)
+    for i: Int in 0..<14
+        then brushField(field, "raise", .(((i * 200 - 1300) as Double), 0.0, 40.0), 30.0, 8.0, 1.0, 0.0, .(),
+        .(0.0, 1.0, 0.0))
+    var land = landFrom(4, "Large", largeRoot, take field)
+    assert land.save() panic "the land cannot be written"
+    makeFolders("${largeRoot}/cells")
+    for column: Int in 0..<12 {
+        fin x = ((column * 250 - 1375) as Double)
+        var text = "{\"format\":\"azora-scene\",\"version\":2,\"entities\":[{\"parent\":-1,\"components\":"
+        text += "{\"SplineRoad\":{\"gradingWidth\":20},\"Transform\":{\"translation\":[${x},-3,0]}}}"
+        for end: Int in 0..1 then text += ",{\"parent\":0,\"components\":{\"RoadPoint\":{\"order\":${end}}," +
+            "\"Transform\":{\"translation\":[${end * 250 - 125},0,0]}}}"
+        assert writeTextFile("${largeRoot}/cells/${column}-5.azscene", text + "]}") panic "a cell cannot be written"
+    }
+}
+
+func largeWorld(): World {
+    var world: World = .()
+    fin land = world.spawn()
+    storageInsert<Transform>(ensureStorage<Transform>(world), land, .())
+    storageInsert<PluginObject>(ensureStorage<PluginObject>(world), land, .(landPlugin, 4, ""))
+    storageInsert<LandscapeCollision>(ensureStorage<LandscapeCollision>(world), land, .())
+    fin owner = world.spawn()
+    storageInsert<WorldRecipe>(ensureStorage<WorldRecipe>(world), owner,
+        .(width: 3000.0, length: 3000.0, cellSize: 250.0))
+    storageInsert<WorldPartition>(ensureStorage<WorldPartition>(world), owner,
+        .(loadRadius: 500.0, unloadRadius: 700.0, folder: "cells", authored: true))
+    return take world
+}
+
+/** Regions of the finest level that are in memory. */
+func regionsHere(land: Land&): Int {
+    var count = 0
+    for region in land.levels[0].cut.regions then if region.at != 0 then count++
+    return count
+}
+
+/** Checks each cell that counts as loaded: the finest land in it, where it is wanted at all, is there and cut. */
+func checkCells(world: World!, x: Double) {
+    let states = ensureStorage<PartitionState>(world)
+    fin land = ensureStorage<Land>(world).values[0].&
+    for cell in states.values[0].cells {
+        fin middle = (cell.column * 250 - 1375) as Double
+        if !cell.ready || !cell.group.isValid || absValue(middle - x) > 256.0 then continue
+        fin shape = land.shape()
+        assert shape.levelAt(middle, 0.0) == 0 panic "a loaded cell has no fine land at ${middle}"
+        assert shape.sample(middle, -2.0, 0.0) > 0.0 &&
+            shape.sample(middle, -4.0, 0.0) < 0.0 panic "or it is not cut at ${middle}"
+    }
+}
+
+func largeLand() {
+    makeLargeWorld()
+    var world = largeWorld()
+    var surfaces: Array<CollisionSurface> = []
+    var sync: ColliderSync = .()
+    // At the start all is there at once.
+    lookAtLand(world, "view", .(-1400.0, 5.0, 0.0))
+    streamWorld(world, largeRoot, .(-1400.0, 5.0, 0.0))
+    assert worldSettled(world) panic "the start is not ready"
+    checkCells(world, -1400.0)
+    fin start = regionsHere(ensureStorage<Land>(world).values[0])
+    var most = 0
+    var waited = 0
+    // Down the road at 50 m/s, 60 times a second, with one cell at most for each frame.
+    for i: Int in 0..<3240 {
+        fin x = (i as Double) * 50.0 / 60.0 - 1350.0
+        streamWorld(world, largeRoot, .(x, 0.0, 0.0), 1)
+        lookAtLand(world, "view", .(x - 8.0, 5.0, 0.0))
+        syncLandscapeColliders(world, largeRoot, surfaces, sync, .(x, 0.0, 0.0), 60.0)
+        refreshLands(world, largeRoot)
+        if !worldSettled(world) then waited++
+        most = max(most, regionsHere(ensureStorage<Land>(world).values[0]))
+        if i % 60 == 0 {
+            checkCells(world, x)
+            fin wheel = castLandscape(surfaces, .(x, 20.0, 0.0), .(0.0, -1.0, 0.0), 60.0)
+            assert wheel.hit && absValue(wheel.py + 3.0) < 0.05 &&
+                wheel.grip > 1.15 panic "no road under the car at ${x}: ${wheel.py}"
+        }
+    }
+    assert start > 0 && most <= 36 panic "${most} of 144 regions were in memory at once"
+    assert waited > 0 && waited < 1600 panic "it was not ready in ${waited} of 3240 frames"
+
+    // Sculpted and saved with a part of it here, and roads on it: what is written is all of the land, without the cuts.
+    refreshGround(world)
+    let land: Land! = ensureStorage<Land>(world).values[0]
+    var memory: LandMemory = .()
+    land.stamp(memory, groundOf(world), "raise", .(1300.0, 0.0, 0.0), 20.0, 4.0, 1.0, 0.0, .(), .(0.0, 1.0, 0.0))
+    assert land.save() panic "it cannot be saved on the way"
+    var alone: World = .()
+    fin same = alone.spawn()
+    storageInsert<PluginObject>(ensureStorage<PluginObject>(alone), same, .(landPlugin, 4, ""))
+    lookAtLand(alone, "view", .(0.0, 0.0, 0.0), 5000.0)
+    refreshLands(alone, largeRoot, 2147483647)
+    fin saved = ensureStorage<Land>(alone).values[0].&
+    assert regionsHere(saved) == 144 panic "regions are missing in what was saved"
+    fin shape = saved.shape()
+    assert shape.sample(-1000.0, -0.5, 0.0) < 0.0 &&
+        shape.sample(0.0, -0.5, 0.0) < 0.0 panic "a road's cut was saved with the land"
+    assert shape.sample(1300.0, 2.0, 0.0) < 0.0 &&
+        shape.sample(-1300.0, 3.0, 40.0) < 0.0 panic "what was sculpted is not there"
+    println("a large land comes and goes with the cells")
+}
+
+/** Ten times down the road and back at 200 m/s: afterwards as much is in memory as after the first time. */
+func lapAfterLap() {
+    var world = largeWorld()
+    var surfaces: Array<CollisionSurface> = []
+    var sync: ColliderSync = .()
+    var first: Long = 0
+    var last: Long = 0
+    for lap: Int in 1..10 {
+        for i: Int in 0..<1620 {
+            fin along = (i as Double) * 200.0 / 60.0
+            fin x = if along < 2700.0 then along - 1350.0 else 4050.0 - along
+            streamWorld(world, largeRoot, .(x, 0.0, 0.0), 1)
+            lookAtLand(world, "view", .(x, 5.0, 0.0))
+            syncLandscapeColliders(world, largeRoot, surfaces, sync, .(x, 0.0, 0.0), 60.0)
+            refreshLands(world, largeRoot)
+        }
+        last = bytesInUse()
+        if lap == 1 then first = last
+        if envVar("AZORA_WORLD_VERBOSE") != "" then println("lap ${lap}: ${last / 1048576} MB")
+    }
+    assert last < first + first / 50 panic "after ten laps ${last} bytes are in use, after one ${first}"
+    println("ten laps take no more memory than one")
+}

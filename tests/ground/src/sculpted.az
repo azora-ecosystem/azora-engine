@@ -1,0 +1,182 @@
+/**
+ * The same on a land that was sculpted: roads cut it, fill it and go through it, and it is always what it would be
+ * anew.
+ */
+module sculpted
+
+import std.io
+import engine.core
+import engine.ecs
+import engine.landscape
+import engine.landscape.block
+import engine.landscape.brushes
+import engine.landscape.field
+import engine.math
+import engine.roads
+import engine.scene
+import engine.scene.ground
+import engine.scene.transforms
+
+/** Where the program keeps the land it makes. */
+fin landRoot: String = ".azora-build/lands"
+
+/** 600 m of level land at height 0, with a hill 24 m high around (0, 0) and a hollow around (160, 0). */
+func makeLand() {
+    var field = startingField(600, 128, 600, 1.0, bottom: false)
+    for i: Int in 0..<24
+        then brushField(field, "raise", .(0.0, (i as Double), 0.0), 40.0, 1.0, 1.0, 0.0, .(), .(0.0, 1.0, 0.0))
+    for i: Int in 0..<8 then brushField(field, "dig", .(160.0, 0.0, 0.0), 24.0, 1.0, 1.0, 0.0, .(), .(0.0, 1.0, 0.0))
+    var land = landFrom(1, "Hill", landRoot, take field)
+    assert land.save() panic "the land cannot be written"
+}
+
+func sculptedWorld(): World {
+    var world: World = .()
+    fin land = world.spawn()
+    storageInsert<Transform>(ensureStorage<Transform>(world), land, .())
+    storageInsert<PluginObject>(ensureStorage<PluginObject>(world), land, .(landPlugin, 1, ""))
+    storageInsert<LandscapeCollision>(ensureStorage<LandscapeCollision>(world), land, .())
+    return take world
+}
+
+/** A road at [height] from [x0] to [x1] along x. */
+func way(world: World!, height: Double, x0: Double, x1: Double, isTunnel: Bool = false,
+    isBridge: Bool = false): Entity {
+    fin road = world.spawn()
+    storageInsert<Transform>(ensureStorage<Transform>(world), road, .(translation: Vec3(0.0, height, 0.0)))
+    storageInsert<SplineRoad>(ensureStorage<SplineRoad>(world), road,
+        .(gradingWidth: 20.0, isTunnel: isTunnel, isBridge: isBridge))
+    for i: Int in 0..<3 {
+        fin point = world.spawn()
+        fin at: Vec3 = .(x0 + (x1 - x0) * (i as Double) * 0.5, 0.0, 0.0)
+        storageInsert<Transform>(ensureStorage<Transform>(world), point, .(translation: at))
+        storageInsert<RoadPoint>(ensureStorage<RoadPoint>(world), point, .(order: i))
+        world.setParent(point, road)
+    }
+    return road
+}
+
+func theLand(world: World!): Land! = ensureStorage<Land>(world).values[0]
+
+/** A print of all of the land as it is cut now. */
+func cutPrint(world: World!): Long {
+    refreshGround(world)
+    standOnLands(world, landRoot, .(0.0, 0.0, 0.0), -1.0)
+    var print: Long = 1
+    for level in theLand(world).levels then for region in level.cut.regions
+        then print = (print ^ regionPrint(region.at)) * 1099511628211
+    return print
+}
+
+/** Where a ray down from [y] ends on what can be stood on, or -1000. */
+func below(surfaces: Array<CollisionSurface>&, x: Double, y: Double, z: Double): Double {
+    fin hit = castLandscape(surfaces, .(x, y, z), .(0.0, -1.0, 0.0), 200.0)
+    return if hit.hit then hit.py else -1000.0
+}
+
+func close(a: Double, b: Double, off: Double): Bool = absValue(a - b) <= off
+
+/** Roads up to a hill, through it, and over a hollow. */
+func cutsAndPierces() {
+    var world = sculptedWorld()
+    fin bare = cutPrint(world)
+    fin first = way(world, 1.0, -200.0, -60.0)
+    fin tunnel = way(world, 1.0, -60.0, 60.0, isTunnel: true)
+    fin second = way(world, 1.0, 60.0, 250.0)
+    var surfaces: Array<CollisionSurface> = []
+    var sync: ColliderSync = .()
+    syncLandscapeColliders(world, landRoot, surfaces, sync, .(0.0, 0.0, 0.0), 400.0)
+    assert surfaces.size == 2 panic "a land and its paving"
+    assert close(below(surfaces, -120.0, 30.0, 0.0), 1.0, 0.03) panic "wheels stand on the road before the hill"
+    assert close(below(surfaces, 160.0, 30.0, 0.0), 1.0, 0.03) panic "and over the hollow, which was filled"
+    fin bank = below(surfaces, 160.0, 30.0, 12.0)
+    assert bank < 0.5 && bank > -6.0 panic "the bank goes down into the hollow: ${bank}"
+    fin top = below(surfaces, 0.0, 100.0, 0.0)
+    assert top > 15.0 panic "the hill above the tunnel stays: ${top}"
+    assert close(below(surfaces, 0.0, 4.0, 0.0), 1.0, 0.03) panic "in the tunnel wheels stand on the road"
+    fin vault = castLandscape(surfaces, .(0.0, 3.0, 0.0), .(0.0, 1.0, 0.0), 100.0)
+    assert vault.hit && close(vault.py, 7.5, 0.6) panic "over it is its vault: ${vault.py}"
+    fin along = castLandscape(surfaces, .(-59.0, 3.0, 0.0), .(1.0, 0.0, 0.0), 118.0)
+    assert !along.hit panic "nothing stands in the way through: ${along.px}"
+    fin wall = castLandscape(surfaces, .(0.0, 3.0, 0.0), .(0.0, 0.0, 1.0), 40.0)
+    assert wall.hit && wall.pz > 4.5 && wall.pz < 7.0 panic "its wall is beside the road: ${wall.pz}"
+
+    world.despawn(first)
+    world.despawn(tunnel)
+    world.despawn(second)
+    assert cutPrint(world) == bare panic "without its roads the land is as it was sculpted"
+    println("roads cut, fill and pierce a sculpted land")
+}
+
+/** Whatever way it came to be, the land is what the same world gives when it is opened. */
+func alwaysAsAnew() {
+    var world = sculptedWorld()
+    fin road = way(world, 2.0, -200.0, 200.0)
+    cutPrint(world)
+    let places = ensureStorage<Transform>(world)
+    for i: Int in 0..<6 {
+        places.values[storageIndexOf<Transform>(places, road)].translation = .((i as Double) * 3.0, 2.0 - (i as Double),
+            (i as Double) * 7.0)
+        refreshGround(world, .(frame: i + 1))
+        // It moves on before the land has followed it all the way.
+        refreshLands(world, landRoot, i * 9)
+    }
+    fin other = way(world, 9.0, -100.0, 100.0, isBridge: true)
+    cutPrint(world)
+    fin moved = cutPrint(world)
+
+    var anew = sculptedWorld()
+    fin again = way(anew, 2.0, -200.0, 200.0)
+    let there = ensureStorage<Transform>(anew)
+    there.values[storageIndexOf<Transform>(there, again)].translation = .(15.0, -3.0, 35.0)
+    way(anew, 9.0, -100.0, 100.0, isBridge: true)
+    assert cutPrint(anew) == moved panic "a road that was moved about leaves another land than one put there"
+
+    // And so where the land is sculpted under a road.
+    var memory: LandMemory = .()
+    refreshGround(world)
+    theLand(world).stamp(memory, groundOf(world), "raise", .(40.0, 0.0, 40.0), 30.0, 6.0, 1.0, 0.0, .(),
+        .(0.0, 1.0, 0.0))
+    fin raised = cutPrint(world)
+    assert raised != moved panic "the stroke shows"
+    var changed = theLand(world).levels[0].sculpted.clone()
+    fin whole = landFrom(1, "Hill", landRoot, take changed)
+    var fresh = sculptedWorld()
+    cutPrint(fresh)
+    let land: Land! = theLand(fresh)
+    for level: Int in 0..<land.levels.size {
+        land.levels[level].sculpted = whole.levels[level].sculpted.clone()
+        land.levels[level].cut = whole.levels[level].sculpted.clone()
+    }
+    fin last = way(fresh, 2.0, -200.0, 200.0)
+    let spots = ensureStorage<Transform>(fresh)
+    spots.values[storageIndexOf<Transform>(spots, last)].translation = .(15.0, -3.0, 35.0)
+    way(fresh, 9.0, -100.0, 100.0, isBridge: true)
+    assert cutPrint(fresh) == raised panic "sculpting under a road leaves another land than sculpting before it"
+    memory.swap(theLand(world), groundOf(world))
+    assert cutPrint(world) == moved panic "taken back it is not as before"
+    println("a sculpted land is always what it would be anew")
+}
+
+/** Somebody who drives has the land under his wheels, however fast he comes. */
+func alwaysThere() {
+    var world = sculptedWorld()
+    way(world, 1.0, -280.0, 280.0)
+    var surfaces: Array<CollisionSurface> = []
+    var sync: ColliderSync = .()
+    for i: Int in 0..<30 {
+        fin x = (i as Double) * 18.0 - 270.0
+        syncLandscapeColliders(world, landRoot, surfaces, sync, .(x, 1.0, 0.0), 60.0)
+        assert close(below(surfaces, x, 60.0, 0.0), 1.0, 0.03) panic "no road at ${x}"
+        fin beside = below(surfaces, x, 60.0, 60.0)
+        assert close(beside, 0.0, 0.1) panic "no land beside it at ${x}: ${beside}"
+    }
+    println("the land is there for whoever drives")
+}
+
+func sculptedLand() {
+    makeLand()
+    cutsAndPierces()
+    alwaysAsAnew()
+    alwaysThere()
+}

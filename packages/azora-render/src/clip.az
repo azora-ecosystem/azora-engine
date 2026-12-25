@@ -1,0 +1,46 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0.
+ */
+
+/** What of the world a view shows, by its clip transform. */
+module engine.render.clip
+
+import std.math
+import engine.gpu
+import engine.gpu.draw
+import engine.io
+import engine.math
+import engine.platform
+
+/** Whether a sphere at ([x], [y], [z]) of [radius] reaches into the view of [clip]. */
+func sphereInClip(clip: Mat4&, x: Double, y: Double, z: Double, radius: Double): Bool =
+    visibleSphere(clip, x, y, z, radius)
+
+func boxPlaneInside(a: Double, b: Double, c: Double, d: Double, x0: Double, y0: Double, z0: Double,
+    x1: Double, y1: Double, z1: Double): Bool =
+    a * (if a >= 0.0 then x1 else x0) + b * (if b >= 0.0 then y1 else y0) + c * (if c >= 0.0 then z1 else z0) + d >= 0.0
+
+/** Whether a box reaches into the view of [clip]: by all six planes, so the far one leaves out what is beyond it. */
+func boxInClip(clip: Mat4&, x0: Double, y0: Double, z0: Double, x1: Double, y1: Double, z1: Double): Bool {
+    fin c = clip.&
+    return boxPlaneInside(c.m20, c.m21, c.m22, c.m23, x0, y0, z0, x1, y1, z1) &&
+        boxPlaneInside(c.m30 - c.m20, c.m31 - c.m21, c.m32 - c.m22, c.m33 - c.m23, x0, y0, z0, x1, y1, z1) &&
+        boxPlaneInside(c.m30 + c.m00, c.m31 + c.m01, c.m32 + c.m02, c.m33 + c.m03, x0, y0, z0, x1, y1, z1) &&
+        boxPlaneInside(c.m30 - c.m00, c.m31 - c.m01, c.m32 - c.m02, c.m33 - c.m03, x0, y0, z0, x1, y1, z1) &&
+        boxPlaneInside(c.m30 + c.m10, c.m31 + c.m11, c.m32 + c.m12, c.m33 + c.m13, x0, y0, z0, x1, y1, z1) &&
+        boxPlaneInside(c.m30 - c.m10, c.m31 - c.m11, c.m32 - c.m12, c.m33 - c.m13, x0, y0, z0, x1, y1, z1)
+}
+
+/** Screen points that one metre spans at a clip depth of one, across or up the window: the more of the two. */
+func viewSpread(app: App&): Double {
+    fin view = app.gpu.view.&
+    fin across = sqrt(view.m00 * view.m00 + view.m01 * view.m01 + view.m02 * view.m02) * (app.width() as Double) * 0.5
+    fin upward = sqrt(view.m10 * view.m10 + view.m11 * view.m11 + view.m12 * view.m12) * (app.height() as Double) * 0.5
+    return if across > upward then across else upward
+}
+
+/** Where the view is seen from, as `setMaterialEye` said. */
+func viewEye(app: App&): Vec3 =
+    .(peekFloat32(app.gpu.viewProj, 64), peekFloat32(app.gpu.viewProj, 68), peekFloat32(app.gpu.viewProj, 72))

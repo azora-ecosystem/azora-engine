@@ -9,6 +9,8 @@ import engine.ecs
 import engine.io
 import engine.math
 import engine.scene
+import engine.scene.cells
+import engine.scene.ground
 import engine.scene.io
 import engine.scene.terrain
 import engine.scene.transforms
@@ -56,6 +58,8 @@ pack LoadedCell derives Clone {
     /** The cell's entity: the partition's child, and the parent of what the cell's scene has at its top. */
     var group: Entity = .(-1, 0)
     var entities: Array<Entity> = []
+    /** Whether all who get something ready for it have: its land is read, and cut for what it brought. */
+    var ready: Bool = false
 }
 
 pack CellLayer {
@@ -103,8 +107,10 @@ func worldPartitionEntity(world: World!): Entity {
  * Brings [world]'s partition up to date around [center]: unloads the cells
  * past the unload radius, then loads (generating when not yet cached) the
  * nearest missing cells within the load radius - at most [limit] of them, or
- * every one when [limit] is negative. [root] is the project folder. Answers
- * how many cells came in or went.
+ * every one when [limit] is negative. A cell is read once every
+ * [CellPart][engine.scene.cells.CellPart] of the program is ready for it, and is loaded once
+ * they are ready again with what it brought. [root] is the project folder. Answers how many
+ * cells came to be loaded or went.
  */
 func streamWorld(world: World!, root: String, center: Vec3&, limit: Int = -1, runtime: Bool = false): Int {
     fin owner = worldPartitionEntity(world)
@@ -201,6 +207,7 @@ func streamWorld(world: World!, root: String, center: Vec3&, limit: Int = -1, ru
     while i < state.cells.size {
         fin cell = state.cells[i].&
         if cellDistanceSquared(recipe, cell.column, cell.row, here) > unloadSquared {
+            tellCell(world, state.root, cellArea(world, owner, recipe, cell.column, cell.row), .Leaving)
             for entity in cell.entities then if world.isAlive(entity) then world.despawn(entity)
             state.cells.removeAt(i)
             unloaded++
@@ -229,23 +236,49 @@ func streamWorld(world: World!, root: String, center: Vec3&, limit: Int = -1, ru
     var loaded = 0
     var attempts = 0
     var failed = false
+    var waiting = false
     while candidates.size > 0 && (limit < 0 || attempts < limit) {
         var nearest = 0
         for j: Int in 1..<candidates.size then if candidates[j].distance < candidates[nearest].distance then nearest = j
         fin column = candidates[nearest].column
         fin row = candidates[nearest].row
         candidates.removeAt(nearest)
-        var cell: LoadedCell = .(column, row)
         attempts++
-        if loadCell(world, recipe, state, cell, owner) {
-            if cell.group.isValid then loaded++
-            state.cells.add(take cell)
-        } else {
-            failed = true
+        if limit >= 0 && !tellCell(world, state.root, cellArea(world, owner, recipe, column, row), .Wanted) {
+            waiting = true
+            continue
         }
+        var cell: LoadedCell = .(column, row)
+        if loadCell(world, recipe, state, cell, owner) then state.cells.add(take cell) else failed = true
     }
-    state.settled = candidates.size == 0 && !failed
+    for i: Int in 0..<state.cells.size {
+        let cell: LoadedCell! = state.cells[i]
+        if cell.ready then continue
+        cell.ready = tellCell(world, state.root, cellArea(world, owner, recipe, cell.column, cell.row), if limit < 0 then .Now else .Loaded)
+        if !cell.ready then waiting = true
+        if cell.ready && cell.group.isValid then loaded++
+    }
+    state.settled = candidates.size == 0 && !failed && !waiting
     return loaded + unloaded
+}
+
+/** The rectangle of the world that a cell takes up. */
+func cellArea(world: World!, owner: Entity, recipe: WorldRecipe&, column: Int, row: Int): GroundArea {
+    fin place = worldMatrix(world, owner)
+    var area: GroundArea = .(1.0e30, 1.0e30, -1.0e30, -1.0e30)
+    for corner: Int in 0..<4 {
+        fin at = place.transformPoint(.(cellLeft(recipe, column + (corner & 1)), 0.0, cellTop(recipe, row + (corner >> 1))))
+        area = .(min(area.x0, at.x), min(area.z0, at.z), max(area.x1, at.x), max(area.z1, at.z))
+    }
+    return take area
+}
+
+/** Whether everything within the load radius of whoever was streamed for last is there and ready. */
+func worldSettled(world: World!): Bool {
+    fin owner = worldPartitionEntity(world)
+    let states = ensureStorage<PartitionState>(world)
+    fin at = storageIndexOf<PartitionState>(states, owner)
+    return !owner.isValid || (at >= 0 && states.values[at].settled)
 }
 
 func cellManifest(root: String, folder: String, name: String): String {
@@ -305,7 +338,10 @@ func unloadPartition(world: World!, owner: Entity) {
     let states = ensureStorage<PartitionState>(world)
     fin at = storageIndexOf<PartitionState>(states, owner)
     if at < 0 then return
+    let recipes = ensureStorage<WorldRecipe>(world)
+    fin planned = world.isAlive(owner) && storageHas<WorldRecipe>(recipes, owner)
     for cell in states.values[at].cells {
+        if planned then tellCell(world, states.values[at].root, cellArea(world, owner, storageGet<WorldRecipe>(recipes, owner), cell.column, cell.row), .Leaving)
         for entity in cell.entities then if world.isAlive(entity) then world.despawn(entity)
     }
     fin terrain = states.values[at].terrain

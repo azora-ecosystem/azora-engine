@@ -6,7 +6,8 @@ tunnels, that follows the land when the land changes, and every part of which ca
 **Status: approved by the owner on 2026-12-24.** The owner chose the sculpted landscape of `azora-landscape` as the
 only land new work is built on, in place of the heightfield this plan first proposed. It replaces R1–R8 of the
 [plan of 24 November](WATER_ROADS_VEGETATION_PLAN_2026_11_24.md) and answers the open items of the
-[road roadmap](0.1/roads/README.md). Steps of the stage at work: [stage 0](ROADS_STAGE_0_GROUND_2026_12_24.md).
+[road roadmap](0.1/roads/README.md). Steps of the stages done:
+[stage 0](ROADS_STAGE_0_GROUND_2026_12_24.md), [stage 1](ROADS_STAGE_1_LANDSCAPE_2026_12_24.md).
 
 ## Goal
 
@@ -339,10 +340,10 @@ the same. From stage 3 on, so is a world loaded cell by cell, in several orders,
 - [x] **0. Ground** (2026-12-24, [evidence](ROADS_STAGE_0_GROUND_2026_12_24.md#evidence)). `engine.scene.ground`; land,
   plants, `azora-gpu` and renderer stop importing roads; drawing becomes systems of `azora-roads`; workers tried. The
   planting island of a roundabout stays green. *Nothing looks different: pictures before and after are compared.*
-- [ ] **1. The landscape.** Blocks in place of the dense grid, so it grows to a town's size; distance levels; plants on
-  it; cut, fill and tubes by `engine.scene.ground`, first with the roads of today; Studio's size limit goes. The
-  ground says where it changed; blocks of land come and go with the cells of World Partition. *Usable: a large sculpted
-  land with a road through it.*
+- [x] **1. The landscape** (2026-12-25, [evidence](ROADS_STAGE_1_LANDSCAPE_2026_12_24.md#evidence)). Blocks in place of
+  the dense grid, so it grows to a town's size; distance levels; plants on it; cut, fill and tubes by
+  `engine.scene.ground`, first with the roads of today; Studio's size limit goes. The ground says where it changed;
+  blocks of land come and go with the cells of World Partition. *Usable: a large sculpted land with a road through it.*
 - [ ] **2. Decals and lights.** `azora-decals` with both kinds, fading, limits, a tool to place them; lights and decals by
   cell; instances. *Usable: decals on anything, streets full of lamps.*
 - [ ] **3. The network.** Nodes, segments, types, curves, curbs and sidewalks, contact, lanes, old scenes, local rebuild;
@@ -388,7 +389,7 @@ on a slope.
 5. **A large sculpted land** takes more memory and time than an image of heights. If a square kilometre does not fit at a
    fineness that carries a curb-high bank, the blocks near roads get finer cells than the rest.
 6. **Cells and the land.** World Partition streams what stands on the land, never the land itself. That it also streams
-   blocks of land is new, and is tried in stage 1 before roads depend on it.
+   blocks of land is new. Stage 1 tried it: ten laps take no more memory than one, and no wheel is without land.
 7. **Vulkan and the browser** draw with other backends. Metal comes first, and what is missing elsewhere is written down.
 
 ## Decided by the owner on 2026-12-24

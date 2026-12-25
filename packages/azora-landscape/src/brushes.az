@@ -1,0 +1,629 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0.
+ */
+
+/**
+ * The tools that sculpt a land.
+ *
+ * All but the cave tool move the surface that is there: a sample is told how much nearer
+ * or farther the surface came, and where the surface comes within reach of samples that
+ * only knew "far", they learn how far. So a hill keeps growing for as long as it is
+ * raised, and nothing is stored where there is no surface.
+ *
+ * How far a sample's surface moves is what the tool does to the *point of the surface*
+ * nearest to it, not to the sample. All samples along a line out of the surface move as
+ * one, so distances stay distances however often a place is worked on.
+ */
+module engine.landscape.brushes
+
+import std.math
+import engine.io
+import engine.landscape.block
+import engine.landscape.field
+
+/** The most a surface moves in one pass, in cells: what [spreadField] catches up with. */
+inline fin longestMove: Double = 1.0
+
+/** Points around a block that [Field.spread] and the smoothing look at, and the side of a block with them. */
+inline fin rim: Int = 2
+inline fin rimmedSide: Int = 20
+
+/** What a brush does to the land. */
+enum BrushTool {
+    Raise
+    Dig
+    Smooth
+    Flatten
+    Cave
+}
+
+/** The tool called [name], as Studio's panel and a scene name it. */
+func brushTool(name: String): BrushTool {
+    assert ["raise", "dig", "smooth", "flatten", "cave"].contains(name) panic "No brush is called ${name}"
+    return when name {
+        "raise" -> .Raise
+        "dig" -> .Dig
+        "smooth" -> .Smooth
+        "flatten" -> .Flatten
+        else -> .Cave
+    }
+}
+
+/** One press of a tool. */
+pack Stamp {
+    var tool: BrushTool
+    var centre: Point
+    /** How far it reaches, and across which part of that it fades out, in metres. */
+    var reach: Double
+    var fade: Double
+    var amount: Double
+    /** For the cave tool: its hole, and how round its rim is. */
+    var radius: Double
+    var edgeBlend: Double
+    /** For the flatten tool. */
+    var plane: Point
+    var normal: Point
+}
+
+impl Stamp {
+    /** How far a point is above the plane to flatten to. */
+    func &.above(x: Double, y: Double, z: Double): Double = (x - self.plane.x) * self.normal.x +
+        (y - self.plane.y) * self.normal.y + (z - self.plane.z) * self.normal.z
+}
+
+/** A block that a brush makes, and its place. */
+pack MadeBlock {
+    var a: Int
+    var b: Int
+    var c: Int
+    var block: Block
+}
+
+/**
+ * The most tasks that share the work on many blocks, and how many blocks one has at least: starting it costs a few
+ * blocks.
+ */
+inline fin mostTasks: Int = 8
+inline fin taskBlocks: Int = 12
+
+/** Among how many tasks the work on so many blocks is shared. */
+func tasksFor(blocks: Int): Int = clampInt(blocks / taskBlocks, 1, mostTasks)
+
+/**
+ * Edits a spherical brush footprint: `raise`, `dig`, `smooth`, `flatten` to a plane, or `cave`.
+ * What it returns are the points it may have reached, and whether it changed any.
+ */
+func brushField(field: Field!, tool: String, centre: Point&, radius: Double, amount: Double, falloff: Double,
+    edgeBlend: Double,
+    plane: Point&, normal: Point&): Reach {
+    // Keep the signed distance on both sides of the cutter's surface.
+    // A cutoff at the radius would join to a different field within one cell.
+    fin kind = brushTool(tool)
+    fin halo = if kind == .Cave then edgeBlend + field.cell * 2.0 else 0.0
+    fin width = radius + halo + band * field.cell
+    var box = field.reach(centre.x, centre.y, centre.z, width)
+    if amount <= 0.0 then return box
+    var stamp: Stamp = .(kind, centre.clone(), radius + halo, amount: amount, radius: radius, edgeBlend: edgeBlend,
+        plane: plane.clone(), normal: normal.clone(),
+        fade: if kind == .Cave then halo else higher(radius * falloff, field.cell * 0.25))
+    fin moves = kind == .Raise || kind == .Dig
+    fin passes = if moves then clampInt(ceil(amount / (longestMove * field.cell)), 1, 64) else 1
+    stamp.amount = amount / (passes as Double)
+    for pass: Int in 0..<passes {
+        if !pressField(field, stamp, box) then break
+        box.changed = true
+        if kind != .Cave then spreadField(field, stamp, box)
+    }
+    return take box
+}
+
+/** One pass of [stamp] over the samples that know how far the surface is. */
+func pressField(field: Field!, stamp: Stamp&, box: Reach&): Bool {
+    var made: Array<MadeBlock> = []
+    for c: Int in (box.lowK >> 4)..(box.highK >> 4) {
+        for a: Int in (box.lowI >> 4)..(box.highI >> 4) {
+            if !field.has(a, c) then continue
+            for b: Int in (box.lowJ >> 4)..(box.highJ >> 4) {
+                fin old = field.blockAt(a, b, c)
+                if old == airBlock || (old == earthBlock && stamp.tool != .Cave) ||
+                    !touchesBlock(field, stamp.centre, stamp.reach, a, b, c) then continue
+                made.add(.(a, b, c, newBlock()))
+            }
+        }
+    }
+    return makeBlocks(field, stamp, made, false)
+}
+
+/** Makes the blocks of [made] from what is there, and puts those that differ into the field; false if none does. */
+func makeBlocks(field: Field!, stamp: Stamp&, made: Array<MadeBlock>!, spreading: Bool): Bool {
+    let differs = azAlloc(made.size as Long + 1) as* Byte^
+    defer { azFree(differs as* Long) }
+    shareBlocks(field, stamp, made, spreading, differs)
+    var any = false
+    for i: Int in 0..<made.size {
+        if differs[i] == 0 then continue
+        let one: MadeBlock! = made[i]
+        field.setBlock(one.a, one.b, one.c, settledBlock(one.block.clone()))
+        any = true
+    }
+    return any
+}
+
+/** Fills the blocks of [made], shared among tasks. None looks at what another makes; all are done on return. */
+func shareBlocks(field: Field&, stamp: Stamp&, made: Array<MadeBlock>&, spreading: Bool, differs: Byte^) {
+    fin tasks = tasksFor(made.size)
+    if tasks == 1 then return fillBlocks(field, stamp, made, spreading, differs, 0, made.size)
+    for n: Int in 0..<tasks
+        then fillTask(field, stamp, made, spreading, differs, made.size * n / tasks, made.size * (n + 1) / tasks)
+}
+
+async func fillTask(field: Field&, stamp: Stamp&, made: Array<MadeBlock>&, spreading: Bool, differs: Byte^, first: Int,
+    end: Int) {
+    fillBlocks(field, stamp, made, spreading, differs, first, end)
+}
+
+func fillBlocks(field: Field&, stamp: Stamp&, made: Array<MadeBlock>&, spreading: Bool, differs: Byte^, first: Int,
+    end: Int) {
+    let around = azAlloc((rimmedSide * rimmedSide * rimmedSide * 2) as Long) as* Short^
+    defer { azFree(around as* Long) }
+    for i: Int in first..<end {
+        fin a = made[i].a
+        fin b = made[i].b
+        fin c = made[i].c
+        let into = blockData(made[i].block.at)
+        if stamp.tool != .Cave then field.window(a * 16 - rim, b * 16 - rim, c * 16 - rim, rimmedSide, around)
+        fin changed = if spreading then spreadBlock(field, stamp, a, b, c, around, into)
+            else pressBlock(field, stamp, a, b, c, into, around)
+        if changed then differs[i] = 1
+    }
+}
+
+/** Whether a ball reaches into block ([a], [b], [c]). */
+func touchesBlock(field: Field&, centre: Point&, radius: Double, a: Int, b: Int, c: Int): Bool {
+    fin half = field.cell * 8.0
+    fin x = higher(magnitude(field.worldX(a * 16) + half - centre.x) - half, 0.0)
+    fin y = higher(magnitude(field.worldY(b * 16) + half - centre.y) - half, 0.0)
+    fin z = higher(magnitude(field.worldZ(c * 16) + half - centre.z) - half, 0.0)
+    return x * x + y * y + z * z < radius * radius
+}
+
+/** Whether a tool may change point ([i], [j], [k]): the outermost ones hold a body together. */
+func freePoint(field: Field&, i: Int, j: Int, k: Int): Bool = j > 0 && j < field.cellsY && i <= field.cellsX &&
+    k <= field.cellsZ &&
+    (!field.closed || (i > 0 && k > 0 && i < field.cellsX && k < field.cellsZ))
+
+func pressBlock(field: Field&, stamp: Stamp&, a: Int, b: Int, c: Int, into: Short^, around: Short^): Bool {
+    fin old = field.blockAt(a, b, c)
+    fin perCell = 1.0 / field.cell
+    // No point of the surface within a sample's band is in the footprint if the sample is farther out than this.
+    fin outside = (stamp.reach + band * field.cell) * (stamp.reach + band * field.cell)
+    var changed = false
+    for z: Int in 0..<16 {
+        fin wz = field.worldZ(c * 16 + z)
+        for y: Int in 0..<16 {
+            fin wy = field.worldY(b * 16 + y)
+            fin row = (wz - stamp.centre.z) * (wz - stamp.centre.z) + (wy - stamp.centre.y) * (wy - stamp.centre.y)
+            for x: Int in 0..<16 {
+                fin at = x + 16 * (y + 16 * z)
+                fin was = if old == earthBlock then -landBand else blockData(old)[at] as Int
+                into[at] = was as Short
+                if stamp.tool != .Cave && (was <= -landBand || was >= landBand) then continue
+                if !freePoint(field, a * 16 + x, b * 16 + y, c * 16 + z) then continue
+                // In cells from here on.
+                var here = (was as Double) / (landUnits as Double)
+                var px = field.worldX(a * 16 + x)
+                if row + (px - stamp.centre.x) * (px - stamp.centre.x) >= outside then continue
+                var py = wy
+                var pz = wz
+                fin from = (x + rim) + rimmedSide * ((y + rim) + rimmedSide * (z + rim))
+                if stamp.tool != .Cave {
+                    // The nearest point of the surface.
+                    fin sx = slopeAlong(around, from, 1)
+                    fin sy = slopeAlong(around, from, rimmedSide)
+                    fin sz = slopeAlong(around, from, rimmedSide * rimmedSide)
+                    fin steepness = sx * sx + sy * sy + sz * sz
+                    if steepness > 0.0625 {
+                        fin back = here * field.cell / steepness
+                        px -= sx * back
+                        py -= sy * back
+                        pz -= sz * back
+                        // Moved more here than there, samples are no distances any more: what is near the surface is
+                        // set right from its slope, and the rest from that by [spreadBlock]. Otherwise what is wrong
+                        // comes to the surface as waves once it has moved there. It is set right by as much as it
+                        // moves: a slope is measured across two cells, and what that misses would grow with every
+                        // stamp of a brush that hardly moves anything.
+                        if magnitude(here) < farSamples + 0.5
+                            then here = lerp(here, here / sqrt(steepness), lower(stamp.amount * perCell * 0.25, 1.0))
+                    }
+                }
+                fin dx = px - stamp.centre.x
+                fin dy = py - stamp.centre.y
+                fin dz = pz - stamp.centre.z
+                fin squared = dx * dx + dy * dy + dz * dz
+                if squared >= stamp.reach * stamp.reach then continue
+                fin distance = sqrt(squared)
+                fin edge = lower((stamp.reach - distance) / stamp.fade, 1.0)
+                fin weight = edge * edge * (3.0 - 2.0 * edge)
+                fin now = when stamp.tool {
+                    .Raise -> here - weight * stamp.amount * perCell
+                    .Dig -> here + weight * stamp.amount * perCell
+                    .Smooth -> lerp(here, smoothed(around, from), 1.0 - exp(-weight * stamp.amount * 5.0))
+                    .Flatten -> here + clampReal(stamp.above(px, py, pz) * perCell *
+                        (1.0 - exp(-weight * stamp.amount * 3.0)), -longestMove, longestMove)
+                    .Cave -> lerp(here, blendCut(here, lower(stamp.radius - distance, band * field.cell) * perCell,
+                        stamp.edgeBlend * perCell), 1.0 - exp(-weight * stamp.amount * 5.0))
+                }
+                fin units = bandedUnits(now)
+                if units == was then continue
+                into[at] = units as Short
+                changed = true
+            }
+        }
+    }
+    return changed
+}
+
+/** Samples so many cells from the surface or farther, and as many steps, get their distance from those nearer to it. */
+inline fin farSamples: Double = 1.5
+inline fin farUnits: Int = 6144
+
+/**
+ * Tells the samples farther from the surface how far they are, by those next to them that are nearer. One pass reaches
+ * one sample farther.
+ */
+func spreadField(field: Field!, stamp: Stamp&, box: Reach&): Bool {
+    var made: Array<MadeBlock> = []
+    for c: Int in (box.lowK >> 4)..(box.highK >> 4) {
+        for a: Int in (box.lowI >> 4)..(box.highI >> 4) {
+            if !field.has(a, c) then continue
+            for b: Int in (box.lowJ >> 4)..(box.highJ >> 4) {
+                if !touchesBlock(field, stamp.centre, stamp.reach + band * field.cell, a, b, c) ||
+                    !hasTold(field, a, b, c) then continue
+                made.add(.(a, b, c, newBlock()))
+            }
+        }
+    }
+    return makeBlocks(field, stamp, made, true)
+}
+
+/**
+ * Neighbours that are all so far from the surface tell a sample nothing: it is farther than the nearest of them by a
+ * cell's length over the root of three at least, and so beyond what is kept.
+ */
+inline fin tellingUnits: Int = 14336
+
+/** Whether any sample of block ([a], [b], [c]) can learn its distance: from its own, or across a face of the block. */
+func hasTold(field: Field&, a: Int, b: Int, c: Int): Bool {
+    fin here = field.blockAt(a, b, c)
+    if here > earthBlock then return true
+    fin side = if here == airBlock then 1 else -1
+    return (a > 0 && faceTells(field.blockAt(a - 1, b, c), here, side, 15, 16, 256)) ||
+        (a + 1 < field.blocksX() && faceTells(field.blockAt(a + 1, b, c), here, side, 0, 16, 256)) ||
+        (b > 0 && faceTells(field.blockAt(a, b - 1, c), here, side, 240, 1, 256)) ||
+        (b + 1 < field.blocksY() && faceTells(field.blockAt(a, b + 1, c), here, side, 0, 1, 256)) ||
+        (c > 0 && faceTells(field.blockAt(a, b, c - 1), here, side, 3840, 1, 16)) ||
+        (c + 1 < field.blocksZ() && faceTells(field.blockAt(a, b, c + 1), here, side, 0, 1, 16))
+}
+
+/** Whether the face of block [next] that begins at sample [first] tells a block without samples, [here], anything. */
+func faceTells(next: Long, here: Long, side: Int, first: Int, along: Int, across: Int): Bool {
+    if next <= earthBlock then return next != here
+    let data = blockData(next)
+    for v: Int in 0..<16 then for u: Int in 0..<16
+        then if known(data[first + u * along + v * across] as Int, side) < tellingUnits then return true
+    return false
+}
+
+/** Whether no sample of the row of 16 from [from] on can learn anything: all are near the surface, or all beyond. */
+func rowRests(around: Short^, from: Int): Bool {
+    var low = landBand
+    var high = -landBand
+    for n: Int in 0..<16 {
+        fin units = around[from + n] as Int
+        low = min(low, units)
+        high = max(high, units)
+    }
+    if low > -farUnits && high < farUnits then return true
+    if low != high || (low < landBand && low > -landBand) then return false
+    var least = landBand
+    fin side = if low > 0 then 1 else -1
+    for n: Int in 0..<16 {
+        fin below = min((around[from + n - rimmedSide] as Int) * side, (around[from + n + rimmedSide] as Int) * side)
+        fin beside = min((around[from + n - rimmedSide * rimmedSide] as Int) * side,
+            (around[from + n + rimmedSide * rimmedSide] as Int) * side)
+        least = min(least, min(below, beside))
+    }
+    return min(least, min((around[from - 1] as Int) * side, (around[from + 16] as Int) * side)) >= tellingUnits
+}
+
+func spreadBlock(field: Field&, stamp: Stamp&, a: Int, b: Int, c: Int, around: Short^, into: Short^): Bool {
+    fin width = stamp.reach + band * field.cell
+    var changed = false
+    for z: Int in 0..<16 {
+        fin dz = field.worldZ(c * 16 + z) - stamp.centre.z
+        for y: Int in 0..<16 {
+            fin row = rim + rimmedSide * ((y + rim) + rimmedSide * (z + rim))
+            if rowRests(around, row) {
+                for x: Int in 0..<16 then into[x + 16 * (y + 16 * z)] = around[row + x]
+                continue
+            }
+            fin dy = field.worldY(b * 16 + y) - stamp.centre.y
+            for x: Int in 0..<16 {
+                fin from = (x + rim) + rimmedSide * ((y + rim) + rimmedSide * (z + rim))
+                fin was = around[from] as Int
+                fin to = x + 16 * (y + 16 * z)
+                into[to] = was as Short
+                fin side = if was > 0 then 1 else -1
+                if was * side < farUnits then continue
+                fin alongX = min(known(around[from - 1] as Int, side), known(around[from + 1] as Int, side))
+                fin alongY = min(known(around[from - rimmedSide] as Int, side),
+                    known(around[from + rimmedSide] as Int, side))
+                fin alongZ = min(known(around[from - rimmedSide * rimmedSide] as Int, side),
+                    known(around[from + rimmedSide * rimmedSide] as Int, side))
+                // Only who is nearer to the surface can tell.
+                if min(alongX, min(alongY, alongZ)) >= min(was * side, landBand) then continue
+                fin units = farther(alongX, alongY, alongZ)
+                fin dx = field.worldX(a * 16 + x) - stamp.centre.x
+                if units >= landBand || units == was * side || dx * dx + dy * dy + dz * dz >= width * width ||
+                    !freePoint(field, a * 16 + x, b * 16 + y, c * 16 + z) then continue
+                into[to] = (units * side) as Short
+                changed = true
+            }
+        }
+    }
+    return changed
+}
+
+/**
+ * Lets go of the samples in and around [box] that no surface is near: what a cave given up halfway leaves. It
+ * answers what that changed: whole blocks, of which the box may have had only a part.
+ */
+func settleField(field: Field!, box: Reach&): Reach {
+    var changed: Reach = .()
+    if !box.changed then return take changed
+    var gone: Array<MadeBlock> = []
+    for c: Int in (box.lowK >> 4)..(box.highK >> 4) {
+        for a: Int in (box.lowI >> 4)..(box.highI >> 4) {
+            if !field.has(a, c) then continue
+            for b: Int in (box.lowJ >> 4)..(box.highJ >> 4) {
+                fin block = field.blockAt(a, b, c)
+                if block <= earthBlock then continue
+                fin side = blockSide(block)
+                if side == 0 || !surrounded(field, a, b, c, side) then continue
+                gone.add(.(a, b, c, Block(if side > 0 then airBlock else earthBlock)))
+            }
+        }
+    }
+    for one in gone {
+        field.setBlock(one.a, one.b, one.c, one.block)
+        changed.include(.(one.a * 16, one.b * 16, one.c * 16, min(one.a * 16 + 15, field.cellsX),
+            min(one.b * 16 + 15, field.cellsY), min(one.c * 16 + 15, field.cellsZ), true))
+    }
+    return take changed
+}
+
+/** Whether everything next to block ([a], [b], [c]) is on [side] of the surface, as it is itfield. */
+func surrounded(field: Field&, a: Int, b: Int, c: Int, side: Int): Bool {
+    for z: Int in max(c - 1, 0)..min(c + 1, field.blocksZ() - 1) {
+        for y: Int in max(b - 1, 0)..min(b + 1, field.blocksY() - 1) {
+            for x: Int in max(a - 1, 0)..min(a + 1, field.blocksX() - 1) {
+                if !field.has(x, z) || blockSide(field.blockAt(x, y, z)) != side then return false
+            }
+        }
+    }
+    return true
+}
+
+/** 1 for a block that is all air, -1 for one that is all ground, 0 for one with a surface in it. */
+func blockSide(at: Long): Int {
+    if at <= earthBlock then return if at == airBlock then 1 else -1
+    fin data = blockData(at)
+    fin air = data[0] > 0
+    for i: Int in 1..<blockSamples then if (data[i] > 0) != air then return 0
+    return if air then 1 else -1
+}
+
+/** What a neighbour's distance says to a sample on [side] of the surface; [landBand] where it says nothing. */
+func known(units: Int, side: Int): Int {
+    fin near = units * side
+    if near > -landBand then return near
+    // The surface is right between the two, though neither had known.
+    return -landUnits / 2
+}
+
+/**
+ * How far a sample is whose nearest neighbours along the three axes are [x], [y] and [z] far: what makes distance
+ * grow by one cell in a cell, in whichever direction it grows.
+ */
+func farther(x: Int, y: Int, z: Int): Int {
+    fin least = min(x, min(y, z))
+    fin most = max(x, max(y, z))
+    fin one = least as Double
+    fin two = (x + y + z - least - most) as Double
+    fin three = most as Double
+    fin cell = landUnits as Double
+    var far = one + cell
+    if far > two {
+        far = (one + two + sqrt(2.0 * cell * cell - (one - two) * (one - two))) * 0.5
+        if far > three {
+            fin sum = one + two + three
+            fin rest = sum * sum - 3.0 * (one * one + two * two + three * three - cell * cell)
+            far = (sum + sqrt(higher(rest, 0.0))) / 3.0
+        }
+    }
+    return far as Int
+}
+
+/** How much a sample's distance grows along an axis, in cells to a cell, by its neighbours that know theirs. */
+func slopeAlong(around: Short^, at: Int, step: Int): Double {
+    fin here = around[at] as Int
+    fin low = around[at - step] as Int
+    fin high = around[at + step] as Int
+    fin knowsLow = low > -landBand && low < landBand
+    fin knowsHigh = high > -landBand && high < landBand
+    fin grows = when {
+        knowsLow && knowsHigh -> (high - low) / 2
+        knowsHigh -> high - here
+        knowsLow -> here - low
+        else -> 0
+    }
+    return (grows as Double) / (landUnits as Double)
+}
+
+/**
+ * The mean around a sample, by two rings. A slope is its own mean; sides that do not know their distance are left out.
+ */
+func smoothed(around: Short^, at: Int): Double {
+    fin here = around[at] as Int
+    var sum = here * 4
+    for ring: Int in 1..2 {
+        fin weight = if ring == 1 then 2 else 1
+        var step = ring
+        for axis: Int in 0..<3 {
+            fin low = around[at - step] as Int
+            fin high = around[at + step] as Int
+            fin known = low > -landBand && low < landBand && high > -landBand && high < landBand
+            sum += (if known then low + high else here * 2) * weight
+            step *= rimmedSide
+        }
+    }
+    return (sum as Double) / (22.0 * (landUnits as Double))
+}
+
+test scope {
+    func surfaceAbove(field: Field&, x: Double, z: Double): Double {
+        fin top = field.worldY(field.cellsY)
+        fin hit = field.raycast(x, top, z, 0.0, -1.0, 0.0, top - field.originY)
+        return if hit.found then hit.point.y else -1000.0
+    }
+
+    func blocksHeld(field: Field&): Int {
+        var held = 0
+        for c: Int in 0..<field.blocksZ() then for b: Int in 0..<field.blocksY() then for a: Int in 0..<field.blocksX()
+            then if field.blockAt(a, b, c) > earthBlock then held++
+        return held
+    }
+}
+
+test "a large flat land is one block, held many times" {
+    fin field = startingField(4096, 256, 4096, 1.0, bottom: false)
+    fin first = field.blockAt(0, 6, 0)
+    assert first > earthBlock panic "The surface is not where it was expected"
+    for c: Int in 0..<field.blocksZ() then for a: Int in 0..<field.blocksX() {
+        assert field.blockAt(a, 6, c) == first panic "Column ${a}, ${c} has a block of its own"
+        assert field.blockAt(a, 5, c) == earthBlock && field.blockAt(a, 7, c) == airBlock panic "Air or earth is stored"
+    }
+    assert magnitude(surfaceAbove(field, 1000.3, -777.7)) < 0.001 panic "The ground is not at 0"
+}
+
+test "a small land is a body with sides and an underside" {
+    fin field = startingField(48, 40, 32, 0.5)
+    for case in [Point(1.0, 0.0, 0.0), Point(-1.0, 0.0, 0.0), Point(0.0, 0.0, 1.0), Point(0.0, 0.0, -1.0),
+        Point(0.0, -1.0, 0.0)] {
+        fin hit = field.raycast(case.x * 30.0, -3.0 + case.y * 30.0, case.z * 30.0, -case.x, -case.y, -case.z, 60.0)
+        assert hit.found panic "The land is open towards ${case.x}, ${case.y}, ${case.z}"
+        fin facing = hit.normal.x * case.x + hit.normal.y * case.y + hit.normal.z * case.z
+        assert facing > 0.9 panic "Its side faces ${hit.normal.x}, ${hit.normal.y}, ${hit.normal.z}"
+    }
+}
+
+test "a copy shares its blocks until one of the two is changed" {
+    fin before = startingField(256, 64, 256, 1.0, bottom: false)
+    var after = before.clone()
+    fin box = brushField(after, "raise", .(10.0, 0.0, 10.0), 12.0, 1.0, 0.5, 0.0, .(), .(0.0, 1.0, 0.0))
+    assert box.changed panic "The brush did nothing"
+    assert surfaceAbove(after, 10.0, 10.0) > 0.95 panic "The copy was not raised"
+    assert magnitude(surfaceAbove(before, 10.0, 10.0)) < 0.001 panic "The first land was raised with its copy"
+    assert before.blockAt(0, 1, 0) == after.blockAt(0, 1, 0) panic "An untouched block was copied"
+    assert regionPrint(before.regions[0].at) != regionPrint(after.regions[0].at) panic "The change left no print"
+}
+
+test "a hill grows for as long as it is raised, and stays a hill" {
+    var field = startingField(256, 160, 256, 1.0, bottom: false)
+    for i: Int in 0..<100 {
+        fin top = surfaceAbove(field, 0.0, 0.0)
+        brushField(field, "raise", .(0.0, top, 0.0), 20.0, 0.5, 1.0, 0.0, .(), .(0.0, 1.0, 0.0))
+    }
+    fin top = surfaceAbove(field, 0.0, 0.0)
+    assert top > 45.0 && top < 55.0 panic "Raised by 50 m, the hill is ${top} m high"
+    // It is a hill, not a table: the farther out, the lower.
+    var last = top + 0.001
+    for x: Int in 1..<12 {
+        fin height = surfaceAbove(field, x as Double, 0.0)
+        assert height < last panic "At ${x} m the hill is ${height} m high, after ${last} m"
+        last = height + 0.001
+    }
+}
+
+test "a stroke leaves no seam where blocks and regions meet" {
+    // The same stroke in the middle of a block, and where four regions meet.
+    var field = startingField(512, 64, 512, 1.0, bottom: false)
+    for tool in ["raise", "smooth", "dig", "flatten"] {
+        for i: Int in 0..<6 {
+            brushField(field, tool, .(0.0, 0.0, 0.0), 9.0, 0.6, 0.7, 0.0, .(0.0, -1.0, 0.0), .(0.0, 1.0, 0.0))
+            brushField(field, tool, .(-136.0, 0.0, -136.0), 9.0, 0.6, 0.7, 0.0, .(0.0, -1.0, 0.0), .(0.0, 1.0, 0.0))
+        }
+    }
+    for z: Int in -12..12 then for x: Int in -12..12 then for y: Int in -12..12 {
+        fin here = field.units(256 + x, 25 + y, 256 + z)
+        fin there = field.units(120 + x, 25 + y, 120 + z)
+        assert here == there panic "At ${x}, ${y}, ${z} there is ${here} on the seam and ${there} away from it"
+    }
+}
+
+test "a cave opens under ground that does not move" {
+    var field = startingField(128, 96, 128, 0.5)
+    for i: Int in 0..<40 then brushField(field, "cave", .(0.0, -10.0, 0.0), 4.0, 0.2, 0.5, 0.6, .(), .(0.0, 1.0, 0.0))
+    assert field.sample(0.0, -10.0, 0.0) > 1.0 panic "There is no cave"
+    assert field.sample(0.0, -4.0, 0.0) < 0.0 panic "The cave has no roof"
+    assert magnitude(surfaceAbove(field, 0.0, 0.0)) < 0.001 panic "The ground above it moved"
+    fin floor = field.raycast(0.0, -10.0, 0.0, 0.0, -1.0, 0.0, 20.0)
+    // Its rim is rounded by the edge blend, and no more, however long the tool is held.
+    assert floor.found && floor.point.y <= -13.9 && floor.point.y > -14.65 panic "Its floor is at ${floor.point.y}"
+}
+
+test "flattening ends on the plane" {
+    var field = startingField(256, 128, 256, 1.0, bottom: false)
+    for i: Int in 0..<30 then brushField(field, "raise", .(0.0, 10.0, 0.0), 30.0, 1.0, 1.0, 0.0, .(), .(0.0, 1.0, 0.0))
+    assert surfaceAbove(field, 0.0, 0.0) > 20.0 panic "There is no hill to flatten"
+    for i: Int in 0..<200
+        then brushField(field, "flatten", .(0.0, 10.0, 0.0), 40.0, 0.1, 0.3, 0.0, .(0.0, 4.0, 0.0), .(0.0, 1.0, 0.0))
+    for x: Int in -10..10 {
+        fin height = surfaceAbove(field, x as Double, 3.0)
+        assert magnitude(height - 4.0) < 0.05 panic "At ${x} m it is ${height} m high, not 4"
+    }
+}
+
+test "a hill raised high has no waves" {
+    var field = startingField(140, 64, 140, 1.0, bottom: false)
+    for i: Int in 0..<4 then brushField(field, "raise", .(0.0, 0.0, 0.0), 50.0, 5.0, 1.0, 0.0, .(), .(0.0, 1.0, 0.0))
+    var last: Double = 0.0
+    var before: Double = 0.0
+    for i: Int in 0..<100 {
+        fin hit = field.raycast(5.0 + (i as Double) * 0.3, 60.0, 4.3 + (i as Double) * 0.17, 0.0, -1.0, 0.0, 100.0)
+        fin bend = hit.point.y - 2.0 * last + before
+        // Its own shape bends by up to 4 mm from one place to the next but one, and between the samples it is a
+        // little angular.
+        assert i < 2 || magnitude(bend) < 0.02 panic "It bends by ${bend * 1000.0} mm at ${i}"
+        before = last
+        last = hit.point.y
+    }
+}
+
+test "smoothing leaves level ground as it is" {
+    var field = startingField(128, 64, 128, 1.0, bottom: false)
+    for i: Int in 0..<300 then brushField(field, "smooth", .(0.0, 0.0, 0.0), 20.0, 0.5, 0.5, 0.0, .(), .(0.0, 1.0, 0.0))
+    for x: Int in -20..20 then assert magnitude(surfaceAbove(field, x as Double, 0.4)) < 0.002 panic "Flat land bulged"
+    assert field.value(64, 26, 64) == 1.0 panic "The distances next to it changed"
+}
+
+test "a cave given up halfway leaves nothing behind" {
+    var field = startingField(256, 160, 256, 1.0, bottom: false)
+    fin held = blocksHeld(field)
+    fin box = brushField(field, "cave", .(0.0, -30.0, 0.0), 10.0, 0.05, 0.5, 0.5, .(), .(0.0, 1.0, 0.0))
+    assert blocksHeld(field) > held panic "The cave was not begun"
+    settleField(field, box)
+    assert blocksHeld(field) == held panic "${blocksHeld(field) - held} blocks stayed behind"
+}

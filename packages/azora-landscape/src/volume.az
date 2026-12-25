@@ -5,10 +5,13 @@ import std.math
 import std.string
 import std.serializer
 import std.container.list
-import engine.landscape.field
+import std.container.map
 import engine.io
-
-func landscapeFile(id: Int): String = "Landscapes/landscape-${id}.azon"
+import engine.landscape.block
+import engine.landscape.brushes
+exposed import engine.landscape.files
+import engine.landscape.field
+import engine.landscape.levels
 
 /** A landscape: its id, its name and its field. */
 pack Landscape derives Clone {
@@ -17,98 +20,119 @@ pack Landscape derives Clone {
     var field: Field = .()
 }
 
-func quoted(text: String): String = "\"${replace(replace(text, "\\", "\\\\"), "\"", "\\\"")}\""
+/** The most points a land has each way. */
+inline fin mostCells: Int = 65536
 
-/** [landscape] as an AZON document. */
-func landscapeText(landscape: Landscape&): String {
-    fin field = landscape.field.&
-    var text: StringBuilder = .()
-    text.append("{\"format\": \"flex-landscape\", \"version\": 1, \"id\": ${landscape.id}, \"name\": ${quoted(landscape.name)}, ")
-    text.append("\"cells\": [${field.cellsX}, ${field.cellsY}, ${field.cellsZ}], \"cell\": ${field.cell}, ")
-    text.append("\"closed\": ${if field.closed then "true" else "false"}, ")
-    text.append("\"origin\": [${field.originX}, ${field.originY}, ${field.originZ}], ")
-    text.append("\"runs\": [")
-    var at = 0
-    var first = true
-    while at < field.values.size {
-        fin value = round(field.values[at] * 100.0)
-        var run = 1
-        while at + run < field.values.size && round(field.values[at + run] * 100.0) == value then run = run + 1
-        text.append(if first then "${value}, ${run}" else ", ${value}, ${run}")
-        first = false
-        at += run
-    }
-    text.append("]}")
-    return text.build()
-}
+/** The numbers a landscape's text is mostly made of follow this: runs of samples, or the regions' prints. */
+inline fin runsMark: String = "\"runs\": ["
+inline fin regionsMark: String = "\"regions\": ["
 
 /**
- * The landscape [text] holds; its id is 0 when it holds none. The header is
- * read as AZON; the run list - hundreds of thousands of numbers - is read
- * straight from its characters, decoded once.
+ * What a landscape's text says before its [mark]: its size and place, with nothing loaded. Its id is 0 if it is none.
  */
-func readLandscape(text: String): Landscape {
-    var landscape: Landscape = .()
-    fin marker = "\"runs\": ["
-    fin runsAt = indexOf(text, marker)
-    if runsAt < 0 then return landscape
-    fin root = decodeSerialValue("${substring(text, 0, runsAt)}\"runs\": []}", serializerOptions()) catch SerialValue.Null
+func landHeader(text: String, mark: String): LandFile {
+    var land: LandFile = .()
+    fin at = indexOf(text, mark)
+    if at < 0 then return take land
+    fin root = decodeSerialValue("${substring(text, 0, at)}${mark}]}", serializerOptions()) catch SerialValue.Null
     when root {
         .Object(fields) -> {
-            if textAt(fields, "format", "") != "flex-landscape" then return landscape
             fin cells = intsAt(fields, "cells")
             fin origin = realsAt(fields, "origin")
-            if cells.size != 3 || origin.size != 3 then return landscape
-            var field: Field = .()
-            field.cellsX = cells[0]
-            field.cellsY = cells[1]
-            field.cellsZ = cells[2]
-            field.cell = realAt(fields, "cell", 1.0)
-            field.originX = origin[0]
-            field.originY = origin[1]
-            field.originZ = origin[2]
+            fin cell = realAt(fields, "cell", 1.0)
+            if textAt(fields, "format", "") != "flex-landscape" || cells.size != 3 || origin.size != 3 || cell < 0.01
+                then return take land
+            for count in cells then if count < 2 || count > mostCells then return take land
             fin closed = memberAt(fields, "closed")
-            if closed >= 0 then field.closed = serialAsBool(fields[closed].value) catch false
-            if field.cellsX < 2 || field.cellsY < 2 || field.cellsZ < 2 ||
-                field.cellsX > 640 || field.cellsY > 640 || field.cellsZ > 640 ||
-                field.cell < 0.01 || pointCount(field.cellsX, field.cellsY, field.cellsZ) > maxPoints then return landscape
-            fin count = field.pointsX() * field.pointsY() * field.pointsZ()
-            field.values = .() * count
-            fin runs = scanIntegers(substring(text, runsAt + stringLength(marker), stringLength(text)))
-            var at = 0
-            var run = 0
-            while run + 1 < runs.size && at < count {
-                fin value = (runs[run] as Double) * 0.01
-                var left = runs[run + 1]
-                while left > 0 && at < count {
-                    field.values[at] = value
-                    at++
-                    left--
-                }
-                run += 2
-            }
-            if at != count then return landscape
-            landscape.id = intAt(fields, "id", 0)
-            landscape.name = textAt(fields, "name", "Flex Landscape")
-            landscape.field = take field
+            land.field = emptyField(cells[0], cells[1], cells[2], cell, .(origin[0], origin[1], origin[2]),
+                closed >= 0 && (serialAsBool(fields[closed].value) catch false))
+            land.name = textAt(fields, "name", "Flex Landscape")
+            land.id = intAt(fields, "id", 0)
         }
         else -> { }
     }
-    return landscape
+    return take land
+}
+
+/**
+ * The land whose first file is [text]; its id is 0 if that is none. The numbers - in a large land, thousands of them -
+ * are read straight from its characters, decoded once.
+ */
+func readLandFile(text: String): LandFile {
+    var land = landHeader(text, regionsMark)
+    if land.id == 0 then return take land
+    fin prints = scanNumbers(substring(text, indexOf(text, regionsMark) + stringLength(regionsMark),
+        stringLength(text)))
+    var at = 0
+    var field = land.field.clone()
+    while at < prints.size {
+        var level: Array<Long> = []
+        fin count = field.regions.size
+        if at + count > prints.size then return .()
+        for i: Int in at..<at + count then level.add(prints[i])
+        land.prints.add(take level)
+        at += count
+        field = emptyLevel(field)
+    }
+    return if land.prints.size > 0 then take land else LandFile()
+}
+
+/**
+ * The landscape [text] holds in the form of before there were blocks: every sample, in runs of equal ones, in
+ * hundredths of a metre. Its id is 0 when it holds none.
+ */
+func readLandscape(text: String): Landscape {
+    var land = landHeader(text, runsMark)
+    fin field = land.field.&
+    if land.id == 0 || field.cellsX > 640 || field.cellsY > 640 || field.cellsZ > 640 then return .()
+    fin count = field.pointsX() * field.pointsY() * field.pointsZ()
+    fin samples = azAlloc((count as Long) * 2)
+    if samples == 0 then return .()
+    defer { azFree(samples) }
+    fin runs = scanNumbers(substring(text, indexOf(text, runsMark) + stringLength(runsMark), stringLength(text)))
+    let into = samples as* Short^
+    var at = 0
+    var run = 0
+    while run + 1 < runs.size && at < count {
+        fin units = bandedUnits((runs[run] as Double) * 0.01 / field.cell) as Short
+        fin end = min((at as Long) + runs[run + 1], count as Long) as Int
+        for i: Int in at..<end then into[i] = units
+        at = max(at, end)
+        run += 2
+    }
+    return if at == count then Landscape(land.id, land.name, fieldFrom(land.field, into)) else Landscape()
+}
+
+/** A field like [empty] with [samples]: all of its points, x first, then y, then z. */
+func fieldFrom(empty: Field&, samples: Short^): Field {
+    var field = empty.clone()
+    for i: Int in 0..<field.regions.size then field.regions[i] = newRegion(field.blocksY())
+    for c: Int in 0..<field.blocksZ() then for b: Int in 0..<field.blocksY() then for a: Int in 0..<field.blocksX() {
+        let block = newBlock()
+        let data = blockData(block.at)
+        for z: Int in 0..<16 then for y: Int in 0..<16 then for x: Int in 0..<16 {
+            fin i = min(a * 16 + x, field.cellsX)
+            fin j = min(b * 16 + y, field.cellsY)
+            fin k = min(c * 16 + z, field.cellsZ)
+            data[x + 16 * (y + 16 * z)] = samples[i + field.pointsX() * (j + field.pointsY() * k)]
+        }
+        field.setBlock(a, b, c, settledBlock(take block))
+    }
+    return take field
 }
 
 /** The integers in [text] up to its first `]`, in order: digits with an optional `-`. */
-func scanIntegers(text: String): Array<Int> {
-    var numbers: Array<Int> = []
+func scanNumbers(text: String): Array<Long> {
+    var numbers: Array<Long> = []
     fin chars = toChars(text)
     var at = 0
     while at < chars.size && chars[at] != ']' {
         fin negative = chars[at] == '-'
-        if negative then at = at + 1
+        if negative then at++
         if at < chars.size && ord(chars[at]) >= 48 && ord(chars[at]) <= 57 {
-            var value = 0
+            var value: Long = 0
             while at < chars.size && ord(chars[at]) >= 48 && ord(chars[at]) <= 57 {
-                value = value * 10 + ord(chars[at]) - 48
+                value = value * 10 + ((ord(chars[at]) - 48) as Long)
                 at++
             }
             numbers.add(if negative then -value else value)
@@ -197,9 +221,165 @@ func settingAt(fields: List<SerialField>&, object: String, name: String, fallbac
     }
 }
 
+// ── Loading ─────────────────────────────────────────────────────────────
 
-func loadLandscapeVolume(root: String, id: Int): Landscape {
-    var data = readFile("${root}/${landscapeFile(id)}")
+/** The text of a file; empty if there is none. */
+func fileText(path: String): String {
+    var data = readFile(path)
     defer { data.release() }
-    return if !data.ok() then Landscape() else readLandscape(data.text(0,data.size))
+    return if data.ok() then data.text(0, data.size) else ""
+}
+
+/** Starts to read region [at] of [level] of a land; what it reads is empty where it has none. */
+func openLandRegion(root: String, land: LandFile&, level: Int, at: Int): RegionReader {
+    fin print = if level < land.prints.size && at < land.prints[level].size then land.prints[level][at] else 0
+    if print == 0 then return .(count: -1)
+    // A level's height in cells is half of the one before it, rounded up.
+    var cells = land.field.cellsY
+    for i: Int in 0..<level then cells = (cells + 1) / 2
+    return openRegion("${root}/${regionFile(land.id, print)}", spans(cells, blockCells))
+}
+
+/** Region [at] of [level] of a land; an empty one if it has none, or it cannot be read. */
+func loadRegion(root: String, land: LandFile&, level: Int, at: Int): Region {
+    var reader = openLandRegion(root, land, level, at)
+    while !reader.read(1000000) then continue
+    return reader.region.clone()
+}
+
+/** A whole landscape at its finest; its id is 0 when it cannot be read. */
+func loadLandscapeVolume(root: String, id: Int): Landscape {
+    fin text = fileText("${root}/${landscapeFile(id)}")
+    var land = readLandFile(text)
+    if land.id == 0 then return readLandscape(text)
+    var field = land.field.clone()
+    for at: Int in 0..<field.regions.size {
+        field.regions[at] = loadRegion(root, land, 0, at)
+        if field.regions[at].at == 0 then return .()
+    }
+    return .(land.id, land.name, take field)
+}
+
+test scope {
+    fin testRoot: String = "/tmp/azora-land-test"
+
+    func levelsOf(field: Field&): Array<Field> {
+        var levels: Array<Field> = [field.clone()]
+        while levels.size < levelCount(field.cellsX, field.cellsZ) then levels.add(coarser(levels[levels.size - 1]))
+        return take levels
+    }
+
+    func prints(field: Field&): Array<Long> {
+        var all: Array<Long> = []
+        for region in field.regions then all.add(regionPrint(region.at))
+        return take all
+    }
+
+    func filesOf(land: LandFile&): Int {
+        var paths: HashMap<Long, Int> = .()
+        for level in land.prints then for print in level then paths.put(print, 0)
+        var count = 0
+        paths.forEach([count.!, land.&] { print, n -> if fileExists("${testRoot}/${regionFile(land.id, print)}")
+            then count++ })
+        return count
+    }
+}
+
+test "samples of every kind come back to the last bit" {
+    let bytes = azAlloc(40000)
+    defer { azFree(bytes) }
+    for kind: Int in 0..<5 {
+        let block = newBlock()
+        let data = blockData(block.at)
+        for i: Int in 0..<blockSamples {
+            fin x = i % 16
+            fin y = (i / 16) % 16
+            fin z = i / 256
+            fin noise = (mixed(i as Long, kind as Long) & 65535) as Int
+            data[i] = (when kind {
+                0 -> y * 4096 - 30000 + x * 700 - z * 311
+                1 -> clampInt((y - 7) * 4000 + (noise & 255), -landBand, landBand)
+                2 -> noise - 32768
+                3 -> if (noise & 1) == 0 then 32767 else -32768
+                else -> landBand
+            }) as Short
+        }
+        fin used = packBlock(data, bytes)
+        fin back = newBlock()
+        assert unpackBlock(bytes, used, blockData(back.at)) == used panic "Kind ${kind} is read in another length"
+        for i: Int in 0..<blockSamples then assert blockData(back.at)[i] == data[i] panic "Kind ${kind} differs at ${i}"
+        assert unpackBlock(bytes, used - 1, blockData(back.at)) == -1 ||
+            used == 128 panic "Kind ${kind} is read past its end"
+        if kind == 0 then assert used < 400 panic "A slope takes ${used} bytes"
+    }
+}
+
+test "a land is read as it was saved, and only what changed is written" {
+    var field = startingField(600, 96, 300, 1.0, bottom: false)
+    for i: Int in 0..<8 {
+        brushField(field, "raise", .(-200.0, 0.0, 20.0), 30.0, 1.0, 1.0, 0.0, .(), .(0.0, 1.0, 0.0))
+        brushField(field, "cave", .(200.0, -8.0, -60.0), 6.0, 1.0, 1.0, 0.5, .(), .(0.0, 1.0, 0.0))
+    }
+    fin first = saveLand(testRoot, 1, "Vale \"One\"", levelsOf(field), .())
+    assert first.id == 1 panic "It was not saved"
+    fin read = readLandFile(fileText("${testRoot}/${landscapeFile(1)}"))
+    assert read.id == 1 && read.name == "Vale \"One\"" &&
+        read.prints.size == first.prints.size panic "Its list is another"
+    fin again = loadLandscapeVolume(testRoot, 1)
+    assert again.id == 1 && again.field.cellsX == 600 && again.field.cell == 1.0 panic "It is another land"
+    fin wanted = prints(field)
+    fin got = prints(again.field)
+    for i: Int in 0..<wanted.size then assert wanted[i] == got[i] panic "Region ${i} is another"
+    fin before = filesOf(first)
+    brushField(field, "raise", .(200.0, 0.0, 60.0), 10.0, 1.0, 1.0, 0.0, .(), .(0.0, 1.0, 0.0))
+    fin second = saveLand(testRoot, 1, "Vale", levelsOf(field), first)
+    assert second.id == 1 && filesOf(second) == before panic "There are ${filesOf(second)} files, after ${before}"
+    assert filesOf(first) < before panic "What nobody needs any more is still there"
+    var other = second.clone()
+    other.id = 99
+    assert saveLand("/dev/null", 1, "Vale", levelsOf(field), second).id == 0 panic "It cannot be saved there"
+}
+
+test "a save that stops halfway leaves the land as it was last saved" {
+    var field = startingField(600, 96, 300, 1.0, bottom: false)
+    brushField(field, "raise", .(-200.0, 0.0, 20.0), 30.0, 4.0, 1.0, 0.0, .(), .(0.0, 1.0, 0.0))
+    fin saved = saveLand(testRoot, 2, "Dale", levelsOf(field), .())
+    fin wanted = prints(field)
+    brushField(field, "raise", .(-200.0, 0.0, 20.0), 30.0, 4.0, 1.0, 0.0, .(), .(0.0, 1.0, 0.0))
+    brushField(field, "raise", .(200.0, 0.0, 20.0), 30.0, 4.0, 1.0, 0.0, .(), .(0.0, 1.0, 0.0))
+    // The coarsest region is written last: something else is in its place, so all the others are on disk by then.
+    let levels = levelsOf(field)
+    fin last = regionPrint(levels[levels.size - 1].regions[0].at)
+    fin blocked = "${testRoot}/${regionFile(2, last)}"
+    fin first = regionPrint(levels[0].regions[0].at)
+    // Neither is there from an earlier run of this test.
+    removeFile("${testRoot}/${regionFile(2, first)}")
+    removeFile(blocked)
+    makeFolders("${blocked}/taken")
+    assert saveLand(testRoot, 2, "Dale", levels, saved).id == 0 panic "It says it is saved"
+    assert !fileExists("${testRoot}/${regionFile(2, first)}") panic "What it wrote before it stopped is still there"
+    fin got = prints(loadLandscapeVolume(testRoot, 2).field)
+    for i: Int in 0..<wanted.size then assert wanted[i] == got[i] panic "Region ${i} is not as it was saved"
+    // Once there is room again, it is saved.
+    removeFile("${blocked}/taken")
+    removeFile(blocked)
+    assert saveLand(testRoot, 2, "Dale", levels, saved).id == 2 panic "It cannot be saved again"
+    fin now = prints(loadLandscapeVolume(testRoot, 2).field)
+    for i: Int in 0..<now.size then assert now[i] == regionPrint(levels[0].regions[i].at) panic "Region ${i} is another"
+}
+
+test "a landscape of before is read, and a broken one is not" {
+    var text: StringBuilder = .()
+    text.append("{\"format\": \"flex-landscape\", \"version\": 1, \"id\": 4, \"name\": \"Old\", \"cells\": [20, 20, 20], ")
+    text.append("\"cell\": 0.5, \"closed\": true, \"origin\": [-5, -6, -5], \"runs\": [")
+    for k: Int in 0..20 then for j: Int in 0..20
+        then text.append("${if k + j > 0 then ", " else ""}${(j - 12) * 25}, 21")
+    text.append("]}")
+    fin land = readLandscape(text.build())
+    assert land.id == 4 && land.name == "Old" && land.field.closed panic "It was not read"
+    assert magnitude(land.field.sample(0.0, 1.0,
+        0.0) - 0.5) < 0.001 panic "Half a metre is ${land.field.sample(0.0, 1.0, 0.0)}"
+    fin short = readLandscape("{\"format\": \"flex-landscape\", \"id\": 5, \"cells\": [20, 20, 20], \"origin\": [0, 0, 0], \"runs\": [1, 7]}")
+    assert short.id == 0 panic "Too few samples are no land"
+    assert readLandFile("nothing").id == 0 && loadLandscapeVolume(testRoot, 77).id == 0 panic "Nothing is no land"
 }

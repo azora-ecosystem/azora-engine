@@ -1,16 +1,21 @@
 module engine.landscape.field
+
 import std.traits
 import std.math
+import engine.io
+import engine.landscape.block
 
-// A Flex Landscape is a signed distance field sampled on a regular grid, not
-// a height map: each grid point stores how far it is from the surface,
-// negative inside the ground and positive in the air. Any shape a solid can
-// take - an arch, an overhang, a cave - is a field like any other, and every
-// tool edits the field, never triangles.
+// A landscape is a signed distance field sampled on a regular grid, not a
+// height map: each grid point stores how far it is from the surface, negative
+// inside the ground and positive in the air. Any shape a solid can take - an
+// arch, an overhang, a cave - is a field like any other, and every tool edits
+// the field, never triangles.
+//
+// The samples are kept in shared blocks, and only near the surface: see
+// [engine.landscape.block]. A field of its own size is a table of them.
 
 /** How far from the surface a value is kept, in cells; farther is all ground or all air. */
-inline fin band: Double = 6.0
-inline fin maxPoints: Long = 6500000
+inline fin band: Double = 4.0
 
 pack Field derives Clone {
     /** Cells along each axis; the grid has one more point than cells on each. */
@@ -23,8 +28,10 @@ pack Field derives Clone {
     var originX: Double = 0.0
     var originY: Double = 0.0
     var originZ: Double = 0.0
-    var values: Array<Double> = []
+    /** Whether the land is a body with sides and an underside. An open one ends where its grid does. */
     var closed: Bool = false
+    /** The grid's blocks, by regions of 16 x 16 columns, row by row; a region that is not loaded is empty. */
+    var regions: Array<Region> = []
 }
 
 /** A point, a direction or a gradient. */
@@ -61,16 +68,67 @@ func blendCut(solid: Double, cutter: Double, width: Double): Double {
     return joined + (overlap * overlap) / (4.0 * width)
 }
 
-func pointCount(x: Int, y: Int, z: Int): Long = ((x + 1) as Long) * ((y + 1) as Long) * ((z + 1) as Long)
+/** The blocks, or regions, [side] long that hold the points of [cells] cells. */
+func spans(cells: Int, side: Int): Int = cells / side + 1
+
+/** An empty field: every region of it is still to be loaded. */
+func emptyField(cellsX: Int, cellsY: Int, cellsZ: Int, cell: Double, origin: Point&, closed: Bool): Field {
+    var field: Field = .(cellsX, cellsY, cellsZ, cell, origin.x, origin.y, origin.z, closed)
+    fin count = field.regionsX() * field.regionsZ()
+    for i: Int in 0..<count then field.regions.add(.())
+    return take field
+}
 
 impl Field {
     func &.pointsX(): Int = self.cellsX + 1
     func &.pointsY(): Int = self.cellsY + 1
     func &.pointsZ(): Int = self.cellsZ + 1
 
-    func &.at(i: Int, j: Int, k: Int): Int = i + self.pointsX() * (j + self.pointsY() * k)
+    /** Blocks along each axis, and regions along the two level ones. */
+    func &.blocksX(): Int = spans(self.cellsX, blockCells)
+    func &.blocksY(): Int = spans(self.cellsY, blockCells)
+    func &.blocksZ(): Int = spans(self.cellsZ, blockCells)
+    func &.regionsX(): Int = spans(self.cellsX, regionCells)
+    func &.regionsZ(): Int = spans(self.cellsZ, regionCells)
 
-    func &.value(i: Int, j: Int, k: Int): Double = self.values[self.at(i, j, k)]
+    /** Whether there is any land in it. */
+    func &.exists(): Bool = self.regions.size > 0
+
+    /** Where the region with block column ([a], [c]) is in [regions]. */
+    func &.regionOf(a: Int, c: Int): Int = (a >> 4) + self.regionsX() * (c >> 4)
+
+    /** Whether the blocks of column ([a], [c]) are loaded. */
+    func &.has(a: Int, c: Int): Bool = self.regions[self.regionOf(a, c)].at != 0
+
+    /** Block ([a], [b], [c]): [airBlock], [earthBlock] or where its samples are. Unloaded land is air. */
+    func &.blockAt(a: Int, b: Int, c: Int): Long {
+        fin region = self.regions[self.regionOf(a, c)].at
+        return if region == 0 then airBlock else regionTable(region)[regionSlot(a, b, c)]
+    }
+
+    /** Puts a block in a region that is loaded. */
+    func !.setBlock(a: Int, b: Int, c: Int, block: Block&) {
+        fin at = self.regionOf(a, c)
+        if self.regions[at].at == 0 || self.blockAt(a, b, c) == block.at then return
+        let region: Region! = self.regions[at]
+        region.own()
+        region.put(regionSlot(a, b, c), block)
+    }
+
+    /** Grid point ([i], [j], [k]) in stored steps: [landUnits] to a cell. */
+    func &.units(i: Int, j: Int, k: Int): Int {
+        fin block = self.blockAt(i >> 4, j >> 4, k >> 4)
+        return when block {
+            airBlock -> landBand
+            earthBlock -> -landBand
+            else -> blockData(block)[(i & 15) + 16 * ((j & 15) + 16 * (k & 15))] as Int
+        }
+    }
+
+    /** Metres to a stored step. */
+    func &.step(): Double = self.cell / (landUnits as Double)
+
+    func &.value(i: Int, j: Int, k: Int): Double = (self.units(i, j, k) as Double) * self.step()
 
     /** Grid point (i, j, k) in the world. */
     func &.worldX(i: Int): Double = self.originX + (i as Double) * self.cell
@@ -82,12 +140,26 @@ impl Field {
         fin gx = clampReal((x - self.originX) / self.cell, 0.0, self.cellsX as Double)
         fin gy = clampReal((y - self.originY) / self.cell, 0.0, self.cellsY as Double)
         fin gz = clampReal((z - self.originZ) / self.cell, 0.0, self.cellsZ as Double)
-        fin i = clampInt(floor(gx), 0, self.cellsX - 1)
-        fin j = clampInt(floor(gy), 0, self.cellsY - 1)
-        fin k = clampInt(floor(gz), 0, self.cellsZ - 1)
+        // Nothing is below zero, so cutting off is rounding down.
+        fin i = clampInt(gx as Int, 0, self.cellsX - 1)
+        fin j = clampInt(gy as Int, 0, self.cellsY - 1)
+        fin k = clampInt(gz as Int, 0, self.cellsZ - 1)
         fin fx = gx - (i as Double)
         fin fy = gy - (j as Double)
         fin fz = gz - (k as Double)
+        if (i & 15) < 15 && (j & 15) < 15 && (k & 15) < 15 {
+            // All eight in one block.
+            fin block = self.blockAt(i >> 4, j >> 4, k >> 4)
+            if block == airBlock then return band * self.cell
+            if block == earthBlock then return -band * self.cell
+            fin data = blockData(block)
+            fin at = (i & 15) + 16 * ((j & 15) + 16 * (k & 15))
+            fin near = lerp(lerp(data[at] as Double, data[at + 1] as Double, fx),
+                lerp(data[at + 16] as Double, data[at + 17] as Double, fx), fy)
+            fin far = lerp(lerp(data[at + 256] as Double, data[at + 257] as Double, fx),
+                lerp(data[at + 272] as Double, data[at + 273] as Double, fx), fy)
+            return lerp(near, far, fz) * self.step()
+        }
         fin c00 = lerp(self.value(i, j, k), self.value(i + 1, j, k), fx)
         fin c10 = lerp(self.value(i, j + 1, k), self.value(i + 1, j + 1, k), fx)
         fin c01 = lerp(self.value(i, j, k + 1), self.value(i + 1, j, k + 1), fx)
@@ -109,41 +181,97 @@ impl Field {
     func &.contains(x: Double, y: Double, z: Double): Bool =
         x >= self.originX && y >= self.originY && z >= self.originZ &&
             x <= self.worldX(self.cellsX) && y <= self.worldY(self.cellsY) && z <= self.worldZ(self.cellsZ)
+
+    /**
+     * Copies the samples of a box, [side] points each way from grid point ([i], [j], [k]), to [into]: x first,
+     * then y, then z. It takes every [stride]th point. Outside the grid stands what its nearest point holds.
+     */
+    func &.window(i: Int, j: Int, k: Int, side: Int, into: Short^, stride: Int = 1) {
+        for z: Int in 0..<side {
+            fin gk = clampInt(k + z * stride, 0, self.cellsZ)
+            for y: Int in 0..<side {
+                fin gj = clampInt(j + y * stride, 0, self.cellsY)
+                fin row = side * (y + side * z)
+                var x = 0
+                while x < side {
+                    fin at = i + x * stride
+                    fin gi = clampInt(at, 0, self.cellsX)
+                    fin block = self.blockAt(gi >> 4, gj >> 4, gk >> 4)
+                    // As far as this block and the grid go; one at a time outside the grid.
+                    fin room = if at == gi then min(15 - (gi & 15), self.cellsX - gi) / stride + 1 else 1
+                    fin run = min(room, side - x)
+                    if block <= earthBlock {
+                        fin all = (if block == airBlock then landBand else -landBand) as Short
+                        for n: Int in 0..<run then into[row + x + n] = all
+                    } else {
+                        fin data = blockData(block)
+                        fin from = (gi & 15) + 16 * ((gj & 15) + 16 * (gk & 15))
+                        if stride == 1 then azCopy((into as* Long) + ((row + x) as Long) * 2,
+                                (data as* Long) + (from as Long) * 2, (run as Long) * 2)
+                            else for n: Int in 0..<run then into[row + x + n] = data[from + n * stride]
+                    }
+                    x += run
+                }
+            }
+        }
+    }
 }
 
 // ── Shapes ──────────────────────────────────────────────────────────────
 
-/** A new landscape: flat ground, its surface at height 0, ready to sculpt. */
-func startingField(cellsX: Int, cellsY: Int, cellsZ: Int, cell: Double): Field {
-    var field: Field = .()
-    field.cellsX = cellsX
-    field.cellsY = cellsY
-    field.cellsZ = cellsZ
-    field.cell = cell
-    field.originX = -(cellsX as Double) * cell * 0.5
-    field.originY = -(cellsY as Double) * cell * 0.6
-    field.originZ = -(cellsZ as Double) * cell * 0.5
-    field.closed = true
-    fin count = field.pointsX() * field.pointsY() * field.pointsZ()
-    field.values = .() * count
-    var k = 0
-    while k < field.pointsZ() {
-        var j = 0
-        while j < field.pointsY() {
-            var i = 0
-            while i < field.pointsX() {
-                // Six planes bound the solid, with an air sample beyond each face.
-                fin side = higher(magnitude(field.worldX(i)) - (cellsX as Double) * cell * 0.5 + cell * 0.5,
-                    magnitude(field.worldZ(k)) - (cellsZ as Double) * cell * 0.5 + cell * 0.5)
-                fin solid = higher(higher(field.worldY(j), field.originY + cell * 0.5 - field.worldY(j)), side)
-                field.values[field.at(i, j, k)] = clampReal(solid, -band * cell, band * cell)
-                i++
-            }
-            j++
-        }
-        k++
+/**
+ * A new landscape: flat ground, its surface at height 0, ready to sculpt.
+ *
+ * With a [bottom] it is a body with sides, and three fifths of its height are ground.
+ * Without one it is ground as far as its grid goes, two fifths of the height deep.
+ */
+func startingField(cellsX: Int, cellsY: Int, cellsZ: Int, cell: Double, bottom: Bool = true): Field {
+    fin deep = floor((cellsY as Double) * (if bottom then 0.6 else 0.4)) as Double
+    var field = emptyField(cellsX, cellsY, cellsZ, cell,
+        .(-(cellsX as Double) * cell * 0.5, -deep * cell, -(cellsZ as Double) * cell * 0.5), bottom)
+    // The ground away from every side: what is there depends on the height alone.
+    var plain = newRegion(field.blocksY())
+    for b: Int in 0..<field.blocksY() {
+        fin block = shapedBlock(field, -1, b, -1)
+        for slot: Int in 0..<256 then plain.put(slot + 256 * b, block)
     }
-    return field
+    for at: Int in 0..<field.regions.size then field.regions[at] = plain.clone()
+    if !bottom then return take field
+    for c: Int in 0..<field.blocksZ() {
+        for a: Int in 0..<field.blocksX() {
+            if a > 0 && c > 0 && (a + 2) * blockCells < cellsX && (c + 2) * blockCells < cellsZ then continue
+            for b: Int in 0..<field.blocksY() then field.setBlock(a, b, c, shapedBlock(field, a, b, c))
+        }
+    }
+    return take field
+}
+
+/** Block ([a], [b], [c]) of the flat land in [field]; with [a] below 0, one away from every side. */
+func shapedBlock(field: Field&, a: Int, b: Int, c: Int): Block {
+    let block = newBlock()
+    let data = blockData(block.at)
+    fin halfX = (field.cellsX as Double) * 0.5
+    fin halfZ = (field.cellsZ as Double) * 0.5
+    fin top = -field.originY / field.cell
+    for k: Int in 0..<blockCells {
+        for j: Int in 0..<blockCells {
+            fin y = (b * blockCells + j) as Double
+            for i: Int in 0..<blockCells {
+                var solid = y - top
+                if field.closed {
+                    // Six planes bound the solid, with an air sample beyond each face.
+                    solid = higher(solid, 0.5 - y)
+                    if a >= 0 {
+                        fin x = magnitude((a * blockCells + i) as Double - halfX) - halfX + 0.5
+                        fin z = magnitude((c * blockCells + k) as Double - halfZ) - halfZ + 0.5
+                        solid = higher(solid, higher(x, z))
+                    }
+                }
+                data[i + 16 * (j + 16 * k)] = bandedUnits(solid) as Short
+            }
+        }
+    }
+    return settledBlock(take block)
 }
 
 // ── Rays ────────────────────────────────────────────────────────────────
@@ -171,7 +299,27 @@ func clipRay(span: RaySpan!, origin: Double, direction: Double, low: Double, hig
     return span.start <= span.end
 }
 
+/** Where a ray leaves the 15 cells from [low] on, along one axis of the grid. */
+func leaves(at: Double, direction: Double, low: Int): Double {
+    if magnitude(direction) < 0.0000001 then return 1.0e30
+    return ((low as Double) + (if direction > 0.0 then 15.0 else 0.0) - at) / direction
+}
+
 impl Field {
+    /** How much farther a ray at [t] runs through nothing but air or nothing but earth; 0 near a surface. */
+    func &.clear(ox: Double, oy: Double, oz: Double, dx: Double, dy: Double, dz: Double, t: Double): Double {
+        fin gx = (ox + dx * t - self.originX) / self.cell
+        fin gy = (oy + dy * t - self.originY) / self.cell
+        fin gz = (oz + dz * t - self.originZ) / self.cell
+        fin a = clampInt(gx as Int, 0, self.cellsX) >> 4
+        fin b = clampInt(gy as Int, 0, self.cellsY) >> 4
+        fin c = clampInt(gz as Int, 0, self.cellsZ) >> 4
+        if self.blockAt(a, b, c) > earthBlock then return 0.0
+        fin room = lower(leaves(gx, dx / self.cell, a * 16),
+            lower(leaves(gy, dy / self.cell, b * 16), leaves(gz, dz / self.cell, c * 16)))
+        return higher(room, 0.0)
+    }
+
     /** Finds the first sign change inside the grid, including an exit from solid. */
     func &.raycast(ox: Double, oy: Double, oz: Double, dx: Double, dy: Double, dz: Double, reach: Double): Hit {
         var hit: Hit = .()
@@ -183,16 +331,16 @@ impl Field {
             !clipRay(span, oz, dz, self.originZ, self.worldZ(self.cellsZ)) then return hit
         fin step = self.cell * 0.5 / speed
         var previous = span.start
-        var inside = self.sample(ox + dx * previous, oy + dy * previous, oz + dz * previous) <= 0.0
+        fin inside = self.sample(ox + dx * previous, oy + dy * previous, oz + dz * previous) <= 0.0
         while previous < span.end {
-            fin t = lower(previous + step, span.end)
-            fin nextInside = self.sample(ox + dx * t, oy + dy * t, oz + dz * t) <= 0.0
-            if nextInside != inside {
-                var low = previous
+            fin t = lower(previous + higher(step, self.clear(ox, oy, oz, dx, dy, dz, previous)), span.end)
+            if (self.sample(ox + dx * t, oy + dy * t, oz + dz * t) <= 0.0) != inside {
+                var low = higher(previous, t - step)
                 var high = t
-                for iteration: Int in 0..<10 {
+                for iteration: Int in 0..<14 {
                     fin middle = (low + high) * 0.5
-                    if (self.sample(ox + dx * middle, oy + dy * middle, oz + dz * middle) <= 0.0) == inside then low = middle else high = middle
+                    if (self.sample(ox + dx * middle, oy + dy * middle, oz + dz * middle) <= 0.0) == inside
+                        then low = middle else high = middle
                 }
                 fin distance = (low + high) * 0.5
                 hit.found = true
@@ -202,15 +350,12 @@ impl Field {
                 return hit
             }
             previous = t
-            inside = nextInside
         }
         return hit
     }
 }
 
-// ── Brushes ─────────────────────────────────────────────────────────────
-
-/** The grid points a brush reaches: the box around its sphere. */
+/** A box of grid points: what a brush reaches, or what something changed. */
 pack Reach derives Clone {
     var lowI: Int = 0
     var lowJ: Int = 0
@@ -225,21 +370,15 @@ impl Reach {
     func !.include(box: Reach&) {
         if !box.changed then return
         if !self.changed {
-            self.lowI = box.lowI
-            self.lowJ = box.lowJ
-            self.lowK = box.lowK
-            self.highI = box.highI
-            self.highJ = box.highJ
-            self.highK = box.highK
-            self.changed = true
-        } else {
-            if box.lowI < self.lowI then self.lowI = box.lowI
-            if box.lowJ < self.lowJ then self.lowJ = box.lowJ
-            if box.lowK < self.lowK then self.lowK = box.lowK
-            if box.highI > self.highI then self.highI = box.highI
-            if box.highJ > self.highJ then self.highJ = box.highJ
-            if box.highK > self.highK then self.highK = box.highK
+            self = box.clone()
+            return
         }
+        self.lowI = min(self.lowI, box.lowI)
+        self.lowJ = min(self.lowJ, box.lowJ)
+        self.lowK = min(self.lowK, box.lowK)
+        self.highI = max(self.highI, box.highI)
+        self.highJ = max(self.highJ, box.highJ)
+        self.highK = max(self.highK, box.highK)
     }
 }
 
@@ -252,94 +391,4 @@ impl Field {
         clampInt(floor((cy + radius - self.originY) / self.cell) + 1, 0, self.cellsY)
         clampInt(floor((cz + radius - self.originZ) / self.cell) + 1, 0, self.cellsZ)
     )
-
-    /**
-     * Edits a spherical brush footprint. Smoothing reads original neighbours
-     * and stages only this footprint, even on a high-resolution landscape.
-     */
-    func !.brush(tool: String, centre: Point&, radius: Double, amount: Double, falloff: Double, edgeBlend: Double,
-        plane: Point&, normal: Point&): Reach {
-        fin cave = tool == "cave"
-        // Keep the signed distance on both sides of the cutter's surface.
-        // A cutoff at the radius would join to a different field within one cell.
-        fin halo = if cave then edgeBlend + self.cell * 2.0 else 0.0
-        fin footprint = radius + halo
-        var box = self.reach(centre.x, centre.y, centre.z, footprint)
-        if amount <= 0.0 then return box
-        var smoothed: Array<Double> = []
-        fin smooth = tool == "smooth"
-        fin limit = band * self.cell
-        fin fade = if cave then halo else higher(radius * falloff, self.cell * 0.25)
-        var k = box.lowK
-        while k <= box.highK {
-            var j = box.lowJ
-            while j <= box.highJ {
-                var i = box.lowI
-                while i <= box.highI {
-                    fin x = self.worldX(i)
-                    fin y = self.worldY(j)
-                    fin z = self.worldZ(k)
-                    fin distance = length(x - centre.x, y - centre.y, z - centre.z)
-                    fin at = self.at(i, j, k)
-                    fin old = self.values[at]
-                    var value = old
-                    fin boundary = i == 0 || j == 0 || k == 0 || i == self.cellsX || j == self.cellsY || k == self.cellsZ
-                    if distance < footprint && (!self.closed || !boundary) {
-                        fin edge = clampReal((footprint - distance) / fade, 0.0, 1.0)
-                        fin weight = edge * edge * (3.0 - 2.0 * edge)
-                        fin changed = when tool {
-                            "raise" -> old - weight * amount
-                            "dig" -> old + weight * amount
-                            "smooth" -> lerp(old, self.neighbourAverage(i, j, k), 1.0 - exp(-weight * amount * 5.0))
-                            "flatten" -> lerp(old, clampReal((x - plane.x) * normal.x + (y - plane.y) * normal.y +
-                                (z - plane.z) * normal.z, -limit, limit), 1.0 - exp(-weight * amount * 3.0))
-                            "cave" -> lerp(old, blendCut(old, radius - distance, edgeBlend), 1.0 - exp(-weight * amount * 5.0))
-                            else -> old
-                        }
-                        value = clampReal(changed, -limit, limit)
-                        if value != old then box.changed = true
-                    }
-                    if smooth then smoothed.add(value) else if value != old then self.values[at] = value
-                    i++
-                }
-                j++
-            }
-            k++
-        }
-        if smooth && box.changed {
-            var index = 0
-            k = box.lowK
-            while k <= box.highK {
-                for j in box.lowJ..box.highJ {
-                    for i in box.lowI..box.highI {
-                        self.values[self.at(i, j, k)] = smoothed[index]
-                        index++
-                    }
-                }
-                k++
-            }
-        }
-        return box
-    }
-
-    /** A weighted mean using two rings, so smoothing reaches larger surface changes. */
-    func &.neighbourAverage(i: Int, j: Int, k: Int): Double {
-        var sum = self.value(i, j, k) * 4.0
-        var count = 4.0
-        for ring: Int in 1..2 {
-            fin weight = if ring == 1 then 2.0 else 1.0
-            for side: Int in 0..<6 {
-                fin axis = side / 2
-                fin step = if side % 2 == 0 then -ring else ring
-                fin x = i + (if axis == 0 then step else 0)
-                fin y = j + (if axis == 1 then step else 0)
-                fin z = k + (if axis == 2 then step else 0)
-                if x >= 0 && y >= 0 && z >= 0 && x <= self.cellsX && y <= self.cellsY && z <= self.cellsZ {
-                    sum += self.value(x, y, z) * weight
-                    count += weight
-                }
-            }
-        }
-        return sum / count
-    }
 }

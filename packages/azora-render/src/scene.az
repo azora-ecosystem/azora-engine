@@ -37,8 +37,9 @@ import engine.scene
 exposed import engine.scene.transforms
 exposed import engine.scene.terrain
 import engine.scene.ground
-import engine.landscape.surface
-import engine.landscape.volume
+exposed import engine.render.land
+import engine.render.clip
+import engine.render.look
 import engine.foliage
 import engine.foliage.gpu
 import engine.gpu.terrain
@@ -351,12 +352,6 @@ impl App {
             self.gpu.fusion.resolve(self.gpu.device, components.values[index].asset)
     }
 
-    func !.scenePipeline(world: World!, entity: Entity): Long {
-        if !storageHas<FusionMaterial>(ensureStorage(world), entity) then return 0
-        fin asset = storageGet<FusionMaterial>(ensureStorage(world), entity).asset
-        return self.gpu.fusion.resolve(self.gpu.device, asset)
-    }
-
     /**
      * Draws every visible heightfield, each chunk at the coarsest level whose
      * error stays within the terrain's `detailError` on screen. Chunks outside
@@ -365,10 +360,7 @@ impl App {
     func !.drawHeightfields(world: World!) {
         let items = ensureStorage<HeightfieldTerrain>(world)
         fin view = copyMat4(self.gpu.view)
-        // Screen points one world unit spans at clip depth one, across and up the window.
-        fin across = sqrt(view.m00*view.m00+view.m01*view.m01+view.m02*view.m02)*(self.width() as Double)*0.5
-        fin upward = sqrt(view.m10*view.m10+view.m11*view.m11+view.m12*view.m12)*(self.height() as Double)*0.5
-        fin spread = if across > upward then across else upward
+        fin spread = viewSpread(self)
         fin eyeX = peekFloat32(self.gpu.viewProj, 64)
         fin eyeY = peekFloat32(self.gpu.viewProj, 68)
         fin eyeZ = peekFloat32(self.gpu.viewProj, 72)
@@ -403,7 +395,7 @@ impl App {
                     continue
                 }
                 fin color = sceneAlbedo(world, entity)
-                fin pipeline = self.scenePipeline(world, entity)
+                fin pipeline = scenePipeline(self.gpu, world, entity)
                 // World metres per unit of the image's own height.
                 fin rise = sqrt(model.m01*model.m01+model.m11*model.m11+model.m21*model.m21)
                 drawn += self.drawTerrainChunks(asset, clip, model, rise*spread,
@@ -543,13 +535,14 @@ impl App {
      * steps a game or an editor viewport takes one by one when its systems
      * draw too ([prepareSceneDraw], the sun's cascade, [drawSceneOpaque]).
      */
-    func !.drawScene(world: World!, meshes: PrimitiveMeshes&, sculpted: Bool = true, elapsed: Double = 0.0) {
+    func !.drawScene(world: World!, meshes: PrimitiveMeshes&, elapsed: Double = 0.0) {
         self.prepareSceneDraw(world)
         self.drawDetailShadows(world, meshes)
-        self.drawSceneOpaque(world, meshes, sculpted)
+        self.drawSceneOpaque(world, meshes)
+        drawLands(self, world)
     }
 
-    /** What a frame's scene draws gather first: the lamps nearest the eye and what stands on the land. */
+    /** What a frame's scene draws gather first: the lamps nearest the eye, what stands on the land, and the lands. */
     func !.prepareSceneDraw(world: World!) {
         if self.gpu.localLights != 0 {
             // The eye setMaterialEye left in the uniforms picks the nearest lights.
@@ -557,13 +550,13 @@ impl App {
             gatherLocalLights(world, eye, self.gpu.localLights)
         }
         self.prepareGround(world)
+        prepareLands(self, world)
     }
 
-    /** The built-in opaque scene: meshes, terrain, sculpted landscapes ([sculpted]) and skinned meshes. */
-    func !.drawSceneOpaque(world: World!, meshes: PrimitiveMeshes&, sculpted: Bool = true) {
+    /** The built-in opaque scene: meshes, terrain and skinned meshes. */
+    func !.drawSceneOpaque(world: World!, meshes: PrimitiveMeshes&) {
         self.drawSceneMeshes(world, meshes)
         self.drawHeightfields(world)
-        if sculpted then self.drawSculptedLandscapes(world)
         self.drawSkinnedMeshes(world, self.gpu.fusion.root)
     }
 
@@ -573,11 +566,12 @@ impl App {
         self.drawHeightfields(world)
     }
 
-    /** The sharp cascade drawn with the built-in casters only (see [beginSunCascade]). */
+    /** The sharp cascade drawn with the built-in casters and the lands (see [beginSunCascade]). */
     func !.drawDetailShadows(world: World!, meshes: PrimitiveMeshes&) {
         var cascade = self.beginSunCascade()
         if !cascade.open then return
         self.drawSceneCasters(world, meshes)
+        castLands(self, world)
         self.endSunCascade(cascade)
     }
 
@@ -753,7 +747,7 @@ impl App {
             fin turned = if store.values[row].shape == .Cylinder then mat4Mul(model, mat4RotationZ(1.5707963267948966))
                 else if storageHas<SpeechDisplacement>(responses,entity) then articulatedModel(world,entity,model)
                 else copyMat4(model)
-            fin pipeline = self.scenePipeline(world, entity)
+            fin pipeline = scenePipeline(self.gpu, world, entity)
             if storageHas<MeshGeometry>(sources,entity) {
                 fin path = storageGet<MeshGeometry>(sources,entity).name
                 fin edit = storageIndexOf<InstanceGeometry>(edits,entity)
@@ -888,24 +882,6 @@ func sceneSlot(cache: SceneMeshCache!, world: World!, entity: Entity, pass: Int,
 /** Meshes the camera would show smaller than this many points across are not drawn. */
 inline fin sceneMeshSmallest: Double = 0.75
 
-/** Whether a sphere at ([x], [y], [z]) of [radius] reaches into the view of [clip]. */
-func sphereInClip(clip: Mat4&, x: Double, y: Double, z: Double, radius: Double): Bool =
-    visibleSphere(clip, x, y, z, radius)
-
-func boxPlaneInside(a: Double, b: Double, c: Double, d: Double, x0: Double, y0: Double, z0: Double,
-                    x1: Double, y1: Double, z1: Double): Bool =
-    a * (if a >= 0.0 then x1 else x0) + b * (if b >= 0.0 then y1 else y0) + c * (if c >= 0.0 then z1 else z0) + d >= 0.0
-
-/** Tests the box against all six Metal clip planes. The far plane stops loading terrain assets outside the camera's reach. */
-func boxInClip(clip: Mat4&, x0: Double, y0: Double, z0: Double, x1: Double, y1: Double, z1: Double): Bool {
-    return boxPlaneInside(clip.m20, clip.m21, clip.m22, clip.m23, x0,y0,z0,x1,y1,z1) &&
-        boxPlaneInside(clip.m30-clip.m20, clip.m31-clip.m21, clip.m32-clip.m22, clip.m33-clip.m23, x0,y0,z0,x1,y1,z1) &&
-        boxPlaneInside(clip.m30+clip.m00, clip.m31+clip.m01, clip.m32+clip.m02, clip.m33+clip.m03, x0,y0,z0,x1,y1,z1) &&
-        boxPlaneInside(clip.m30-clip.m00, clip.m31-clip.m01, clip.m32-clip.m02, clip.m33-clip.m03, x0,y0,z0,x1,y1,z1) &&
-        boxPlaneInside(clip.m30+clip.m10, clip.m31+clip.m11, clip.m32+clip.m12, clip.m33+clip.m13, x0,y0,z0,x1,y1,z1) &&
-        boxPlaneInside(clip.m30-clip.m10, clip.m31-clip.m11, clip.m32-clip.m12, clip.m33-clip.m13, x0,y0,z0,x1,y1,z1)
-}
-
 /** The longest of a transform's three axes. */
 func meshLargestAxis(x: Vec3&, y: Vec3&, z: Vec3&): Double {
     fin a = x.length
@@ -932,13 +908,6 @@ func terrainMinInt(a: Int, b: Int): Int = if a < b then a else b
 func sceneEmission(world: World!, entity: Entity): Double {
     if !storageHas<StandardMaterial>(ensureStorage(world), entity) then return 0.0
     return storageGet<StandardMaterial>(ensureStorage(world), entity).emission
-}
-
-func sceneAlbedo(world: World!, entity: Entity): Rgba {
-    if storageHas<StandardMaterial>(ensureStorage(world), entity) {
-        return storageGet<StandardMaterial>(ensureStorage(world), entity).color
-    }
-    return .(0.8, 0.8, 0.82, 1.0)
 }
 
 func sceneMeshMatrix(world: World!, entity: Entity, size: Double): Mat4 =
@@ -1272,96 +1241,4 @@ impl App {
         }
         return self.gpu.keepTerrain(take mesh)
     }
-}
-
-
-pack VolumeGpuChunk derives Clone {
-    var buffer: Long
-    var count: Int
-    var center: Vec3
-    var radius: Double
-}
-
-@Component
-pack VolumeGpuCache {
-    var source: String = ""
-    var chunks: Array<VolumeGpuChunk> = []
-}
-
-impl VolumeGpuCache {
-    dtor .() {
-        for chunk in self.chunks then gfxRelease(chunk.buffer)
-    }
-}
-
-func uploadLandscapeVolume(device: Long, root: String, id: Int, source: String): VolumeGpuCache {
-    var cache: VolumeGpuCache = .(source)
-    fin landscape = loadLandscapeVolume(root,id)
-    fin field = landscape.field.&
-    if field.values.size == 0 then return take cache
-    var z = 0
-    while z < chunkCount(field.cellsZ) {
-        var y = 0
-        while y < chunkCount(field.cellsY) {
-            var x = 0
-            while x < chunkCount(field.cellsX) {
-                fin chunk = meshChunk(field,x,y,z,false)
-                if chunk.levels.size > 0 {
-                    fin level = chunk.levels[0].&
-                    fin buffer = gfxUploadBuffer(device, level.vertices,(level.count as Long)*24,0)
-                    if buffer != 0 {
-                        cache.chunks.add(VolumeGpuChunk(buffer,level.count,Vec3(chunk.center.x,chunk.center.y,chunk.center.z),chunk.radius))
-                    }
-                }
-                x++
-            }
-            y++
-        }
-        z++
-    }
-    return take cache
-}
-
-impl App {
-    func !.drawSculptedLandscapes(world: World!) {
-        let sources = ensureStorage<PluginObject>(world)
-        var i = 0
-        while i < storageLength<PluginObject>(sources) {
-            fin entity = storageEntityAt<PluginObject>(sources,i)
-            fin ref = sources.values[i].&
-            if ref.plugin == "azora.flex-landscape" && ref.id > 0 && world.isAlive(entity) && visibleInWorld(world,entity) {
-                fin source = "${self.gpu.fusion.root}/${ref.id}"
-                let caches = ensureStorage<VolumeGpuCache>(world)
-                if !storageHas<VolumeGpuCache>(caches,entity) || storageGet<VolumeGpuCache>(caches,entity).source != source {
-                    storageInsert<VolumeGpuCache>(caches,entity,uploadLandscapeVolume(self.gpu.device,self.gpu.fusion.root,ref.id,source))
-                }
-                fin cache = storageGet<VolumeGpuCache>(ensureStorage(world),entity)
-                fin model = worldMatrix(world,entity)
-                fin color = sceneAlbedo(world,entity)
-                fin material = self.scenePipeline(world,entity)
-                fin clip = mat4Mul(copyMat4(self.gpu.view),copyMat4(model))
-                for chunk in cache.chunks {
-                    if landscapeChunkVisible(clip,chunk) {
-                        self.drawMeshPipeline(.(chunk.buffer,chunk.count),model,color.r,color.g,color.b,material)
-                        self.gpu.terrainTriangles += chunk.count/3
-                    }
-                }
-            }
-            i++
-        }
-    }
-}
-
-func landscapeChunkVisible(clip: Mat4&, chunk: VolumeGpuChunk&): Bool {
-    fin x = chunk.center.x
-    fin y = chunk.center.y
-    fin z = chunk.center.z
-    fin r = chunk.radius
-    fin cx = clip.m00*x+clip.m01*y+clip.m02*z+clip.m03
-    fin cy = clip.m10*x+clip.m11*y+clip.m12*z+clip.m13
-    fin w = clip.m30*x+clip.m31*y+clip.m32*z+clip.m33
-    fin rw = r*sqrt(clip.m30*clip.m30+clip.m31*clip.m31+clip.m32*clip.m32)
-    fin rx = r*sqrt(clip.m00*clip.m00+clip.m01*clip.m01+clip.m02*clip.m02)
-    fin ry = r*sqrt(clip.m10*clip.m10+clip.m11*clip.m11+clip.m12*clip.m12)
-    return w+rw > 0.0 && absValue(cx) <= w+rw+rx && absValue(cy) <= w+rw+ry
 }

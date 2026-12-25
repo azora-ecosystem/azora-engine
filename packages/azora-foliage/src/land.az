@@ -1,0 +1,94 @@
+/** What plants stand on: a heightfield, or a land that tells how high it is. */
+module engine.foliage.land
+
+import engine.core
+import engine.foliage
+import engine.gpu
+import engine.io
+import engine.math
+import std.math
+import std.traits::Clone
+
+/** How a land's plan is cut into the tiles its plants are made by. */
+pack FoliageGrid {
+    var columns: Int
+    var rows: Int
+    /** A tile's sides in the plan, which goes from -0.5 to 0.5. */
+    var stepX: Double
+    var stepZ: Double
+    /** The plan's sides, in metres of the world. */
+    var width: Double
+    var length: Double
+}
+
+/** A tile of the plan. */
+pack FoliageBounds derives Clone {
+    var x0: Double
+    var z0: Double
+    var x1: Double
+    var z1: Double
+}
+
+/** The top of a land at one place, and how much it rises over the plan's whole width and length there. */
+pack FoliagePlace {
+    var height: Double = 0.0
+    var riseX: Double = 0.0
+    var riseZ: Double = 0.0
+    /** Whether there is any land at all. */
+    var found: Bool = true
+}
+
+/**
+ * A land plants can stand on. Its plan goes from -0.5 to 0.5 each way, as brush stamps have it; its heights are what
+ * the matrix it is drawn with takes. A land that is there in several forms, finer and coarser ones, numbers them.
+ */
+spec FoliageLand {
+    /** The tiles of [spacing] metres it is cut into. */
+    func &.foliageGrid(plan: Mat4&, spacing: Double): FoliageGrid
+
+    /** Another value once it is another land, and all its plants are to be made anew. */
+    func &.foliageSource(): Long
+
+    /** Another value whenever something of it may have changed; and which tiles did, their marks say. */
+    func &.foliageRevision(): Long
+
+    /** The finest form that is ready over all of [tile]; -1 for none. */
+    func &.foliageForm(tile: FoliageBounds&): Int
+
+    /** Quickly told: another value whenever [foliagePrint] may be. */
+    func &.foliageMark(tile: FoliageBounds&, form: Int): Long
+
+    /** Another value once the form is another within [tile]. */
+    func &.foliagePrint(tile: FoliageBounds&, form: Int): Long
+
+    func &.foliagePlace(form: Int, x: Double, z: Double): FoliagePlace
+
+    /** How much its height differs within [tile], at the most. */
+    func &.foliageRise(tile: FoliageBounds&, form: Int): Double
+
+    /**
+     * Whether the GPU finds how high a plant stands from the triangles drawn. Then [foliageBind] tells it which those
+     * are; otherwise each plant comes with its height.
+     */
+    func &.foliageFollows(): Bool = false
+
+    /** Sets what the GPU has to know for [tile]; false if it cannot be drawn now. */
+    func &.foliageBind(gpu: AzGpu!, tile: FoliageBounds&): Bool = true
+}
+
+func foliageTransform(m: Mat4&, x: Double, y: Double, z: Double): Vec3 =
+    Vec3(m.m00*x+m.m01*y+m.m02*z+m.m03,m.m10*x+m.m11*y+m.m12*z+m.m13,m.m20*x+m.m21*y+m.m22*z+m.m23)
+
+/** How wide and how long a plan is in the world. */
+func foliageWidth(plan: Mat4&): Double = sqrt(plan.m00*plan.m00+plan.m10*plan.m10+plan.m20*plan.m20)
+func foliageLength(plan: Mat4&): Double = sqrt(plan.m02*plan.m02+plan.m12*plan.m12+plan.m22*plan.m22)
+
+func foliageBounds(grid: FoliageGrid&, x: Int, z: Int): FoliageBounds {
+    fin x0 = (x as Double)*grid.stepX-0.5
+    fin z0 = (z as Double)*grid.stepZ-0.5
+    return .(x0,z0,foliageMinimum(x0+grid.stepX,0.5),foliageMinimum(z0+grid.stepZ,0.5))
+}
+
+/** The tile, from 0 on along one side of the plan, that [index] is in. */
+func foliageCell(index: Double, step: Double, count: Int): Int =
+    foliageClamp(floor((index+0.5)/step) as Double,0.0,(count-1) as Double) as Int

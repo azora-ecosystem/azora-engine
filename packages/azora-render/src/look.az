@@ -1,0 +1,28 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0.
+ */
+
+/** What an entity's components say of how it looks. */
+module engine.render.look
+
+import engine.core
+import engine.ecs
+import engine.gpu
+import engine.material.fusion.metal
+import engine.math
+import engine.scene
+
+func sceneAlbedo(world: World!, entity: Entity): Rgba {
+    let materials = ensureStorage<StandardMaterial>(world)
+    if storageHas<StandardMaterial>(materials, entity) then return storageGet<StandardMaterial>(materials, entity).color
+    return .(0.8, 0.8, 0.82, 1.0)
+}
+
+/** The pipeline of the [FusionMaterial] of [entity]; 0 for the built-in one. */
+func scenePipeline(gpu: AzGpu!, world: World!, entity: Entity): Long {
+    let materials = ensureStorage<FusionMaterial>(world)
+    if !storageHas<FusionMaterial>(materials, entity) then return 0
+    return gpu.fusion.resolve(gpu.device, storageGet<FusionMaterial>(materials, entity).asset)
+}

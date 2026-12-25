@@ -1,0 +1,54 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0.
+ */
+
+/**
+ * The agreement between who brings a large world in piece by piece and who has something
+ * to get ready for each piece.
+ *
+ * World Partition loads squares of the world as somebody comes near. The land under a square
+ * has blocks to read, roads have cuts to make, and neither should have to know of the other,
+ * nor of the partition. So whoever has work to do for a square marks one function with
+ * `@CellPart`, and [tellCell] finds it by compile-time reflection, as the schedule finds
+ * systems.
+ */
+module engine.scene.cells
+
+import std.reflection
+import engine.core
+import engine.ecs
+import engine.scene.ground
+
+/**
+ * Marks a function that gets something ready for a square of the world:
+ *
+ * ```azora
+ * @CellPart
+ * func railCell(world: World!, root: String, area: GroundArea&, stage: CellStage): Bool { … }
+ * ```
+ *
+ * [root] is the project's folder. It answers whether it is ready, is asked again until it is, and never waits: except for
+ * [CellStage.Now], it leaves long work for later.
+ */
+annot @CellPart for (.Func)
+
+/** What becomes of a square of the world. */
+enum CellStage {
+    /** It is about to be read; it is when everything is ready. */
+    Wanted
+    /** Its entities are there; it counts as loaded once everything is ready. */
+    Loaded
+    /** As [Loaded], and nobody can wait: it is to be ready on return. */
+    Now
+    /** Its entities are about to go. */
+    Leaving
+}
+
+/** Tells every `@CellPart` of the program of the square [area] of the plan; whether all are ready. */
+func tellCell(world: World!, root: String, area: GroundArea&, stage: CellStage): Bool {
+    var ready = true
+    inline for P in reflect<*>.withAnnot<CellPart> { if !P(world, root, area, stage) then ready = false }
+    return ready
+}

@@ -1,0 +1,381 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0.
+ */
+
+/**
+ * Coarser copies of a land, for what is far away.
+ *
+ * Every level keeps each second point of the one before, so its cells are twice as long
+ * and a square kilometre of it is an eighth of the samples. Each block says how far its
+ * surface is from the finest one, which is what decides how near it may be seen.
+ */
+module engine.landscape.levels
+
+import std.math
+import std.container.map
+import engine.io
+import engine.landscape.block
+import engine.landscape.brushes
+import engine.landscape.field
+
+/** The most levels a land has: at the last, a cell is 256 of the first. */
+inline fin mostLevels: Int = 9
+
+/** A level needs no coarser one once it has this many cells or fewer each way. */
+inline fin coarsestCells: Int = 64
+
+/** What a distance beyond the finer level's band is at least: 2 cells, of the 4 a level knows. */
+inline fin halfBand: Int = 8192
+
+/** How many levels a land of these many cells has, its own one included. */
+func levelCount(cellsX: Int, cellsZ: Int): Int {
+    var cells = max(cellsX, cellsZ)
+    var count = 1
+    while cells > coarsestCells && count < mostLevels {
+        cells = (cells + 1) / 2
+        count++
+    }
+    return count
+}
+
+/** A field for the level after [fine], with nothing loaded. */
+func emptyLevel(fine: Field&): Field = emptyField((fine.cellsX + 1) / 2, (fine.cellsY + 1) / 2, (fine.cellsZ + 1) / 2,
+    fine.cell * 2.0, .(fine.originX, fine.originY, fine.originZ), fine.closed)
+
+/** Blocks and regions made in one go: places that look alike share one. */
+pack Alike {
+    var blocks: Array<Block> = []
+    var regions: Array<Region> = []
+    /** Where a block is in [blocks], by its print, and by the print of what it was made from. */
+    var known: HashMap<Long, Int> = .()
+    var made: HashMap<Long, Int> = .()
+}
+
+impl Alike {
+    /** [block], or an equal one that was made before. */
+    func !.one(block: Block): Block {
+        if block.at <= earthBlock then return take block
+        fin print = blockPrint(block.at)
+        fin before = self.known.getOrDefault(print, -1)
+        if before >= 0 then return self.blocks[before].clone()
+        self.known.put(print, self.blocks.size)
+        self.blocks.add(block.clone())
+        return take block
+    }
+
+    /** Block ([a], [b], [c]) of the level after [fine]; made once for all places that lie among the same blocks. */
+    func !.after(fine: Field&, a: Int, b: Int, c: Int): Block {
+        fin source = sourcePrint(fine, a, b, c)
+        fin before = self.made.getOrDefault(source, -1)
+        if before >= 0 then return self.blocks[before].clone()
+        // All air and all earth are worth remembering here too: it took as long to find out.
+        fin block = self.one(coarseBlock(fine, a, b, c))
+        if block.at <= earthBlock then self.blocks.add(block.clone())
+        self.made.put(source, if block.at <= earthBlock then self.blocks.size - 1
+            else self.known.getOrDefault(blockPrint(block.at), 0))
+        return take block
+    }
+}
+
+/**
+ * One number for the blocks of [fine] that block ([a], [b], [c]) of the next level is made from, and for how they
+ * lie at the edges of the grid. It is good for as long as [fine] is not changed.
+ */
+func sourcePrint(fine: Field&, a: Int, b: Int, c: Int): Long {
+    var print: Long = 1
+    for z: Int in c * 2 - 1..c * 2 + 2 then for y: Int in b * 2 - 1..b * 2 + 2 then for x: Int in a * 2 - 1..a * 2 + 2 {
+        fin inside = x >= 0 && y >= 0 && z >= 0 && x < fine.blocksX() && y < fine.blocksY() && z < fine.blocksZ()
+        fin last = (if x == fine.blocksX() - 1 then 1 else 0) + (if y == fine.blocksY() - 1 then 2 else 0) +
+            (if z == fine.blocksZ() - 1 then 4 else 0)
+        print = mixed(print + (last as Long), if inside then fine.blockAt(x, y, z) else -1)
+    }
+    return print
+}
+
+/** The level after [fine], made anew wherever [fine] is loaded. */
+func coarser(fine: Field&): Field {
+    var coarse = emptyLevel(fine)
+    var alike: Alike = .()
+    for z: Int in 0..<coarse.regionsZ() {
+        for x: Int in 0..<coarse.regionsX() {
+            if !fine.has(clampInt(x * 32, 0, fine.blocksX() - 1), clampInt(z * 32, 0, fine.blocksZ() - 1)) then continue
+            fin at = x + coarse.regionsX() * z
+            coarse.regions[at] = newRegion(coarse.blocksY())
+            for c: Int in z * 16..<min(z * 16 + 16, coarse.blocksZ()) {
+                for a: Int in x * 16..<min(x * 16 + 16, coarse.blocksX()) {
+                    for b: Int in 0..<coarse.blocksY() {
+                        fin alone = oneSided(fine, a, b, c)
+                        if alone == airBlock then continue
+                        coarse.setBlock(a, b, c, if alone == earthBlock then Block(alone)
+                            else alike.after(fine, a, b, c))
+                    }
+                }
+            }
+            for other in alike.regions then if regionPrint(other.at) == regionPrint(coarse.regions[at].at) {
+                coarse.regions[at] = other.clone()
+                break
+            }
+            alike.regions.add(coarse.regions[at].clone())
+        }
+    }
+    return take coarse
+}
+
+/** Makes [coarse] follow [fine] where [box] says that changed; answers what that changed in [coarse]. */
+func coarsen(fine: Field&, coarse: Field!, box: Reach&): Reach {
+    var after: Reach = .(max(box.lowI / 2 - 2, 0), max(box.lowJ / 2 - 2, 0), max(box.lowK / 2 - 2, 0),
+        min(box.highI / 2 + 2, coarse.cellsX), min(box.highJ / 2 + 2, coarse.cellsY),
+            min(box.highK / 2 + 2, coarse.cellsZ))
+    if !box.changed then return take after
+    var made: Array<MadeBlock> = []
+    for c: Int in (after.lowK >> 4)..(after.highK >> 4) {
+        for a: Int in (after.lowI >> 4)..(after.highI >> 4) {
+            if !coarse.has(a, c) then continue
+            for b: Int in (after.lowJ >> 4)..(after.highJ >> 4) {
+                fin alone = oneSided(fine, a, b, c)
+                made.add(.(a, b, c, if alone >= 0 then Block(alone) else newBlock()))
+            }
+        }
+    }
+    shareCoarse(fine, made)
+    for one in made {
+        fin block = settledBlock(one.block.clone())
+        if blockPrint(block.at) == blockPrint(coarse.blockAt(one.a, one.b, one.c)) then continue
+        coarse.setBlock(one.a, one.b, one.c, block)
+        after.changed = true
+    }
+    return take after
+}
+
+/** Fills the blocks of [made] that have samples from [fine], shared among tasks; all are done on return. */
+func shareCoarse(fine: Field&, made: Array<MadeBlock>&) {
+    fin tasks = tasksFor(made.size)
+    if tasks == 1 then return coarseBlocks(fine, made, 0, made.size)
+    for n: Int in 0..<tasks then coarseTask(fine, made, made.size * n / tasks, made.size * (n + 1) / tasks)
+}
+
+async func coarseTask(fine: Field&, made: Array<MadeBlock>&, first: Int, end: Int) {
+    coarseBlocks(fine, made, first, end)
+}
+
+func coarseBlocks(fine: Field&, made: Array<MadeBlock>&, first: Int, end: Int) {
+    for i: Int in first..<end then if made[i].block.at > earthBlock
+        then fillCoarse(fine, made[i].a, made[i].b, made[i].c, made[i].block.at)
+}
+
+/** Block ([a], [b], [c]) of the level after [fine]. */
+func coarseBlock(fine: Field&, a: Int, b: Int, c: Int): Block {
+    fin alone = oneSided(fine, a, b, c)
+    if alone >= 0 then return Block(alone)
+    let block = newBlock()
+    fillCoarse(fine, a, b, c, block.at)
+    return settledBlock(take block)
+}
+
+/** Writes the samples and the error of block ([a], [b], [c]) of the level after [fine] into the new block at [into]. */
+func fillCoarse(fine: Field&, a: Int, b: Int, c: Int, into: Long) {
+    fin size = (rimmedSide * rimmedSide * rimmedSide) as Long
+    fin memory = azAlloc(size * 4)
+    defer { azFree(memory) }
+    let first = memory as* Short^
+    let second = (memory + size * 2) as* Short^
+    fine.window(a * 32 - 2 * rim, b * 32 - 2 * rim, c * 32 - 2 * rim, rimmedSide, first, 2)
+    for i: Int in 0..<size as Int {
+        fin units = first[i] as Int
+        // What was too far for the finer level to know is still to be found out.
+        first[i] = (if units > -landBand && units < landBand then units / 2 else units) as Short
+        second[i] = first[i]
+    }
+    let data = blockData(into)
+    // Two cells more on either side: one here, for the block and a sample around it, one as the block is written.
+    for z: Int in 1..18 then for y: Int in 1..18 then for x: Int in 1..18 {
+        fin at = x + rimmedSide * (y + rimmedSide * z)
+        second[at] = foundOut(first, at) as Short
+    }
+    for z: Int in 0..<16 then for y: Int in 0..<16 then for x: Int in 0..<16 {
+        fin at = (x + rim) + rimmedSide * ((y + rim) + rimmedSide * (z + rim))
+        data[x + 16 * (y + 16 * z)] = foundOut(second, at) as Short
+    }
+    setBlockError(into, childError(fine, a, b, c) * 0.5 + lostDetail(fine, a, b, c, first, second))
+}
+
+/**
+ * [airBlock] or [earthBlock] if everything that block ([a], [b], [c]) of the next level is made from is that; else -1.
+ */
+func oneSided(fine: Field&, a: Int, b: Int, c: Int): Long {
+    fin first = fine.blockAt(min(a * 2, fine.blocksX() - 1), min(b * 2, fine.blocksY() - 1),
+        min(c * 2, fine.blocksZ() - 1))
+    if first > earthBlock then return -1
+    for z: Int in max(c * 2 - 1, 0)..min(c * 2 + 2, fine.blocksZ() - 1) {
+        for y: Int in max(b * 2 - 1, 0)..min(b * 2 + 2, fine.blocksY() - 1) {
+            for x: Int in max(a * 2 - 1, 0)..min(a * 2 + 2, fine.blocksX() - 1) {
+                if fine.blockAt(x, y, z) != first then return -1
+            }
+        }
+    }
+    return first
+}
+
+/** What is at [at], or, where that is not known, how far it is by its neighbours: 2 cells or more. */
+func foundOut(around: Short^, at: Int): Int {
+    fin units = around[at] as Int
+    if units > -landBand && units < landBand then return units
+    fin side = if units > 0 then 1 else -1
+    fin x = min(known(around[at - 1] as Int, side), known(around[at + 1] as Int, side))
+    fin y = min(known(around[at - rimmedSide] as Int, side), known(around[at + rimmedSide] as Int, side))
+    fin z = min(known(around[at - rimmedSide * rimmedSide] as Int, side),
+        known(around[at + rimmedSide * rimmedSide] as Int, side))
+    if min(x, min(y, z)) >= landBand then return units
+    return clampInt(farther(x, y, z), halfBand, landBand) * side
+}
+
+/** The largest error of the eight blocks that a coarser one is made from, in their cells. */
+func childError(fine: Field&, a: Int, b: Int, c: Int): Double {
+    var most: Double = 0.0
+    for z: Int in c * 2..min(c * 2 + 1, fine.blocksZ() - 1) {
+        for y: Int in b * 2..min(b * 2 + 1, fine.blocksY() - 1) {
+            for x: Int in a * 2..min(a * 2 + 1, fine.blocksX() - 1) {
+                fin off = blockError(fine.blockAt(x, y, z))
+                if off > most then most = off
+            }
+        }
+    }
+    return most
+}
+
+/**
+ * How far the surface moves where a level leaves out every second point, in its own cells: what those points hold,
+ * against the middle of the two beside them. [kept] are the points that stay; [spare] is room to work in.
+ */
+func lostDetail(fine: Field&, a: Int, b: Int, c: Int, kept: Short^, spare: Short^): Double {
+    var most = 0
+    var step = 1
+    for axis: Int in 0..<3 {
+        fine.window(a * 32 + (if axis == 0 then 1 else 0), b * 32 + (if axis == 1 then 1 else 0),
+            c * 32 + (if axis == 2 then 1 else 0), 16, spare, 2)
+        for z: Int in 0..<16 then for y: Int in 0..<16 then for x: Int in 0..<16 {
+            fin between = spare[x + 16 * (y + 16 * z)] as Int
+            // Only near the surface: elsewhere nothing is seen of it.
+            if between > landUnits || between < -landUnits then continue
+            fin at = (x + rim) + rimmedSide * ((y + rim) + rimmedSide * (z + rim))
+            fin low = kept[at] as Int
+            fin high = kept[at + step] as Int
+            if low <= -landBand || low >= landBand || high <= -landBand || high >= landBand then continue
+            fin off = (low + high - between) / 2
+            most = max(most, if off < 0 then -off else off)
+        }
+        step *= rimmedSide
+    }
+    return (most as Double) / (landUnits as Double)
+}
+
+test scope {
+    /** A field [cells] a side of the distances [far] tells, in metres. */
+    func fieldOf(cells: Int, cell: Double, far: (Double, Double, Double) -> Double): Field {
+        fin half = (cells as Double) * cell * 0.5
+        var field = emptyField(cells, cells, cells, cell, .(-half, -half, -half), false)
+        for i: Int in 0..<field.regions.size then field.regions[i] = newRegion(field.blocksY())
+        for c: Int in 0..<field.blocksZ() then for b: Int in 0..<field.blocksY()
+            then for a: Int in 0..<field.blocksX() {
+            let block = newBlock()
+            let data = blockData(block.at)
+            for z: Int in 0..<16 then for y: Int in 0..<16 then for x: Int in 0..<16 {
+                data[x + 16 * (y + 16 * z)] = bandedUnits(far(field.worldX(a * 16 + x), field.worldY(b * 16 + y),
+                    field.worldZ(c * 16 + z)) / cell) as Short
+            }
+            field.setBlock(a, b, c, settledBlock(take block))
+        }
+        return take field
+    }
+
+    /** The points where two fields of one size differ. */
+    func differences(one: Field&, other: Field&): Int {
+        var count = 0
+        for k: Int in 0..one.cellsZ then for j: Int in 0..one.cellsY then for i: Int in 0..one.cellsX
+            then if one.units(i, j, k) != other.units(i, j, k) then count++
+        return count
+    }
+}
+
+test "a slope is the same at every level" {
+    var field = fieldOf(128, 1.0, { x, y, z -> y * 0.8 - x * 0.48 + z * 0.36 - 0.3 })
+    for level: Int in 1..2 {
+        field = coarser(field)
+        for z: Int in -5..5 then for x: Int in -5..5 {
+            fin at = ((x as Double) * 0.48 - (z as Double) * 0.36 + 0.3) / 0.8
+            for up: Int in -8..8 {
+                fin far = (up as Double) * 0.8
+                fin off = field.sample(x as Double, at + (up as Double), z as Double) - far
+                // Farther than a third of a cell, points come in that the first level knew nothing of.
+                assert magnitude(off) < (if magnitude(far) < field.cell * 0.3 then field.cell * 0.01
+                    else 1.0) panic "Level ${level} is ${off} off, ${up} m from the surface"
+            }
+        }
+    }
+    assert blockError(field.blockAt(0, 0, 0)) < 0.002 panic "A slope loses nothing"
+}
+
+test "a level says how far it is off a ball" {
+    var field = fieldOf(128, 1.0, { x, y, z -> sqrt(x * x + y * y + z * z) - 40.0 })
+    for level: Int in 1..3 {
+        field = coarser(field)
+        var said: Double = 0.0
+        for c: Int in 0..<field.blocksZ() then for b: Int in 0..<field.blocksY() then for a: Int in 0..<field.blocksX()
+            then said = higher(said, blockError(field.blockAt(a, b, c)) * field.cell)
+        var off: Double = 0.0
+        for i: Int in 0..<400 {
+            fin angle = (i as Double) * 2.399963
+            fin y = (i as Double) / 200.0 - 0.9975
+            fin flat = sqrt(1.0 - y * y)
+            off = higher(off, magnitude(field.sample(cos(angle) * flat * 40.0, y * 40.0, sin(angle) * flat * 40.0)))
+        }
+        assert off < field.cell * 0.1 panic "Level ${level} is ${off} m off"
+        assert said > off * 0.3 && said < off * 4.0 panic "Level ${level} says ${said} m, and is ${off} m off"
+    }
+}
+
+test "a change makes the levels that building them anew makes" {
+    var levels: Array<Field> = [startingField(256, 96, 256, 1.0, bottom: false)]
+    for level: Int in 1..<levelCount(256, 256) then levels.add(coarser(levels[level - 1]))
+    assert levels.size == 3 panic "256 cells have ${levels.size} levels"
+    for i: Int in 0..<14 {
+        fin tool = when i % 3 {
+            0 -> "raise"
+            1 -> "dig"
+            else -> "smooth"
+        }
+        fin x = ((i * 37) % 200 - 100) as Double
+        fin z = ((i * 71) % 240 - 120) as Double
+        let first: Field! = levels[0]
+        var box = brushField(first, tool, .(x, 0.0, z), 14.0, 1.2, 0.8, 0.0, .(), .(0.0, 1.0, 0.0))
+        for level: Int in 1..<levels.size {
+            fin fine = levels[level - 1].clone()
+            let coarse: Field! = levels[level]
+            box = coarsen(fine, coarse, box)
+        }
+    }
+    for level: Int in 1..<levels.size {
+        fin anew = coarser(levels[level - 1])
+        fin count = differences(levels[level], anew)
+        assert count == 0 panic "Level ${level} differs at ${count} points"
+        for at: Int in 0..<anew.regions.size {
+            fin same = regionPrint(anew.regions[at].at) == regionPrint(levels[level].regions[at].at)
+            assert same panic "Region ${at} of level ${level} has another print"
+        }
+    }
+}
+
+test "a large flat land costs next to nothing at any level" {
+    var field = startingField(4096, 256, 4096, 1.0, bottom: false)
+    var levels = 1
+    while levels < levelCount(4096, 4096) {
+        field = coarser(field)
+        levels++
+        fin middle = field.regions[field.regionOf(field.blocksX() / 2 - 1, field.blocksZ() / 2 - 1)].at
+        assert field.regions[0].at == middle || field.regions.size < 9 panic "Level ${levels} holds regions of its own"
+    }
+    assert levels == 7 && field.cellsX == 64 panic "It ends with ${field.cellsX} cells after ${levels} levels"
+    assert magnitude(field.sample(100.0, 0.0, 100.0)) < 0.001 panic "Its ground is not at 0"
+}

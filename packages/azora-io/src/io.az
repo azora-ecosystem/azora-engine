@@ -216,11 +216,15 @@ func writeTextFile(path: String, content: String): Bool {
     // clashed with the compiler runtime's own declaration of it at link time.
     fin written = fputs(content, stream) >= 0
     fin closed = fclose(stream) == 0
-    if !written || !closed {
+    return putInPlace(temporary, path, written && closed)
+}
+
+/** Ends an atomic write: [temporary] becomes [path] if it is [whole], and is gone either way. */
+func putInPlace(temporary: String, path: String, whole: Bool): Bool {
+    if !whole {
         remove(temporary)
         return false
     }
-
     // C rename replaces atomically on POSIX when both paths share a directory.
     // Removing first is a compatibility fallback for platforms that reject an
     // existing destination.
@@ -229,6 +233,17 @@ func writeTextFile(path: String, content: String): Bool {
     if rename(temporary, path) == 0 then return true
     remove(temporary)
     return false
+}
+
+/** Removes a file; false if there was none, or it could not be. */
+func removeFile(path: String): Bool = remove(path) == 0
+
+/** Whether there is a file to read at [path]. */
+func fileExists(path: String): Bool {
+    fin stream = fopen(path, "rb")
+    if stream == 0 then return false
+    fclose(stream)
+    return true
 }
 
 impl Blob {
@@ -334,14 +349,16 @@ impl Blob {
 /**
  * Writes [size] raw bytes from [bytes] to [path], replacing it. Text files go
  * through [writeTextFile]; this is for binary data (a 16-bit heightmap tile)
- * that holds zero bytes a C string would stop at.
+ * that holds zero bytes a C string would stop at. As there, a write that fails
+ * leaves the previous file as it was.
  */
 func writeBinaryFile(path: String, bytes: Long, size: Long): Bool {
-    fin stream = fopen(path, "wb")
+    fin temporary = path + ".tmp"
+    fin stream = fopen(temporary, "wb")
     if stream == 0 then return false
     fin written = fwrite(bytes, 1, size, stream) == size
     fin closed = fclose(stream) == 0
-    return written && closed
+    return putInPlace(temporary, path, written && closed)
 }
 
 // ── Fingerprints ────────────────────────────────────────────────────────

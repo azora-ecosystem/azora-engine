@@ -94,9 +94,17 @@ func foliageVertex(
     u: @Uniform(1) FoliageU
     ground: @ReadOnlyStorage(2) Float
 ): FoliageVertex {
-    fin plant: Float4 = plants[iid]
+    var plant: Float4 = plants[iid]
+    var height: Float = plant.z
+    if u.options.x < 0.0 {
+        // It comes with its height; its size and turn share the last number.
+        plant.z = floor(plant.w) / 256.0
+        plant.w = fract(plant.w)
+    } else {
+        height = plantedHeight(plant.xy, ground, u)
+    }
     fin seed: Float = plant.w
-    var root: Float3 = (u.terrain * Float4(plant.x, plantedHeight(plant.xy, ground, u), plant.y, 1.0)).xyz
+    var root: Float3 = (u.terrain * Float4(plant.x, height, plant.y, 1.0)).xyz
     fin distance: Float = length(root.xz - u.eye.xz)
     fin lod: Int = Int(u.options.w)
     fin fir: Bool = u.options.z > 0.5
@@ -147,13 +155,13 @@ func foliageVertex(
         fin angle: Float = turn + Float(blade) * 2.3999632
         fin side: Float2 = circle(angle)
         fin bend: Float2 = Float2(-side.y, side.x)
-        var height: Float = plant.z * (0.66 + 0.3 * fract(seed * 3.79 + Float(blade) * 0.41))
+        var tall: Float = plant.z * (0.66 + 0.3 * fract(seed * 3.79 + Float(blade) * 0.41))
         // Grass shrinks away over the last share (u.shape.y) of its view distance (u.shape.x).
-        height *= 1.0 - smoothstep(u.shape.x * (1.0 - u.shape.y), u.shape.x, distance)
+        tall *= 1.0 - smoothstep(u.shape.x * (1.0 - u.shape.y), u.shape.x, distance)
         var width: Float = plant.z * ((if lod == 0 then 0.12 else 0.16))
-        var p: Float2 = if v == 2 then bend * height * 0.23 + wind * height * 0.31 else side * width * ((if v == 0 then -1.0 else 1.0))
+        var p: Float2 = if v == 2 then bend * tall * 0.23 + wind * tall * 0.31 else side * width * ((if v == 0 then -1.0 else 1.0))
         p += bend * plant.z * Float(blade) * 0.13
-        offset = Float3(p.x, (if v == 2 then height else 0.0), p.y)
+        offset = Float3(p.x, (if v == 2 then tall else 0.0), p.y)
         n = normalize(Float3(bend.x, 0.9, bend.y))
         var deep: Float3 = mix(Float3(0.11, 0.23, 0.055), Float3(0.19, 0.31, 0.08), Float(seed))
         fin tip: Float3 = mix(Float3(0.23, 0.37, 0.09), Float3(0.36, 0.45, 0.14), Float(seed))

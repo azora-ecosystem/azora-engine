@@ -341,6 +341,9 @@ AZORA_RENDERER=vulkan AZORA_HEADLESS=1 AZORA_WINDOW_SIZE=640x384 \
   bash tools/build.sh templates/game run
 ```
 
+With Metal a window does open. `AZORA_WINDOW_BEHIND=1` opens it behind all others and
+leaves the keyboard where it is, so that tests can run on a desk in use.
+
 If a build fails, run `check` first and inspect the resolver output for the
 selected entry file and package paths. For Metal shader errors, inspect
 `.azora-build/shaders.log`. If the compiler cannot build a cached package

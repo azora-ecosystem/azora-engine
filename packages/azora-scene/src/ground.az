@@ -17,6 +17,7 @@
 module engine.scene.ground
 
 import std.math
+import std.container.map
 import std.reflection
 import std.traits::Clone
 import engine.core
@@ -51,6 +52,22 @@ pack GroundAsk derives Clone {
     var frame: Int = -1
 }
 
+/** A line in the plan through (`x`, `z`) that no cut and no bank goes beyond: towards (`dx`, `dz`), 1 m long. */
+pack GroundWall derives Clone {
+    var x: Double = 0.0
+    var z: Double = 0.0
+    var dx: Double = 0.0
+    var dz: Double = 0.0
+}
+
+impl GroundWall {
+    prop &.stands: Bool = self.dx != 0.0 || self.dz != 0.0
+
+    /** How far a place is from it, below zero beyond it. */
+    func &.before(x: Double, z: Double): Double =
+        if self.stands then (self.x - x) * self.dx + (self.z - z) * self.dz else 1.0e9
+}
+
 /**
  * A straight piece of something long that stands on the land: the middle of its
  * surface from (`x0`, `y0`, `z0`) to (`x1`, `y1`, `z1`), in world metres.
@@ -76,6 +93,11 @@ pack GroundStrip derives Clone {
     var bed: Double = 0.35
     /** Whether the land is cut and filled for it. A bridge leaves the land as it is. */
     var cuts: Bool = true
+    /** How much the banks beside it rise or fall for each metre away from it, as far as [blend]; steeper beyond. */
+    var slope: Double = 0.5
+    /** Where the land is left standing beside it and beyond, behind it and ahead: the mouths of tunnels. */
+    var behind: GroundWall = .()
+    var ahead: GroundWall = .()
 }
 
 /** A round place on the land, level, with an open middle where `inner` is not zero. */
@@ -88,6 +110,38 @@ pack GroundDisc derives Clone {
     var inner: Double = 0.0
     var blend: Double = 35.0
     var bed: Double = 0.35
+    var slope: Double = 0.5
+}
+
+/**
+ * A straight piece of a tunnel: the middle of the surface in it from (`x0`, `y0`, `z0`)
+ * to (`x1`, `y1`, `z1`), in world metres. The land around it stays.
+ */
+pack GroundTube derives Clone {
+    var x0: Double
+    var y0: Double
+    var z0: Double
+    var x1: Double
+    var y1: Double
+    var z1: Double
+    /** The way to its right, seen along it, in plan. */
+    var rightX: Double
+    var rightZ: Double
+    /** How far its walls are from its middle. */
+    var left: Double
+    var right: Double
+    /** From the surface to the highest point of its vault. */
+    var height: Double = 6.5
+    /** How far under its surface the land is taken out. */
+    var bed: Double = 0.35
+}
+
+/** A rectangle of the plan, in world metres. */
+pack GroundArea derives Clone {
+    var x0: Double
+    var z0: Double
+    var x1: Double
+    var z1: Double
 }
 
 /** A triangle of a surface, (x0, y0, z0) to (x2, y2, z2), as plain numbers: one allocation a triangle, not four. */
@@ -123,7 +177,10 @@ pack GroundLayer derives Clone {
     var name: String = ""
     var strips: Array<GroundStrip> = []
     var discs: Array<GroundDisc> = []
+    var tubes: Array<GroundTube> = []
+    /** Where [strips] are; and [tubes], where there are any. */
     var grid: GroundGrid = .()
+    var tubeGrid: GroundGrid = .()
     var paving: PavedGround = .()
     /** Whether [paving] was made too: it is only for who asks. */
     var paved: Bool = false
@@ -132,6 +189,11 @@ pack GroundLayer derives Clone {
     /** For the source: what it last looked at. */
     var stamp: Long = -1
     var frame: Int = -1
+}
+
+impl GroundLayer {
+    /** Whether there is nothing in it. */
+    prop &.bare: Bool = self.strips.size == 0 && self.discs.size == 0 && self.tubes.size == 0
 }
 
 /** Everything that stands on a world's land. Kept by [refreshGround]. */
@@ -150,7 +212,7 @@ impl Ground {
 
     /** Whether nothing stands on the land. */
     prop &.bare: Bool {
-        for layer in self.layers then if layer.strips.size > 0 || layer.discs.size > 0 then return false
+        for layer in self.layers then if !layer.bare then return false
         return true
     }
 
@@ -161,7 +223,7 @@ impl Ground {
     prop &.layout: Long {
         var print: Fingerprint = .()
         for layer in self.layers {
-            if layer.strips.size == 0 && layer.discs.size == 0 then continue
+            if layer.bare then continue
             print.addText(layer.name)
             print.add(layer.layout)
         }
@@ -235,17 +297,171 @@ func groundGrid(cells: Array<Int>&): GroundGrid {
     return take grid
 }
 
+/** Beyond the reach of a bank it is a wall, and this far on nothing of it is left. */
+inline fin bankEnd: Double = 24.0
+
+func areaAround(x0: Double, z0: Double, x1: Double, z1: Double, reach: Double): GroundArea =
+    .((if x0 < x1 then x0 else x1) - reach, (if z0 < z1 then z0 else z1) - reach,
+      (if x0 > x1 then x0 else x1) + reach, (if z0 > z1 then z0 else z1) + reach)
+
+/** The part of the plan where a thing may change the land. */
+func stripArea(strip: GroundStrip&): GroundArea = areaAround(strip.x0, strip.z0, strip.x1, strip.z1,
+    strip.blend + (if strip.left > strip.right then strip.left else strip.right) + bankEnd)
+
+func discArea(disc: GroundDisc&): GroundArea =
+    areaAround(disc.x, disc.z, disc.x, disc.z, disc.radius + disc.blend + bankEnd)
+
+func tubeArea(tube: GroundTube&): GroundArea = areaAround(tube.x0, tube.z0, tube.x1, tube.z1,
+    (if tube.left > tube.right then tube.left else tube.right) + bankEnd)
+
+func addCells(cells: Array<Int>!, area: GroundArea&) {
+    cells.add(groundCellOf(area.x0))
+    cells.add(groundCellOf(area.x1))
+    cells.add(groundCellOf(area.z0))
+    cells.add(groundCellOf(area.z1))
+}
+
 /** Files the layer's strips under the squares their cuts reach. */
 func indexStrips(layer: GroundLayer!) {
     var cells: Array<Int> = []
-    for strip in layer.strips {
-        fin reach = strip.blend + (if strip.left > strip.right then strip.left else strip.right) + 24.0
-        cells.add(groundCellOf((if strip.x0 < strip.x1 then strip.x0 else strip.x1) - reach))
-        cells.add(groundCellOf((if strip.x0 > strip.x1 then strip.x0 else strip.x1) + reach))
-        cells.add(groundCellOf((if strip.z0 < strip.z1 then strip.z0 else strip.z1) - reach))
-        cells.add(groundCellOf((if strip.z0 > strip.z1 then strip.z0 else strip.z1) + reach))
-    }
+    for strip in layer.strips then addCells(cells, stripArea(strip))
     layer.grid = groundGrid(cells)
+}
+
+/**
+ * Files the layer's tubes too, and leaves the land standing where strips run into one: the mouth of a tunnel is a
+ * wall, not a bank. Comes after [indexStrips].
+ */
+func indexTubes(layer: GroundLayer!) {
+    if layer.tubes.size == 0 {
+        layer.tubeGrid = .()
+        return
+    }
+    var cells: Array<Int> = []
+    for tube in layer.tubes then addCells(cells, tubeArea(tube))
+    layer.tubeGrid = groundGrid(cells)
+    for i: Int in 0..<layer.tubes.size {
+        fin tube = layer.tubes[i].clone()
+        fin length = sqrt((tube.x1 - tube.x0) * (tube.x1 - tube.x0) + (tube.z1 - tube.z0) * (tube.z1 - tube.z0))
+        if length < 0.000001 then continue
+        fin dx = (tube.x1 - tube.x0) / length
+        fin dz = (tube.z1 - tube.z0) / length
+        wallStrips(layer, .(tube.x0, tube.z0, dx, dz))
+        wallStrips(layer, .(tube.x1, tube.z1, -dx, -dz))
+    }
+}
+
+func endsAt(x: Double, z: Double, wall: GroundWall&): Bool = absValue(x - wall.x) + absValue(z - wall.z) < 0.25
+
+/** Puts [wall] before all strips that lead up to it, one after the other, from as far as their banks reach. */
+func wallStrips(layer: GroundLayer!, wall: GroundWall&) {
+    var at = wall.clone()
+    var left = bankEnd * 2.0
+    var last = -1
+    while left > 0.0 {
+        var next = -1
+        for item in groundNear(layer.grid, .(at.x, at.z, at.x, at.z)) {
+            fin strip = layer.strips[item].&
+            if item != last && strip.cuts && (endsAt(strip.x0, strip.z0, at) || endsAt(strip.x1, strip.z1, at))
+                then next = item
+        }
+        if next < 0 then return
+        let strip: GroundStrip! = layer.strips[next]
+        if last < 0 then left = strip.blend + bankEnd
+        fin forward = endsAt(strip.x1, strip.z1, at)
+        if forward then strip.ahead = wall.clone() else strip.behind = wall.clone()
+        left -= sqrt((strip.x1 - strip.x0) * (strip.x1 - strip.x0) + (strip.z1 - strip.z0) * (strip.z1 - strip.z0))
+        at.x = if forward then strip.x0 else strip.x1
+        at.z = if forward then strip.z0 else strip.z1
+        last = next
+    }
+}
+
+/** What [grid] has filed under the squares of [area], each thing once and in order. More than that may be there. */
+func groundNear(grid: GroundGrid&, area: GroundArea&): Array<Int> {
+    var found: Array<Int> = []
+    if grid.starts.size == 0 then return take found
+    for z: Int in groundCellOf(area.z0)..groundCellOf(area.z1) {
+        for x: Int in groundCellOf(area.x0)..groundCellOf(area.x1) {
+            fin bucket = groundBucketAt(x, z)
+            for k: Int in grid.starts[bucket]..<grid.starts[bucket + 1] {
+                // Kept in order: a bucket's things are, so nearly all go to the end.
+                fin item = grid.items[k]
+                var at = found.size
+                while at > 0 && found[at - 1] > item then at--
+                if at > 0 && found[at - 1] == item then continue
+                found.add(item)
+                for i: Int in 0..<found.size - 1 - at then found[found.size - 1 - i] = found[found.size - 2 - i]
+                found[at] = item
+            }
+        }
+    }
+    return take found
+}
+
+func areasMeet(a: GroundArea&, b: GroundArea&): Bool = a.x0 <= b.x1 && a.x1 >= b.x0 && a.z0 <= b.z1 && a.z1 >= b.z0
+
+// ── What changed ────────────────────────────────────────────────────────
+
+func stripPrint(strip: GroundStrip&): Long {
+    var print: Fingerprint = .()
+    for value in [strip.x0, strip.y0, strip.z0, strip.x1, strip.y1, strip.z1, strip.rightX, strip.rightZ, strip.left,
+        strip.right, strip.fall, strip.blend, strip.bed, strip.slope, strip.behind.x, strip.behind.z, strip.behind.dx,
+        strip.behind.dz, strip.ahead.x, strip.ahead.z, strip.ahead.dx, strip.ahead.dz] then print.addReal(value)
+    return print.value
+}
+
+func discPrint(disc: GroundDisc&): Long {
+    var print: Fingerprint = .()
+    for value in [disc.x, disc.y, disc.z, disc.radius, disc.inner, disc.blend, disc.bed, disc.slope]
+        then print.addReal(value)
+    return print.value
+}
+
+func tubePrint(tube: GroundTube&): Long {
+    var print: Fingerprint = .()
+    for value in [tube.x0, tube.y0, tube.z0, tube.x1, tube.y1, tube.z1, tube.rightX, tube.rightZ, tube.left, tube.right,
+        tube.height, tube.bed] then print.addReal(value)
+    return print.value
+}
+
+/** Each thing of [ground] that changes the land, once: its print, and where it does. */
+func groundPieces(ground: Ground&): HashMap<Long, GroundArea> {
+    var pieces: HashMap<Long, GroundArea> = .()
+    for layer in ground.layers {
+        for strip in layer.strips then if strip.cuts then pieces.put(stripPrint(strip), stripArea(strip))
+        for disc in layer.discs then pieces.put(discPrint(disc), discArea(disc))
+        for tube in layer.tubes then pieces.put(tubePrint(tube), tubeArea(tube))
+    }
+    return take pieces
+}
+
+/** Another value once [ground] has something else within [area] that covers the land. */
+func groundPrint(ground: Ground&, area: GroundArea&): Long {
+    var print: Fingerprint = .()
+    for layer in ground.layers {
+        for item in groundNear(layer.grid, area) {
+            fin strip = layer.strips[item].&
+            if areasMeet(stripArea(strip), area) then print.add(stripPrint(strip))
+        }
+        for disc in layer.discs then if areasMeet(discArea(disc), area) then print.add(discPrint(disc))
+    }
+    return print.value
+}
+
+/**
+ * Where the land is no longer as [after] asks if it was made for [before]: around everything that only one of the
+ * two has. The land everywhere else stays as it is.
+ */
+func groundChanges(before: Ground&, after: Ground&): Array<GroundArea> =
+    pieceChanges(groundPieces(before), groundPieces(after))
+
+/** The same from what [groundPieces] gave for each. */
+func pieceChanges(before: HashMap<Long, GroundArea>&, after: HashMap<Long, GroundArea>&): Array<GroundArea> {
+    var areas: Array<GroundArea> = []
+    before.forEach([areas.!, after.&] { print, area -> if !after.containsKey(print) then areas.add(area.clone()) })
+    after.forEach([areas.!, before.&] { print, area -> if !before.containsKey(print) then areas.add(area.clone()) })
+    return take areas
 }
 
 /** Files the triangles that are driven on, so [pavedHeight] and [castPaving] find them. */
@@ -628,4 +844,40 @@ test "a world nobody builds in has bare ground" {
     gradeGround(image, mat4Scale(200.0, 100.0, 200.0), borrowResource<Ground>(world))
     assert heightAt(image, 0, 0) == 0.0 panic "and the land is its own"
     assert !groundCovered(borrowResource<Ground>(world), 0.0, 0.0, 0.0, 1.0) panic "all of it free for plants"
+}
+
+test "a changed ground names what it left and what it reached, and nothing else" {
+    var before = roadThrough(-5.0)
+    before.layers[0].strips.add(.(500.0, 0.0, 0.0, 600.0, 0.0, 0.0, 0.0, 1.0, 4.0, 4.0))
+    before.layers[0].strips.add(.(500.0, 9.0, 300.0, 600.0, 9.0, 300.0, 0.0, 1.0, 4.0, 4.0, cuts: false))
+    var after = before.clone()
+    assert groundChanges(before, after).size == 0 panic "nothing changed"
+    let moved: GroundStrip! = after.layers[0].strips[1]
+    moved.z0 = 40.0
+    let deck: GroundStrip! = after.layers[0].strips[2]
+    deck.y0 = 12.0
+    fin areas = groundChanges(before, after)
+    assert areas.size == 2 panic "a moved road is ${areas.size} areas: a bridge does not touch the land"
+    for area in areas then assert area.x0 > 400.0 && area.x1 < 700.0 panic "the road that stayed is named too"
+    assert groundChanges(.(), after).size == 2 panic "at first everything is new"
+}
+
+test "a tunnel's mouth is a wall for all that leads up to it" {
+    var layer: GroundLayer = .("test")
+    for i: Int in 0..<10
+        then layer.strips.add(.((i * 10) as Double - 50.0, 0.0, 0.0, (i * 10) as Double - 40.0, 0.0, 0.0,
+        0.0, 1.0, 5.0, 5.0))
+    layer.strips.add(.(150.0, 0.0, 0.0, 100.0, 0.0, 0.0, 0.0, -1.0, 5.0, 5.0))
+    layer.strips.add(.(0.0, 0.0, 900.0, 50.0, 0.0, 900.0, 0.0, 1.0, 5.0, 5.0))
+    layer.tubes.add(.(50.0, 0.0, 0.0, 100.0, 0.0, 0.0, 0.0, 1.0, 6.0, 6.0))
+    indexStrips(layer)
+    indexTubes(layer)
+    fin last = layer.strips[9].&
+    assert last.ahead.stands && !last.behind.stands panic "the road into it ends at a wall"
+    assert near(last.ahead.before(45.0, 3.0), 5.0) && near(last.ahead.before(52.0, -30.0), -2.0) panic "at its mouth"
+    assert layer.strips[5].ahead.stands && !layer.strips[1].ahead.stands panic "as far back as the banks reach"
+    assert layer.strips[10].ahead.stands &&
+        near(layer.strips[10].ahead.before(101.0, 0.0), 1.0) panic "so on the other side"
+    assert !layer.strips[11].ahead.stands && !layer.strips[11].behind.stands panic "a road elsewhere has none"
+    assert groundNear(layer.grid, .(-60.0, -10.0, 160.0, 10.0)).size == 11 panic "all of one road is near it"
 }

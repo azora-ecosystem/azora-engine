@@ -1,0 +1,219 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0.
+ */
+
+/** A sculpted land as plants see it: they stand on its top, wherever that is not too steep. */
+module engine.landscape.plants
+
+import engine.core
+import engine.foliage.land
+import engine.landscape.block
+import engine.landscape.brushes
+import engine.landscape.field
+import engine.landscape.land
+import engine.math
+import engine.math.mat
+import std.math
+
+/**
+ * The matrix that takes the plan of [land], from -0.5 to 0.5 each way, and its heights where [model] takes the land.
+ */
+func landPlan(land: Land&, model: Mat4&): Mat4 {
+    fin field = land.file.field.&
+    fin width = (field.cellsX as Double) * field.cell
+    fin depth = (field.cellsZ as Double) * field.cell
+    var plan = mat4Identity()
+    plan.m00 = width
+    plan.m22 = depth
+    plan.m03 = field.originX + width * 0.5
+    plan.m23 = field.originZ + depth * 0.5
+    return mat4Mul(model.clone(), plan)
+}
+
+/** The highest ground in column ([i], [k]) of the grid, in cells from its bottom; -1 if there is none. */
+func columnTop(field: Field&, i: Int, k: Int): Double {
+    fin a = i >> 4
+    fin c = k >> 4
+    fin column = (i & 15) + 256 * (k & 15)
+    var above = landBand
+    var b = field.blocksY() - 1
+    while b >= 0 {
+        fin at = field.blockAt(a, b, c)
+        if at == earthBlock then return (b * 16 + 16) as Double - 0.5
+        if at != airBlock {
+            let samples = blockData(at)
+            var j = 15
+            while j >= 0 {
+                fin here = samples[column + 16 * j] as Int
+                if here <= 0 then return (b * 16 + j) as Double - (here as Double) / ((above - here) as Double)
+                above = here
+                j--
+            }
+        } else {
+            above = landBand
+        }
+        b--
+    }
+    return -1.0
+}
+
+impl FoliageLand for Land {
+    func &.foliageGrid(plan: Mat4&, spacing: Double): FoliageGrid {
+        fin width = foliageWidth(plan)
+        fin length = foliageLength(plan)
+        fin columns = clampInt(ceil(width / spacing) as Int, 1, 4096)
+        fin rows = clampInt(ceil(length / spacing) as Int, 1, 4096)
+        return .(columns, rows, 1.0 / (columns as Double), 1.0 / (rows as Double), width, length)
+    }
+
+    func &.foliageSource(): Long = mixed(self.file.id as Long, self.levels.size as Long)
+
+    func &.foliageRevision(): Long = self.revision
+
+    /** The finest level all of whose regions there are ready. */
+    func &.foliageForm(tile: FoliageBounds&): Int {
+        for level: Int in 0..<self.levels.size then if blocksUnder(self, level, tile).ready then return level
+        return -1
+    }
+
+    func &.foliageMark(tile: FoliageBounds&, form: Int): Long {
+        if form < 0 then return 0
+        fin field = self.levels[form].cut.&
+        fin under = blocksUnder(self, form, tile)
+        var print = form as Long
+        for c: Int in (under.c0 >> 4)..(under.c1 >> 4) then for a: Int in (under.a0 >> 4)..(under.a1 >> 4)
+            then print = mixed(print, regionPrint(field.regions[a + field.regionsX() * c].at))
+        return print
+    }
+
+    func &.foliagePrint(tile: FoliageBounds&, form: Int): Long {
+        if form < 0 then return 0
+        fin field = self.levels[form].cut.&
+        fin under = blocksUnder(self, form, tile)
+        var print = form as Long
+        for c: Int in under.c0..under.c1 then for a: Int in under.a0..under.a1 then for b: Int in 0..<field.blocksY()
+            then print = mixed(print, blockPrint(field.blockAt(a, b, c)))
+        return print
+    }
+
+    /** Between the tops of the four columns around it. */
+    func &.foliagePlace(form: Int, x: Double, z: Double): FoliagePlace {
+        fin whole = self.file.field.&
+        fin field = self.levels[form].cut.&
+        fin gx = clampReal((x + 0.5) * (whole.cellsX as Double) * whole.cell / field.cell, 0.0, field.cellsX as Double)
+        fin gz = clampReal((z + 0.5) * (whole.cellsZ as Double) * whole.cell / field.cell, 0.0, field.cellsZ as Double)
+        fin i = min(gx as Int, field.cellsX - 1)
+        fin k = min(gz as Int, field.cellsZ - 1)
+        fin near = columnTop(field, i, k)
+        fin right = columnTop(field, i + 1, k)
+        fin far = columnTop(field, i, k + 1)
+        fin across = columnTop(field, i + 1, k + 1)
+        if lower(lower(near, right), lower(far, across)) < 0.0 then return .(found: false)
+        fin fx = gx - (i as Double)
+        fin fz = gz - (k as Double)
+        fin riseX = (right - near) * (1.0 - fz) + (across - far) * fz
+        fin riseZ = (far - near) * (1.0 - fx) + (across - right) * fx
+        fin top = near + (right - near) * fx + (far - near) * fz + (across - right - far + near) * fx * fz
+        // A cell is so much of the plan, and as high as it is wide.
+        return .(field.originY + top * field.cell, riseX * (whole.cellsX as Double) * whole.cell,
+            riseZ * (whole.cellsZ as Double) * whole.cell)
+    }
+
+    /** From a few places in it, and some more for what is between them. */
+    func &.foliageRise(tile: FoliageBounds&, form: Int): Double {
+        var low: Double = 1.0e30
+        var high: Double = -1.0e30
+        for at: Int in 0..<25 {
+            fin place = self.foliagePlace(form, tile.x0 + (tile.x1 - tile.x0) * ((at % 5) as Double) * 0.25,
+                tile.z0 + (tile.z1 - tile.z0) * ((at / 5) as Double) * 0.25)
+            if !place.found then continue
+            low = lower(low, place.height)
+            high = higher(high, place.height)
+        }
+        return if high < low then 0.0 else (high - low) * 1.25
+    }
+}
+
+/** Blocks of a level, from the first through the last, and whether all of them are ready. */
+pack BlocksUnder {
+    var a0: Int
+    var c0: Int
+    var a1: Int
+    var c1: Int
+    var ready: Bool = true
+}
+
+/** The columns of [level]'s blocks that the heights in [tile] are read from. */
+func blocksUnder(land: Land&, level: Int, tile: FoliageBounds&): BlocksUnder {
+    fin whole = land.file.field.&
+    fin field = land.levels[level].cut.&
+    fin wide = (whole.cellsX as Double) * whole.cell / field.cell
+    fin deep = (whole.cellsZ as Double) * whole.cell / field.cell
+    var under: BlocksUnder = .(
+        clampInt(((tile.x0 + 0.5) * wide) as Int, 0, field.cellsX) >> 4,
+        clampInt(((tile.z0 + 0.5) * deep) as Int, 0, field.cellsZ) >> 4,
+        clampInt(((tile.x1 + 0.5) * wide) as Int + 1, 0, field.cellsX) >> 4,
+        clampInt(((tile.z1 + 0.5) * deep) as Int + 1, 0, field.cellsZ) >> 4)
+    for c: Int in (under.c0 >> 4)..(under.c1 >> 4) then for a: Int in (under.a0 >> 4)..(under.a1 >> 4)
+        then if field.regions[a + field.regionsX() * c].at == 0 then under.ready = false
+    return take under
+}
+
+test scope {
+    /** A tile of [size] metres around a place of a land [side] metres wide. */
+    func tileAround(x: Double, z: Double, size: Double, side: Double): FoliageBounds =
+        .((x - size * 0.5) / side, (z - size * 0.5) / side, (x + size * 0.5) / side, (z + size * 0.5) / side)
+
+    func plantedLand(): Land {
+        var field = startingField(600, 96, 600, 1.0, bottom: false)
+        brushField(field, "raise", .(40.0, 0.0, -30.0), 60.0, 14.0, 1.0, 0.0, .(), .(0.0, 1.0, 0.0))
+        return landFrom(1, "Hills", "/tmp/azora-land-test-plants", take field)
+    }
+}
+
+test "plants stand on the land, on every level of it" {
+    fin land = plantedLand()
+    for level: Int in 0..2 {
+        fin field = land.levels[level].cut.&
+        for i: Int in 0..<80 {
+            fin x = (i * 3 - 90) as Double + 0.4
+            fin z = (i * 2 - 110) as Double + 0.7
+            fin place = land.foliagePlace(level, x / 600.0, z / 600.0)
+            fin hit = field.raycast(x, 80.0, z, 0.0, -1.0, 0.0, 200.0)
+            assert place.found && hit.found panic "No land at ${x}, ${z}"
+            fin off = magnitude(place.height - hit.point.y)
+            assert off < 0.02 * field.cell panic "At level ${level} a plant is ${off} m off at ${x}, ${z}"
+            // Its slope is what the surface's own way up says.
+            fin rise = length(place.riseX / 600.0, 0.0, place.riseZ / 600.0)
+            fin told = length(hit.normal.x, 0.0, hit.normal.z) / hit.normal.y
+            assert magnitude(rise - told) < 0.06 panic "It rises ${told}, and plants are told ${rise}"
+        }
+    }
+    fin model = mat4Identity()
+    fin plan = landPlan(land, model)
+    fin at = plan.transformPoint(.(40.0 / 600.0, 3.0, -30.0 / 600.0))
+    assert magnitude(at.x - 40.0) + magnitude(at.y - 3.0) +
+        magnitude(at.z + 30.0) < 0.001 panic "The plan is not where the land is"
+}
+
+test "only tiles whose land changed are planted anew" {
+    var land = plantedLand()
+    fin here = tileAround(40.0, -30.0, 18.0, 600.0)
+    fin beside = tileAround(120.0, -30.0, 18.0, 600.0)
+    fin away = tileAround(-200.0, 200.0, 18.0, 600.0)
+    fin form = land.foliageForm(here)
+    fin before: Array<Long> = [land.foliagePrint(here, form), land.foliagePrint(beside, form),
+        land.foliagePrint(away, form)]
+    fin marks: Array<Long> = [land.foliageMark(here, form), land.foliageMark(away, form)]
+    fin revision = land.foliageRevision()
+    var memory: LandMemory = .()
+    land.stamp(memory, .(), "raise", .(40.0, 14.0, -30.0), 8.0, 1.0, 1.0, 0.0, .(), .(0.0, 1.0, 0.0))
+    assert form == 0 && land.foliageRevision() != revision &&
+        land.foliageMark(here, form) != marks[0] panic "Nobody is told"
+    assert land.foliagePrint(here, form) != before[0] panic "The land under it changed"
+    assert land.foliagePrint(beside, form) == before[1] &&
+        land.foliagePrint(away, form) == before[2] panic "Theirs did not"
+    assert land.foliageMark(away, form) == marks[1] panic "It is in another region"
+}
