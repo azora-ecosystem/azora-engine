@@ -1,0 +1,367 @@
+/**
+ * Decals lie where they should: on the land, on a road's bend and slope, on a mesh, on top of each other in their
+ * order, and on nothing else. A picture is taken for each stage, and its colour read where places of the world are.
+ */
+module decals
+
+import std.io
+import std.math
+import engine.atmosphere.view
+import engine.core
+import engine.decals
+import engine.decals.probe
+import engine.ecs
+import engine.game
+import engine.gpu
+import engine.io
+import engine.landscape
+import engine.landscape.field
+import engine.math
+import engine.math.mat
+import engine.objc
+import engine.objc.device
+import engine.platform
+import engine.roads
+import engine.scene
+import engine.scene.ground
+import engine.scene.io
+
+fin game: GameConfig = .(title: "Decals", width: 480, height: 320)
+
+/** Frames a stage takes; its picture is taken at [settling], and read at the last. */
+fin shown: Int = 40
+fin settling: Int = 32
+
+/*
+ * The stages: 0, a red one on the land, half over a white box, which has it on its top and not on its side; 1, green
+ * ones of a lower and a higher order across it; 2, three with a limit of one; 3, a box that moves through one; 4, one
+ * that rides on the box; 5, a laid one on the road's bend, half beyond its edge; 6, the same once the settings let no
+ * decal be seen from so far; 7, what cannot be seen: no material, a file that is not there, no opacity, no height, and
+ * one too far away.
+ */
+
+@Component
+pack Pictures {
+    var texture: Long = 0
+    var view: Mat4 = mat4Identity()
+    var put: Array<Entity> = []
+    var mover: Entity = ::invalid
+    /** The answers of the probe that are wrong. */
+    var unlike: String = ""
+}
+
+func stageOf(frame: Int): Int = frame / shown
+
+/** A texture set of one colour, seen all over. */
+func paint(file: String, red: Int, green: Int, blue: Int) {
+    fin side: Int = 8
+    fin image = side * side * 4
+    fin data = azAlloc((12 + image * 3) as Long)
+    // "AZTX"
+    azPoke32(data, 0, 1481923137)
+    azPoke32(data, 4, side)
+    azPoke32(data, 8, side)
+    for i: Int in 0..<side * side {
+        azPoke32(data, (12 + i * 4) as Long, red | (green << 8) | (blue << 16) | (255 << 24))
+        azPoke32(data, (12 + image + i * 4) as Long, 128 | (128 << 8) | (255 << 16) | (255 << 24))
+        azPoke32(data, (12 + image * 2 + i * 4) as Long, 230 | (255 << 8) | (128 << 16))
+    }
+    assert writeBinaryFile(file, data, (12 + image * 3) as Long) panic "the decals' colours cannot be written"
+    azFree(data)
+}
+
+fin red: String = "Textures/red.aztexture"
+fin green: String = "Textures/green.aztexture"
+
+@System(phase: .Startup)
+func setup(frame: Game!) {
+    let world = frame.world.!
+    makeFolders("Textures")
+    paint(red, 230, 20, 20)
+    paint(green, 20, 200, 20)
+    var level = landFrom(1, "Level", ".", startingField(512, 64, 512, 2.0, bottom: false))
+    assert level.save() panic "the land cannot be written"
+    fin land = world.spawn()
+    storageInsert<Transform>(ensureStorage(world), land, .())
+    storageInsert<PluginObject>(ensureStorage(world), land, .(landPlugin, 1, ""))
+    fin sun = world.spawn()
+    storageInsert<Transform>(ensureStorage(world), sun, .(rotation: .(-65.0, 30.0, 0.0)))
+    storageInsert<Light3d>(ensureStorage(world), sun, .())
+    // A bend that climbs 6 m.
+    fin road = world.spawn()
+    storageInsert<Transform>(ensureStorage(world), road, .())
+    storageInsert<SplineRoad>(ensureStorage(world), road, .(gradingWidth: 20.0))
+    fin points = [Vec3(100.0, 0.3, 60.0), Vec3(100.0, 2.0, 30.0), Vec3(112.0, 4.0, 4.0), Vec3(138.0, 6.0, -10.0)]
+    for i: Int in 0..<points.size {
+        fin point = world.spawn()
+        storageInsert<Transform>(ensureStorage(world), point, .(translation: points[i].clone()))
+        storageInsert<RoadPoint>(ensureStorage(world), point, .(order: i))
+        world.setParent(point, road)
+    }
+    storageInsert<Pictures>(ensureStorage(world), world.spawn(), .())
+    println(if keptInFiles() then "a decal comes back from a scene's file as it was"
+        else "NOT what a scene's file keeps")
+}
+
+/** Whether a decal with nothing at its usual value is the same once it was written and read. */
+func keptInFiles(): Bool {
+    var first: World = .()
+    decal(first, .(1.0, 2.0, 3.0), .(2.0, 1.0, 4.0), .(red, .Laid, 3, .(0.5, 0.25, 0.75, 1.0), 0.5, 2.0, 4.0, 30.0, 0.5,
+        60.0))
+    var second: World = .()
+    readScene(second, writeScene(first))
+    let before = ensureStorage<Decal>(first)
+    let after = ensureStorage<Decal>(second)
+    return storageLength<Decal>(after) == 1 && after.values[0].kind == before.values[0].kind &&
+        componentsAzon(second, storageEntityAt<Decal>(after, 0)) ==
+        componentsAzon(first, storageEntityAt<Decal>(before, 0))
+}
+
+func decal(world: World!, at: Vec3, size: Vec3, look: Decal): Entity {
+    fin one = world.spawn()
+    storageInsert<Transform>(ensureStorage(world), one, .(translation: take at, scale: take size))
+    storageInsert<Decal>(ensureStorage(world), one, take look)
+    return one
+}
+
+func box(world: World!, at: Vec3, size: Vec3): Entity {
+    fin one = world.spawn()
+    storageInsert<Transform>(ensureStorage(world), one, .(translation: take at, scale: take size))
+    storageInsert<Mesh3d>(ensureStorage(world), one, .())
+    storageInsert<StandardMaterial>(ensureStorage(world), one, .(color: .(0.8, 0.8, 0.8, 1.0)))
+    return one
+}
+
+@System(phase: .PreUpdate)
+func show(frame: Game!, pictures: @query [Pictures!]) {
+    // Without the shake of temporal upscaling two pictures of the same are the same.
+    frame.window.gpu.upscale = false
+    fin stage = stageOf(frame.window.framesRun)
+    fin overRoad = stage == 5 || stage == 6
+    frame.camera.distance = if overRoad then 24.0 else 14.0
+    frame.camera.yaw = 0.0
+    frame.camera.pitch = -50.0
+    frame.camera.target = if overRoad then .(104.0, 2.0, 28.0) else .(0.0, 0.0, 0.0)
+    let world = frame.world.!
+    pictures.unpack { owner, seen ->
+        if world.isAlive(seen.mover) {
+            // Back and forth, and never at rest.
+            fin way = sin((frame.window.framesRun as Double) * 0.4) * 0.05
+            storageInsert<Transform>(ensureStorage(world), seen.mover, .(translation: .(way, 0.5, 0.0)))
+        }
+        if frame.window.framesRun % shown != 1 then continue
+        if stage == 6 {
+            // The decal of the stage before stays as it is: only the settings are new.
+            fin settings = world.spawn()
+            storageInsert<DecalSettings>(ensureStorage(world), settings, .(distance: 0.1))
+            seen.put.add(settings)
+            continue
+        }
+        for old in seen.put then if world.isAlive(old) then world.despawn(old)
+        seen.put.clear()
+        seen.mover = ::invalid
+        when stage {
+            0 {
+                seen.put.add(box(world, .(2.0, 0.5, 0.0), .(2.0, 1.0, 2.0)))
+                seen.put.add(decal(world, .(0.5, 0.5, 0.0), .(4.0, 2.0, 1.0), .(red)))
+            }
+            1 {
+                seen.put.add(decal(world, .(0.0, 0.0, 0.0), .(6.0, 1.0, 1.0), .(red, order: 5)))
+                seen.put.add(decal(world, .(-2.0, 0.0, 0.0), .(1.0, 1.0, 3.0), .(green, order: 4)))
+                seen.put.add(decal(world, .(2.0, 0.0, 0.0), .(1.0, 1.0, 3.0), .(green, order: 6)))
+            }
+            2 {
+                fin settings = world.spawn()
+                storageInsert<DecalSettings>(ensureStorage(world), settings, .(most: 1))
+                seen.put.add(settings)
+                for i: Int in 0..<3 {
+                    fin side = 1.0 + (i as Double)
+                    seen.put.add(decal(world, .((i as Double) * 3.0 - 3.0, 0.0, 0.0), .(side, 1.0, side), .(red)))
+                }
+            }
+            3, 4 {
+                fin mover = box(world, .(0.0, 0.5, 0.0), .(1.0, 1.0, 1.0))
+                seen.put.add(mover)
+                seen.mover = mover
+                if stage == 3 then seen.put.add(decal(world, .(0.0, 0.5, 0.0), .(5.0, 2.0, 5.0), .(red)))
+                else {
+                    fin rider = decal(world, .(0.0, 0.5, 0.0), .(0.6, 0.4, 0.6), .(green))
+                    world.setParent(rider, mover)
+                    seen.put.add(rider)
+                }
+            }
+            // From the middle of the road out over its right edge.
+            5 then seen.put.add(decal(world, .(104.0, 2.0, 30.0), .(14.0, 4.0, 1.5), .(red, kind: .Laid)))
+            else {
+                seen.put.add(decal(world, .(-2.0, 0.0, 0.0), .(1.0, 1.0, 1.0), .("")))
+                seen.put.add(decal(world, .(-1.0, 0.0, 0.0), .(1.0, 1.0, 1.0), .("Textures/there-is-none.aztexture")))
+                seen.put.add(decal(world, .(0.0, 0.0, 0.0), .(1.0, 1.0, 1.0), .(red, opacity: 0.0)))
+                seen.put.add(decal(world, .(1.0, 0.0, 0.0), .(1.0, 0.0, 1.0), .(red)))
+                seen.put.add(decal(world, .(2.0, 0.0, 0.0), .(1.0, 1.0, 1.0), .(red, fadeDistance: 5.0)))
+            }
+        }
+    }
+}
+
+/** What is asked of the probe: at the frame of the run, about a place, and the way the surface there faces. */
+pack Asked {
+    var frame: Int
+    var at: Vec3
+    /** Where the answer is to be, and its normal. */
+    var there: Vec3
+    var normal: Vec3
+}
+
+/** The box's top and its side, the land beside it; and the land behind a box that moves, which is looked past. */
+func questions(): Array<Asked> = [
+    Asked(10, .(2.0, 1.0, 0.0), .(2.0, 1.0, 0.0), .(0.0, 1.0, 0.0))
+    Asked(16, .(2.0, 0.5, 1.0), .(2.0, 0.5, 1.0), .(0.0, 0.0, 1.0))
+    Asked(22, .(-2.0, 0.0, 0.0), .(-2.0, 0.0, 0.0), .(0.0, 1.0, 0.0))
+    Asked(shown * 3 + 10, .(0.0, 1.0, 0.0), .(0.0, 0.0, -0.925), .(0.0, 1.0, 0.0))
+]
+
+@System(phase: .Last)
+func probing(frame: Game!, pictures: @query [Pictures!]) {
+    let world = frame.world.!
+    if !hasResource<SurfaceProbe>(world) then insertResource(world, SurfaceProbe())
+    var probe = takeResource<SurfaceProbe>(world)
+    for one in questions() {
+        if frame.window.framesRun == one.frame {
+            fin view = frame.window.gpu.view.&
+            fin w = view.m30 * one.at.x + view.m31 * one.at.y + view.m32 * one.at.z + view.m33
+            fin x = (view.m00 * one.at.x + view.m01 * one.at.y + view.m02 * one.at.z + view.m03) / w
+            fin y = (view.m10 * one.at.x + view.m11 * one.at.y + view.m12 * one.at.z + view.m13) / w
+            probe.ask(x * 0.5 + 0.5, 0.5 - y * 0.5)
+        }
+        if frame.window.framesRun == one.frame + 5 {
+            fin same = probe.answered == probe.asked && probe.found && probe.at.distanceTo(one.there) < 0.05 &&
+                probe.normal.dot(one.normal) > 0.999
+            pictures.unpack { owner, seen ->
+                if !same then seen.unlike += " (${probe.at.x}, ${probe.at.y}, ${probe.at.z}) towards " +
+                    "(${probe.normal.x}, ${probe.normal.y}, ${probe.normal.z}) answers ${probe.answered};"
+            }
+        }
+    }
+    insertResource(world, take probe)
+}
+
+/** Has the GPU copy the scene as it is drawn so far to where it can be read. */
+@System(phase: .RenderVolumes)
+func takePicture(frame: Game!, pictures: @query [Pictures!]) {
+    if frame.window.framesRun % shown != settling then return
+    pictures.unpack { owner, seen ->
+        if seen.texture == 0 {
+            fin form = gfxTexture2D(gfxPixelFormat(frame.view.color), frame.view.width as Long,
+                frame.view.height as Long, 0)
+            // Shared with the CPU, which reads it.
+            gfxSetStorageMode(form, 0)
+            seen.texture = gfxCreateTexture(frame.window.gpu.device, form)
+        }
+        fin copy = gfxBlitCommandEncoder(frame.view.commands)
+        gfxCopyTexture(copy, frame.view.color, seen.texture)
+        gfxEndEncoding(copy)
+        seen.view = copyMat4(frame.window.gpu.view)
+    }
+}
+
+/** The pixels of [texture], a word each. */
+func pixelsOf(texture: Long): Long {
+    fin width = gfxWidth(texture)
+    fin height = gfxHeight(texture)
+    fin pixels = azAlloc(width * height * 4)
+    // MTLRegion: origin (0, 0, 0), size (width, height, 1); larger than 16 bytes, so it goes by address.
+    fin region = azAlloc(48)
+    azPoke64(region, 24, width)
+    azPoke64(region, 32, height)
+    azPoke64(region, 40, 1)
+    send4(texture, sel("getBytes:bytesPerRow:fromRegion:mipmapLevel:"), pixels, width * 4, region, 0)
+    azFree(region)
+    return pixels
+}
+
+/** What a place of the world looks like: "red", "green" or "plain". */
+func colorAt(pixels: Long, width: Int, height: Int, view: Mat4&, at: Vec3): String {
+    fin w = view.m30 * at.x + view.m31 * at.y + view.m32 * at.z + view.m33
+    fin x = (((view.m00 * at.x + view.m01 * at.y + view.m02 * at.z + view.m03) / w * 0.5 + 0.5) *
+        (width as Double)) as Int
+    fin y = ((0.5 - (view.m10 * at.x + view.m11 * at.y + view.m12 * at.z + view.m13) / w * 0.5) *
+        (height as Double)) as Int
+    assert x >= 0 && y >= 0 && x < width && y < height panic "(${at.x}, ${at.y}, ${at.z}) is not in the picture"
+    // Blue, green, red.
+    fin pixel = azPeek32(pixels, ((y * width + x) * 4) as Long)
+    fin r = (pixel >> 16) & 255
+    fin g = (pixel >> 8) & 255
+    return if r > g * 2 then "red" else if g > r * 2 then "green" else "plain"
+}
+
+/** Says [name] when the picture has [wanted] at [places], and what it has where it does not. */
+func report(name: String, places: Array<Vec3>&, wanted: Array<String>&, colorOf: (Vec3) -> String) {
+    var wrong = ""
+    for i: Int in 0..<places.size {
+        fin found = colorOf(places[i].clone())
+        if found != wanted[i]
+            then wrong += " (${places[i].x}, ${places[i].y}, ${places[i].z}) is ${found}, not ${wanted[i]};"
+    }
+    println(if wrong == "" then name else "NOT ${name}:${wrong}")
+}
+
+@System(phase: .Last)
+func compare(frame: Game!, pictures: @query [Pictures!]) {
+    if frame.window.framesRun % shown != shown - 1 then return
+    fin stage = stageOf(frame.window.framesRun)
+    pictures.unpack { owner, seen ->
+        fin pixels = pixelsOf(seen.texture)
+        fin width = gfxWidth(seen.texture) as Int
+        fin height = gfxHeight(seen.texture) as Int
+        fin view = seen.view.&
+        fin colorOf = [pixels, width, height, view.&] { place: Vec3 ->
+            colorAt(pixels, width, height, view, take place)
+        }
+        when stage {
+            0 then report("one lies on the land and on a box, and not on the box's side",
+                [Vec3(0.0, 0.0, 0.0), Vec3(1.5, 1.0, 0.0), Vec3(2.8, 1.0, 0.0), Vec3(0.0, 0.0, 0.8),
+                    Vec3(1.5, 0.5, 1.0)],
+                ["red", "red", "plain", "plain", "plain"], colorOf)
+            1 then report("the higher order is on top",
+                [Vec3(-2.0, 0.0, 0.0), Vec3(-2.0, 0.0, 1.0), Vec3(0.0, 0.0, 0.0), Vec3(2.0, 0.0, 0.0),
+                    Vec3(2.0, 0.0, 1.0)],
+                ["red", "green", "red", "green", "green"], colorOf)
+            2 then report("beyond the limit the largest stays",
+                [Vec3(-3.0, 0.0, 0.0), Vec3(0.0, 0.0, 0.0), Vec3(3.0, 0.0, 0.0)], ["plain", "plain", "red"], colorOf)
+            3 then report("what moves is not painted", [Vec3(0.0, 1.0, 0.0), Vec3(1.5, 0.0, 1.5)], ["plain", "red"],
+                colorOf)
+            4 then report("one that rides on it is", [Vec3(0.0, 1.0, 0.0), Vec3(0.0, 1.0, 0.4), Vec3(1.5, 0.0, 1.5)],
+                ["green", "plain", "plain"], colorOf)
+            5 {
+                // The road is seven metres wide here, half of it to the right of its middle.
+                fin road = roadHeightAt(frame.world, 101.0, 30.0)
+                report("a laid one is on the road's slope, and ends at its edge",
+                    [Vec3(101.0, road, 30.0), Vec3(101.0, road, 28.5), Vec3(109.5, 1.0, 30.0)],
+                        ["red", "plain", "plain"], colorOf)
+            }
+            6 then report("it is gone once the settings bring every distance nearer",
+                [Vec3(101.0, roadHeightAt(frame.world, 101.0, 30.0), 30.0)], ["plain"], colorOf)
+            else report("what cannot be shown does no harm",
+                [Vec3(-2.0, 0.0, 0.0), Vec3(-1.0, 0.0, 0.0), Vec3(0.0, 0.0, 0.0), Vec3(1.0, 0.0, 0.0),
+                    Vec3(2.0, 0.0, 0.0)],
+                ["plain", "plain", "plain", "plain", "plain"], colorOf)
+        }
+        azFree(pixels)
+    }
+    if stage < 7 then return
+    pictures.unpack { owner, seen ->
+        println(if seen.unlike == "" then "the probe finds what is shown, and looks past what moves"
+            else "NOT the probe:${seen.unlike}")
+    }
+    frame.window.quit()
+}
+
+/** How high the road is at a place in the plan. */
+func roadHeightAt(world: World!, x: Double, z: Double): Double {
+    refreshGround(world, .(paving: true))
+    for layer in groundOf(world).layers {
+        fin found = pavedHeight(layer.paving, x, z)
+        if found.found then return found.height
+    }
+    return -100.0
+}

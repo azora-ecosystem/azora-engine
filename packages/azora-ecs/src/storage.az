@@ -53,7 +53,7 @@ module engine.ecs.storage
 
 import std.container.array
 import std.math::min
-import std.traits::Clone
+import std.traits::{Clone, Index}
 import std.traits.core::Indexed
 import engine.ecs.entity
 import engine.ecs.pages
@@ -80,7 +80,9 @@ impl Values<T> {
     func &.at(cell: Int): T& = self.pages[cell >> 6][cell & 63]
     func !.put(cell: Int, value: T) scope self.pages[cell >> 6][cell & 63] = take value
     func !.clear(cell: Int) scope take self.pages[cell >> 6][cell & 63]
+}
 
+impl Index<Int, T> for Values<T> {
     oper[] &.(place: Int): T& = self.at(self.order[place])
 
     oper[]= !.(place: Int, value: T) scope self.put(self.order[place], take value)

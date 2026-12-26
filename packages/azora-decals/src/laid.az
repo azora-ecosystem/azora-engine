@@ -1,0 +1,358 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0.
+ */
+
+/**
+ * Marks cut out of the triangles they lie on.
+ *
+ * A mark is a rectangle with a picture. It is placed on a surface either by a box, or along a line: so far along it, so
+ * far to its right. By a line it bends with the road, and lies as flat on it as the road's own triangles do.
+ *
+ * ```azora
+ * var marks: MarkMesh = .()
+ * fin line = markLine(middleOfTheRoad)
+ * for t in paving.triangles then marks.layAlong(t, line, .("Textures/Decals/paint-white/surface.aztexture"),
+ *     .(along: 12.0, aside: 1.75, length: 3.0, width: 0.12))
+ * ```
+ *
+ * The meshes are the caller's, one for each piece of the world that comes and goes on its own; [App.drawMarks]
+ * (`engine.decals.drawing`) draws them.
+ */
+module engine.decals.laid
+
+import std.math
+import std.traits::Clone
+import engine.core
+import engine.io
+import engine.math
+import engine.math.mat
+import engine.scene.ground
+
+/** What a mark looks like. */
+pack MarkLook derives Clone {
+    /** Its texture set, below the project. */
+    var material: String = ""
+    var color: Rgba = .(1.0, 1.0, 1.0, 1.0)
+    var opacity: Double = 1.0
+    var relief: Double = 1.0
+    /** How often its picture is repeated across it and along it. */
+    var repeatX: Double = 1.0
+    var repeatZ: Double = 1.0
+    /** Gone at this many metres from the eye, fading over the last fifth. */
+    var fadeDistance: Double = 250.0
+}
+
+/** Where a mark is on a line: its middle, [along] the line and [aside] to the right of it, and its size, in metres. */
+pack MarkPlace derives Clone {
+    var along: Double = 0.0
+    var aside: Double = 0.0
+    var length: Double = 1.0
+    var width: Double = 1.0
+    /** Turned the other way: the foot of its picture is at the far end. */
+    var turned: Bool = false
+}
+
+/** A line in the plan that marks are placed by. */
+pack MarkLine derives Clone {
+    var points: Array<Vec3> = []
+    /** How far along the line each point is. */
+    var lengths: Array<Double> = []
+}
+
+/** The line through [points]. */
+func markLine(points: Array<Vec3>&): MarkLine {
+    var line: MarkLine = .()
+    var far: Double = 0.0
+    for i: Int in 0..<points.size {
+        if i > 0 then far += Vec3(points[i].x - points[i - 1].x, 0.0, points[i].z - points[i - 1].z).length
+        line.points.add(points[i].clone())
+        line.lengths.add(far)
+    }
+    return take line
+}
+
+/** A place as a line sees it. */
+pack LinePlace {
+    var along: Double = 0.0
+    var aside: Double = 0.0
+}
+
+impl MarkLine {
+    prop &.length: Double = if self.lengths.size == 0 then 0.0 else self.lengths[self.lengths.size - 1]
+
+    /** How far along the line, and how far to the right of it, a place is. Beyond an end it goes on straight. */
+    func &.placeOf(x: Double, z: Double): LinePlace {
+        var best: LinePlace = .()
+        var least: Double = 1.0e30
+        for i: Int in 0..<self.points.size - 1 {
+            fin a = self.points[i].&
+            fin b = self.points[i + 1].&
+            fin long = self.lengths[i + 1] - self.lengths[i]
+            if long < 0.000001 then continue
+            fin dx = (b.x - a.x) / long
+            fin dz = (b.z - a.z) / long
+            fin way = (x - a.x) * dx + (z - a.z) * dz
+            fin held = clamp(way, if i == 0 then -1.0e30 else 0.0, if i + 2 == self.points.size then 1.0e30 else long)
+            fin offX = x - a.x - dx * held
+            fin offZ = z - a.z - dz * held
+            fin away = sqrt(offX * offX + offZ * offZ)
+            if away >= least then continue
+            least = away
+            // To the right of the way it goes, seen from above.
+            fin side = offZ * dx - offX * dz
+            best = .(self.lengths[i] + held, if side < 0.0 then -away else away)
+        }
+        return take best
+    }
+}
+
+/** A corner of a piece that is being cut: where it is in the mark, -0.5 to 0.5 each way, and in the world. */
+pack MarkCorner derives Clone {
+    var x: Double
+    var y: Double
+    var z: Double
+    var px: Double
+    var py: Double
+    var pz: Double
+}
+
+/** Floats a corner has in a [MarkMesh], as `laidVertex` in `decals.az` reads them. */
+inline fin markFloats: Int = 16
+
+/** Triangles of laid marks, in the order they were laid: the later one is on top. */
+pack MarkMesh {
+    var data: Long = 0
+    var room: Int = 0
+    /** Corners in it. */
+    var count: Int = 0
+    /** The texture sets its marks have; a corner knows its own by number. */
+    var materials: Array<String> = []
+}
+
+impl MarkMesh {
+    dtor .() { if self.data != 0 then azFree(self.data) }
+}
+
+impl MarkMesh {
+    /** Empties it, keeping its memory. */
+    func !.clear() {
+        self.count = 0
+        self.materials.clear()
+    }
+
+    /** Lays the part of a mark that is on triangle [t], which belongs to a surface with the middle [line]. */
+    func !.layAlong(t: PavedTriangle&, line: MarkLine&, look: MarkLook&, at: MarkPlace&) {
+        if at.length <= 0.0 || at.width <= 0.0 then return
+        fin a = line.placeOf(t.x0, t.z0)
+        fin b = line.placeOf(t.x1, t.z1)
+        fin c = line.placeOf(t.x2, t.z2)
+        // Where the line comes back beside itself a triangle can have corners on both parts: it belongs to neither.
+        fin long = max(max(a.along, b.along), c.along) - min(min(a.along, b.along), c.along)
+        fin wide = max(max(absValue(t.x0 - t.x1) + absValue(t.z0 - t.z1),
+            absValue(t.x1 - t.x2) + absValue(t.z1 - t.z2)),
+            absValue(t.x2 - t.x0) + absValue(t.z2 - t.z0))
+        if long > wide * 3.0 + 0.5 then return
+        fin way: Double = if at.turned then -1.0 else 1.0
+        fin across = way / at.width
+        // A picture's foot is where one who drives along the line comes from.
+        fin ahead = -way / at.length
+        self.cut(t, look, [
+            .((a.aside - at.aside) * across, 0.0, (a.along - at.along) * ahead, t.x0, t.y0, t.z0),
+            .((b.aside - at.aside) * across, 0.0, (b.along - at.along) * ahead, t.x1, t.y1, t.z1),
+            .((c.aside - at.aside) * across, 0.0, (c.along - at.along) * ahead, t.x2, t.y2, t.z2)
+        ])
+    }
+
+    /** Lays the part of a mark that is on triangle [t], placed by the box whose inverse is [inverse]. */
+    func !.layInBox(t: PavedTriangle&, inverse: Mat4&, look: MarkLook&) {
+        fin a = inverse.transformPoint(.(t.x0, t.y0, t.z0))
+        fin b = inverse.transformPoint(.(t.x1, t.y1, t.z1))
+        fin c = inverse.transformPoint(.(t.x2, t.y2, t.z2))
+        self.cut(t, look, [
+            .(a.x, a.y, a.z, t.x0, t.y0, t.z0),
+            .(b.x, b.y, b.z, t.x1, t.y1, t.z1),
+            .(c.x, c.y, c.z, t.x2, t.y2, t.z2)
+        ])
+    }
+
+    /** Keeps what of [corners] is within half of the middle each way, and adds it. */
+    func !.cut(t: PavedTriangle&, look: MarkLook&, corners: Array<MarkCorner>) {
+        var left = take corners
+        for side: Int in 0..<6 {
+            left = cutSide(left, side)
+            if left.size < 3 then return
+        }
+        fin n = pavedNormal(t)
+        fin which = self.materialOf(look.material)
+        for i: Int in 1..<left.size - 1 {
+            self.add(left[0], n, look, which)
+            self.add(left[i], n, look, which)
+            self.add(left[i + 1], n, look, which)
+        }
+    }
+
+    func !.materialOf(path: String): Int {
+        for i: Int in 0..<self.materials.size then if self.materials[i] == path then return i
+        self.materials.add(path)
+        return self.materials.size - 1
+    }
+
+    func !.add(at: MarkCorner&, n: Vec3&, look: MarkLook&, which: Int) {
+        if self.count == self.room {
+            fin room = max(self.room * 2, 384)
+            fin data = azAlloc((room as Long) * markFloats * 4)
+            if self.data != 0 {
+                azCopy(data, self.data, (self.count as Long) * markFloats * 4)
+                azFree(self.data)
+            }
+            self.data = data
+            self.room = room
+        }
+        fin to = self.data + (self.count as Long) * markFloats * 4
+        azPokeF32(to, 0, at.px)
+        azPokeF32(to, 4, at.py)
+        azPokeF32(to, 8, at.pz)
+        azPokeF32(to, 12, n.x)
+        azPokeF32(to, 16, n.y)
+        azPokeF32(to, 20, n.z)
+        azPokeF32(to, 24, (at.x + 0.5) * look.repeatX)
+        azPokeF32(to, 28, (at.z + 0.5) * look.repeatZ)
+        azPokeF32(to, 32, look.color.r)
+        azPokeF32(to, 36, look.color.g)
+        azPokeF32(to, 40, look.color.b)
+        azPokeF32(to, 44, look.opacity * look.color.a)
+        azPokeF32(to, 48, which as Double)
+        azPokeF32(to, 52, look.relief)
+        azPokeF32(to, 56, look.fadeDistance)
+        azPokeF32(to, 60, 0.0)
+        self.count++
+    }
+}
+
+/** What of a flat piece is on the inner side of one of the six sides of the mark. */
+func cutSide(corners: Array<MarkCorner>&, side: Int): Array<MarkCorner> {
+    var kept: Array<MarkCorner> = []
+    for i: Int in 0..<corners.size {
+        fin a = corners[i].&
+        fin b = corners[(i + 1) % corners.size].&
+        fin da = insideOf(a, side)
+        fin db = insideOf(b, side)
+        if da >= 0.0 then kept.add(a.clone())
+        if (da >= 0.0) == (db >= 0.0) then continue
+        fin s = da / (da - db)
+        kept.add(.(a.x + (b.x - a.x) * s, a.y + (b.y - a.y) * s, a.z + (b.z - a.z) * s,
+            a.px + (b.px - a.px) * s, a.py + (b.py - a.py) * s, a.pz + (b.pz - a.pz) * s))
+    }
+    return take kept
+}
+
+/** How far a corner is within a side of the mark; below 0 it is beyond. */
+func insideOf(at: MarkCorner&, side: Int): Double {
+    fin value: Double = when side / 2 {
+        0 then at.x
+        1 then at.y
+        else at.z
+    }
+    return 0.5 - (if side % 2 == 0 then value else -value)
+}
+
+test scope {
+    /** A road 8 m wide in steps of [step] degrees around a circle of [radius], rising by [rise] m for each metre. */
+    func bend(radius: Double, step: Double, count: Int, rise: Double): Array<PavedTriangle> {
+        var made: Array<PavedTriangle> = []
+        for i: Int in 0..<count {
+            fin a = bendPoint(radius - 4.0, step, i, radius, rise)
+            fin b = bendPoint(radius + 4.0, step, i, radius, rise)
+            fin c = bendPoint(radius - 4.0, step, i + 1, radius, rise)
+            fin d = bendPoint(radius + 4.0, step, i + 1, radius, rise)
+            made.add(.(a.x, a.y, a.z, b.x, b.y, b.z, c.x, c.y, c.z))
+            made.add(.(b.x, b.y, b.z, d.x, d.y, d.z, c.x, c.y, c.z))
+        }
+        return take made
+    }
+
+    func bendPoint(away: Double, step: Double, i: Int, radius: Double, rise: Double): Vec3 {
+        fin angle = (i as Double) * step * degreesToRadians
+        return .(cos(angle) * away, angle * radius * rise, sin(angle) * away)
+    }
+
+    func middle(radius: Double, step: Double, count: Int): MarkLine {
+        var points: Array<Vec3> = []
+        for i: Int in 0..count then points.add(bendPoint(radius, step, i, radius, 0.0))
+        return markLine(points)
+    }
+
+    /** The area of what is in a mesh, in square metres. */
+    func areaOf(mesh: MarkMesh&): Double {
+        var area: Double = 0.0
+        for i: Int in 0..<mesh.count / 3 {
+            fin a = cornerAt(mesh, i * 3)
+            fin b = cornerAt(mesh, i * 3 + 1).subtract(a)
+            fin c = cornerAt(mesh, i * 3 + 2).subtract(a)
+            area += b.cross(c).length * 0.5
+        }
+        return area
+    }
+
+    func cornerAt(mesh: MarkMesh&, i: Int): Vec3 {
+        fin at = mesh.data + (i as Long) * markFloats * 4
+        return .(peekFloat32(at, 0), peekFloat32(at, 4), peekFloat32(at, 8))
+    }
+}
+
+test "a place beside a line is so far along it and so far to its right" {
+    fin line = markLine([Vec3(0.0, 0.0, 0.0), Vec3(0.0, 5.0, -10.0), Vec3(10.0, 5.0, -10.0)])
+    assert line.length == 20.0 panic "Its height does not count: ${line.length}"
+    fin first = line.placeOf(2.0, -4.0)
+    assert first.along == 4.0 && first.aside == 2.0 panic "${first.along} along, ${first.aside} aside"
+    fin left = line.placeOf(4.0, -13.0)
+    assert left.along == 14.0 && left.aside == -3.0 panic "${left.along} along, ${left.aside} aside"
+    fin beyond = line.placeOf(15.0, -9.0)
+    assert beyond.along == 25.0 && beyond.aside == 1.0 panic
+        "Beyond the end ${beyond.along} along, ${beyond.aside} aside"
+}
+
+test "a line laid around a bend up a slope keeps its width, its length and the surface" {
+    fin road = bend(40.0, 3.0, 30, 0.1)
+    fin line = middle(40.0, 3.0, 30)
+    var mesh: MarkMesh = .()
+    for t in road then mesh.layAlong(t, line, .("paint"), .(along: 30.0, aside: 3.0, length: 20.0, width: 0.2))
+    // From x towards z is with the clock seen from above, so the right is inwards: 37 m from the middle, and steeper.
+    fin steep: Double = 0.1 * 40.0 / 37.0
+    fin wanted = 20.0 * 37.0 / 40.0 * 0.2 * sqrt(1.0 + steep * steep)
+    fin area = areaOf(mesh)
+    assert absValue(area - wanted) < wanted * 0.01 panic "${area} m2, not ${wanted}"
+    for i: Int in 0..<mesh.count {
+        fin at = cornerAt(mesh, i)
+        fin away = sqrt(at.x * at.x + at.z * at.z)
+        // The road is made of straight pieces: at most 1.5 cm off the circle.
+        assert away > 36.88 && away < 37.11 panic "A corner is ${away} m from the middle of the bend"
+        fin angle = atan2(at.z, at.x)
+        assert absValue(at.y - angle * 40.0 * 0.1) < 0.02 panic "A corner is ${at.y - angle * 4.0} m off the road"
+    }
+}
+
+test "a mark over two triangles has no gap and no part twice" {
+    fin a: PavedTriangle = .(0.0, 0.0, 0.0, 0.0, 0.0, 4.0, 4.0, 0.0, 0.0)
+    fin b: PavedTriangle = .(4.0, 0.0, 0.0, 0.0, 0.0, 4.0, 4.0, 0.0, 4.0)
+    fin box = mat4Inverse(mat4Mul(mat4Translation(2.0, 0.0, 2.0), mat4Scale(3.0, 1.0, 2.0)))
+    var mesh: MarkMesh = .()
+    for t in [a.clone(), b.clone()] then mesh.layInBox(t, box, .("oil"))
+    assert absValue(areaOf(mesh) - 6.0) < 0.0001 panic "${areaOf(mesh)} m2, not 6"
+    // Below the box there is nothing to lie on.
+    fin above = mat4Inverse(mat4Mul(mat4Translation(2.0, 2.0, 2.0), mat4Scale(3.0, 1.0, 2.0)))
+    mesh.clear()
+    mesh.layInBox(a, above, .("oil"))
+    assert mesh.count == 0 panic "It lies on what is not in its box"
+}
+
+test "a road that comes back beside itself keeps its marks apart" {
+    fin line = markLine([Vec3(0.0, 0.0, 0.0), Vec3(100.0, 0.0, 0.0), Vec3(100.0, 0.0, 12.0), Vec3(0.0, 0.0, 12.0)])
+    // Between the two parts: a corner nearer to the one, two nearer to the other.
+    fin between: PavedTriangle = .(20.0, 0.0, 4.0, 20.0, 0.0, 8.0, 24.0, 0.0, 8.0)
+    var mesh: MarkMesh = .()
+    mesh.layAlong(between, line, .("paint"), .(along: 100.0, aside: 4.0, length: 100.0, width: 1.0))
+    assert mesh.count == 0 panic "It is stretched over both"
+}

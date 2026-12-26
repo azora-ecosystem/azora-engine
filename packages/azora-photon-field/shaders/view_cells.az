@@ -1,0 +1,40 @@
+/**
+ * The things of a view that a place in it has to ask about: `engine.gpu.viewcells` files them by cell, columns and
+ * rows of the picture and slices of the depth, and writes the block read here.
+ *
+ * The block, in rows of four floats: how many things, columns, rows, slices; clip x, y and w of a place, and how far
+ * ahead of the eye it is, as linear functions; where the first slice ends, slices for each doubling of the depth, the
+ * float the table begins at and the one the lists do; two rows for whose things they are. In the table each cell has
+ * where its list begins (24 bits) and how long it is (8).
+ */
+@Execution("GPU")
+module engine.lighting.viewCells
+
+/** The float at [index] of a block, as the whole number it is. */
+func cellWord(block: @Constant Float4, index: Int): UInt {
+    fin row: UInt4 = asUInt(block[index / 4])
+    return row[index % 4]
+}
+
+/** How far ahead of the eye a place is, in metres. */
+func aheadOfEye(block: @Constant Float4, p: Float3): Float = dot(block[4], Float4(p, 1.0))
+
+/**
+ * The table's entry for the cell of [p], which is [ahead] of the eye. A place beside the picture has the nearest cell.
+ */
+func cellOf(block: @Constant Float4, p: Float3, ahead: Float): UInt {
+    fin at = Float4(p, 1.0)
+    fin size = block[0]
+    fin w = max(dot(block[3], at), 1.0e-4)
+    fin across = saturate(Float2(dot(block[1], at), dot(block[2], at)) / w * 0.5 + 0.5)
+    fin cell = min(Int2(across * size.yz), Int2(size.yz) - 1)
+    fin slice = if ahead < block[5].x then 0 else min(1 + Int(log2(ahead / block[5].x) * block[5].y), Int(size.w) - 1)
+    return cellWord(block, Int(block[5].z) + (slice * Int(size.z) + cell.y) * Int(size.y) + cell.x)
+}
+
+/** How many things are listed. */
+func cellCount(entry: UInt): Int = Int(entry & 255)
+
+/** The number of the [i]th of them. */
+func cellThing(block: @Constant Float4, entry: UInt, i: Int): Int =
+    Int(cellWord(block, Int(block[5].w) + Int(entry >> 8) + i))

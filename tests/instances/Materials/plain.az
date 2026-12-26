@@ -1,0 +1,28 @@
+/** A material whose vertices are placed as the Engine places them: its meshes are drawn many at once. */
+@Execution("GPU")
+module project.materials.plain
+
+import engine.shaders.sceneUniforms
+import engine.material.surface
+
+@Vertex
+func materialVertex(id: @VertexIndex UInt, vertices: @ReadOnlyStorage(0) Float, u: @Uniform(1) U3): MaterialVertex =
+    materialMesh(id, vertices, u)
+
+@Fragment
+func materialFragment(
+    input: MaterialVertex
+    u: @Uniform(1) U3
+    photons: @ReadOnlyStorage(2) Float
+    baked: @ReadOnlyStorage(3) Float
+    detailLight: @Constant(4) Float4
+    spots: @Constant(5) Float4
+    env: @Constant(6) Float4
+    detail: @Texture(30) DepthTexture2D
+    clouds: @Texture(31) Texture2D
+): Float4 {
+    fin context = materialContext(input, u, photons, baked, detailLight, env, detail, clouds)
+    return materialColor(slab(context, pow(u.color.rgb, Float3(2.2)) * (0.6 + 0.4 * checker(input.world * 2.0)), 0.5,
+        0.0, 0.0),
+        input, context, u, spots)
+}

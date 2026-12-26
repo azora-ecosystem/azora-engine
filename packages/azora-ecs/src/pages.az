@@ -29,6 +29,7 @@
 module engine.ecs.pages
 
 import std.container.array
+import std.traits::Index
 
 /** Cells for values, by number. One nobody put a value in has none to give. */
 pack Pages<T> {
@@ -44,16 +45,18 @@ impl Pages<T> {
     func !.reach(count: Int)
     scope while self.size < count then self.pages.add(.() * 64)
 
-    oper[] &.(cell: Int): T& = self.pages[cell >> 6][cell & 63]
-
-    /** Puts [value] in [cell], and destroys the one it held. */
-    oper[]= !.(cell: Int, value: T) scope self.pages[cell >> 6][cell & 63] = take value
-
     /** Destroys the value in [cell], which is left without one. */
     func !.clear(cell: Int) scope take self.pages[cell >> 6][cell & 63]
 
     /** Takes the value out of [cell]. */
     func !.takeFrom(cell: Int): T = take self.pages[cell >> 6][cell & 63]
+}
+
+impl Index<Int, T> for Pages<T> {
+    oper[] &.(cell: Int): T& = self.pages[cell >> 6][cell & 63]
+
+    /** Puts [value] in [cell], and destroys the one it held. */
+    oper[]= !.(cell: Int, value: T) scope self.pages[cell >> 6][cell & 63] = take value
 }
 
 test scope {

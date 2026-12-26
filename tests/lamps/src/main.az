@@ -1,0 +1,269 @@
+/**
+ * Lamps shine where they should: every one of many, each as far as something stands in its way. A picture is taken for
+ * each stage, and the light read where a place of the world is in it.
+ */
+module lamps
+
+import std.io
+import std.math
+import engine.atmosphere.view
+import engine.core
+import engine.ecs
+import engine.game
+import engine.gpu
+import engine.io
+import engine.landscape
+import engine.landscape.field
+import engine.math
+import engine.math.mat
+import engine.objc
+import engine.objc.device
+import engine.platform
+import engine.render.lamps
+import engine.roads
+import engine.scene
+import engine.scene.transforms
+
+fin game: GameConfig = .(title: "Lamps", width: 480, height: 320)
+
+/** Frames a stage takes; its picture is taken at [settling], and read at the last. */
+fin shown: Int = 60
+fin settling: Int = 50
+
+/** What is lit in each stage. */
+enum Stage { Row FarRow OnBridge Through UnderBridge AlongBridge Post PostGone }
+
+@Component
+pack Pictures {
+    var texture: Long = 0
+    var view: Mat4 = mat4Identity()
+    var lit: Array<Entity> = []
+    var post: Entity
+}
+
+func stageOf(frame: Int): Stage = when frame / shown {
+    0 then .Row
+    1 then .FarRow
+    2 then .OnBridge
+    3 then .Through
+    4 then .UnderBridge
+    5 then .AlongBridge
+    6 then .Post
+    else .PostGone
+}
+
+func way(world: World!, points: Array<Vec3>&, isBridge: Bool = false) {
+    fin road = world.spawn()
+    storageInsert<Transform>(ensureStorage(world), road, .())
+    storageInsert<SplineRoad>(ensureStorage(world), road, .(gradingWidth: 20.0, isBridge: isBridge, pierDepth: 2.0))
+    for i: Int in 0..<points.size {
+        fin point = world.spawn()
+        storageInsert<Transform>(ensureStorage(world), point, .(translation: points[i].clone()))
+        storageInsert<RoadPoint>(ensureStorage(world), point, .(order: i))
+        world.setParent(point, road)
+    }
+}
+
+/** Pointing down unless it is turned. */
+func lamp(world: World!, at: Vec3, light: Light3d, turn: Vec3 = .(-90.0, 0.0, 0.0)): Entity {
+    fin one = world.spawn()
+    storageInsert<Transform>(ensureStorage(world), one, .(translation: take at, rotation: take turn))
+    storageInsert<Light3d>(ensureStorage(world), one, take light)
+    return one
+}
+
+@System(phase: .Startup)
+func setup(frame: Game!) {
+    let world = frame.world.!
+    var level = landFrom(1, "Level", ".", startingField(512, 64, 512, 2.0, bottom: false))
+    assert level.save() panic "the land cannot be written"
+    fin land = world.spawn()
+    storageInsert<Transform>(ensureStorage(world), land, .())
+    storageInsert<PluginObject>(ensureStorage(world), land, .(landPlugin, 1, ""))
+    fin sky = world.spawn()
+    storageInsert<Transform>(ensureStorage(world), sky, .(rotation: .(-50.0, 30.0, 0.0)))
+    storageInsert<Light3d>(ensureStorage(world), sky, .())
+    storageInsert<SkyEnvironment>(ensureStorage(world), sky, .(hour: 23.0, cycleMinutes: 0.0))
+    way(world, [Vec3(0.0, 0.3, 120.0), Vec3(0.0, 0.3, 40.0), Vec3(0.0, 0.3, -40.0), Vec3(0.0, 0.3, -120.0)])
+    way(world, [Vec3(-90.0, 9.0, 0.0), Vec3(-30.0, 9.0, 0.0), Vec3(30.0, 9.0, 0.0), Vec3(90.0, 9.0, 0.0)],
+        isBridge: true)
+    storageInsert<Pictures>(ensureStorage(world), world.spawn(), .(post: ::invalid))
+}
+
+/** A post 3 m high and a metre wide, a lamp of 3 m beside it that throws its shadow over the land. */
+fin postAt: Vec3 = .(60.0, 1.5, 60.0)
+
+@System(phase: .PreUpdate)
+func light(frame: Game!, pictures: @query [Pictures!]) {
+    // Without the shake of temporal upscaling two pictures of the same are the same.
+    frame.window.gpu.upscale = false
+    fin stage = stageOf(frame.window.framesRun)
+    frame.camera.distance = 10.0
+    frame.camera.yaw = 0.0
+    when stage {
+        .Row, .FarRow {
+            frame.camera.pitch = -40.0
+            frame.camera.target = .(6.0, 60.0, 105.0)
+        }
+        .Post, .PostGone {
+            frame.camera.pitch = -40.0
+            frame.camera.target = .(60.0, 8.0, 70.0)
+        }
+        else {
+            frame.camera.pitch = -25.0
+            frame.camera.target = .(0.0, 13.0, 26.0)
+        }
+    }
+    if frame.window.framesRun % shown != 1 then return
+    let world = frame.world.!
+    pictures.unpack { owner, seen ->
+        if stage == .PostGone {
+            world.despawn(seen.post)
+            continue
+        }
+        for old in seen.lit then world.despawn(old)
+        seen.lit.clear()
+        when stage {
+            // Forty lamps in eight rows, five in a row.
+            .Row {
+                for i: Int in 0..<40
+                    then seen.lit.add(lamp(world, rowPlace(i, 4.0),
+                        .(kind: .Spot, intensity: 40.0, range: 12.0, spotAngle: 40.0)))
+            }
+            // The same, with only as many allowed as the first two rows have.
+            .FarRow {
+                for i: Int in 0..<40
+                    then seen.lit.add(lamp(world, rowPlace(i, 4.0),
+                        .(kind: .Spot, intensity: 40.0, range: 12.0, spotAngle: 40.0)))
+                fin one = world.spawn()
+                storageInsert<LampSettings>(ensureStorage(world), one, .(most: 10))
+                seen.lit.add(one)
+            }
+            .OnBridge then seen.lit.add(lamp(world, .(0.0, 15.0, 0.0),
+                .(kind: .Spot, intensity: 200.0, range: 40.0, spotAngle: 60.0)))
+            .Through then seen.lit.add(lamp(world, .(0.0, 15.0, 0.0),
+                .(kind: .Spot, intensity: 200.0, range: 40.0, spotAngle: 60.0, shadows: false)))
+            .UnderBridge then seen.lit.add(lamp(world, .(0.0, 5.0, 0.0),
+                .(kind: .Point, intensity: 200.0, range: 40.0)))
+            // A headlight.
+            .AlongBridge then seen.lit.add(lamp(world, .(-10.0, 9.8, 0.0),
+                .(kind: .Spot, intensity: 400.0, range: 45.0, spotAngle: 40.0), .(-6.0, -90.0, 0.0)))
+            else {
+                fin post = world.spawn()
+                storageInsert<Transform>(ensureStorage(world), post,
+                    .(translation: postAt.clone(), scale: .(1.0, 3.0, 1.0)))
+                storageInsert<Mesh3d>(ensureStorage(world), post, .())
+                seen.post = post
+                seen.lit.add(lamp(world, .(56.0, 3.0, 60.0),
+                    .(kind: .Point, intensity: 200.0, range: 40.0, stoppedBy: .Everything)))
+            }
+        }
+    }
+}
+
+/** Where lamp [i] of the rows is, [high] over the land. */
+func rowPlace(i: Int, high: Double): Vec3 =
+    .(((i % 5) as Double) * 12.0 - 24.0 + 6.0, high,
+        80.0 - ((i / 5) as Double) * 10.0 - (if i / 5 >= 4 then 72.0 else 0.0))
+
+/** The pixels of [texture], a word each. */
+func pixelsOf(texture: Long): Long {
+    fin width = gfxWidth(texture)
+    fin height = gfxHeight(texture)
+    fin pixels = azAlloc(width * height * 4)
+    // MTLRegion: origin (0, 0, 0), size (width, height, 1); larger than 16 bytes, so it goes by address.
+    fin region = azAlloc(48)
+    azPoke64(region, 24, width)
+    azPoke64(region, 32, height)
+    azPoke64(region, 40, 1)
+    send4(texture, sel("getBytes:bytesPerRow:fromRegion:mipmapLevel:"), pixels, width * 4, region, 0)
+    azFree(region)
+    return pixels
+}
+
+/** Has the GPU copy the scene as it is drawn so far to where it can be read. */
+@System(phase: .RenderVolumes)
+func takePicture(frame: Game!, pictures: @query [Pictures!]) {
+    if frame.window.framesRun % shown != settling then return
+    pictures.unpack { owner, seen ->
+        if seen.texture == 0 {
+            fin form = gfxTexture2D(gfxPixelFormat(frame.view.color), frame.view.width as Long,
+                frame.view.height as Long, 0)
+            // Shared with the CPU, which reads it.
+            gfxSetStorageMode(form, 0)
+            seen.texture = gfxCreateTexture(frame.window.gpu.device, form)
+        }
+        fin copy = gfxBlitCommandEncoder(frame.view.commands)
+        gfxCopyTexture(copy, frame.view.color, seen.texture)
+        gfxEndEncoding(copy)
+        seen.view = copyMat4(frame.window.gpu.view)
+    }
+}
+
+/** How bright the picture is around a place of the world, from 0 to 255: the mean of 5 by 5 pixels. */
+func brightness(pixels: Long, width: Int, height: Int, view: Mat4&, at: Vec3): Int {
+    fin w = view.m30 * at.x + view.m31 * at.y + view.m32 * at.z + view.m33
+    fin x = (((view.m00 * at.x + view.m01 * at.y + view.m02 * at.z + view.m03) / w * 0.5 + 0.5) *
+        (width as Double)) as Int
+    fin y = ((0.5 - (view.m10 * at.x + view.m11 * at.y + view.m12 * at.z + view.m13) / w * 0.5) *
+        (height as Double)) as Int
+    assert x >= 2 && y >= 2 && x < width - 2 && y < height - 2 panic "(${at.x}, ${at.y}, ${at.z}) is not in the picture"
+    var sum = 0
+    for j: Int in -2..2 then for i: Int in -2..2 {
+        fin pixel = azPeek32(pixels, (((y + j) * width + x + i) * 4) as Long)
+        sum += (pixel & 255) + ((pixel >> 8) & 255) + ((pixel >> 16) & 255)
+    }
+    return sum / 75
+}
+
+func report(name: String, passed: Bool, what: String) {
+    println(if passed then name else "NOT ${name}: ${what}")
+}
+
+@System(phase: .Last)
+func compare(frame: Game!, pictures: @query [Pictures!]) {
+    if frame.window.framesRun % shown != shown - 1 then return
+    fin stage = stageOf(frame.window.framesRun)
+    pictures.unpack { owner, seen ->
+        fin pixels = pixelsOf(seen.texture)
+        fin width = gfxWidth(seen.texture) as Int
+        fin height = gfxHeight(seen.texture) as Int
+        fin view = seen.view.&
+        fin at = [pixels, width, height, view.&] { place: Vec3 -> brightness(pixels, width, height, view, take place) }
+        when stage {
+            .Row, .FarRow {
+                var lit = 0
+                for i: Int in 0..<40 then if at(rowPlace(i, 0.05)) > at(.(45.0, 0.0, 40.0)) + 15 then lit++
+                if stage == .Row then report("all forty lamps shine", lit == 40, "${lit} of them")
+                else report("with ten allowed the nearest shine", lit >= 8 && lit <= 10, "${lit} of them")
+            }
+            .OnBridge, .Through, .UnderBridge {
+                fin deck = at(.(1.0, 9.0, 1.5))
+                fin road = at(.(1.0, 0.3, 1.0))
+                fin beside = at(.(0.0, 0.3, 12.0))
+                fin what = "deck ${deck}, road under it ${road}, road beside ${beside}"
+                if stage == .OnBridge then report("a lamp on the bridge leaves the road under it dark",
+                    deck > 60 && road < 10, what)
+                else if stage == .Through then report("one that nothing stops lights both", deck > 60 && road > 20,
+                    what)
+                else report("a lamp under the bridge leaves the deck dark", deck < 10 && road > 60, what)
+            }
+            // The road's mesh shows the far side of its left parapet through the near one.
+            .AlongBridge {
+                fin aside = -roadLeft(.()) - 0.24
+                var least = 255
+                for i: Int in 0..5 then least = min(least, at(.((i as Double) * 1.5, 9.5, aside)))
+                report("a headlight lights the parapet all along", least > 40, "${least} at its darkest")
+            }
+            else {
+                fin open = at(.(64.0, 0.0, 64.0))
+                fin behind = at(.(64.0, 0.0, 60.0))
+                if stage == .Post then report("a post throws its shadow", open > behind + 20,
+                    "${open} beside, ${behind} behind")
+                else report("and takes it along", behind > 100, "${open} beside, ${behind} behind")
+            }
+        }
+        azFree(pixels)
+    }
+    if stage == .PostGone then frame.window.quit()
+}

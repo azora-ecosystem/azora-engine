@@ -1,0 +1,223 @@
+/**
+ * Decals, lit as every surface is.
+ *
+ * Projected ones are one pass over the picture: a pixel finds the place it shows by the depth, asks the decals filed
+ * under that place's cell (`view_cells.az`) and lays them over each other, from the lowest order up, before it is lit
+ * once. Laid ones are triangles of their own, cut from the surface they lie on.
+ *
+ * The block of projected decals, after the header of `view_cells.az`: the row the decals begin at, the row of the
+ * matrix from clip space to the world, the picture's width and height; texels along a side of a layer. Seven rows a
+ * decal: x, y and z in its box as linear functions of a place; colour and how much of it is seen; its layer, the
+ * cosines of the angles where it is gone and where it is whole, its relief; the box's up; repeats along x and z.
+ */
+@Execution("GPU")
+module engine.decals.shaders
+
+import engine.lighting.photon
+import engine.lighting.viewCells
+import engine.material.surface
+import engine.shaders.sceneUniforms
+
+inline fin decalSampler = Sampler(.Linear, .Repeat, .Linear)
+/** Reads along the longer side of a pixel's footprint: a mark seen from a car stays sharp across the road. */
+inline fin decalReads = 5
+
+/** What decals have made of a surface so far: everything times [cover], how much of it they cover. */
+pack DecalSurface {
+    var color: Float3
+    var bump: Float3
+    var roughness: Float
+    var occlusion: Float
+    var cover: Float
+}
+
+/** A layer of [map] at [uv], for a pixel that spans [dx] and [dy] of it. */
+func decalRead(map: Texture2DArray, layer: UInt, uv: Float2, dx: Float2, dy: Float2, texels: Float): Float4 {
+    fin a = length(dx) * texels
+    fin b = length(dy) * texels
+    fin longer = max(a, b)
+    fin shorter = max(min(a, b), 1.0e-4)
+    fin count = clamp(ceil(longer / max(shorter, 1.0)), 1.0, Float(decalReads))
+    fin along = (if a > b then dx else dy) / count
+    fin lod = log2(max(max(longer / count, shorter), 1.0))
+    var sum = Float4(0.0)
+    for i: Int in 0..<Int(count)
+        then sum += map.sampleLevel(decalSampler, uv + along * (Float(i) + 0.5 - count * 0.5), layer, lod)
+    return sum / count
+}
+
+/** Lays a decal over what [under] has. [right] and [front] are the ways its picture's x and y run in the world. */
+func layDecal(under: DecalSurface, colors: Texture2DArray, surfaces: Texture2DArray, layer: UInt, uv: Float2,
+    dx: Float2, dy: Float2, texels: Float, tint: Float4, relief: Float, right: Float3, front: Float3): DecalSurface {
+    fin picture = decalRead(colors, layer, uv, dx, dy, texels)
+    fin cover = picture.a * tint.a
+    if cover < 0.002 then return under
+    fin surface = decalRead(surfaces, layer, uv, dx, dy, texels)
+    fin lean = (surface.xy * 2.0 - 1.0) * relief
+    fin left = 1.0 - cover
+    return DecalSurface(under.color * left + pow(picture.rgb, Float3(2.2)) * tint.rgb * cover,
+        under.bump * left + (right * lean.x + front * lean.y) * cover, under.roughness * left + surface.z * cover,
+        under.occlusion * left + surface.w * cover, under.cover * left + cover)
+}
+
+/** The light a surface covered with [made] sends to the eye, and how much of what is below it hides. */
+func lightDecals(made: DecalSurface, place: MaterialVertex, u: @Uniform U3, photons: @ReadOnlyStorage Float,
+    baked: @ReadOnlyStorage Float, detailLight: @Constant Float4, spots: @Constant Float4, env: @Constant Float4,
+    detail: DepthTexture2D, clouds: Texture2D): Float4 {
+    fin over = 1.0 / made.cover
+    fin flat = materialContext(place, u, photons, baked, detailLight, env, detail, clouds)
+    fin n = normalize(place.normal + made.bump * over)
+    var context = makeContext(n, flat.l, flat.v, flat.h, flat.ambient * (0.4 + 0.6 * made.occlusion * over),
+        flat.lighting, flat.footprint)
+    context.wet = flat.wet
+    context.snow = flat.snow
+    context.flash = flat.flash
+    context.sky = flat.sky
+    fin sample = slab(context, made.color * over, max(made.roughness * over, 0.04), 0.0, 0.0)
+    fin lit = materialColor(sample, MaterialVertex(place.clip, n, place.world, place.local), context, u, spots)
+    // Deep snow buries what lies flat, its relief too.
+    return Float4(lit.rgb, made.cover * saturate((1.0 - flat.snow) * 2.0))
+}
+
+pack DecalPoint {
+    @Position
+    var clip: Float4
+}
+
+/** One triangle over the whole picture. */
+@Vertex
+func decalsVertex(id: @VertexIndex UInt): DecalPoint =
+    DecalPoint(Float4(if id == 1 then 3.0 else -1.0, if id == 2 then 3.0 else -1.0, 0.0, 1.0))
+
+/** The place a pixel shows: [at] in pixels, [z] its depth. */
+func placeAt(block: @Constant Float4, at: Float2, z: Float): Float3 {
+    fin row = Int(block[6].y)
+    fin clip = Float4(at.x / block[6].z * 2.0 - 1.0, 1.0 - at.y / block[6].w * 2.0, z, 1.0)
+    fin p = Float4(dot(block[row], clip), dot(block[row + 1], clip), dot(block[row + 2], clip),
+        dot(block[row + 3], clip))
+    return p.xyz / p.w
+}
+
+/** How the place changes from a pixel to the one beside it, by whichever neighbour is on the same surface. */
+func placeStep(block: @Constant Float4, depth: DepthTexture2D, at: Float2, p: Float3, z: Float, way: Float2): Float3 {
+    fin most = Float2(block[6].z, block[6].w) - 1.0
+    fin after = depth.read(UInt2(min(at + way, most)), 0)
+    fin before = depth.read(UInt2(max(at - way, Float2(0.0))), 0)
+    if abs(after - z) < abs(before - z) then return placeAt(block, at + way, after) - p
+    return p - placeAt(block, at - way, before)
+}
+
+@Fragment
+func decalsFragment(input: DecalPoint, u: @Uniform(1) U3, photons: @ReadOnlyStorage(2) Float,
+    baked: @ReadOnlyStorage(3) Float, detailLight: @Constant(4) Float4, spots: @Constant(5) Float4,
+    env: @Constant(6) Float4, block: @Constant(7) Float4,
+    depth: @Texture(0) DepthTexture2D, colors: @Texture(1) Texture2DArray, surfaces: @Texture(2) Texture2DArray,
+    detail: @Texture(30) DepthTexture2D, clouds: @Texture(31) Texture2D): Float4 {
+    fin at = input.clip.xy
+    fin z = depth.read(UInt2(at), 0)
+    if z <= 0.0 then discardFragment()
+    fin p = placeAt(block, at, z)
+    fin entry = cellOf(block, p, aheadOfEye(block, p))
+    fin count = cellCount(entry)
+    if count == 0 then discardFragment()
+    var made = DecalSurface(Float3(0.0), Float3(0.0), 0.0, 0.0, 0.0)
+    var known = false
+    var n = Float3(0.0, 1.0, 0.0)
+    var dx = Float3(0.0)
+    var dy = Float3(0.0)
+    fin here = Float4(p, 1.0)
+    fin first = Int(block[6].x)
+    for i: Int in 0..<count {
+        fin k = first + cellThing(block, entry, i) * 7
+        fin local = Float3(dot(block[k], here), dot(block[k + 1], here), dot(block[k + 2], here))
+        if max(max(abs(local.x), abs(local.y)), abs(local.z)) > 0.5 then continue
+        if !known {
+            // Only where there is a decal: the way the surface faces, and how much of it a pixel shows.
+            known = true
+            dx = placeStep(block, depth, at, p, z, Float2(1.0, 0.0))
+            dy = placeStep(block, depth, at, p, z, Float2(0.0, 1.0))
+            n = normalize(cross(dx, dy) + Float3(1.0e-12))
+            if dot(n, u.eye.xyz - p) < 0.0 then n = -n
+        }
+        fin more = block[k + 4]
+        fin facing = saturate((dot(n, block[k + 5].xyz) - more.y) / max(more.z - more.y, 1.0e-3))
+        // It thins out towards the two ends of the box, so that a slope through it does not cut it off.
+        fin deep = saturate((0.5 - abs(local.y)) * 12.0)
+        var tint = block[k + 3]
+        tint.a *= facing * deep
+        if tint.a < 0.002 then continue
+        fin repeat = block[k + 6].xy
+        fin right = block[k].xyz
+        fin front = block[k + 2].xyz
+        fin footprint = if u.sun.w > 0.0 then u.sun.w else 1.0
+        made = layDecal(made, colors, surfaces, UInt(more.x), (Float2(local.x, local.z) + 0.5) * repeat,
+            Float2(dot(right, dx), dot(front, dx)) * repeat * footprint,
+            Float2(dot(right, dy), dot(front, dy)) * repeat * footprint, block[7].x, tint, more.w,
+            normalize(right), normalize(front))
+    }
+    if made.cover < 0.004 then discardFragment()
+    return lightDecals(made, MaterialVertex(input.clip, n, p, p), u, photons, baked, detailLight, spots, env, detail,
+        clouds)
+}
+
+pack LaidPoint {
+    @Position
+    var clip: Float4
+    @Location(0)
+    var normal: Float3
+    @Location(1)
+    var world: Float3
+    @Location(2)
+    var uv: Float2
+    @Location(3)
+    var tint: Float4
+    /** Which of its mesh's materials, and its relief. */
+    @Location(4)
+    var look: Float2
+}
+
+/**
+ * A corner of a laid mark, sixteen floats: position, normal, place in the picture, colour, opacity, material, relief,
+ * the distance it is gone at, one unused. It is pulled a little towards the eye, by a part of its distance, so that it
+ * lies on its surface from wherever it is looked at.
+ */
+@Vertex
+func laidVertex(id: @VertexIndex UInt, corners: @ReadOnlyStorage(0) Float, u: @Uniform(1) U3): LaidPoint {
+    fin k = Int(id) * 16
+    fin p = Float3(corners[k], corners[k + 1], corners[k + 2])
+    var clip = u.viewProj * Float4(p, 1.0)
+    clip.z *= 1.0015
+    fin gone = corners[k + 14]
+    fin seen = saturate((gone - distance(p, u.eye.xyz)) / max(gone * 0.2, 1.0e-3))
+    fin tint = Float4(corners[k + 8], corners[k + 9], corners[k + 10], corners[k + 11] * seen)
+    return LaidPoint(clip, Float3(corners[k + 3], corners[k + 4], corners[k + 5]), p,
+        Float2(corners[k + 6], corners[k + 7]), tint, Float2(corners[k + 12], corners[k + 13]))
+}
+
+/** [layers]: texels along a side of a layer first, then the layer of each of the mesh's materials, below 0 for none. */
+@Fragment
+func laidFragment(input: LaidPoint, u: @Uniform(1) U3, photons: @ReadOnlyStorage(2) Float,
+    baked: @ReadOnlyStorage(3) Float,
+    detailLight: @Constant(4) Float4, spots: @Constant(5) Float4, env: @Constant(6) Float4, layers: @Constant(7) Float4,
+    colors: @Texture(1) Texture2DArray, surfaces: @Texture(2) Texture2DArray,
+    detail: @Texture(30) DepthTexture2D, clouds: @Texture(31) Texture2D): Float4 {
+    fin dx = dpdx(input.uv)
+    fin dy = dpdy(input.uv)
+    fin px = dpdx(input.world)
+    fin py = dpdy(input.world)
+    fin which = Int(input.look.x + 0.5) + 1
+    fin four = layers[which / 4]
+    fin layer = four[which % 4]
+    if layer < 0.0 || input.tint.a < 0.002 then discardFragment()
+    fin n = normalize(input.normal)
+    // The ways the picture runs over the surface.
+    fin turn = if dx.x * dy.y - dx.y * dy.x < 0.0 then -1.0 else 1.0
+    fin right = normalize((px * dy.y - py * dx.y) * turn + Float3(1.0e-9))
+    fin front = normalize((py * dx.x - px * dy.x) * turn + Float3(1.0e-9))
+    fin footprint = if u.sun.w > 0.0 then u.sun.w else 1.0
+    fin made = layDecal(DecalSurface(Float3(0.0), Float3(0.0), 0.0, 0.0, 0.0), colors, surfaces, UInt(layer), input.uv,
+        dx * footprint, dy * footprint, layers[0].x, input.tint, input.look.y, right, front)
+    if made.cover < 0.004 then discardFragment()
+    return lightDecals(made, MaterialVertex(input.clip, n, input.world, input.world), u, photons, baked, detailLight,
+        spots, env, detail, clouds)
+}

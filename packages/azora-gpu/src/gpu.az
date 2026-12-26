@@ -30,6 +30,9 @@ import engine.material.fusion.metal
 import engine.gpu.terrain
 import engine.scene.terrain::{readTerrainImage}
 import engine.lighting.photon
+import engine.gpu.batches
+import engine.gpu.framemem
+import engine.gpu.lampviews
 import engine.io
 
 
@@ -81,8 +84,13 @@ pack AzGpu {
     var photonUpdates: Int = 0
     var casterPlacements: Array<Long> = []
     var casterMoved: Array<Int> = []
-    /** The frame's point and spot lights as the fragment stages read them (buffer 5, 528 bytes). */
-    var localLights: Long = 0
+    /** The view's point and spot lights as the fragment stages read them (buffer 5), and what stops their light. */
+    var lamps: LampMemory = .()
+    /** The meshes of the view being drawn that are drawn many at once, their places, and the stages that read them. */
+    var batches: MeshBatches = .()
+    var places: FrameMemory = .()
+    var meshInstances: Long = 0
+    var detailInstances: Long = 0
     var staticShadowBuffer: Long = 0
     var staticShadowReady: Bool = false
     var virtualShadows: Bool = true
@@ -120,6 +128,13 @@ pack AzGpu {
      * offscreen pass, so its depth can be sampled, and the resolve copies it.
      */
     var offscreenScene: Bool = false
+    /**
+     * Whether decals come between what stands still and the rest: then the opaque scene is what stands still, and what
+     * moves, the people and the plants are drawn after the decals. Set for each view by whoever draws it.
+     */
+    var layered: Bool = false
+    /** Plants a layered scene has yet to draw. */
+    var plants: Array<PlantsToDraw> = []
     /** True while the scene pass's encoder is ended for `RenderVolumes` passes; the resolve does not end it again. */
     var sceneSuspended: Bool = false
     /** A system drew this frame's sky (`App.beginCustomSky`); the built-in one stays away. */
@@ -147,6 +162,9 @@ pack AzGpu {
     var motionPrevious: Long = 0
     var motionCount: Int = 0
     var motionPreviousCount: Int = 0
+    /** Meshes that moved in this frame and are known by more than their order: each with its last place too. */
+    var motionKnown: Long = 0
+    var motionKnownCount: Int = 0
     var velocityPipeline: Long = 0
     var velocityDepth: Long = 0
     /** Counts drawHeightfields calls, to tell which terrain meshes are still drawn. */
@@ -234,6 +252,16 @@ pack Mesh {
     var count: Int
 }
 
+/** The plants on a heightfield that wait for the decals below them. */
+pack PlantsToDraw {
+    /** The land's entity, by its two numbers: this package knows no worlds. */
+    var land: Int
+    var generation: Int
+    var asset: Int
+    var model: Mat4
+    var spread: Double
+}
+
 /**
  * A scene's visible meshes gathered once a frame: each one's storage row and
  * slot, whose world transform and bounding radius the Photon Field, the sun's
@@ -270,6 +298,16 @@ pack SceneMeshCache {
     /** Per slot: the frame it was brought up to date at, whether its world changed then, its parent's slot (-1: a root). */
     var updated: Array<Int> = []
     var moved: Array<Bool> = []
+    /** Per slot: the second it last moved in, long ago for one that never did; and the second of this gathering. */
+    var still: Array<Double> = []
+    /** Per slot of a mesh: the frame it last moved in, and its model before that frame. */
+    var changed: Array<Int> = []
+    var before: Array<Mat4> = []
+    var now: Double = 0.0
+    /** The meshes of the built-in shapes the scene was last drawn with: cube, sphere, cylinder, plane. */
+    var primitives: Array<Mesh> = []
+    /** Whether what moved belongs to the ground again once it rests: in an editor, where a hand moved it. */
+    var settles: Bool = false
     var parents: Array<Int> = []
     /** Per slot: whether it or a parent is hidden. */
     var hidden: Array<Bool> = []
@@ -390,12 +428,15 @@ func gpuInit(scale: Double, mobilePerformance: Bool = false): AzGpu {
     )
     gpu.skyPipeline = makeSkyPipeline(device, lib)
     gpu.resolvePipeline = makeResolvePipeline(device, lib)
-    gpu.detailPipeline = makeDepthPipeline(device, lib)
+    gpu.detailPipeline = makeDepthPipeline(device, lib, "sceneVertex")
+    if !mobilePerformance {
+        gpu.detailInstances = makeDepthPipeline(device, lib, "sceneInstances")
+        gpu.meshInstances = makeInstancesPipeline(device, lib)
+    }
     gpu.mobilePerformance = mobilePerformance
     fin shadowSide: Long = if mobilePerformance then 768 else detailResolution
     gpu.detailMap = sceneTexture(device, 252, shadowSide, shadowSide)
     gpu.detailLight = azAlloc(80)
-    gpu.localLights = azAlloc(528)
     gpu.environment = azAlloc(64)
     for zero: Int in 0..<16 then azPokeF32(gpu.environment, (zero * 4) as Long, 0.0)
     gpu.whiteTexture = whiteTexel(device)
@@ -414,10 +455,16 @@ func gpuInit(scale: Double, mobilePerformance: Bool = false): AzGpu {
     gfxRelease(ordinary)
     gpu.motionCurrent = azAlloc((motionCapacity as Long) * motionRecord)
     gpu.motionPrevious = azAlloc((motionCapacity as Long) * motionRecord)
+    gpu.motionKnown = azAlloc((motionCapacity as Long) * (motionRecord + 64))
     fin gather = gfxFunction(lib, "photonIrradiance")
     if gather != 0 {
         gpu.irradiancePipeline = gfxComputePipeline(device, gather, 0)
         gfxRelease(gather)
+    }
+    fin copying = gfxFunction(lib, "keepLampView")
+    if copying != 0 {
+        gpu.lamps.copying = gfxComputePipeline(device, copying, 0)
+        gfxRelease(copying)
     }
     gpu.fusion.queue = queue
     // Identity view-projection until a camera is applied.
@@ -446,6 +493,14 @@ func gpuShutdown(gpu: AzGpu!) {
     gpu.resolvePipeline = 0
     if gpu.irradiancePipeline != 0 then gfxRelease(gpu.irradiancePipeline)
     gpu.irradiancePipeline = 0
+    gpu.lamps.release()
+    gpu.places.release()
+    if gpu.meshInstances != 0 then gfxRelease(gpu.meshInstances)
+    if gpu.detailInstances != 0 then gfxRelease(gpu.detailInstances)
+    gpu.meshInstances = 0
+    gpu.detailInstances = 0
+    if gpu.lamps.copying != 0 then gfxRelease(gpu.lamps.copying)
+    gpu.lamps.copying = 0
     releaseScenePass(gpu.scenePass)
     if gpu.detailPipeline != 0 then gfxRelease(gpu.detailPipeline)
     if gpu.detailMap != 0 then gfxRelease(gpu.detailMap)
@@ -459,6 +514,9 @@ func gpuShutdown(gpu: AzGpu!) {
     if gpu.depthLess != 0 then gfxRelease(gpu.depthLess)
     if gpu.motionCurrent != 0 then azFree(gpu.motionCurrent)
     if gpu.motionPrevious != 0 then azFree(gpu.motionPrevious)
+    if gpu.motionKnown != 0 then azFree(gpu.motionKnown)
+    gpu.motionKnown = 0
+    gpu.motionKnownCount = 0
     gpu.velocityPipeline = 0
     gpu.velocityDepth = 0
     gpu.motionCurrent = 0
@@ -482,8 +540,6 @@ func gpuShutdown(gpu: AzGpu!) {
     if gpu.device != 0 then gfxRelease(gpu.device)
     if gpu.viewProj != 0 then azFree(gpu.viewProj)
     if gpu.scratch != 0 then azFree(gpu.scratch)
-    if gpu.localLights != 0 then azFree(gpu.localLights)
-    gpu.localLights = 0
     if gpu.environment != 0 then azFree(gpu.environment)
     gpu.environment = 0
     gpu.whiteTexture = 0
@@ -719,13 +775,31 @@ func makeVelocityPipeline(device: Long, library: Long): Long {
 inline fin detailResolution: Long = 2048
 
 /** Depth only, with the 3D vertex stage: what a shadow map needs of a mesh. */
-func makeDepthPipeline(device: Long, library: Long): Long {
-    fin vertex = gfxFunction(library, "sceneVertex")
+func makeDepthPipeline(device: Long, library: Long, stage: String): Long {
+    fin vertex = gfxFunction(library, stage)
     if vertex == 0 then return 0
     defer { gfxRelease(vertex) }
     fin descriptor = gfxRenderPipelineDescriptor()
     defer { gfxRelease(descriptor) }
     gfxSetVertexFunction(descriptor, vertex)
+    gfxSetDepthAttachmentPixelFormat(descriptor, 252)
+    return gfxRenderPipeline(device, descriptor, 0)
+}
+
+/** The standard material's pipeline for meshes drawn many at once; 0 where it cannot be made. */
+func makeInstancesPipeline(device: Long, library: Long): Long {
+    fin vertex = gfxFunction(library, "sceneInstances")
+    fin fragment = gfxFunction(library, "sceneFragment")
+    defer {
+        if vertex != 0 then gfxRelease(vertex)
+        if fragment != 0 then gfxRelease(fragment)
+    }
+    if vertex == 0 || fragment == 0 then return 0
+    fin descriptor = gfxRenderPipelineDescriptor()
+    defer { gfxRelease(descriptor) }
+    gfxSetVertexFunction(descriptor, vertex)
+    gfxSetFragmentFunction(descriptor, fragment)
+    gfxSetPixelFormat(gfxColor(descriptor, 0), 80)
     gfxSetDepthAttachmentPixelFormat(descriptor, 252)
     return gfxRenderPipeline(device, descriptor, 0)
 }
@@ -895,7 +969,8 @@ func resumeScenePass(gpu: AzGpu!) {
  */
 func drawMotion(gpu: AzGpu!): Bool {
     fin count = gpu.motionCount
-    if count == 0 || gpu.velocityPipeline == 0 || gpu.scenePass.velocity == 0 || !gpu.scenePass.viewed then return false
+    if count + gpu.motionKnownCount == 0 || gpu.velocityPipeline == 0 || gpu.scenePass.velocity == 0 ||
+        !gpu.scenePass.viewed then return false
     fin pass = gfxRenderPassDescriptor()
     fin color = gfxColor(pass, 0)
     gfxSetTexture(color, gpu.scenePass.velocity)
@@ -926,6 +1001,13 @@ func drawMotion(gpu: AzGpu!): Bool {
         gfxSetVertexBytes(encoder, uniforms, 320, 1)
         gfxDraw(encoder, 3, 0, azPeek64(record, 8))
     }
+    for i: Int in 0..<gpu.motionKnownCount {
+        fin record = gpu.motionKnown + (i as Long) * (motionRecord + 64)
+        azCopy(uniforms + 192, record + 16, 128)
+        gfxSetVertexBuffer(encoder, azPeek64(record, 0), 0, 0)
+        gfxSetVertexBytes(encoder, uniforms, 320, 1)
+        gfxDraw(encoder, 3, 0, azPeek64(record, 8))
+    }
     gfxEndEncoding(encoder)
     return true
 }
@@ -944,6 +1026,7 @@ func resolveScenePass(gpu: AzGpu!) {
     gpu.motionCurrent = spare
     gpu.motionPreviousCount = gpu.motionCount
     gpu.motionCount = 0
+    gpu.motionKnownCount = 0
     fin read = if gpu.scenePass.readA then gpu.scenePass.historyA else gpu.scenePass.historyB
     fin write = if gpu.scenePass.readA then gpu.scenePass.historyB else gpu.scenePass.historyA
     fin screen = gpu.target

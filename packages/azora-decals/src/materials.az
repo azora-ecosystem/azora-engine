@@ -1,0 +1,309 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0.
+ */
+
+/**
+ * The texture sets of decals, each a layer of two texture arrays, so that one draw shows any of them: colour with what
+ * it covers, and the normal's x and y with roughness and occlusion.
+ */
+module engine.decals.materials
+
+import std.container.map
+import std.math
+import engine.core
+import engine.ecs
+import engine.io
+import engine.objc
+import engine.objc.device
+
+/** A texture set and the layer it has. */
+pack DecalLayer {
+    var path: String
+    /** Set once it is there, or once it is known that it cannot be read. */
+    var ready: Bool = false
+    var broken: Bool = false
+    /** The frame it was last asked for. */
+    var used: Int = 0
+}
+
+/** What one world's decals look like, on the GPU. */
+pack DecalMaterials {
+    var colors: Long = 0
+    var surfaces: Long = 0
+    var texels: Int = 0
+    /** Layers the arrays have; they grow by doubling. */
+    var room: Int = 0
+    var layers: Array<DecalLayer> = []
+    var known: HashMap<String, Int> = .()
+    /** The frame a set was last read in: one a frame, so that a new street is no hitch. */
+    var read: Int = -1
+}
+
+impl DecalMaterials {
+    dtor .() {
+        if self.colors != 0 then gfxRelease(self.colors)
+        if self.surfaces != 0 then gfxRelease(self.surfaces)
+    }
+}
+
+/** Layers the first arrays have. */
+inline fin decalLayersFirst: Int = 8
+
+impl DecalMaterials {
+    /**
+     * The layer the set at [path] has, or -1 while it is not there: it is read when no other was in [frame], and never
+     * where it cannot be. At most [most] are kept, each [texels] wide.
+     */
+    func !.layerOf(device: Long, queue: Long, root: String, path: String, frame: Int, texels: Int, most: Int): Int {
+        if path == "" then return -1
+        if self.texels != texels then self.forget(texels)
+        var at = self.known.getOrDefault(path, -1)
+        if at < 0 {
+            at = self.place(path, frame, most)
+            if at < 0 then return -1
+        }
+        self.layers[at].used = frame
+        if self.layers[at].ready then return at
+        if self.layers[at].broken || self.read == frame then return -1
+        self.read = frame
+        if self.load(device, queue, "${root}/${path}", at) then self.layers[at].ready = true
+        else self.layers[at].broken = true
+        return if self.layers[at].ready then at else -1
+    }
+
+    /** A layer for a set that has none: a new one, or that of the set longest out of sight; -1 while all are in use. */
+    func !.place(path: String, frame: Int, most: Int): Int {
+        var at = self.layers.size
+        if at < most then self.layers.add(.(path))
+        else {
+            at = -1
+            for i: Int in 0..<self.layers.size
+                then if self.layers[i].used < frame - 1 && (at < 0 || self.layers[i].used < self.layers[at].used)
+                    then at = i
+            if at < 0 then return -1
+            self.known.remove(self.layers[at].path)
+            self.layers[at] = .(path)
+        }
+        self.known.put(path, at)
+        return at
+    }
+
+    /** Lets go of every set, for layers of another size. */
+    func !.forget(texels: Int) {
+        if self.colors != 0 then gfxRelease(self.colors)
+        if self.surfaces != 0 then gfxRelease(self.surfaces)
+        self.colors = 0
+        self.surfaces = 0
+        self.room = 0
+        self.texels = texels
+        self.layers.clear()
+        self.known.clear()
+    }
+
+    /** Reads the set in [file] into layer [at]. */
+    func !.load(device: Long, queue: Long, file: String, at: Int): Bool {
+        var set = readDecalSet(file, self.texels)
+        if set.colors == 0 then return false
+        if !self.grow(device, queue, at + 1) then return false
+        fin commands = gfxCommandBuffer(queue)
+        fin blit = gfxBlitCommandEncoder(commands)
+        fin levels = decalLevels(self.texels)
+        for part: Int in 0..<2 {
+            fin form = gfxTexture2D(70, self.texels as Long, self.texels as Long, 1)
+            fin flat = gfxCreateTexture(device, form)
+            if flat == 0 then continue
+            gfxUploadRegion(flat, 0, 0, 0, self.texels as Long, self.texels as Long, 1, 0,
+                if part == 0 then set.colors else set.surfaces, (self.texels as Long) * 4)
+            gfxMipmaps(blit, flat)
+            copyLayers(blit, flat, 0, if part == 0 then self.colors else self.surfaces, at, 1, levels)
+            // The commands hold it until they are done.
+            gfxRelease(flat)
+        }
+        gfxEndEncoding(blit)
+        gfxCommit(commands)
+        return true
+    }
+
+    /** Makes the arrays hold [count] layers, keeping what they have. */
+    func !.grow(device: Long, queue: Long, count: Int): Bool {
+        if count <= self.room then return true
+        var room = max(self.room, decalLayersFirst)
+        while room < count then room *= 2
+        fin colors = layerTexture(device, self.texels, room)
+        fin surfaces = layerTexture(device, self.texels, room)
+        if colors == 0 || surfaces == 0 {
+            if colors != 0 then gfxRelease(colors)
+            if surfaces != 0 then gfxRelease(surfaces)
+            return false
+        }
+        if self.room > 0 {
+            fin commands = gfxCommandBuffer(queue)
+            fin blit = gfxBlitCommandEncoder(commands)
+            fin levels = decalLevels(self.texels)
+            copyLayers(blit, self.colors, 0, colors, 0, self.room, levels)
+            copyLayers(blit, self.surfaces, 0, surfaces, 0, self.room, levels)
+            gfxEndEncoding(blit)
+            gfxCommit(commands)
+            gfxRelease(self.colors)
+            gfxRelease(self.surfaces)
+        }
+        self.colors = colors
+        self.surfaces = surfaces
+        self.room = room
+        return true
+    }
+}
+
+func decalLevels(texels: Int): Int {
+    var levels = 1
+    while texels >> levels > 0 then levels++
+    return levels
+}
+
+/** An RGBA8 texture array with all its mip levels. */
+func layerTexture(device: Long, texels: Int, layers: Int): Long {
+    fin form = gfxTexture2D(70, texels as Long, texels as Long, 1)
+    // MTLTextureType2DArray
+    gfxSetTextureType(form, 3)
+    send1(form, sel("setArrayLength:"), layers as Long)
+    return gfxCreateTexture(device, form)
+}
+
+/** Copies [count] layers with [levels] mip levels each. */
+func copyLayers(blit: Long, source: Long, from: Int, target: Long, to: Int, count: Int, levels: Int) {
+    fin copy = "copyFromTexture:sourceSlice:sourceLevel:toTexture:" +
+        "destinationSlice:destinationLevel:sliceCount:levelCount:"
+    objcMsgSend(blit, sel(copy),
+        source, from as Long, 0, target, to as Long, 0, count as Long, levels as Long)
+}
+
+/** A texture set in memory as the layers want it: two pictures of RGBA8; 0 where it could not be read. */
+pack DecalSet {
+    var colors: Long = 0
+    var surfaces: Long = 0
+}
+
+impl DecalSet {
+    dtor .() {
+        if self.colors != 0 then azFree(self.colors)
+        if self.surfaces != 0 then azFree(self.surfaces)
+    }
+}
+
+/**
+ * Reads an `.aztexture` (`AZTX`, width, height, then colour with coverage, normal, and roughness, occlusion, height and
+ * metal, RGBA8 each) as [texels] by [texels], whatever size it has.
+ */
+func readDecalSet(file: String, texels: Int): DecalSet {
+    var set: DecalSet = .()
+    var blob = readFile(file)
+    defer { blob.release() }
+    if blob.size < 12 || !blob.matches(0, "AZTX") then return take set
+    fin width = blob.i32(4)
+    fin height = blob.i32(8)
+    if width < 1 || height < 1 || width > 4096 || height > 4096 then return take set
+    fin image = (width as Long) * (height as Long) * 4
+    if (blob.size as Long) != 12 + image * 3 then return take set
+    fin base = blob.data + 12
+    fin bytes = (texels as Long) * (texels as Long) * 4
+    set.colors = azAlloc(bytes)
+    set.surfaces = azAlloc(bytes)
+    var to: Long = 0
+    for y: Int in 0..<texels {
+        fin y0 = (y as Long) * (height as Long) / (texels as Long)
+        fin y1 = max(((y + 1) as Long) * (height as Long) / (texels as Long), y0 + 1)
+        for x: Int in 0..<texels {
+            fin x0 = (x as Long) * (width as Long) / (texels as Long)
+            fin x1 = max(((x + 1) as Long) * (width as Long) / (texels as Long), x0 + 1)
+            fin area: DecalArea = .(x0, y0, x1, y1, width as Long)
+            azPoke32(set.colors, to, area.word(base))
+            fin normal = area.word(base + image)
+            fin surface = area.word(base + image * 2)
+            azPoke32(set.surfaces, to, (normal & 65535) | ((surface & 65535) << 16))
+            to += 4
+        }
+    }
+    return take set
+}
+
+/** The texels of a picture that one of a smaller picture stands for. */
+pack DecalArea {
+    var x0: Long
+    var y0: Long
+    var x1: Long
+    var y1: Long
+    var width: Long
+}
+
+impl DecalArea {
+    /** Their mean, channel by channel. */
+    func &.word(image: Long): Int {
+        if self.x1 - self.x0 == 1 && self.y1 - self.y0 == 1
+            then return azPeek32(image, (self.y0 * self.width + self.x0) * 4)
+        var red = 0
+        var green = 0
+        var blue = 0
+        var alpha = 0
+        for y: Long in self.y0..<self.y1 then for x: Long in self.x0..<self.x1 {
+            fin word = azPeek32(image, (y * self.width + x) * 4)
+            red += word & 255
+            green += (word >> 8) & 255
+            blue += (word >> 16) & 255
+            alpha += (word >> 24) & 255
+        }
+        fin count = ((self.x1 - self.x0) * (self.y1 - self.y0)) as Int
+        return (red / count) | ((green / count) << 8) | ((blue / count) << 16) | ((alpha / count) << 24)
+    }
+}
+
+test scope {
+    /** Writes a set of 4 by 2 texels, the left half red and seen, the right half not. */
+    func writeTestSet(file: String, short: Bool = false) {
+        fin bytes: Long = 12 + 4 * 2 * 4 * 3
+        fin data = azAlloc(bytes)
+        // "AZTX"
+        azPoke32(data, 0, 1481923137)
+        azPoke32(data, 4, 4)
+        azPoke32(data, 8, 2)
+        for i: Int in 0..<8 {
+            azPoke32(data, 12 + (i * 4) as Long, if i % 4 < 2 then 255 | (255 << 24) else 255)
+            azPoke32(data, 44 + (i * 4) as Long, 10 | (20 << 8) | (30 << 16))
+            azPoke32(data, 76 + (i * 4) as Long, 40 | (50 << 8) | (60 << 16))
+        }
+        writeBinaryFile(file, data, if short then bytes - 1 else bytes)
+        azFree(data)
+    }
+}
+
+test "a set is read at the size its layer has" {
+    fin file = "/tmp/azora-decal-set.aztexture"
+    writeTestSet(file)
+    fin set = readDecalSet(file, 2)
+    assert set.colors != 0 panic "It is not read"
+    assert azPeek32(set.colors, 0) == (255 | (255 << 24)) && azPeek32(set.colors, 4) == 255 panic
+        "Its halves are not apart"
+    assert azPeek32(set.surfaces, 0) == (10 | (20 << 8) | (40 << 16) | (50 << 24)) panic "Its surface is packed wrongly"
+    fin large = readDecalSet(file, 8)
+    assert azPeek32(large.colors, 12) == (255 | (255 << 24)) && azPeek32(large.colors, 16) == 255 panic
+        "Enlarged it is not the same"
+}
+
+test "one that is cut short, or not there, is no set" {
+    fin file = "/tmp/azora-decal-short.aztexture"
+    writeTestSet(file, short: true)
+    assert readDecalSet(file, 2).colors == 0 panic "A short one is read"
+    assert readDecalSet("/tmp/there-is-no-such.aztexture", 2).colors == 0 panic "One that is not there is read"
+}
+
+test "a set out of sight gives its layer to a new one" {
+    var kept: DecalMaterials = .()
+    assert kept.place("a", 1, 2) == 0 && kept.place("b", 1, 2) == 1 panic "Two have two layers"
+    kept.layers[0].used = 5
+    kept.layers[1].used = 5
+    assert kept.place("c", 6, 2) == -1 panic "Both were seen a frame ago"
+    kept.layers[0].used = 9
+    assert kept.place("c", 10, 2) == 1 panic "The one longest out of sight goes"
+    assert kept.known.getOrDefault("b", -1) == -1 && kept.known.getOrDefault("c", -1) == 1 panic "It is not forgotten"
+}

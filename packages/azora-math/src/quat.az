@@ -22,6 +22,7 @@ module engine.math.quat
 
 import std.math
 import std.reflection
+import std.traits::Arithmetic
 import engine.math.angle
 import engine.math.vec
 import engine.math.mat
@@ -71,10 +72,8 @@ func quatEuler(pitch: Double, yaw: Double, roll: Double): Quat {
     )
 }
 
-impl Quat {
+impl Arithmetic for Quat {
     oper+ &.(rhs: Self&): Self = .(inline for f in reflect<Self>.fields then self.${f.name} + rhs.${f.name})
-
-    oper* &.(factor: Double): Self = .(inline for f in reflect<Self>.fields then self.${f.name} * factor)
 
     /** `a * b` turns by [rhs] first and then by this, as matrices compose. */
     oper* &.(rhs: Self&): Self = .(
@@ -83,7 +82,13 @@ impl Quat {
         self.w * rhs.z + self.x * rhs.y - self.y * rhs.x + self.z * rhs.w
         self.w * rhs.w - self.x * rhs.x - self.y * rhs.y - self.z * rhs.z
     )
+}
 
+impl Arithmetic<Double> for Quat {
+    oper* &.(factor: Double): Self = .(inline for f in reflect<Self>.fields then self.${f.name} * factor)
+}
+
+impl Quat {
     func &.dot(o: Self&): Double = self.x * o.x + self.y * o.y + self.z * o.z + self.w * o.w
 
     func &.length(): Double = sqrt(self.dot(self))
@@ -177,13 +182,15 @@ func sineOf(value: Double): Double = if value > 1 then 1 else if value < -1 then
  * does. `trsMatrix` turns about X, then Y, then Z, so a heading, pitch and
  * roll written there directly turn as intended only while the heading is 0.
  */
-func transformDegrees(q: Quat&): Vec3 {
-    fin m00 = 1 - 2 * (q.y * q.y + q.z * q.z)
-    fin m10 = 2 * (q.x * q.y + q.w * q.z)
-    fin m20 = 2 * (q.x * q.z - q.w * q.y)
-    fin m21 = 2 * (q.y * q.z + q.w * q.x)
-    fin m22 = 1 - 2 * (q.x * q.x + q.y * q.y)
-    return .(atan2(m21, m22), asin(sineOf(-m20)), atan2(m10, m00)) * radiansToDegrees
+func transformDegrees(q: Quat&): Vec3 =
+    axesDegrees(q.rotate(Vec3::right), q.rotate(Vec3::up), q.rotate(Vec3::forward))
+
+/** [transformDegrees] of the turn that brings the X, Y and Z axes to [x], [y] and [z]. */
+func axesDegrees(x: Vec3&, y: Vec3&, z: Vec3&): Vec3 {
+    fin sine = sineOf(-x.z)
+    // Turned a quarter about Y, a turn about X and one about Z are the same: X gets all of it.
+    if sine * sine > 1.0 - 1.0e-12 then return .(atan2(y.x * sine, y.y), asin(sine), 0.0) * radiansToDegrees
+    return .(atan2(y.z, z.z), asin(sine), atan2(x.y, x.x)) * radiansToDegrees
 }
 
 /** The rotation a Transform's Euler [degrees] (about X, then Y, then Z) stands for. */
@@ -200,4 +207,13 @@ func headingAngles(q: Quat&): Vec3 {
     fin m12 = 2 * (q.y * q.z - q.w * q.x)
     fin m22 = 1 - 2 * (q.x * q.x + q.y * q.y)
     return .(atan2(m02, m22), asin(sineOf(-m12)), atan2(m10, m11))
+}
+
+test "a rotation comes back from its Euler triple, a quarter turned about Y too" {
+    for turn in [Vec3(20.0, 30.0, 40.0), Vec3(0.0, 90.0, 0.0), Vec3(35.0, 90.0, 0.0), Vec3(-90.0, -90.0, 0.0),
+        Vec3(10.0, -90.0, 25.0)] {
+        fin wanted = transformQuat(turn)
+        fin same = transformQuat(transformDegrees(wanted)).dot(wanted)
+        assert same * same > 0.999999 panic "(${turn.x}, ${turn.y}, ${turn.z}) comes back as another turn"
+    }
 }

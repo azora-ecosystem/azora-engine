@@ -37,6 +37,7 @@ module engine.ecs.channel
 
 import std.container.array
 import std.reflection
+import std.traits::Index
 import engine.ecs.access
 import engine.ecs.events
 import engine.ecs.key
@@ -93,11 +94,13 @@ impl Received<T> {
 
     prop &.isEmpty: Bool = self.size == 0
 
-    /** The event at [index], oldest first. */
-    oper[] &.(index: Int): T& = self.events.at(self.from + index)
-
-    func !.forEach(body: inline (T&) -> Unit)
+    func &.forEach(body: inline (T&) -> Unit)
     scope for i: Int in self.from..<self.events.size then body(self.events.at(i))
+}
+
+/** The event at an index, oldest first. */
+impl Index<Int, T> for Received<T> {
+    oper[] &.(index: Int): T& = self.events.at(self.from + index)
 }
 
 impl SystemParam for Received<T> {

@@ -1,0 +1,15 @@
+/**
+ * The vertex stage of materials for meshes drawn many at once: as `materialMesh`, each instance placed by its own
+ * matrix. A material whose own `materialVertex` is nothing but `materialMesh` is drawn with it (`shader-cook.sh`
+ * tells).
+ */
+@Execution("GPU")
+module engine.material.instances
+
+import engine.shaders.sceneUniforms
+import engine.material.surface
+
+@Vertex
+func materialInstances(id: @VertexIndex UInt, instance: @InstanceIndex UInt, vertices: @ReadOnlyStorage(0) Float,
+    u: @Uniform(1) U3, places: @ReadOnlyStorage(2) Float4x4): MaterialVertex =
+    materialPlaced(id, vertices, u.viewProj, places[instance])

@@ -69,13 +69,12 @@ func signalPaint(lens: Int): RoadPaint {
     return if lens == 2 || lens == 3 then .(take tint, 0.7) else .(tint.scale(0.19))
 }
 
-/** Draws the world's roads with the opaque scene, in the game and in the editor. */
-@System(phase: .RenderOpaque, editor: true)
-func drawRoads(app: App!, world: World!) {
+/** The world's roads as they are drawn, made anew where they are not as they are laid; false where it has none. */
+func prepareRoads(app: App!, world: World!): Bool {
     fin layout = roadsLaid(world)
     if layout == 0 {
         removeResource<RoadMeshes>(world)
-        return
+        return false
     }
     var meshes: RoadMeshes = if hasResource<RoadMeshes>(world) then takeResource<RoadMeshes>(world) else .()
     fin materials = ensureStorage<FusionMaterial>(world).revision
@@ -84,6 +83,36 @@ func drawRoads(app: App!, world: World!) {
             then meshes = roadMeshes(world, app.gpu.device, layout)
         meshes.materials = materials
     }
+    insertResource(world, take meshes)
+    return true
+}
+
+/** The material of a bridge's parapets, and their place among [RoadMeshes.fittings]. */
+fin parapet: Int = 4
+
+/**
+ * The roads and their bridges as a lamp sees them: what it lights ends at the deck. The parapets on the left are
+ * inside out, so the eye sees their far side through the near one; a lamp has to see the same side, or it shades it.
+ */
+@System(phase: .RenderLampShadow, editor: true)
+func castRoadsForLamps(app: App!, world: World!) {
+    if !prepareRoads(app, world) then return
+    fin meshes = borrowResource<RoadMeshes>(world)
+    fin place = mat4Identity()
+    for mesh in meshes.asphalt then app.drawMesh(.(mesh.buffer, mesh.count), place, 0.0, 0.0, 0.0)
+    for i: Int in 0..<meshes.fittings.size {
+        fin mesh = meshes.fittings[i].&
+        if i + 1 == parapet then beginMeshCulling(app.gpu.enc, place)
+        app.drawMesh(.(mesh.buffer, mesh.count), place, 0.0, 0.0, 0.0)
+        if i + 1 == parapet then endMeshCulling(app.gpu.enc)
+    }
+}
+
+/** Draws the world's roads with the opaque scene, in the game and in the editor. */
+@System(phase: .RenderOpaque, order: -30, editor: true)
+func drawRoads(app: App!, world: World!) {
+    if !prepareRoads(app, world) then return
+    fin meshes = borrowResource<RoadMeshes>(world)
     fin place = mat4Identity()
     for mesh in meshes.asphalt {
         fin pipeline = app.gpu.fusion.resolve(app.gpu.device, mesh.asset)
@@ -97,7 +126,6 @@ func drawRoads(app: App!, world: World!) {
         else app.drawMeshPipeline(.(mesh.buffer, mesh.count), place, color.x, color.y, color.z, 0,
             lighting: false, emission: paint.glow)
     }
-    insertResource(world, take meshes)
 }
 
 /** The [GroundLayer.layout] of the world's roads; 0 where it has none. */

@@ -26,6 +26,7 @@ import std.io
 import engine.objc.raster
 import engine.objc.device
 import engine.gpu
+import engine.gpu.batches
 import engine.core
 import engine.platform
 import engine.math
@@ -69,12 +70,14 @@ pack ImageTexture derives (Copy, Clone) {
     var height: Int = 0
 }
 
+/** Whether [model] mirrors, so that the front of a mesh becomes its back. */
+func turnsInsideOut(model: Mat4&): Bool = model.m00 * (model.m11 * model.m22 - model.m12 * model.m21) -
+    model.m01 * (model.m10 * model.m22 - model.m12 * model.m20) +
+    model.m02 * (model.m10 * model.m21 - model.m11 * model.m20) < 0.0
+
 /** Standard meshes face outwards with CCW winding. Mirrored instances reverse it. */
 func beginMeshCulling(encoder: Long, model: Mat4&) {
-    fin determinant = model.m00 * (model.m11 * model.m22 - model.m12 * model.m21) -
-        model.m01 * (model.m10 * model.m22 - model.m12 * model.m20) +
-        model.m02 * (model.m10 * model.m21 - model.m11 * model.m20)
-    gfxSetFrontFacingWinding(encoder, if determinant < 0.0 then 0 else 1)
+    gfxSetFrontFacingWinding(encoder, if turnsInsideOut(model) then 0 else 1)
     gfxSetCullMode(encoder, 2)
 }
 
@@ -276,7 +279,8 @@ impl App {
 
     /// Uses the same mesh buffers and transforms for standard and Fusion materials.
     func !.drawMeshPipeline(mesh: Mesh&, model: Mat4&, r: Double, g: Double, b: Double, pipeline: Long, lighting: Bool = true,
-                            indices: Long = 0, indexCount: Int = 0, emission: Double = 0.0, cullBack: Bool = true) {
+                            indices: Long = 0, indexCount: Int = 0, emission: Double = 0.0, cullBack: Bool = true
+                            records: Bool = true) {
         let gpu: AzGpu! = self.gpu
         if !gpu.hasEncoder || mesh.buffer == 0 then return
         if gpu.casting {
@@ -318,7 +322,8 @@ impl App {
         self.bindSceneLighting(lighting)
         // A mesh in the upscaler's scene pass leaves what its motion needs; the
         // terrain's indexed chunks do not move, so the camera's motion covers them.
-        if gpu.scenePass.active && indices == 0 && gpu.motionCurrent != 0 && gpu.motionCount < motionCapacity {
+        if records && gpu.scenePass.active && indices == 0 && gpu.motionCurrent != 0 &&
+            gpu.motionCount < motionCapacity {
             fin record = gpu.motionCurrent + (gpu.motionCount as Long) * motionRecord
             azPoke64(record, 0, mesh.buffer)
             azPoke64(record, 8, mesh.count as Long)
@@ -333,6 +338,55 @@ impl App {
         } else {
             gfxDraw(gpu.enc, 3, 0, mesh.count as Long)
         }
+    }
+
+    /**
+     * Draws a [batch] of one mesh at all of its places at once, which are at [at] in [AzGpu.places] as 4x4 floats for
+     * each. One by one where its material has a vertex stage of its own, or there is none to draw many with.
+     */
+    func !.drawMeshBatch(batch: MeshBatch&, at: Int) {
+        let gpu: AzGpu! = self.gpu
+        if !gpu.hasEncoder || batch.buffer == 0 || batch.count == 0 then return
+        fin stage = if gpu.casting then gpu.detailInstances else if batch.pipeline == 0 then gpu.meshInstances
+            else gpu.fusion.instancesOf(batch.pipeline)
+        if stage == 0 {
+            fin places = gpu.places.address(at)
+            for i: Int in batch.first..<batch.first + batch.count
+                then self.drawMeshPipeline(.(batch.buffer, batch.vertices), peekMat4(places, (i as Long) * 64),
+                    batch.red, batch.green, batch.blue, batch.pipeline, emission: batch.emission, records: false)
+            return
+        }
+        gfxSetRenderPipelineState(gpu.enc, stage)
+        gfxSetDepthStencilState(gpu.enc, gpu.depthOn)
+        // The next mesh drawn alone sets its own.
+        gpu.mode = -1
+        gpu.meshPipeline = 0
+        self.writeSceneUniforms(gpu.scratch, mat4Identity(), batch.red, batch.green, batch.blue, true, batch.emission)
+        gfxSetVertexBuffer(gpu.enc, batch.buffer, 0, 0)
+        gfxSetVertexBytes(gpu.enc, gpu.scratch, sceneUniformBytes, 1)
+        gfxSetVertexBuffer(gpu.enc, gpu.places.buffer, (at + batch.first * 64) as Long, 2)
+        if !gpu.casting {
+            if batch.pipeline != 0 then gpu.fusion.bindTextures(gpu.enc, batch.pipeline)
+            gfxSetFragmentBytes(gpu.enc, gpu.scratch, sceneUniformBytes, 1)
+            self.bindSceneLighting()
+            gfxSetFrontFacingWinding(gpu.enc, if batch.mirrored then 0 else 1)
+            gfxSetCullMode(gpu.enc, 2)
+        }
+        gfxDrawInstanced(gpu.enc, 3, 0, batch.vertices as Long, batch.count as Long)
+        if !gpu.casting then endMeshCulling(gpu.enc)
+    }
+
+    /** Leaves what the upscaler needs of a mesh that was at [before] in the last frame and is at [model] now. */
+    func !.recordMotion(mesh: Mesh&, model: Mat4&, before: Mat4&) {
+        let gpu: AzGpu! = self.gpu
+        if !gpu.scenePass.active || gpu.casting || gpu.motionKnown == 0 || gpu.motionKnownCount >= motionCapacity
+            then return
+        fin record = gpu.motionKnown + (gpu.motionKnownCount as Long) * (motionRecord + 64)
+        azPoke64(record, 0, mesh.buffer)
+        azPoke64(record, 8, mesh.count as Long)
+        pokeMat4(record, 16, model)
+        pokeMat4(record, 80, before)
+        gpu.motionKnownCount++
     }
 
     /**
@@ -388,7 +442,7 @@ impl App {
      */
     func &.bindSceneLighting(lighting: Bool = true) {
         let gpu: AzGpu& = self.gpu
-        azPokeF32(gpu.scratch, sceneUniformBytes, 0.0)
+        for word: Int in 0..<4 then azPokeF32(gpu.scratch, sceneUniformBytes + (word * 4), 0.0)
         fin empty = gpu.scratch + sceneUniformBytes
         if lighting && !gpu.flatMaterials && !gpu.detailShadowsOnly && gpu.photonBuffer != 0 && (gpu.shadowsActive || gpu.indirectLighting) {
             gfxSetFragmentBuffer(gpu.enc, gpu.photonBuffer, 0, 2)
@@ -402,7 +456,8 @@ impl App {
         }
         if gpu.detailLight != 0 then gfxSetFragmentBytes(gpu.enc, gpu.detailLight, 80, 4)
         if gpu.detailMap != 0 then gfxSetFragmentTexture(gpu.enc, gpu.detailMap, 30)
-        if gpu.localLights != 0 then gfxSetFragmentBytes(gpu.enc, gpu.localLights, 528, 5)
+        if gpu.lamps.at >= 0 then gfxSetFragmentBuffer(gpu.enc, gpu.lamps.memory.buffer, gpu.lamps.at as Long, 5)
+        else gfxSetFragmentBytes(gpu.enc, empty, 16, 5)
         if gpu.environment != 0 then gfxSetFragmentBytes(gpu.enc, gpu.environment, 64, 6)
         gfxSetFragmentTexture(gpu.enc, if gpu.cloudShadow != 0 then gpu.cloudShadow else gpu.whiteTexture, 31)
     }

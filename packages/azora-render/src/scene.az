@@ -30,6 +30,7 @@ import engine.ecs
 import engine.math
 import engine.platform
 import engine.gpu
+import engine.gpu.batches
 import engine.gpu.draw
 exposed import engine.render.geometry
 exposed import engine.render.skinning
@@ -37,7 +38,9 @@ import engine.scene
 exposed import engine.scene.transforms
 exposed import engine.scene.terrain
 import engine.scene.ground
+exposed import engine.render.lamps
 exposed import engine.render.land
+import engine.render.slots
 import engine.render.clip
 import engine.render.look
 import engine.foliage
@@ -64,6 +67,12 @@ pack SunCascade {
     var reach: Double = 1500.0
 }
 
+/**
+ * Which meshes are drawn: all; those that have stood still for a while, which lamps see; those that belong to the
+ * ground and the buildings, which decals lie on; or those that do not, because they moved since they came.
+ */
+enum MeshPart { All Resting Still Moving }
+
 /** One GPU mesh per [Mesh3d] shape, built once. */
 pack PrimitiveMeshes {
     var cube: Mesh
@@ -84,69 +93,6 @@ impl App {
         self.releaseMesh(meshes.cylinder)
         self.releaseMesh(meshes.plane)
     }
-}
-
-/** The most point and spot lights a frame shades with; the nearest to the eye win. */
-inline fin maxLocalLights: Int = 8
-
-/**
- * Writes the visible point and spot lights nearest [eye] - at most
- * [maxLocalLights], nearest first - into [into] as the fragment stages read
- * them (buffer 5), 16 floats each: position and range; the way the light
- * points (its -Z) and the cosine of the cone's half angle, -2 for a point
- * light; colour times intensity and the cosine where the soft edge begins.
- * The count follows at byte 512. Answers the count.
- */
-func gatherLocalLights(world: World!, eye: Vec3&, into: Long): Int {
-    let lights = ensureStorage<Light3d>(world)
-    var chosen: Array<Int> = []
-    var distances: Array<Double> = []
-    var index = 0
-    while index < storageLength<Light3d>(lights) {
-        fin entity = storageEntityAt<Light3d>(lights, index)
-        if lights.values[index].kind != .Directional && world.isAlive(entity) && visibleInWorld(world, entity) {
-            fin m = worldMatrix(world, entity)
-            fin dx = m.m03 - eye.x
-            fin dy = m.m13 - eye.y
-            fin dz = m.m23 - eye.z
-            chosen.add(index)
-            distances.add(dx * dx + dy * dy + dz * dz)
-        }
-        index++
-    }
-    var count = 0
-    while count < maxLocalLights && count < chosen.size {
-        // Selection: the nearest of those left goes next.
-        var best = count
-        for look in count + 1..<chosen.size {
-            if distances[look] < distances[best] then best = look
-        }
-        fin keptIndex = chosen[best]
-        fin keptDistance = distances[best]
-        chosen[best] = chosen[count]
-        distances[best] = distances[count]
-        chosen[count] = keptIndex
-        distances[count] = keptDistance
-        fin light = lights.values[keptIndex].clone()
-        fin m = worldMatrix(world, storageEntityAt<Light3d>(lights, keptIndex))
-        fin at = (count * 64) as Long
-        fin outer = light.spotAngle * 0.017453292519943295
-        azPokeF32(into, at, m.m03)
-        azPokeF32(into, at + 4, m.m13)
-        azPokeF32(into, at + 8, m.m23)
-        azPokeF32(into, at + 12, light.range)
-        azPokeF32(into, at + 16, -m.m02)
-        azPokeF32(into, at + 20, -m.m12)
-        azPokeF32(into, at + 24, -m.m22)
-        azPokeF32(into, at + 28, if light.kind == .Spot then cos(outer) else -2.0)
-        azPokeF32(into, at + 32, light.color.r * light.intensity)
-        azPokeF32(into, at + 36, light.color.g * light.intensity)
-        azPokeF32(into, at + 40, light.color.b * light.intensity)
-        azPokeF32(into, at + 44, if light.kind == .Spot then cos(outer * (1.0 - light.spotSoftness)) else -2.0)
-        count++
-    }
-    azPokeF32(into, 512, count as Double)
-    return count
 }
 
 /** The mesh a [Mesh3d.shape] names. */
@@ -401,7 +347,9 @@ impl App {
                 drawn += self.drawTerrainChunks(asset, clip, model, rise*spread,
                     terrainClamp(surface.detailError, 0.0, 64.0), color, pipeline,
                     storageGetOrDefault<TerrainHoles>(ensureStorage(world), entity, .()))
-                if !self.gpu.casting then drawSceneFoliage(self.gpu,world,entity,asset,model,spread)
+                if self.gpu.layered && !self.gpu.casting
+                    then self.gpu.plants.add(.(entity.id, entity.generation, asset, copyMat4(model), spread))
+                else if !self.gpu.casting then drawSceneFoliage(self.gpu,world,entity,asset,model,spread)
             }
             index++
         }
@@ -537,27 +485,53 @@ impl App {
      */
     func !.drawScene(world: World!, meshes: PrimitiveMeshes&, elapsed: Double = 0.0) {
         self.prepareSceneDraw(world)
+        while self.nextLampShadow(world, meshes) { }
         self.drawDetailShadows(world, meshes)
         self.drawSceneOpaque(world, meshes)
         drawLands(self, world)
     }
 
-    /** What a frame's scene draws gather first: the lamps nearest the eye, what stands on the land, and the lands. */
+    /** What a frame's scene draws gather first: what stands on the land, the lands, and the lamps. */
     func !.prepareSceneDraw(world: World!) {
-        if self.gpu.localLights != 0 {
-            // The eye setMaterialEye left in the uniforms picks the nearest lights.
-            fin eye: Vec3 = .(peekFloat32(self.gpu.viewProj, 64), peekFloat32(self.gpu.viewProj, 68), peekFloat32(self.gpu.viewProj, 72))
-            gatherLocalLights(world, eye, self.gpu.localLights)
-        }
         self.prepareGround(world)
         prepareLands(self, world)
+        // The lamps' own places are kept beside the meshes'.
+        self.gatherSceneMeshes(world)
+        self.gatherLamps(world)
     }
 
-    /** The built-in opaque scene: meshes, terrain and skinned meshes. */
+    /**
+     * Begins one more picture of what a lamp sees standing still, with the lands, the heightfields and, where the lamp
+     * asks for them, the meshes at rest already in it; `RenderLampShadow` systems draw what else there is. False once
+     * the frame has made all it asked for. After [prepareSceneDraw], as long as it is true:
+     *
+     * ```azora
+     * while app.nextLampShadow(world, meshes) then dispatchGame(plan, .RenderLampShadow, frame)
+     * ```
+     */
+    func !.nextLampShadow(world: World!, meshes: PrimitiveMeshes&): Bool {
+        fin sight = openLampView(self, world)
+        if sight == .Done then return false
+        fin terrains = self.gpu.terrainFrame
+        if storageLength<HeightfieldTerrain>(ensureStorage(world)) > 0 then self.drawHeightfields(world)
+        self.gpu.terrainFrame = terrains
+        castLands(self, world)
+        if sight == .Everything then self.drawSceneMeshes(world, meshes, part: .Resting)
+        return true
+    }
+
+    /**
+     * The built-in opaque scene: meshes, terrain and skinned meshes. With decals ([AzGpu.layered]) only what stands
+     * still; [drawSceneMovers] draws the rest once they are on it.
+     */
     func !.drawSceneOpaque(world: World!, meshes: PrimitiveMeshes&) {
-        self.drawSceneMeshes(world, meshes)
+        self.gpu.plants.clear()
+        self.gpu.sceneMeshes.primitives.clear()
+        for mesh in [meshes.cube.&, meshes.sphere.&, meshes.cylinder.&, meshes.plane.&]
+            then self.gpu.sceneMeshes.primitives.add(.(mesh.buffer, mesh.count))
+        self.drawSceneMeshes(world, meshes, part: if self.gpu.layered then .Still else .All)
         self.drawHeightfields(world)
-        self.drawSkinnedMeshes(world, self.gpu.fusion.root)
+        if !self.gpu.layered then self.drawSkinnedMeshes(world, self.gpu.fusion.root)
     }
 
     /** The built-in shadow casters into the sun's cascade begun: meshes and terrain. */
@@ -672,6 +646,7 @@ impl App {
         self.gpu.sceneMeshes.frame = self.framesRun
         self.gpu.sceneMeshes.stamp = stamp
         self.gpu.sceneMeshes.pass++
+        self.gpu.sceneMeshes.now = self.clk.last
         fin pass = self.gpu.sceneMeshes.pass
         self.gpu.sceneMeshes.rows.clear()
         self.gpu.sceneMeshes.meshSlots.clear()
@@ -707,6 +682,13 @@ impl App {
                 } else {
                     self.gpu.sceneMeshes.radii[slot] = 0.5 * meshLargestCorner(x, y, z)
                 }
+                if self.gpu.sceneMeshes.changed[slot] != self.framesRun {
+                    // One that is new did not come from anywhere.
+                    fin came = self.gpu.sceneMeshes.sizes[slot] < 0.0
+                    self.gpu.sceneMeshes.before[slot] = if came then copyMat4(model)
+                        else copyMat4(self.gpu.sceneMeshes.models[slot])
+                    self.gpu.sceneMeshes.changed[slot] = if came then -1 else self.framesRun
+                }
                 self.gpu.sceneMeshes.models[slot] = model
                 self.gpu.sceneMeshes.sizes[slot] = size
                 self.gpu.sceneMeshes.shapes[slot] = shape
@@ -720,47 +702,129 @@ impl App {
      * Every visible mesh of [world] the view can show, without the terrain:
      * meshes outside the view's frustum are skipped, and so are meshes the
      * camera sees smaller than [sceneMeshSmallest] points across (the sun's
-     * cascade keeps those, its view is a few metres wide).
+     * cascade keeps those, its view is a few metres wide). Those that are drawn
+     * alike are one draw. [part] tells which of them are wanted.
      */
-    func !.drawSceneMeshes(world: World!, meshes: PrimitiveMeshes&) {
+    func !.drawSceneMeshes(world: World!, meshes: PrimitiveMeshes&, part: MeshPart = .All) {
         self.gatherSceneMeshes(world)
         fin clip = copyMat4(self.gpu.view)
-        // Screen points one world unit spans at clip depth one, as the terrain measures it.
-        fin across = sqrt(clip.m00*clip.m00+clip.m01*clip.m01+clip.m02*clip.m02)*(self.width() as Double)*0.5
-        fin upward = sqrt(clip.m10*clip.m10+clip.m11*clip.m11+clip.m12*clip.m12)*(self.height() as Double)*0.5
-        fin spread = if across > upward then across else upward
+        fin spread = viewSpread(self)
         let store = ensureStorage<Mesh3d>(world)
-        let sources = ensureStorage<MeshGeometry>(world)
-        let streamed = ensureStorage<Streamed>(world)
-        let edits = ensureStorage<InstanceGeometry>(world)
         let responses = ensureStorage<SpeechDisplacement>(world)
+        fin batched = !self.gpu.mobilePerformance
+        self.gpu.batches.begin()
         for i: Int in 0..<self.gpu.sceneMeshes.rows.size {
             fin slot = self.gpu.sceneMeshes.meshSlots[i]
+            if !self.isInPart(slot, part, store.values[self.gpu.sceneMeshes.rows[i]].takesDecals) then continue
             fin model = self.gpu.sceneMeshes.models[slot].&
             fin radius = self.gpu.sceneMeshes.radii[slot]
             if !sphereInClip(clip, model.m03, model.m13, model.m23, radius) then continue
             fin w = clip.m30*model.m03+clip.m31*model.m13+clip.m32*model.m23+clip.m33
             if !self.gpu.casting && w > radius && radius * spread / w < sceneMeshSmallest then continue
+            fin mirrored = turnsInsideOut(model)
             fin row = self.gpu.sceneMeshes.rows[i]
             fin entity = storageEntityAt<Mesh3d>(store, row)
+            fin mesh = self.sceneMeshOf(world, meshes, entity, store.values[row].shape)
+            if mesh.buffer == 0 then continue
             fin color = sceneAlbedo(world, entity)
-            fin turned = if store.values[row].shape == .Cylinder then mat4Mul(model, mat4RotationZ(1.5707963267948966))
-                else if storageHas<SpeechDisplacement>(responses,entity) then articulatedModel(world,entity,model)
-                else copyMat4(model)
-            fin pipeline = scenePipeline(self.gpu, world, entity)
-            if storageHas<MeshGeometry>(sources,entity) {
-                fin path = storageGet<MeshGeometry>(sources,entity).name
-                fin edit = storageIndexOf<InstanceGeometry>(edits,entity)
-                fin geometry = if edit >= 0 then uploadGeometry(edits.values[edit].asset,self.gpu.device)
-                    else if storageHas<Streamed>(streamed, entity) then
-                    self.streamedSceneMesh(world, entity, path)
-                    else sceneGeometry(world,self.gpu.device,path)
-                self.drawMeshPipeline(geometry,turned,color.r,color.g,color.b,pipeline,emission: sceneEmission(world,entity))
-            } else {
-                self.drawMeshPipeline(primitiveFor(meshes,store.values[row].shape),turned,color.r,color.g,color.b,pipeline,emission: sceneEmission(world,entity))
+            if !batched || storageHas<SpeechDisplacement>(responses, entity) {
+                self.drawMeshPipeline(mesh, self.turnedModel(world, slot, row), color.r, color.g, color.b,
+                    scenePipeline(self.gpu, world, entity), emission: sceneEmission(world, entity))
+                continue
             }
+            var look: MeshBatch = .(mesh.buffer, mesh.count)
+            if !self.gpu.casting {
+                look.pipeline = scenePipeline(self.gpu, world, entity)
+                look.red = color.r
+                look.green = color.g
+                look.blue = color.b
+                look.emission = sceneEmission(world, entity)
+                look.mirrored = mirrored
+                if self.gpu.sceneMeshes.changed[slot] == self.framesRun then self.recordMotion(mesh,
+                    self.turnedModel(world, slot, row), self.turnedModel(world, slot, row, before: true))
+            }
+            self.gpu.batches.add(look, i)
         }
+        self.drawSceneBatches(world)
     }
+
+    /** Draws what [drawSceneMeshes] gathered into batches: their places in one table, then a draw for each. */
+    func !.drawSceneBatches(world: World!) {
+        fin count = self.gpu.batches.things.size
+        if count == 0 then return
+        fin at = self.gpu.places.part(self.gpu.device, self.gpu.queue, self.framesRun, count * 64)
+        if at < 0 then return
+        fin table = self.gpu.places.address(at)
+        self.gpu.batches.arrange()
+        for k: Int in 0..<count {
+            fin i = self.gpu.batches.things[k]
+            fin to = (self.gpu.batches.rowOf(k) as Long) * 64
+            pokeMat4(table, to, self.turnedModel(world, self.gpu.sceneMeshes.meshSlots[i],
+                self.gpu.sceneMeshes.rows[i]))
+        }
+        for batch in self.gpu.batches.batches.clone() then self.drawMeshBatch(batch, at)
+    }
+
+    /** Whether the mesh in [slot], which [takes] decals or not, is one of [part]. */
+    func &.isInPart(slot: Int, part: MeshPart, takes: Bool): Bool = when part {
+        .Resting then self.clk.last - self.gpu.sceneMeshes.still[slot] >= meshResting
+        .Still then takes && !self.meshMoves(slot)
+        .Moving then !takes || self.meshMoves(slot)
+        else true
+    }
+
+    /** Whether the mesh in [slot] is not a part of the world's ground and buildings: it moved since it came. */
+    func &.meshMoves(slot: Int): Bool = self.gpu.sceneMeshes.still[slot] >= 0.0 &&
+        (!self.gpu.sceneMeshes.settles || self.clk.last - self.gpu.sceneMeshes.still[slot] < meshResting)
+
+    /** The triangles of the mesh [entity] has, or 0 where they are not there yet. */
+    func !.sceneMeshOf(world: World!, meshes: PrimitiveMeshes&, entity: Entity, shape: MeshShape): Mesh {
+        let sources = ensureStorage<MeshGeometry>(world)
+        fin at = storageIndexOf<MeshGeometry>(sources, entity)
+        if at < 0 {
+            fin primitive = primitiveFor(meshes, shape)
+            return .(primitive.buffer, primitive.count)
+        }
+        fin path = sources.values[at].name
+        let edits = ensureStorage<InstanceGeometry>(world)
+        fin edit = storageIndexOf<InstanceGeometry>(edits, entity)
+        if edit >= 0 then return uploadGeometry(edits.values[edit].asset, self.gpu.device)
+        if storageHas<Streamed>(ensureStorage(world), entity) then return self.streamedSceneMesh(world, entity, path)
+        return sceneGeometry(world, self.gpu.device, path)
+    }
+
+    /**
+     * Where the mesh in [slot] and storage row [row] is drawn, or was in the last frame. A cylinder stands along its x.
+     */
+    func &.turnedModel(world: World!, slot: Int, row: Int, before: Bool = false): Mat4 {
+        fin model = if before then self.gpu.sceneMeshes.before[slot].& else self.gpu.sceneMeshes.models[slot].&
+        let store = ensureStorage<Mesh3d>(world)
+        if store.values[row].shape == .Cylinder then return mat4Mul(model, mat4RotationZ(1.5707963267948966))
+        fin entity = storageEntityAt<Mesh3d>(store, row)
+        return if storageHas<SpeechDisplacement>(ensureStorage(world), entity)
+            then articulatedModel(world, entity, model)
+            else copyMat4(model)
+    }
+}
+
+/** What moves, the people and the plants, once the decals are on what they stand on ([AzGpu.layered]). */
+@System(phase: .RenderOpaque, order: -5, editor: true)
+func drawSceneMovers(app: App!, world: World!) {
+    if !app.gpu.layered || app.gpu.casting || app.gpu.sceneMeshes.primitives.size < 4 then return
+    fin all = app.gpu.sceneMeshes.primitives.&
+    fin meshes: PrimitiveMeshes = .(.(all[0].buffer, all[0].count), .(all[1].buffer, all[1].count),
+        .(all[2].buffer, all[2].count), .(all[3].buffer, all[3].count))
+    app.drawSceneMeshes(world, meshes, part: .Moving)
+    for i: Int in 0..<app.gpu.plants.size {
+        fin one = app.gpu.plants[i].&
+        fin land: Entity = .(one.land, one.generation)
+        fin asset = one.asset
+        fin spread = one.spread
+        fin model = copyMat4(one.model)
+        drawSceneFoliage(app.gpu, world, land, asset, model, spread)
+    }
+    drawLandPlants(app, world)
+    app.drawSkinnedMeshes(world, app.gpu.fusion.root)
 }
 
 impl App {
@@ -778,105 +842,6 @@ impl App {
         fin asset = streamedGeometry(world, self.gpu.device, self.gpu.fusion.root, entity, path)
         return .(asset.buffer, asset.count)
     }
-}
-
-/** [entity]'s slot in [cache], made (or taken over from a despawned entity of the same id) when it has none. */
-func sceneSlotOf(cache: SceneMeshCache!, entity: Entity): Int {
-    while cache.slots.size <= entity.id then cache.slots.add(0)
-    var slot = cache.slots[entity.id] - 1
-    if slot < 0 {
-        slot = cache.ids.size
-        cache.slots[entity.id] = slot + 1
-        cache.ids.add(entity.id)
-        cache.generations.add(entity.generation)
-        cache.fresh.add(true)
-        for k: Int in 0..<9 then cache.values.add(0.0)
-        cache.placed.add(false)
-        cache.locals.add(mat4Identity())
-        cache.worlds.add(mat4Identity())
-        cache.updated.add(-1)
-        cache.moved.add(true)
-        cache.parents.add(-1)
-        cache.hidden.add(false)
-        cache.models.add(mat4Identity())
-        cache.radii.add(0.0)
-        cache.sizes.add(-1.0)
-        cache.shapes.add(-1)
-    } else if cache.generations[slot] != entity.generation {
-        cache.generations[slot] = entity.generation
-        cache.fresh[slot] = true
-        cache.updated[slot] = -1
-        cache.sizes[slot] = -1.0
-    }
-    return slot
-}
-
-/**
- * Brings the slots of [entity] and its parents up to date for gathering
- * [pass] and answers [entity]'s (-1 when it is not alive): a slot's own
- * matrix is made again only when its Transform values changed, its world only
- * when that or a parent's world changed, and a parent already brought up to
- * date in this pass is not walked again. A world is worked out in [product] and
- * copied into its slot, so bringing it up to date makes no new matrix.
- */
-func sceneSlot(cache: SceneMeshCache!, world: World!, entity: Entity, pass: Int,
-               transforms: Storage<Transform>&, visibility: Storage<Visibility>&, product: Mat4!): Int {
-    cache.chain.clear()
-    var node = entity
-    var parent = -1
-    while world.isAlive(node) && cache.chain.size < 64 {
-        fin slot = sceneSlotOf(cache, node)
-        if cache.updated[slot] == pass {
-            parent = slot
-            break
-        }
-        cache.chain.add(slot)
-        node = world.getParent(node)
-    }
-    var k = cache.chain.size - 1
-    while k >= 0 {
-        fin slot = cache.chain[k]
-        fin current: Entity = .(cache.ids[slot], cache.generations[slot])
-        fin at = storageIndexOf<Transform>(transforms, current)
-        var local = cache.fresh[slot] || cache.placed[slot] != (at >= 0)
-        if at >= 0 {
-            fin t = transforms.values[at].&
-            fin base = slot * 9
-            if local || cache.values[base] != t.translation.x || cache.values[base + 1] != t.translation.y ||
-                cache.values[base + 2] != t.translation.z || cache.values[base + 3] != t.rotation.x ||
-                cache.values[base + 4] != t.rotation.y || cache.values[base + 5] != t.rotation.z ||
-                cache.values[base + 6] != t.scale.x || cache.values[base + 7] != t.scale.y || cache.values[base + 8] != t.scale.z {
-                local = true
-                cache.values[base] = t.translation.x
-                cache.values[base + 1] = t.translation.y
-                cache.values[base + 2] = t.translation.z
-                cache.values[base + 3] = t.rotation.x
-                cache.values[base + 4] = t.rotation.y
-                cache.values[base + 5] = t.rotation.z
-                cache.values[base + 6] = t.scale.x
-                cache.values[base + 7] = t.scale.y
-                cache.values[base + 8] = t.scale.z
-                cache.locals[slot] = trsMatrix(t.translation, t.rotation, t.scale)
-            }
-        } else if local {
-            cache.locals[slot] = mat4Identity()
-        }
-        cache.placed[slot] = at >= 0
-        fin moved = local || cache.parents[slot] != parent || (parent >= 0 && cache.moved[parent])
-        if moved {
-            if parent >= 0 then mat4MulInto(product, cache.worlds[parent], cache.locals[slot]) else mat4CopyInto(product, cache.locals[slot])
-            mat4CopyInto(cache.worlds[slot], product)
-        }
-        cache.moved[slot] = moved
-        cache.parents[slot] = parent
-        cache.fresh[slot] = false
-        fin shown = storageIndexOf<Visibility>(visibility, current)
-        cache.hidden[slot] = (parent >= 0 && cache.hidden[parent]) || (shown >= 0 && !visibility.values[shown].visible)
-        cache.updated[slot] = pass
-        parent = slot
-        k--
-    }
-    return parent
 }
 
 /** Meshes the camera would show smaller than this many points across are not drawn. */

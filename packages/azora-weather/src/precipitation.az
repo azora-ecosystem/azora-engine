@@ -169,7 +169,8 @@ func sceneParticleView(app: App&, view: SceneView&, world: World!, commands: Lon
         lightX: light.direction.x, lightY: light.direction.y, lightZ: light.direction.z, lightStrength: light.intensity
         lightRed: light.color.r, lightGreen: light.color.g, lightBlue: light.color.b, ambient: light.ambient
         airRed: light.haze.r * (0.25 + 0.75 * light.daylight), airGreen: light.haze.g * (0.25 + 0.75 * light.daylight)
-        airBlue: light.haze.b * (0.25 + 0.75 * light.daylight), lights: gpu.localLights)
+        airBlue: light.haze.b * (0.25 + 0.75 * light.daylight), 
+        lights: if gpu.lamps.at < 0 then 0 else gpu.lamps.memory.buffer, lightsAt: max(gpu.lamps.at, 0) as Long)
 }
 
 /**

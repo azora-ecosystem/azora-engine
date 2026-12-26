@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
+# Copies a library of the Engine's materials into a project, leaving what is there already as it is: `standard`, the
+# surfaces of the land and of roads, or `decals`, the texture sets for Decal components.
 
 ENGINE="$(cd "$(dirname "$0")/.." && pwd)"
-PROJECT="${1:?usage: import-standard-materials.sh PROJECT}"
-LIBRARY="$ENGINE/materials/standard"
+PROJECT="${1:?usage: import-standard-materials.sh PROJECT [standard|decals]}"
+LIBRARY="$ENGINE/materials/${2:-standard}"
 
 if [ ! -f "$PROJECT/azora.azon" ]; then
     echo "Project manifest missing from $PROJECT" >&2
@@ -18,7 +20,9 @@ import sys
 from tempfile import NamedTemporaryFile
 
 library, project = map(Path, sys.argv[1:])
-for pattern in ("Textures/Standard/*/*.aztexture", "Materials/Standard/*.az"):
+patterns = ("Textures/Decals/*/*.aztexture",) if library.name == "decals" else \
+    ("Textures/Standard/*/*.aztexture", "Materials/Standard/*.az")
+for pattern in patterns:
     sources = sorted(library.glob(pattern))
     if not sources:
         sys.exit(f"Standard material library assets missing: {library / pattern}")

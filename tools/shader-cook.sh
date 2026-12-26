@@ -158,9 +158,27 @@ import re
 import sys
 
 source, output = map(Path, sys.argv[1:])
-bindings = re.findall(r"^\s*// @Material (.+)$", source.read_text(encoding="utf-8"), re.M)
-if not bindings:
+text = source.read_text(encoding="utf-8")
+bindings = re.findall(r"^\s*// @Material (.+)$", text, re.M)
+# Whether the Engine may draw many meshes at once with a vertex stage of its own: only where the material's is
+# `materialMesh` and nothing else, and where nothing in it can ask for the model of the mesh it is on, which a draw of
+# many does not have. What a module of the project does with the uniforms is not known here, so one that has some is
+# drawn alone.
+stage = re.search(r"\bfunc\s+materialVertex\s*\((.*?)\)\s*:\s*MaterialVertex\s*"
+                  r"(?:=\s*materialMesh\s*\(([^()]*)\)|\{\s*return\s+materialMesh\s*\(([^()]*)\)\s*\})", text, re.S)
+stock = False
+asks = re.search(r"\bfunc\s+(materialMesh|materialPlaced)\b|\bpack\s+MaterialVertex\b|\.\s*model\b", text) or \
+    any(not name.startswith(("engine.", "std."))
+        for name in re.findall(r"^\s*(?:exposed\s+)?import\s+([\w.]+)", text, re.M))
+if stage and not asks:
+    parameters = re.findall(r"(\w+)\s*:\s*@(VertexIndex|ReadOnlyStorage|Uniform)", stage.group(1))
+    passed = [name.strip() for name in (stage.group(2) or stage.group(3)).split(",")]
+    stock = [kind for _, kind in parameters] == ["VertexIndex", "ReadOnlyStorage", "Uniform"] and \
+        passed == [name for name, _ in parameters]
+if not bindings and not stock:
     sys.exit(0)
+if not bindings:
+    bindings = ['{"albedo": [0.8, 0.8, 0.82], "textures": []}']
 try:
     if len(bindings) != 1:
         raise ValueError("expected one @Material declaration")
@@ -176,7 +194,10 @@ try:
         or any(ch in path for ch in '\\"\n\r\x00') for path in textures
     ):
         raise ValueError("textures requires at most eight project-relative texture sets")
-    output.write_text(json.dumps({"albedo": albedo, "textures": textures}), encoding="utf-8")
+    kept = {"albedo": albedo, "textures": textures}
+    if stock:
+        kept["instances"] = True
+    output.write_text(json.dumps(kept), encoding="utf-8")
 except (KeyError, TypeError, ValueError) as error:
     sys.exit(f"{source}: {error}")
 PY

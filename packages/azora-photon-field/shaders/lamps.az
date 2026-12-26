@@ -1,0 +1,95 @@
+/**
+ * The lamps of a view, point and spot lights, by cell (`engine.render.lamps` writes them).
+ *
+ * After the header of `view_cells.az` come its last two rows: the row the lamps begin at, texels along a side of a
+ * lamp's own view, the distance those views begin at, and by how much a surface may lie behind what they saw. Four rows
+ * a lamp: position and range; the way it points and the cosine of the cone's half angle, -2 for a point light; colour
+ * times intensity and the cosine where the soft edge begins; the row its views begin at (below 1: nothing stops it),
+ * one over the tangent of half their width, 1 where there are six, and how much of what they say counts.
+ */
+@Execution("GPU")
+module engine.lighting.lamps
+
+import engine.lighting.viewCells
+
+/** The light a lamp sends to a place, and the way back to it. */
+pack LampLight {
+    var color: Float3
+    var toward: Float3
+    var distance: Float
+}
+
+/** What lamp [k] sends to [p] where nothing stands between: range falloff and a soft cone. */
+func lampAt(lights: @Constant Float4, k: Int, p: Float3): LampLight {
+    fin a = lights[k]
+    fin b = lights[k + 1]
+    fin c = lights[k + 2]
+    fin toLight = a.xyz - p
+    fin d = length(toLight)
+    if d >= a.w || d < 1.0e-4 then return LampLight(Float3(0.0), Float3(0.0, 1.0, 0.0), d)
+    fin l = toLight / d
+    fin r = d / a.w
+    var fall = saturate(1.0 - r * r * r * r)
+    fall = fall * fall / (1.0 + d * d)
+    fin cone = if b.w < -1.5 then 1.0 else smoothstep(b.w, c.w, dot(-l, b.xyz))
+    return LampLight(c.xyz * fall * cone, l, d)
+}
+
+/** One over the distance that a lamp's view has at a texel, times where the view begins; 0 where it saw nothing. */
+func lampSaw(lights: @Constant Float4, view: Int, side: Int, x: Int, y: Int): Float {
+    fin at = clamp(y, 0, side - 1) * side + clamp(x, 0, side - 1)
+    fin row = lights[view + at / 4]
+    return row[at % 4]
+}
+
+/**
+ * How much of lamp [k]'s light reaches a surface at [p] facing [n], [ahead] of the eye: none where the lamp sees
+ * something nearer. One over the distance is linear across what is flat, so the surface's own plane is followed to
+ * every texel that is read, and a coarse view does not shade the surface with itself.
+ */
+func lampReaches(lights: @Constant Float4, k: Int, p: Float3, n: Float3, ahead: Float): Float {
+    fin views = lights[k + 3]
+    if views.x < 1.0 then return 1.0
+    fin ways = lights[7]
+    fin side = Int(ways.y)
+    fin from = p - lights[k].xyz
+    var view = Int(views.x)
+    var forward = normalize(lights[k + 1].xyz)
+    if views.z > 0.5 {
+        // Six views, like the faces of a cube.
+        fin size = abs(from)
+        fin axis = if size.x >= size.y && size.x >= size.z then 0 else if size.y >= size.z then 1 else 2
+        fin back = from[axis] < 0.0
+        forward = Float3(0.0)
+        forward[axis] = if back then -1.0 else 1.0
+        view += (axis * 2 + (if back then 1 else 0)) * side * side / 4
+    }
+    fin upward = if abs(forward.y) < 0.99 then Float3(0.0, 1.0, 0.0) else Float3(1.0, 0.0, 0.0)
+    fin right = normalize(cross(forward, upward))
+    fin up = cross(right, forward)
+    fin deep = dot(from, forward)
+    if deep <= ways.z then return 1.0
+    fin texels = Float(side)
+    fin at = Float2(dot(from, right), dot(from, up)) * views.y / deep
+    fin spot = Float2(at.x * 0.5 + 0.5, 0.5 - at.y * 0.5) * texels - 0.5
+    fin first = floor(spot)
+    fin part = spot - first
+    fin facing = Float3(dot(n, right), dot(n, up), dot(n, forward))
+    fin plane = dot(n, from)
+    // Uneven ground within a texel, and land drawn more coarsely far from the eye.
+    fin slack = ways.w + 0.8 * deep / (views.y * texels) + 0.004 * ahead
+    var open = 0.0
+    for j: Int in 0..1 {
+        for i: Int in 0..1 {
+            fin texel = first + Float2(i, j)
+            fin saw = lampSaw(lights, view, side, Int(texel.x), Int(texel.y))
+            fin ray = Float2((texel.x + 0.5) / texels * 2.0 - 1.0, 1.0 - (texel.y + 0.5) / texels * 2.0) / views.y
+            // Where the surface's plane is, as this texel sees it, but no further than the surface can be.
+            fin steep = dot(facing, Float3(ray, 1.0)) / min(plane, -1.0e-4)
+            fin own = if steep * deep * 1.4 > 1.0 then 1.0 / steep else deep * 1.4
+            fin share = (if i == 0 then 1.0 - part.x else part.x) * (if j == 0 then 1.0 - part.y else part.y)
+            if saw * (own - slack) <= ways.z then open += share
+        }
+    }
+    return 1.0 - views.w * (1.0 - open)
+}

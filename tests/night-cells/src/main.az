@@ -1,0 +1,254 @@
+/**
+ * A street at night whose lamps, posts, road and decals come and go with the cells of a World Partition. Laps up and
+ * down it leave as much memory in use, the GPU's too, as the first ones did. Each cell's decals have a material of
+ * their own and there is room for four, so that a lap reads each of them again.
+ */
+module nightcells
+
+import std.io
+import std.math
+import engine.atmosphere.view
+import engine.core
+import engine.decals
+import engine.decals.drawing
+import engine.ecs
+import engine.game
+import engine.gpu
+import engine.io
+import engine.math
+import engine.objc
+import engine.objc.device
+import engine.platform
+import engine.procedural
+import engine.roads
+import engine.scene
+import engine.scene.io
+import engine.world.partition
+
+fin game: GameConfig = .(title: "Night cells", width: 480, height: 320)
+
+fin rows: Int = 10
+fin side: Double = 200.0
+fin folder: String = ".azora-build/cells"
+
+/** Frames from one end of the street to the other: twenty metres a frame, faster than any car. */
+fin across: Int = 90
+fin laps: Int = 9
+
+bridge .C {
+    /**
+     * What the C library has handed out in [zone], 0 for every zone: the blocks (Int), then at 8 their bytes (Long).
+     */
+    func @foreignName("malloc_zone_statistics")(zone: Long, statistics: Long)
+}
+
+/** What was in use after each lap, and the most there was of anything at once. */
+@Component
+pack Seen {
+    var blocks: Array<Long> = []
+    var video: Array<Long> = []
+    var lamps: Int = 0
+    var decals: Int = 0
+    var fewest: Int = 1000000
+    var texture: Long = 0
+}
+
+func blocksInUse(): Long {
+    fin statistics = azAlloc(32)
+    defer { azFree(statistics) }
+    mallocZoneStatistics(0, statistics)
+    return azPeek32(statistics, 0) as Long
+}
+
+/** A texture set of one colour, seen all over. */
+func paint(file: String, red: Int, green: Int, blue: Int) {
+    fin wide: Int = 64
+    fin image = wide * wide * 4
+    fin data = azAlloc((12 + image * 3) as Long)
+    defer { azFree(data) }
+    // "AZTX"
+    azPoke32(data, 0, 1481923137)
+    azPoke32(data, 4, wide)
+    azPoke32(data, 8, wide)
+    for i: Int in 0..<wide * wide {
+        azPoke32(data, (12 + i * 4) as Long, red | (green << 8) | (blue << 16) | (255 << 24))
+        azPoke32(data, (12 + image + i * 4) as Long, 128 | (128 << 8) | (255 << 16) | (255 << 24))
+        azPoke32(data, (12 + image * 2 + i * 4) as Long, 230 | (255 << 8) | (128 << 16))
+    }
+    assert writeBinaryFile(file, data, (12 + image * 3) as Long) panic "the decals' colours cannot be written"
+}
+
+func rowStart(row: Int): Double = (row as Double) * side - (rows as Double) * side * 0.5
+
+func setOf(row: Int): String = "Textures/cell-${row}.aztexture"
+
+/** What one cell brings: a road with an arrow of its own, posts with lamps, and spots of its own on the road. */
+func writeCell(row: Int) {
+    var world: World = .()
+    fin start = rowStart(row)
+    fin road = world.spawn()
+    storageInsert<Transform>(ensureStorage(world), road, .())
+    storageInsert<SplineRoad>(ensureStorage(world), road, .())
+    for i: Int in 0..<3 {
+        fin point = world.spawn()
+        storageInsert<Transform>(ensureStorage(world), point,
+            .(translation: .(0.0, 0.2, start + (i as Double) * side * 0.5)))
+        storageInsert<RoadPoint>(ensureStorage(world), point, .(order: i))
+        world.setParent(point, road)
+    }
+    for i: Int in 0..<12 {
+        fin z = start + 10.0 + (i as Double) * 16.0
+        fin post = world.spawn()
+        storageInsert<Transform>(ensureStorage(world), post, .(translation: .(5.0, 3.0, z), scale: .(0.2, 6.0, 0.2)))
+        storageInsert<Mesh3d>(ensureStorage(world), post, .())
+        storageInsert<StandardMaterial>(ensureStorage(world), post, .())
+        fin lamp = world.spawn()
+        storageInsert<Transform>(ensureStorage(world), lamp,
+            .(translation: .(3.0, 6.0, z), rotation: .(-90.0, 0.0, 0.0)))
+        storageInsert<Light3d>(ensureStorage(world), lamp, .(kind: .Spot, intensity: 20.0, range: 16.0,
+            spotAngle: 50.0))
+        fin mark = world.spawn()
+        storageInsert<Transform>(ensureStorage(world), mark, .(translation: .(0.0, 0.2, z), scale: .(3.0, 2.0, 3.0)))
+        storageInsert<Decal>(ensureStorage(world), mark, .(setOf(row), kind: if i % 3 == 0 then .Laid else .Projected))
+    }
+    assert writeTextFile("${folder}/0-${row}.azscene", writeScene(world)) panic "a cell cannot be written"
+}
+
+@System(phase: .Startup, order: -100)
+func setup(frame: Game!) {
+    let world = frame.world.!
+    makeFolders(folder)
+    makeFolders("Textures")
+    fin index = azAlloc((7 + rows * 4) as Long)
+    fin signature = "AZCELL1"
+    for i: Int in 0..<7 then azPoke8(index, i as Long, charAt(signature, i) as Int)
+    for row: Int in 0..<rows {
+        azPoke32(index, (7 + row * 4) as Long, row << 16)
+        // Red in one cell and green in the next.
+        paint(setOf(row), if row % 2 == 0 then 230 else 20, if row % 2 == 0 then 20 else 200, 20)
+        writeCell(row)
+    }
+    assert writeBinaryFile("${folder}/cells.azindex", index, (7 + rows * 4) as Long) panic
+        "the cells' index cannot be written"
+    azFree(index)
+    fin sky = world.spawn()
+    storageInsert<Transform>(ensureStorage(world), sky, .(rotation: .(-50.0, 30.0, 0.0)))
+    storageInsert<Light3d>(ensureStorage(world), sky, .())
+    storageInsert<SkyEnvironment>(ensureStorage(world), sky, .(hour: 23.0, cycleMinutes: 0.0))
+    fin owner = world.spawn()
+    storageInsert<WorldRecipe>(ensureStorage(world), owner, .(width: side, length: side * (rows as Double),
+        cellSize: side))
+    storageInsert<WorldPartition>(ensureStorage(world), owner,
+        .(loadRadius: 150.0, unloadRadius: 250.0, folder: folder, authored: true, overview: false))
+    storageInsert<DecalSettings>(ensureStorage(world), world.spawn(), .(materials: 4, texels: 64))
+    storageInsert<Seen>(ensureStorage(world), world.spawn(), .())
+}
+
+/** Where along the street the eye is in [frame]: up and down it, over and over. */
+func along(frame: Int): Double {
+    fin at = frame % (across * 2)
+    fin part = (if at < across then at else across * 2 - at) as Double
+    return rowStart(0) + 60.0 + part / (across as Double) * (side * (rows as Double) - 120.0)
+}
+
+@System(phase: .PreUpdate, order: -100)
+func drive(frame: Game!) {
+    frame.camera.distance = 12.0
+    frame.camera.yaw = 0.0
+    frame.camera.pitch = -60.0
+    // It ends still, over the second mark of the first cell.
+    fin run = frame.window.framesRun
+    frame.camera.target = .(0.0, 0.2, if run < laps * across * 2 then along(run) else rowStart(0) + 26.0)
+}
+
+/** How bright the middle of the picture is in red and in green. */
+func middleOf(texture: Long): Array<Int> {
+    fin region = azAlloc(48)
+    defer { azFree(region) }
+    // MTLRegion: one pixel in the middle.
+    azPoke64(region, 0, gfxWidth(texture) / 2)
+    azPoke64(region, 8, gfxHeight(texture) / 2)
+    azPoke64(region, 24, 1)
+    azPoke64(region, 32, 1)
+    azPoke64(region, 40, 1)
+    fin pixel = azAlloc(4)
+    defer { azFree(pixel) }
+    send4(texture, sel("getBytes:bytesPerRow:fromRegion:mipmapLevel:"), pixel, 4, region, 0)
+    fin color = azPeek32(pixel, 0)
+    return [(color >> 16) & 255, (color >> 8) & 255]
+}
+
+fin still: Int = 30
+
+/**
+ * What each lap leaves behind, of all there was after every one: the middle one of the steps from the fourth lap on,
+ * when every buffer has the size it needs. What is lost is lost in each lap; a single step is the system's, which
+ * makes another picture of the window, or loads something of its own, when it likes.
+ */
+func leftByLap(all: Array<Long>&): Long {
+    var steps: Array<Long> = []
+    for i: Int in 4..<all.size {
+        fin step = all[i] - all[i - 1]
+        var at = steps.size
+        steps.add(step)
+        while at > 0 && steps[at - 1] > step {
+            steps[at] = steps[at - 1]
+            at--
+        }
+        steps[at] = step
+    }
+    return steps[steps.size / 2]
+}
+
+@System(phase: .RenderVolumes)
+func takePicture(frame: Game!, all: @query [Seen!]) {
+    if frame.window.framesRun != laps * across * 2 + still then return
+    all.unpack { owner, seen ->
+        fin form = gfxTexture2D(gfxPixelFormat(frame.view.color), frame.view.width as Long, frame.view.height as Long,
+            0)
+        // Shared with the CPU, which reads it.
+        gfxSetStorageMode(form, 0)
+        seen.texture = gfxCreateTexture(frame.window.gpu.device, form)
+        fin copy = gfxBlitCommandEncoder(frame.view.commands)
+        gfxCopyTexture(copy, frame.view.color, seen.texture)
+        gfxEndEncoding(copy)
+    }
+}
+
+@System(phase: .Last)
+func watch(frame: Game!, all: @query [Seen!]) {
+    let world = frame.world.!
+    fin run = frame.window.framesRun
+    fin lamps = storageLength<Light3d>(ensureStorage(world)) - 1
+    fin decals = storageLength<Decal>(ensureStorage(world))
+    all.unpack { owner, seen ->
+        if run > 10 {
+            seen.lamps = max(seen.lamps, lamps)
+            seen.decals = max(seen.decals, decals)
+            seen.fewest = min(seen.fewest, min(lamps, decals))
+        }
+        if run > 0 && run % (across * 2) == 0 && seen.blocks.size < laps {
+            seen.blocks.add(blocksInUse())
+            seen.video.add(send0(frame.window.gpu.device, sel("currentAllocatedSize")))
+            if envVar("AZORA_WORLD_VERBOSE") != ""
+                then println("lap ${seen.blocks.size}: ${seen.blocks[seen.blocks.size - 1]} blocks, " +
+                "${seen.video[seen.video.size - 1] / 1024} KB of the GPU's, ${lamps} lamps, ${decals} decals")
+        }
+        if run < laps * across * 2 + still + 10 then continue
+        println(if seen.fewest >= 12 && seen.lamps <= 48 && seen.decals <= 48
+            then "only the lamps and decals of the cells at hand are there"
+            else "NOT the cells at hand: ${seen.fewest} at least, at most ${seen.lamps} lamps, ${seen.decals} decals")
+        fin color = middleOf(seen.texture)
+        println(if color[0] > color[1] * 2 && color[0] > 40
+            then "a decal wears its own cell's colour, whichever sets were let go of on the way"
+            else "NOT its own cell's colour: ${color[0]}, ${color[1]}")
+        gfxRelease(seen.texture)
+        fin blocks = leftByLap(seen.blocks)
+        println(if blocks < 40 then "a lap leaves no memory behind"
+            else "NOT without leaving memory: ${blocks} blocks each lap")
+        fin video = leftByLap(seen.video)
+        println(if video < 204800 then "nor any of the GPU's"
+            else "NOT without leaving any of the GPU's: ${video / 1024} KB each lap")
+        frame.window.quit()
+    }
+}

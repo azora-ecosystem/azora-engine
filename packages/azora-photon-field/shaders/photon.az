@@ -6,6 +6,9 @@
 @Execution("GPU")
 module engine.lighting.photon
 
+import engine.lighting.viewCells
+import engine.lighting.lamps
+
 /** What a surface receives: how much of the sun reaches it, the bounce light, and the sun's colour. */
 pack PhotonLighting {
     var visibility: Float
@@ -178,27 +181,24 @@ func scenePhotonLight(dynamicMap: @ReadOnlyStorage Float, staticMap: @ReadOnlySt
 }
 
 /**
- * Point and spot lights ([lights], see `gatherLocalLights`): range falloff, a soft cone, a diffuse
- * and a highlight term on the surface's [albedo] and reflectance [f0].
+ * The lamps ([lights], see `lamps.az`) that reach a surface at [p] facing [n], seen from [v]: those filed under the
+ * place's cell of the view, each as far as nothing stops it. A diffuse and a highlight term on the surface's [albedo]
+ * and reflectance [f0].
  */
 func localLights(lights: @Constant Float4, p: Float3, n: Float3, v: Float3, albedo: Float3, f0: Float3): Float3 {
-    fin count = Int(lights[32].x)
     var sum = Float3(0.0)
-    for i: Int in 0..<count {
-        fin a = lights[i * 4]
-        fin b = lights[i * 4 + 1]
-        fin c = lights[i * 4 + 2]
-        fin toLight = a.xyz - p
-        fin d = length(toLight)
-        if d >= a.w || d < 1.0e-4 then continue
-        fin l = toLight / d
-        fin r = d / a.w
-        var fall = saturate(1.0 - r * r * r * r)
-        fall = fall * fall / (1.0 + d * d)
-        fin cone = if b.w < -1.5 then 1.0 else smoothstep(b.w, c.w, dot(-l, b.xyz))
-        fin nl = saturate(dot(n, l))
-        fin h = normalize(l + v)
-        sum += c.xyz * fall * cone * nl * (albedo + f0 * pow(saturate(dot(n, h)), 48.0) * 2.0)
+    if lights[0].x < 0.5 then return sum
+    fin ahead = aheadOfEye(lights, p)
+    fin entry = cellOf(lights, p, ahead)
+    fin lamps = Int(lights[7].x)
+    for i: Int in 0..<cellCount(entry) {
+        fin k = lamps + cellThing(lights, entry, i) * 4
+        fin light = lampAt(lights, k, p)
+        fin nl = saturate(dot(n, light.toward))
+        if nl <= 0.0 || light.color.r + light.color.g + light.color.b <= 0.0 then continue
+        fin h = normalize(light.toward + v)
+        sum += light.color * lampReaches(lights, k, p, n, ahead) * nl *
+            (albedo + f0 * pow(saturate(dot(n, h)), 48.0) * 2.0)
     }
     return sum
 }

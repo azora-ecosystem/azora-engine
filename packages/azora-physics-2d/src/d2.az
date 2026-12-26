@@ -27,6 +27,7 @@
 module engine.physics.d2
 
 import std.container.array
+import std.traits::Arithmetic
 import engine.core
 import engine.ecs
 import engine.math.vec
@@ -224,11 +225,9 @@ impl Aabb2D {
     }
 }
 
-impl Aabb2D {
+impl Arithmetic<Vec2> for Aabb2D {
     /** Moves the box by [delta]. */
-    oper+ &.(delta: Vec2): Aabb2D {
-        return self.translate(delta)
-    }
+    oper+ &.(delta: Vec2): Aabb2D = self.translate(delta)
 }
 
 /** A box collider with the given half extents. */
@@ -599,17 +598,17 @@ func bounce(velocity: Vec2, normal: Vec2, restitution: Double): Vec2 {
  * The four modes differ only by a scale factor, which `engine.physics.core`
  * already computes, so both dimensions agree on what an impulse means.
  */
-func applyToVelocity(velocity: Velocity2D, amount: Vec2, mode: ForceMode, inverseMass: Double, dt: Double) {
+func applyToVelocity(velocity: Velocity2D!, amount: Vec2, mode: ForceMode, inverseMass: Double, dt: Double) {
     velocity.linear += amount.scale(forceScale(mode, inverseMass, dt))
 }
 
 /** Applies gravity to [velocity] for one substep. */
-func applyGravity(velocity: Velocity2D, gravity: Gravity2D, scale: GravityScale, dt: Double) {
+func applyGravity(velocity: Velocity2D!, gravity: Gravity2D, scale: GravityScale, dt: Double) {
     velocity.linear += gravity.value.scale(scale.value * dt)
 }
 
 /** Decays [velocity] by [drag] over one substep. */
-func applyDamping(velocity: Velocity2D, drag: Damping, dt: Double) {
+func applyDamping(velocity: Velocity2D!, drag: Damping, dt: Double) {
     fin keep = realClamp01(1.0 - drag.linear * dt)
     velocity.linear = velocity.linear.scale(keep)
     velocity.angular *= realClamp01(1.0 - drag.angular * dt)

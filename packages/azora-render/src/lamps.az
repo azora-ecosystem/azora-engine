@@ -1,0 +1,573 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0.
+ */
+
+/**
+ * The lamps of a scene, as many as it has: point and spot `Light3d`s.
+ *
+ * Those the view can see are filed under the cells they reach (`engine.gpu.viewcells`), so a pixel asks only the few
+ * near it. Each lamp has a picture of what stands still around it, made once from its own place, and shines only as
+ * far as that shows: a lamp on a bridge lights the deck, and not the road under it. `Light3d.stoppedBy` says what
+ * stands in its way; other packages draw what is theirs in the `RenderLampShadow` phase.
+ *
+ * What there may be of all this is in [LampSettings].
+ */
+module engine.render.lamps
+
+import std.math
+import std.traits::Clone
+import engine.core
+import engine.ecs
+import engine.gpu
+import engine.gpu.lampviews
+import engine.gpu.viewcells
+import engine.io
+import engine.landscape.field::{length}
+import engine.landscape.land::{nearestFirst}
+import engine.math
+import engine.math.mat
+import engine.objc.device
+import engine.platform
+import engine.render.clip
+import engine.render.land
+import engine.render.slots
+import engine.scene
+import engine.scene.ground
+import engine.scene.terrain
+
+/** How many lamps a scene may have lit at once, and what that may cost. The first one in the scene counts. */
+@Component
+@Inspectable(title: "Lamp Settings", icon: "sun", category: "Lighting", order: 14)
+pack LampSettings derives Clone {
+    /** Lamps a view is lit by at most: those that give it the most light. The last of them fade before they go. */
+    @Range(min: 8.0, max: 4096.0, step: 8.0)
+    var most: Int = 512
+    /** Lamps one pixel asks at most, of those that reach its part of the view. */
+    @Range(min: 4.0, max: 255.0, step: 1.0)
+    var perCell: Int = 64
+    /** Pictures kept of what stops the light: one for a spot light up to 65 degrees, six for others. 0 for none. */
+    @Range(min: 0.0, max: 4096.0, step: 8.0)
+    var pictures: Int = 640
+    /** Texels along the side of a picture; it takes four bytes for each. */
+    @Range(min: 32.0, max: 256.0, step: 32.0)
+    var texels: Int = 64
+    /** Pictures made in a frame. Half of them may go to lamps that move, and need a new one each frame. */
+    @Range(min: 1.0, max: 64.0, step: 1.0)
+    var eachFrame: Int = 8
+}
+
+/**
+ * How the view is cut for lamps. Measured on a street of 300 that each reach 21 m: of 9.7 lamps that light a place on
+ * the ground 10.9 are asked for with these cells, 10.5 with five times as many, at more than twice the time to file.
+ */
+func lampGrid(): ViewGrid = .(12, 8, 16)
+
+/** Entries that the lists of all cells have together, at most. */
+inline fin lampEntries: Int = 32768
+/** Floats of a lamp in the buffer. */
+inline fin lampFloats: Int = 16
+/** Where a lamp's picture begins, so its own housing is not in it. */
+inline fin lampNear: Double = 0.3
+/** The widest half angle, in degrees, that one picture takes in. */
+inline fin lampWidest: Double = 65.0
+/** Seconds until what a new picture shows counts in full. */
+inline fin lampEasing: Double = 0.3
+/** Seconds after which a mesh that did not move stands still. */
+inline fin meshResting: Double = 2.0
+
+/** What follows from how wide a lamp shines. Lamps of a kind have the same, so it is worked out once. */
+pack LampCone derives Clone {
+    /** A spot light's half angle in degrees, and how much of it is soft; 180 for a point light. */
+    var angle: Double = 180.0
+    var softness: Double = 0.0
+    /** The cosines at its edge and where it begins to be soft; -2 for a point light. */
+    var outer: Double = -2.0
+    var inner: Double = -2.0
+    /** The smallest ball around all of it: how far off its middle is and how large it is, for a range of one. */
+    var ahead: Double = 0.0
+    var reach: Double = 1.0
+    /** One over the tangent of half a picture's width, a little wider than what it is for. */
+    var zoom: Double = 0.0
+}
+
+func lampCone(angle: Double, softness: Double): LampCone {
+    fin wide = angle * degreesToRadians
+    var cone: LampCone = .(angle, softness)
+    if angle < 180.0 {
+        cone.outer = cos(wide)
+        cone.inner = cos(wide * (1.0 - softness))
+    }
+    if angle < 90.0 {
+        cone.ahead = if angle > 45.0 then cone.outer else 0.5 / cone.outer
+        cone.reach = if angle > 45.0 then sin(wide) else cone.ahead
+    }
+    cone.zoom = 1.0 / tan((if angle <= lampWidest then angle + 1.5 else 46.0) * degreesToRadians)
+    return take cone
+}
+
+/** One lamp of a view. */
+pack Lamp derives Clone {
+    var entity: Entity
+    var x: Double
+    var y: Double
+    var z: Double
+    var range: Double
+    /** Where it points. */
+    var toX: Double
+    var toY: Double
+    var toZ: Double
+    var cone: LampCone
+    /** Its colour times its intensity. */
+    var red: Double
+    var green: Double
+    var blue: Double
+    /** The middle of the smallest ball around all it lights, and its radius. */
+    var middle: Vec3
+    var reach: Double
+    /** Whether anything stops its light, and whether meshes do too. */
+    var stops: Bool
+    var meshes: Bool
+    /** How much light it gives this view, to tell which count. */
+    var weight: Double = 0.0
+}
+
+impl Lamp {
+    prop &.spot: Bool = self.cone.angle < 180.0
+    /** Pictures it takes to see all around it. */
+    prop &.pictures: Int = if self.cone.angle <= lampWidest then 1 else 6
+
+    /** Another value once it stands, points or reaches otherwise. */
+    func &.print(): Long {
+        var print: Fingerprint = .()
+        print.addReal(self.x)
+        print.addReal(self.y)
+        print.addReal(self.z)
+        print.addReal(self.toX)
+        print.addReal(self.toY)
+        print.addReal(self.toZ)
+        print.addReal(self.range)
+        print.addReal(self.cone.angle)
+        print.addBool(self.meshes)
+        return print.value
+    }
+}
+
+/** A picture to be made in this frame: whose, and which of its six. */
+pack LampTurn derives Clone {
+    var lamp: Int
+    var view: Int
+    var face: Int
+}
+
+/** The lamps of the view being drawn, and the pictures that are made for it. */
+@Resource
+pack Lamps {
+    var lamps: Array<Lamp> = []
+    /** By lamp: its [LampView], or -1. */
+    var views: Array<Int> = []
+    var cells: ViewCells = .()
+    /** Where the first lamp is in the buffer, in bytes from the view's own. */
+    var first: Int = 0
+    var turns: Array<LampTurn> = []
+    /** How many of [turns] were begun; and while they are drawn, the camera's encoder and view. */
+    var turn: Int = 0
+    var commands: Long = 0
+    var frameEncoder: Long = 0
+    var cameraClip: Long = 0
+    var cameraView: Mat4 = mat4Identity()
+}
+
+impl Lamps {
+    dtor .() { if self.cameraClip != 0 then azFree(self.cameraClip) }
+}
+
+/** The scene's [LampSettings], or what they are without any. */
+func lampSettings(world: World!): LampSettings {
+    let all = ensureStorage<LampSettings>(world)
+    for i: Int in 0..<storageLength<LampSettings>(all)
+        then if world.isAlive(storageEntityAt<LampSettings>(all, i)) then return all.values[i].clone()
+    return .()
+}
+
+/**
+ * The lamps that light what the view of [clip] shows from [eye], at most [most], placed by [cache]: those that give it
+ * the most light, the strongest first. The last ones are dimmer the nearer they are to being left out, so none goes
+ * with a blink.
+ */
+func lampsOf(world: World!, cache: SceneMeshCache!, clip: Mat4&, eye: Vec3&, most: Int): Array<Lamp> {
+    let transforms = ensureStorage<Transform>(world)
+    let visibility = ensureStorage<Visibility>(world)
+    var product = mat4Identity()
+    let lights = ensureStorage<Light3d>(world)
+    var found: Array<Lamp> = []
+    var least: Array<Double> = []
+    var cone = lampCone(180.0, 0.0)
+    for i: Int in 0..<storageLength<Light3d>(lights) {
+        if lights.values[i].kind == .Directional then continue
+        fin entity = storageEntityAt<Light3d>(lights, i)
+        if !world.isAlive(entity) then continue
+        fin slot = sceneSlot(cache, world, entity, cache.pass, transforms, visibility, product)
+        if slot < 0 || cache.hidden[slot] then continue
+        fin light = lights.values[i].&
+        fin m = cache.worlds[slot].&
+        fin angle: Double = if light.kind == .Spot then light.spotAngle else 180.0
+        if cone.angle != angle || (angle < 180.0 && cone.softness != light.spotSoftness)
+            then cone = lampCone(angle, if angle < 180.0 then light.spotSoftness else 0.0)
+        fin ahead = light.range * cone.ahead / max(length(m.m02, m.m12, m.m22), 0.000001)
+        fin middle: Vec3 = .(m.m03 - m.m02 * ahead, m.m13 - m.m12 * ahead, m.m23 - m.m22 * ahead)
+        fin reach = light.range * cone.reach
+        if light.range <= 0.0 || !sphereInClip(clip, middle.x, middle.y, middle.z, reach) then continue
+        var lamp: Lamp = .(entity, m.m03, m.m13, m.m23, light.range, -m.m02, -m.m12, -m.m22, cone.clone()
+            light.color.r * light.intensity, light.color.g * light.intensity, light.color.b * light.intensity
+            middle.clone(), reach, light.shadows, light.stoppedBy == .Everything)
+        fin away = length(lamp.x - eye.x, lamp.y - eye.y, lamp.z - eye.z) / lamp.range
+        lamp.weight = (lamp.red + lamp.green + lamp.blue) / (1.0 + away * away)
+        if lamp.weight <= 0.0 then continue
+        least.add(-lamp.weight)
+        found.add(take lamp)
+    }
+    fin order = nearestFirst(least)
+    var lamps: Array<Lamp> = []
+    for i: Int in 0..<min(order.size, most) then lamps.add(found[order[i]].clone())
+    if order.size <= most then return take lamps
+    // The last eighth of them, by how far they are above the first one left out.
+    fin cut = found[order[most]].weight
+    fin whole = max(lamps[most - 1 - most / 8].weight - cut, 0.000001)
+    for i: Int in most - most / 8 - 1..<most {
+        fin share = min((lamps[i].weight - cut) / whole, 1.0)
+        lamps[i].red *= share
+        lamps[i].green *= share
+        lamps[i].blue *= share
+    }
+    return take lamps
+}
+
+impl App {
+    /**
+     * Gathers the lamps for the view already begun, files them by cell and writes them for the fragment stages
+     * (buffer 5), and decides which pictures of what stops them are made now. After the lands are ready.
+     */
+    func !.gatherLamps(world: World!) {
+        self.gpu.lamps.at = -1
+        if self.gpu.device == 0 || !self.gpu.hasEncoder then return
+        fin settings = lampSettings(world)
+        fin eye = viewEye(self)
+        fin view = self.viewWithin()
+        var state: Lamps = if hasResource<Lamps>(world) then takeResource<Lamps>(world) else .()
+        state.lamps = lampsOf(world, self.gpu.sceneMeshes, self.gpu.view, eye, clamp(settings.most, 1, 4096))
+        state.turns.clear()
+        state.turn = 0
+        if state.lamps.size > 0 {
+            state.cells.begin(view, eye, viewForward(view), lampGrid())
+            for lamp in state.lamps then state.cells.addSphere(lamp.middle, lamp.reach)
+            state.cells.finish(settings.perCell, lampEntries)
+            self.planLampViews(world, state, settings)
+            self.writeLamps(state)
+        }
+        insertResource(world, take state)
+    }
+
+    /** The view's clip transform with the rectangle it is drawn in as the whole picture. */
+    func &.viewWithin(): Mat4 {
+        var view = copyMat4(self.gpu.view)
+        fin scene = self.gpu.scenePass.&
+        if !scene.active || scene.rectWidth <= 0.0 || scene.rectHeight <= 0.0 then return take view
+        fin wide = (self.width() as Double) / scene.rectWidth
+        fin tall = (self.height() as Double) / scene.rectHeight
+        fin x = ((scene.rectX * 2.0 + scene.rectWidth) / (self.width() as Double) - 1.0) * wide
+        fin y = (1.0 - (scene.rectY * 2.0 + scene.rectHeight) / (self.height() as Double)) * tall
+        view.m00 = view.m00 * wide - view.m30 * x
+        view.m01 = view.m01 * wide - view.m31 * x
+        view.m02 = view.m02 * wide - view.m32 * x
+        view.m03 = view.m03 * wide - view.m33 * x
+        view.m10 = view.m10 * tall - view.m30 * y
+        view.m11 = view.m11 * tall - view.m31 * y
+        view.m12 = view.m12 * tall - view.m32 * y
+        view.m13 = view.m13 * tall - view.m33 * y
+        return take view
+    }
+
+    /** Finds each lamp its [LampView], and fills [Lamps.turns] with the pictures to make in this frame. */
+    func !.planLampViews(world: World!, state: Lamps!, settings: LampSettings&) {
+        state.views.clear()
+        fin frame = self.framesRun
+        fin most = if self.gpu.mobilePerformance || self.gpu.detailPipeline == 0 then 0 else settings.pictures
+        let kept: LampMemory! = self.gpu.lamps
+        kept.sized(clamp(settings.texels / 16 * 16, 32, 256))
+        // Before any of them is looked up: the places of those that stay change.
+        if frame % 60 == 0 then kept.forget(frame, 600)
+        fin fresh = kept.views.size == 0
+        fin around = groundLayout(world) * 31 + landsDrawn(world) * 17 +
+            ensureStorage<HeightfieldTerrain>(world).revision
+        fin step = clamp(self.clk.delta, 0.0, 0.1) / lampEasing
+        var moving: Array<Int> = []
+        var waiting: Array<Int> = []
+        for i: Int in 0..<state.lamps.size {
+            fin lamp = state.lamps[i].&
+            if !lamp.stops || most == 0 {
+                state.views.add(-1)
+                continue
+            }
+            fin at = kept.viewOf(lamp.entity.id as Long | ((lamp.entity.generation as Long) << 32), frame)
+            state.views.add(at)
+            let view: LampView! = kept.views[at]
+            fin before = view.seen
+            view.seen = frame
+            fin print = lamp.print()
+            if view.lamp != print {
+                fin moved = view.lamp != 0 && before >= frame - 1
+                view.lamp = print
+                view.made = false
+                if moved then moving.add(i) else waiting.add(i)
+            } else if !view.made {
+                waiting.add(i)
+            } else {
+                if before != frame then view.strength = min(view.strength + step, 1.0)
+                view.right = frame
+                // What is around it is looked over in turn, once something changed somewhere.
+                if (frame + at) % 16 != 0 || (view.looked == around && !lamp.meshes) then continue
+                if view.around != lampSurroundings(self, world, lamp) then waiting.add(i)
+                else view.looked = around
+            }
+        }
+        fin budget = if fresh then lampSheet * lampSheet else clamp(settings.eachFrame, 1, lampSheet * lampSheet)
+        for i in moving then self.takeTurn(world, state, i, budget / 2, most)
+        for i in waiting then self.takeTurn(world, state, i, budget, most)
+    }
+
+    /** Has the pictures of lamp [i] made in this frame, if there is time and a place for them. */
+    func !.takeTurn(world: World!, state: Lamps!, i: Int, budget: Int, most: Int) {
+        fin wanted = state.lamps[i].pictures
+        if state.turns.size + wanted > budget && (state.turns.size > 0 || wanted > lampSheet * lampSheet || budget < 4)
+            then return
+        fin at = state.views[i]
+        if !self.gpu.lamps.settle(at, wanted, most, self.framesRun) then return
+        self.gpu.lamps.views[at].around = lampSurroundings(self, world, state.lamps[i])
+        for face: Int in 0..<wanted then state.turns.add(.(i, at, face))
+    }
+
+    /** Writes the cells and the lamps into the view's part of the lamps' buffer. */
+    func !.writeLamps(state: Lamps!) {
+        let kept: LampMemory! = self.gpu.lamps
+        state.first = state.cells.bytes
+        fin bytes = state.first + state.lamps.size * lampFloats * 4
+        fin at = kept.memory.region(self.gpu.device, self.gpu.queue, self.framesRun, bytes, kept.keptBytes)
+        if at < 0 then return
+        kept.at = at
+        fin into = kept.memory.address(at)
+        state.cells.write(into)
+        azPokeF32(into, 112, (state.first / 16) as Double)
+        azPokeF32(into, 116, kept.side as Double)
+        azPokeF32(into, 120, lampNear)
+        azPokeF32(into, 124, 0.05)
+        for i: Int in 0..<state.lamps.size {
+            fin lamp = state.lamps[i].&
+            fin row = into + ((state.first + i * lampFloats * 4) as Long)
+            azPokeF32(row, 0, lamp.x)
+            azPokeF32(row, 4, lamp.y)
+            azPokeF32(row, 8, lamp.z)
+            azPokeF32(row, 12, lamp.range)
+            azPokeF32(row, 16, lamp.toX)
+            azPokeF32(row, 20, lamp.toY)
+            azPokeF32(row, 24, lamp.toZ)
+            azPokeF32(row, 28, lamp.cone.outer)
+            azPokeF32(row, 32, lamp.red)
+            azPokeF32(row, 36, lamp.green)
+            azPokeF32(row, 40, lamp.blue)
+            azPokeF32(row, 44, lamp.cone.inner)
+            self.writeLampView(state, i)
+        }
+    }
+
+    /** Writes where lamp [i]'s pictures are, and how much they count; nothing stops it where they are not right. */
+    func &.writeLampView(state: Lamps&, i: Int) {
+        fin kept = self.gpu.lamps.&
+        fin lamp = state.lamps[i].&
+        fin row = kept.memory.address(kept.at) + ((state.first + i * lampFloats * 4 + 48) as Long)
+        fin at = state.views[i]
+        fin ready = at >= 0 && kept.views[at].made
+        fin place = if ready then (kept.memory.tail - kept.at + kept.views[at].place * kept.pictureBytes) / 16 else 0
+        azPokeF32(row, 0, place as Double)
+        azPokeF32(row, 4, lamp.cone.zoom)
+        azPokeF32(row, 8, if lamp.pictures == 6 then 1.0 else 0.0)
+        azPokeF32(row, 12, if ready then kept.views[at].strength else 0.0)
+    }
+}
+
+/** Which way a view looks, 1 m long. */
+func viewForward(view: Mat4&): Vec3 {
+    fin ahead: Vec3 = .(view.m30, view.m31, view.m32)
+    if ahead.length > 0.000001 then return ahead.normalized
+    return Vec3(view.m10, view.m11, view.m12).cross(.(view.m00, view.m01, view.m02)).normalized
+}
+
+/** Another value once what may stop [lamp]'s light is not what it was. */
+func lampSurroundings(app: App&, world: World!, lamp: Lamp&): Long {
+    fin at = lamp.middle.&
+    fin reach = lamp.reach
+    var print: Fingerprint = .()
+    print.add(groundPrint(groundOf(world), .(at.x - reach, at.z - reach, at.x + reach, at.z + reach)))
+    print.add(landsPrint(world, at, reach))
+    print.add(ensureStorage<HeightfieldTerrain>(world).revision)
+    if !lamp.meshes then return print.value
+    fin meshes = app.gpu.sceneMeshes.&
+    for slot in meshes.meshSlots {
+        fin model = meshes.models[slot].&
+        if app.clk.last - meshes.still[slot] < meshResting ||
+            length(model.m03 - at.x, model.m13 - at.y, model.m23 - at.z) > reach + meshes.radii[slot] then continue
+        print.addInt(meshes.ids[slot])
+        print.addReal(meshes.still[slot])
+        print.addReal(meshes.radii[slot])
+    }
+    return print.value
+}
+
+/** What is drawn into a lamp's picture. */
+enum LampSight { Done Ground Everything }
+
+/**
+ * Begins the next picture that [App.gatherLamps] asked for: until the next call, draws go into it (`AzGpu.casting`).
+ * After the last one all are copied to where the shaders read them, and the camera is back: `Done`.
+ */
+func openLampView(app: App!, world: World!): LampSight {
+    if !hasResource<Lamps>(world) then return .Done
+    var state: Lamps = takeResource<Lamps>(world)
+    if state.turn == 0 && state.turns.size > 0 && !openLampSheet(app, state) then state.turns.clear()
+    var sight: LampSight = .Done
+    if state.turn < state.turns.size {
+        fin turn = state.turns[state.turn].clone()
+        aimLampView(app, state.lamps[turn.lamp], turn.face, state.turn)
+        sight = if state.lamps[turn.lamp].meshes then .Everything else .Ground
+        state.turn++
+    } else if state.commands != 0 {
+        closeLampSheet(app, state)
+    }
+    insertResource(world, take state)
+    return sight
+}
+
+/** Puts the frame's encoder and camera aside, and begins the sheet all pictures of the frame are drawn on. */
+func openLampSheet(app: App!, state: Lamps!): Bool {
+    let gpu: AzGpu! = app.gpu
+    if gpu.lamps.at < 0 then return false
+    if gpu.lamps.sheet == 0
+        then gpu.lamps.sheet = sceneTexture(gpu.device, 252, (gpu.lamps.side * lampSheet) as Long,
+            (gpu.lamps.side * lampSheet) as Long)
+    if gpu.lamps.sheet == 0 || gpu.lamps.copying == 0 then return false
+    state.commands = gfxCommandBuffer(gpu.queue)
+    fin pass = gfxRenderPassDescriptor()
+    fin depth = gfxDepthAttachment(pass)
+    gfxSetTexture(depth, gpu.lamps.sheet)
+    gfxSetLoadAction(depth, 2)
+    gfxSetStoreAction(depth, 1)
+    gfxSetClearDepth(depth, farDepth)
+    state.frameEncoder = gpu.enc
+    state.cameraView = copyMat4(gpu.view)
+    if state.cameraClip == 0 then state.cameraClip = azAlloc(64)
+    azCopy(state.cameraClip, gpu.viewProj, 64)
+    gpu.enc = gfxRenderEncoder(state.commands, pass)
+    gpu.mode = -1
+    gpu.casting = true
+    return true
+}
+
+/** The way picture [face] of a lamp looks, and what is to its right and above, as `lampReaches` has them. */
+func lampAxes(lamp: Lamp&, face: Int): Array<Vec3> {
+    fin side: Double = if face % 2 == 0 then 1.0 else -1.0
+    fin forward: Vec3 = if lamp.pictures == 1 then Vec3(lamp.toX, lamp.toY, lamp.toZ).normalized
+        else .(if face / 2 == 0 then side else 0.0, if face / 2 == 1 then side else 0.0,
+            if face / 2 == 2 then side else 0.0)
+    fin aside: Vec3 = if absValue(forward.y) < 0.99 then .(0.0, 1.0, 0.0) else .(1.0, 0.0, 0.0)
+    fin right = forward.cross(aside).normalized
+    fin up = right.cross(forward)
+    return [forward, right, up]
+}
+
+/** Turns drawing to place [turn] of the sheet, seen from [lamp]. */
+func aimLampView(app: App!, lamp: Lamp&, face: Int, turn: Int) {
+    let gpu: AzGpu! = app.gpu
+    fin axes = lampAxes(lamp, face)
+    fin forward = axes[0].&
+    fin right = axes[1].&
+    fin up = axes[2].&
+    fin at: Vec3 = .(lamp.x, lamp.y, lamp.z)
+    fin zoom = lamp.cone.zoom
+    // What is beyond the lamp's range is left out before it is drawn.
+    fin far = lampNear / max(lamp.range - lampNear, 0.01)
+    fin deep = -forward.dot(at)
+    fin seen: Mat4 = .(
+        right.x * zoom, right.y * zoom, right.z * zoom, -right.dot(at) * zoom
+        up.x * zoom, up.y * zoom, up.z * zoom, -up.dot(at) * zoom,
+        -forward.x * far, -forward.y * far, -forward.z * far, (lamp.range - deep) * far
+        forward.x, forward.y, forward.z, deep
+    )
+    fin part: Double = 1.0 / (lampSheet as Double)
+    fin across = ((turn % lampSheet * 2 + 1) as Double) * part - 1.0
+    fin down = 1.0 - ((turn / lampSheet * 2 + 1) as Double) * part
+    fin placed: Mat4 = .(
+        seen.m00 * part + across * seen.m30, seen.m01 * part + across * seen.m31
+        seen.m02 * part + across * seen.m32, seen.m03 * part + across * seen.m33
+        seen.m10 * part + down * seen.m30, seen.m11 * part + down * seen.m31
+        seen.m12 * part + down * seen.m32, seen.m13 * part + down * seen.m33
+        0.0, 0.0, 0.0, lampNear
+        seen.m30, seen.m31, seen.m32, seen.m33
+    )
+    pokeMat4(gpu.viewProj, 0, placed)
+    gpu.view = copyMat4(seen)
+    fin side = gpu.lamps.side as Long
+    gfxSetScissorRect(gpu.enc, ((turn % lampSheet) as Long) * side, ((turn / lampSheet) as Long) * side, side, side)
+}
+
+/** Copies the pictures of the frame to their places, and gives the frame its encoder and camera back. */
+func closeLampSheet(app: App!, state: Lamps!) {
+    let gpu: AzGpu! = app.gpu
+    gfxEndEncoding(gpu.enc)
+    fin encoder = gfxComputeCommandEncoder(state.commands)
+    gfxSetComputePipelineState(encoder, gpu.lamps.copying)
+    gfxSetComputeTexture(encoder, gpu.lamps.sheet, 0)
+    gfxSetBuffer(encoder, gpu.lamps.memory.buffer, 0, 0)
+    fin sizes = azAlloc(64)
+    fin side = gpu.lamps.side
+    for i: Int in 0..<state.turns.size {
+        fin turn = state.turns[i].&
+        fin place = gpu.lamps.memory.tail + (gpu.lamps.views[turn.view].place + turn.face) * gpu.lamps.pictureBytes
+        azPokeF32(sizes, 0, (i % lampSheet * side) as Double)
+        azPokeF32(sizes, 4, (i / lampSheet * side) as Double)
+        azPokeF32(sizes, 8, side as Double)
+        azPokeF32(sizes, 12, (place / 16) as Double)
+        gfxSetBytes(encoder, sizes, 16, 1)
+        azPoke64(sizes, 16, (side * side / 4 / 64) as Long)
+        azPoke64(sizes, 24, 1)
+        azPoke64(sizes, 32, 1)
+        azPoke64(sizes, 40, 64)
+        azPoke64(sizes, 48, 1)
+        azPoke64(sizes, 56, 1)
+        gfxDispatch(encoder, sizes + 16, sizes + 40)
+    }
+    azFree(sizes)
+    gfxEndEncoding(encoder)
+    gfxCommit(state.commands)
+    state.commands = 0
+    gpu.casting = false
+    gpu.enc = state.frameEncoder
+    gpu.mode = -1
+    gpu.meshPipeline = 0
+    azCopy(gpu.viewProj, state.cameraClip, 64)
+    gpu.view = copyMat4(state.cameraView)
+    fin frame = app.framesRun
+    fin step = clamp(app.clk.delta, 0.0, 0.1) / lampEasing
+    for turn in state.turns {
+        if turn.face != 0 then continue
+        let view: LampView! = app.gpu.lamps.views[turn.view]
+        // A lamp that has just come has its picture from the start; one that kept its own goes on with the new.
+        view.strength = if view.since == frame then 1.0
+            else if view.made || view.right == frame - 1
+                then min(view.strength + (if view.made then 0.0 else step), 1.0)
+            else step
+        view.made = true
+        view.right = frame
+        app.writeLampView(state, turn.lamp)
+    }
+}

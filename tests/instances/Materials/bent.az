@@ -1,0 +1,31 @@
+/** One that places its vertices itself. */
+@Execution("GPU")
+module project.materials.bent
+
+import engine.shaders.sceneUniforms
+import engine.material.surface
+
+@Vertex
+func materialVertex(id: @VertexIndex UInt, vertices: @ReadOnlyStorage(0) Float, u: @Uniform(1) U3): MaterialVertex {
+    var made = materialMesh(id, vertices, u)
+    made.clip.x += 0.02 * made.clip.w * sin(made.world.y * 6.0)
+    return made
+}
+
+@Fragment
+func materialFragment(
+    input: MaterialVertex
+    u: @Uniform(1) U3
+    photons: @ReadOnlyStorage(2) Float
+    baked: @ReadOnlyStorage(3) Float
+    detailLight: @Constant(4) Float4
+    spots: @Constant(5) Float4
+    env: @Constant(6) Float4
+    detail: @Texture(30) DepthTexture2D
+    clouds: @Texture(31) Texture2D
+): Float4 {
+    fin context = materialContext(input, u, photons, baked, detailLight, env, detail, clouds)
+    return materialColor(slab(context, pow(u.color.rgb, Float3(2.2)) * (0.6 + 0.4 * checker(input.world * 2.0)), 0.5,
+        0.0, 0.0),
+        input, context, u, spots)
+}

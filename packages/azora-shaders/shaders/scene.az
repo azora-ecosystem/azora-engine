@@ -22,17 +22,26 @@ pack SceneVertex {
 
 /** A mesh vertex (position, normal: six floats) placed by the model matrix; normals by its cofactor. */
 @Vertex
-func sceneVertex(id: @VertexIndex UInt, verts: @ReadOnlyStorage(0) Float, u: @Uniform(1) U3): SceneVertex {
+func sceneVertex(id: @VertexIndex UInt, verts: @ReadOnlyStorage(0) Float, u: @Uniform(1) U3): SceneVertex =
+    scenePlaced(id, verts, u.viewProj, u.model)
+
+/** The same for meshes drawn many at once, each instance placed by its own matrix. */
+@Vertex
+func sceneInstances(id: @VertexIndex UInt, instance: @InstanceIndex UInt, verts: @ReadOnlyStorage(0) Float,
+    u: @Uniform(1) U3, places: @ReadOnlyStorage(2) Float4x4): SceneVertex =
+    scenePlaced(id, verts, u.viewProj, places[instance])
+
+func scenePlaced(id: UInt, verts: @ReadOnlyStorage Float, viewProj: Float4x4, model: Float4x4): SceneVertex {
     fin base = Int(id) * 6
     fin p = Float3(verts[base], verts[base + 1], verts[base + 2])
     fin n = Float3(verts[base + 3], verts[base + 4], verts[base + 5])
-    fin world = u.model * Float4(p, 1.0)
-    fin x = u.model[0].xyz
-    fin y = u.model[1].xyz
-    fin z = u.model[2].xyz
+    fin world = model * Float4(p, 1.0)
+    fin x = model[0].xyz
+    fin y = model[1].xyz
+    fin z = model[2].xyz
     fin cof = Float3x3(cross(y, z), cross(z, x), cross(x, y))
     fin normal = cof * n * (if dot(x, cof[0]) < 0.0 then -1.0 else 1.0)
-    return SceneVertex(u.viewProj * world, normal, world.xyz)
+    return SceneVertex(viewProj * world, normal, world.xyz)
 }
 
 /** The standard material: sun, bounce light, local lights, wet and snowy surfaces, height fog. */
@@ -388,4 +397,24 @@ func photonIrradiance(id: @GlobalInvocationId UInt3, map: @Storage(0) Float, cou
         map[o + f * 3 + 1] = e.y
         map[o + f * 3 + 2] = e.z
     }
+}
+
+// ── Lamps ──
+
+/**
+ * Keeps what a lamp sees: a square of the depth all lamps of a frame are drawn into, [from]`.z` texels wide from
+ * ([from]`.x`, `.y`) on, as rows of four from row `.w` of the lamps' buffer on. The depth is reversed and has no far
+ * end: where the picture begins over the distance, which is what `lampReaches` reads.
+ */
+@Compute(64, 1, 1)
+func keepLampView(id: @GlobalInvocationId UInt3, kept: @Storage(0) Float4, from: @Uniform(1) Float4,
+    depth: @Texture(0) DepthTexture2D) {
+    fin side = UInt(from.z)
+    fin first = id.x * 4
+    var row = Float4(0.0)
+    for i: UInt in 0..<4 {
+        fin at = first + i
+        row[i] = depth.read(UInt2(from.xy) + UInt2(at % side, at / side), 0)
+    }
+    kept[UInt(from.w) + id.x] = row
 }

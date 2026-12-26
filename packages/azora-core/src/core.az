@@ -57,8 +57,16 @@ enum SystemPhase {
     /** Into the sun's sharp shadow cascade (`AzGpu.casting` is set): what casts shadows draws its depth, from the sun. */
     RenderShadow
     /**
+     * Into a picture of what a lamp sees (`AzGpu.casting` is set, as for the sun), once for each picture that is made:
+     * what stands still and stops light draws its depth. The lands and meshes are in it already; roads draw theirs.
+     */
+    RenderLampShadow
+    /**
      * With the opaque scene, after the built-in meshes, terrain and roads: depth
      * tested and written (water, plants, road furniture).
+     *
+     * What lies on something comes after it, by `order`: landscapes are at -40, roads at -30, laid marks at -20 and
+     * projected decals at -10; then what moves and the plants at -5, the decals riding on it at -4, and all else at 0.
      */
     RenderOpaque
     /**

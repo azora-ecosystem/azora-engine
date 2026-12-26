@@ -1,0 +1,421 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0.
+ */
+
+/**
+ * What of many things a pixel has to ask about.
+ *
+ * A view is cut into cells: columns and rows of the picture, and slices of the depth
+ * that grow with it. Whatever reaches into the view, a lamp by its range or a decal by
+ * its box, is filed under the cells it touches, once for a view. The fragment stage finds
+ * the cell of a place (`viewCell` in `view_cells.az`) and goes through its short list.
+ *
+ * ```azora
+ * cells.begin(view, eye, forward)
+ * for lamp in lamps then cells.addSphere(lamp.center, lamp.range)
+ * cells.finish(perCell: 32)
+ * cells.write(into)
+ * ```
+ *
+ * A cell takes in a little too much, never too little: a thing may be listed where it is
+ * not, and is always listed where it is.
+ */
+module engine.gpu.viewcells
+
+import std.math
+import std.traits::Clone
+import engine.core
+import engine.io
+import engine.math
+import engine.math.mat
+
+/** How finely a view is cut; at most 64 each way. */
+pack ViewGrid derives Clone {
+    var columns: Int = 16
+    var rows: Int = 10
+    var slices: Int = 24
+    /** Metres from the eye: where the first slice ends, and from where on all is in the last one. */
+    var near: Double = 2.0
+    var far: Double = 600.0
+}
+
+impl ViewGrid {
+    prop &.count: Int = self.columns * self.rows * self.slices
+    /** Slices for each doubling of the depth. */
+    prop &.pace: Double = ((self.slices - 1) as Double) / log2(self.far / self.near)
+
+    func &.sliceOf(depth: Double): Int =
+        if depth < self.near then 0 else min(1 + floor(log2(depth / self.near) * self.pace), self.slices - 1)
+}
+
+/** A linear function of a place: `x`, `y` and `z` times it, and `w`. */
+pack ViewRow derives Clone {
+    var x: Double = 0.0
+    var y: Double = 0.0
+    var z: Double = 0.0
+    var w: Double = 0.0
+}
+
+impl ViewRow {
+    func &.at(p: Vec3&): Double = self.x * p.x + self.y * p.y + self.z * p.z + self.w
+    func &.along(x: Double, y: Double, z: Double): Double = absValue(self.x * x + self.y * y + self.z * z)
+    prop &.length: Double = sqrt(self.x * self.x + self.y * self.y + self.z * self.z)
+}
+
+/** Floats a written block has before its table: 8 rows of 4, the last 2 for whose things they are. */
+inline fin viewCellsHeader: Int = 32
+/** Most in one list: a cell keeps its count in 8 bits. */
+inline fin viewCellMost: Int = 255
+
+/** The things of one view, by cell. Its arrays are kept from one view to the next. */
+pack ViewCells {
+    var grid: ViewGrid = .()
+    /** Clip x, y and w of a place, and how far ahead of the eye it is. */
+    var across: ViewRow = .()
+    var upward: ViewRow = .()
+    var scale: ViewRow = .()
+    var ahead: ViewRow = .()
+    /** Whether far things look smaller. */
+    var perspective: Bool = true
+    /** Things added, whether seen or not. */
+    var items: Int = 0
+    /** Where each slice begins, and after the last one where it would end. */
+    var edges: Array<Double> = []
+    /** Two for each slice a thing is in: which thing; and its slice, first and last column, first and last row. */
+    var spans: Array<Int> = []
+    /** By thing: where its spans begin. */
+    var firsts: Array<Int> = []
+    var counts: Array<Int> = []
+    var starts: Array<Int> = []
+    var lists: Array<Int> = []
+    /** Entries of [lists] in use, and those left out because a list was full. */
+    var used: Int = 0
+    var overflow: Int = 0
+}
+
+impl ViewCells {
+    /** Starts over for the view with clip transform [view], from [eye] looking [forward] (1 m long). */
+    func !.begin(view: Mat4&, eye: Vec3&, forward: Vec3&, grid: ViewGrid& = .()) {
+        self.grid = .(clamp(grid.columns, 1, 64), clamp(grid.rows, 1, 64), clamp(grid.slices, 2, 64),
+            max(grid.near, 0.01), max(grid.far, grid.near * 2.0))
+        self.across = .(view.m00, view.m01, view.m02, view.m03)
+        self.upward = .(view.m10, view.m11, view.m12, view.m13)
+        self.scale = .(view.m30, view.m31, view.m32, view.m33)
+        self.ahead = .(forward.x, forward.y, forward.z, -(forward.x * eye.x + forward.y * eye.y + forward.z * eye.z))
+        self.perspective = self.scale.length > 0.000001
+        // Nothing is before the first slice or behind the last.
+        self.edges.clear()
+        self.edges.add(-1.0e30)
+        for slice: Int in 0..<self.grid.slices - 1
+            then self.edges.add(self.grid.near * exp2((slice as Double) / self.grid.pace))
+        self.edges.add(1.0e30)
+        self.items = 0
+        self.spans.clear()
+        self.firsts.clear()
+        self.used = 0
+        self.overflow = 0
+    }
+
+    /** Files a ball as the next thing. */
+    func !.addSphere(center: Vec3&, radius: Double) {
+        self.firsts.add(self.spans.size)
+        self.items++
+        fin depth = self.ahead.at(center)
+        if depth + radius <= 0.0 then return
+        fin x = self.across.at(center)
+        fin y = self.upward.at(center)
+        fin wide = self.across.length
+        fin tall = self.upward.length
+        for slice: Int in self.grid.sliceOf(depth - radius)..self.grid.sliceOf(depth + radius) {
+            fin from = max(self.edges[slice], depth - radius)
+            fin to = min(self.edges[slice + 1], depth + radius)
+            // The ball's widest cut within the slice.
+            fin off = clamp(depth, from, to) - depth
+            fin cut = sqrt(max(radius * radius - off * off, 0.0))
+            self.addSpan(slice, x, cut * wide, y, cut * tall, from, to)
+        }
+    }
+
+    /** Files a box, the cube with sides of 1 m around the origin put where [place] says, as the next thing. */
+    func !.addBox(place: Mat4&) {
+        self.firsts.add(self.spans.size)
+        self.items++
+        fin center: Vec3 = .(place.m03, place.m13, place.m23)
+        fin depth = self.ahead.at(center)
+        fin deep = self.reach(self.ahead, place)
+        if depth + deep <= 0.0 then return
+        fin x = self.across.at(center)
+        fin y = self.upward.at(center)
+        fin wide = self.reach(self.across, place)
+        fin tall = self.reach(self.upward, place)
+        for slice: Int in self.grid.sliceOf(depth - deep)..self.grid.sliceOf(depth + deep)
+            then self.addSpan(slice, x, wide, y, tall, max(self.edges[slice], depth - deep),
+                min(self.edges[slice + 1], depth + deep))
+    }
+
+    /** How far a box at [place] reaches from its middle, as [row] measures it. */
+    func &.reach(row: ViewRow&, place: Mat4&): Double = 0.5 * (row.along(place.m00, place.m10, place.m20) +
+        row.along(place.m01, place.m11, place.m21) + row.along(place.m02, place.m12, place.m22))
+
+    func !.addSpan(slice: Int, x: Double, wide: Double, y: Double, tall: Double, from: Double, to: Double) {
+        fin columns = self.grid.columns
+        fin rows = self.grid.rows
+        // Nothing nearer than this is drawn, so a thing at the eye's own plane is measured from here.
+        fin nearest: Double = if self.perspective then 1.0 / max(from, 0.0001) else 1.0
+        fin farthest: Double = if self.perspective then 1.0 / max(to, 0.0001) else 1.0
+        fin left = min((x - wide) * nearest, (x - wide) * farthest)
+        fin right = max((x + wide) * nearest, (x + wide) * farthest)
+        fin low = min((y - tall) * nearest, (y - tall) * farthest)
+        fin high = max((y + tall) * nearest, (y + tall) * farthest)
+        if left > 1.0 || right < -1.0 || low > 1.0 || high < -1.0 then return
+        self.spans.add(self.items - 1)
+        self.spans.add(slice | (self.stepOf(left, columns) << 6) | (self.stepOf(right, columns) << 12) |
+            (self.stepOf(low, rows) << 18) | (self.stepOf(high, rows) << 24))
+    }
+
+    /** Which of [steps] equal parts of -1 to 1 a value is in. */
+    func &.stepOf(value: Double, steps: Int): Int =
+        clamp((clamp(value * 0.5 + 0.5, 0.0, 1.0) * (steps as Double)) as Int, 0, steps - 1)
+
+    /**
+     * Makes the lists: at most [perCell] things in each and [most] in all, in the order they were added. A list with no
+     * room for all keeps the first of [ranked], every thing by how much it matters; without it, the first added.
+     */
+    func !.finish(perCell: Int, most: Int = 65536, ranked: Array<Int>& = []) {
+        fin cells = self.grid.count
+        if self.counts.size != cells {
+            self.counts = .() * cells
+            self.starts = .() * (cells + 1)
+        }
+        for i: Int in 0..<cells then self.counts[i] = 0
+        self.firsts.add(self.spans.size)
+        for i: Int in 0..<self.spans.size / 2 then self.count(self.spans[i * 2 + 1])
+        // A shorter list for every cell, rather than none for the last ones.
+        var room = clamp(perCell, 1, viewCellMost)
+        while room > 1 && self.sizeWith(room) > most then room = room * 3 / 4
+        var at = 0
+        self.overflow = 0
+        for i: Int in 0..<cells {
+            self.starts[i] = at
+            fin kept = min(self.counts[i], room)
+            self.overflow += self.counts[i] - kept
+            at += kept
+            self.counts[i] = 0
+        }
+        self.starts[cells] = at
+        self.used = at
+        if self.lists.size < at then self.lists = .() * max(at, self.lists.size * 2)
+        for k: Int in 0..<self.items {
+            fin item = if ranked.size == self.items then ranked[k] else k
+            for i: Int in self.firsts[item] / 2..<self.firsts[item + 1] / 2 then self.file(item, self.spans[i * 2 + 1])
+        }
+    }
+
+    func &.sizeWith(room: Int): Int {
+        var size = 0
+        for count in self.counts then size += min(count, room)
+        return size
+    }
+
+    func !.count(span: Int) {
+        for row: Int in ((span >> 18) & 63)..((span >> 24) & 63) {
+            fin line = ((span & 63) * self.grid.rows + row) * self.grid.columns
+            for column: Int in ((span >> 6) & 63)..((span >> 12) & 63) then self.counts[line + column] += 1
+        }
+    }
+
+    func !.file(item: Int, span: Int) {
+        for row: Int in ((span >> 18) & 63)..((span >> 24) & 63) {
+            fin line = ((span & 63) * self.grid.rows + row) * self.grid.columns
+            for column: Int in ((span >> 6) & 63)..((span >> 12) & 63) {
+                fin cell = line + column
+                var at = self.starts[cell] + self.counts[cell]
+                if at >= self.starts[cell + 1] then continue
+                self.counts[cell] += 1
+                // By number, whatever order they come in.
+                while at > self.starts[cell] && self.lists[at - 1] > item {
+                    self.lists[at] = self.lists[at - 1]
+                    at--
+                }
+                self.lists[at] = item
+            }
+        }
+    }
+
+    /** The cell of a place, as the fragment stage finds it. */
+    func &.cellAt(p: Vec3&): Int {
+        fin w = if self.perspective then max(self.scale.at(p), 0.0001) else 1.0
+        fin column = self.stepOf(self.across.at(p) / w, self.grid.columns)
+        fin row = self.stepOf(self.upward.at(p) / w, self.grid.rows)
+        return (self.grid.sliceOf(self.ahead.at(p)) * self.grid.rows + row) * self.grid.columns + column
+    }
+
+    /** What is filed under a cell. */
+    func &.itemsIn(cell: Int): Array<Int> {
+        var found: Array<Int> = []
+        for i: Int in self.starts[cell]..<self.starts[cell] + self.counts[cell] then found.add(self.lists[i])
+        return take found
+    }
+
+    /** Bytes [write] takes: the header, the table and the lists, each in whole rows of 16. */
+    prop &.bytes: Int = (viewCellsHeader + (self.grid.count + 3) / 4 * 4 + (self.used + 3) / 4 * 4) * 4
+
+    /** Bytes [write] takes at most, for a grid and as many entries as [finish] was allowed. */
+    func &.bytesFor(grid: ViewGrid&, most: Int): Int =
+        (viewCellsHeader + (grid.count + 3) / 4 * 4 + (most + 3) / 4 * 4) * 4
+
+    /**
+     * Writes the lists as `view_cells.az` reads them. The last 8 floats of the header are left to whoever's they are.
+     */
+    func &.write(into: Long) {
+        azPokeF32(into, 0, self.items as Double)
+        azPokeF32(into, 4, self.grid.columns as Double)
+        azPokeF32(into, 8, self.grid.rows as Double)
+        azPokeF32(into, 12, self.grid.slices as Double)
+        pokeRow(into, 16, self.across)
+        pokeRow(into, 32, self.upward)
+        pokeRow(into, 48, self.scale)
+        pokeRow(into, 64, self.ahead)
+        fin table = viewCellsHeader
+        fin lists = table + (self.grid.count + 3) / 4 * 4
+        azPokeF32(into, 80, self.grid.near)
+        azPokeF32(into, 84, self.grid.pace)
+        azPokeF32(into, 88, table as Double)
+        azPokeF32(into, 92, lists as Double)
+        for cell: Int in 0..<self.grid.count
+            then azPoke32(into, ((table + cell) * 4) as Long, (self.starts[cell] << 8) | self.counts[cell])
+        for i: Int in 0..<self.used then azPoke32(into, ((lists + i) * 4) as Long, self.lists[i])
+    }
+}
+
+func pokeRow(into: Long, offset: Long, row: ViewRow&) {
+    azPokeF32(into, offset, row.x)
+    azPokeF32(into, offset + 4, row.y)
+    azPokeF32(into, offset + 8, row.z)
+    azPokeF32(into, offset + 12, row.w)
+}
+
+test scope {
+    /** Numbers from 0 to 1 that look like chance and are always the same. */
+    pack TestDice {
+        var state: Long = 12345
+    }
+
+    impl TestDice {
+        func !.roll(low: Double, high: Double): Double {
+            self.state = (self.state * 1103515245 + 12345) % 2147483648
+            return low + (high - low) * ((self.state / 65536 % 10000) as Double) / 10000.0
+        }
+
+        func !.place(reach: Double): Vec3 = .(self.roll(-reach, reach), self.roll(-reach, reach),
+            self.roll(-reach, reach))
+    }
+
+    fin testEye: Vec3 = .(3.0, 2.0, 40.0)
+
+    /** A view from [testEye], turned and tilted, near 0.1 and 60 degrees high. */
+    func testForward(): Vec3 = Vec3(0.3, -0.2, -1.0).normalized
+
+    func testView(orthographic: Bool = false): Mat4 {
+        fin forward = testForward()
+        fin right = forward.cross(.(0.0, 1.0, 0.0)).normalized
+        fin up = right.cross(forward)
+        fin wide: Double = if orthographic then 0.02 else 1.0
+        fin tall: Double = if orthographic then 0.035 else 1.75
+        fin w: Double = if orthographic then 0.0 else 1.0
+        return .(right.x * wide, right.y * wide, right.z * wide, -right.dot(testEye) * wide,
+            up.x * tall, up.y * tall, up.z * tall, -up.dot(testEye) * tall,
+            0.0, 0.0, 0.0, 0.1,
+            forward.x * w, forward.y * w, forward.z * w, if orthographic then 1.0 else -forward.dot(testEye))
+    }
+
+    /** Whether the picture shows a place. */
+    func shows(cells: ViewCells&, p: Vec3&): Bool {
+        fin w = if cells.perspective then cells.scale.at(p) else 1.0
+        return cells.ahead.at(p) > 0.1 && absValue(cells.across.at(p)) <= w && absValue(cells.upward.at(p)) <= w
+    }
+}
+
+test "every ball that reaches a place is listed there" {
+    for orthographic: Bool in [false, true] {
+        var dice: TestDice = .()
+        var cells: ViewCells = .()
+        cells.begin(testView(orthographic), testEye, testForward())
+        var centers: Array<Vec3> = []
+        var radii: Array<Double> = []
+        for i: Int in 0..<200 {
+            centers.add(dice.place(70.0))
+            radii.add(dice.roll(0.5, 25.0))
+            cells.addSphere(centers[i], radii[i])
+        }
+        cells.finish(255)
+        var seen = 0
+        var asked = 0
+        var reached = 0
+        for i: Int in 0..<12000 {
+            fin p = dice.place(80.0)
+            if !shows(cells, p) then continue
+            seen++
+            fin listed = cells.itemsIn(cells.cellAt(p))
+            asked += listed.size
+            for k: Int in 0..<centers.size {
+                if centers[k].subtract(p).length > radii[k] then continue
+                reached++
+                assert listed.contains(k) panic "ball ${k} is missing at a place it reaches"
+            }
+        }
+        assert seen > 500 && reached > 500 panic "the test sees too little: ${seen}, ${reached}"
+        assert asked < reached * 5 panic "the lists are too long: ${asked} asked for ${reached}"
+    }
+}
+
+test "every box that holds a place is listed there, with the eye in one too" {
+    var dice: TestDice = .()
+    var cells: ViewCells = .()
+    cells.begin(testView(), testEye, testForward())
+    var places: Array<Mat4> = []
+    for i: Int in 0..<150 {
+        fin at = if i == 0 then testEye.clone() else dice.place(60.0)
+        places.add(trsMatrix(at, dice.place(180.0), .(dice.roll(0.5, 20.0), dice.roll(0.5, 6.0), dice.roll(0.5, 20.0))))
+        cells.addBox(places[i])
+    }
+    cells.finish(255)
+    var held = 0
+    for i: Int in 0..<150 {
+        for k: Int in 0..<40 {
+            fin p = places[i].transformPoint(.(dice.roll(-0.5, 0.5), dice.roll(-0.5, 0.5), dice.roll(-0.5, 0.5)))
+            if !shows(cells, p) then continue
+            held++
+            assert cells.itemsIn(cells.cellAt(p)).contains(i) panic "box ${i} is missing at a place in it"
+        }
+    }
+    assert held > 1000 panic "the test sees too little: ${held}"
+}
+
+test "a full list keeps what matters most, in the order it was added" {
+    var cells: ViewCells = .()
+    cells.begin(testView(), testEye, testForward())
+    fin at = testEye.add(testForward().scale(10.0))
+    var ranked: Array<Int> = []
+    for i: Int in 0..<20 {
+        cells.addSphere(at, 1.0)
+        ranked.add(19 - i)
+    }
+    cells.finish(4, ranked: ranked)
+    fin kept = cells.itemsIn(cells.cellAt(at))
+    assert kept.size == 4 && kept[0] == 16 && kept[3] == 19 panic "it keeps ${kept.size} from ${kept[0]}"
+    assert cells.overflow > 0 panic "what was left out is counted"
+    cells.finish(255, most: 40)
+    assert cells.used <= 40 && cells.itemsIn(cells.cellAt(at)).size > 0 panic "all have less, none has nothing"
+}
+
+test "what is behind the eye or beside the picture is not listed" {
+    var cells: ViewCells = .()
+    cells.begin(testView(), testEye, testForward())
+    cells.addSphere(testEye.subtract(testForward().scale(20.0)), 5.0)
+    cells.addSphere(testEye.add(testForward().cross(.(0.0, 1.0, 0.0)).normalized.scale(500.0)), 5.0)
+    cells.finish(8)
+    assert cells.used == 0 && cells.items == 2 panic "${cells.used} listed"
+}

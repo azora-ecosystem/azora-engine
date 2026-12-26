@@ -1,6 +1,9 @@
 @Execution("GPU")
 module engine.shaders.particleEffects.particles
 
+import engine.lighting.viewCells
+import engine.lighting.lamps
+
 pack ParticleU {
     var viewProj: Float4x4
     // this frame's clip transform (drawing)
@@ -257,24 +260,13 @@ func particleUpdate(
     p[id * 2 + 1] = Float4(v, b.w)
 }
 
-/** Point and spot lights (the Engine's buffer 5) at a point in the air, scattered forward the way a drop does. */
+/** The scene's lamps (`lamps.az`) at a point in the air, scattered forward the way a drop does. */
 func particleLights(lights: @Constant Float4, at: Float3): Float3 {
-    fin count: Int = Int(lights[32].x)
     var sum: Float3 = Float3(0.0)
-    for i: Int in 0..<count {
-        fin a: Float4 = lights[i * 4]
-        fin b: Float4 = lights[i * 4 + 1]
-        fin c: Float4 = lights[i * 4 + 2]
-        fin toLight: Float3 = a.xyz - at
-        fin d: Float = length(toLight)
-        if d >= a.w || d < 1e-3 then continue
-        fin l: Float3 = toLight / d
-        fin r: Float = d / a.w
-        var fall: Float = saturate(1.0 - r * r * r * r)
-        fall = fall * fall / (1.0 + d * d)
-        fin cone: Float = if b.w < - 1.5 then 1.0 else smoothstep(b.w, c.w, dot(-l, b.xyz))
-        sum += c.xyz * fall * cone
-    }
+    if lights[0].x < 0.5 then return sum
+    fin entry = cellOf(lights, at, aheadOfEye(lights, at))
+    for i: Int in 0..<cellCount(entry)
+        then sum += lampAt(lights, Int(lights[7].x) + cellThing(lights, entry, i) * 4, at).color
     return sum
 }
 

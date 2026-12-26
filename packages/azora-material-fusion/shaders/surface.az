@@ -19,15 +19,19 @@ pack MaterialVertex {
     var local: Float3
 }
 
-func materialMesh(i: UInt, v: @ReadOnlyStorage Float, u: @Uniform U3): MaterialVertex {
+func materialMesh(i: UInt, v: @ReadOnlyStorage Float, u: @Uniform U3): MaterialVertex =
+    materialPlaced(i, v, u.viewProj, u.model)
+
+/** Vertex [i] of a mesh (position, normal: six floats) placed by [model]; the normal by its cofactor. */
+func materialPlaced(i: UInt, v: @ReadOnlyStorage Float, viewProj: Float4x4, model: Float4x4): MaterialVertex {
     fin p: Float3 = Float3(v[i * 6], v[i * 6 + 1], v[i * 6 + 2])
     fin n: Float3 = Float3(v[i * 6 + 3], v[i * 6 + 4], v[i * 6 + 5])
-    fin x: Float3 = u.model[0].xyz
-    fin y: Float3 = u.model[1].xyz
-    fin z: Float3 = u.model[2].xyz
+    fin x: Float3 = model[0].xyz
+    fin y: Float3 = model[1].xyz
+    fin z: Float3 = model[2].xyz
     fin cof: Float3x3 = Float3x3(cross(y, z), cross(z, x), cross(x, y))
-    fin world: Float4 = u.model * Float4(p, 1)
-    return .(u.viewProj * world, (cof * n) * ((if dot(x, cof[0]) < 0 then -1.0 else 1.0)), world.xyz, p)
+    fin world: Float4 = model * Float4(p, 1)
+    return .(viewProj * world, (cof * n) * ((if dot(x, cof[0]) < 0 then -1.0 else 1.0)), world.xyz, p)
 }
 
 pack Context {

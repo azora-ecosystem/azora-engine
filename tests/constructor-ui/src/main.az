@@ -24,6 +24,20 @@ react func describe(pass: Composition!, rows: Int, caption: String, stamp: Long)
     }
 }
 
+/** Five tiles in lines, and a row below them. */
+react func describeTiles(pass: Composition!): Bool {
+    return composeIfChanged(pass, 1) {
+        ScrollColumn(modifier: .().fillMaxSize(), key: "root") {
+            FlowRow(modifier: .().fillMaxWidth(), spacing: 5.0, key: "tiles") {
+                for tile in 0..<5 {
+                    Row(modifier: .().size(30.0, 20.0), key: "tile${tile}") { }
+                }
+            }
+            Row(modifier: .().height(10.0), key: "after") { }
+        }
+    }
+}
+
 react func main() {
     var world: World = .()
     var pass = Composition::of(world, "editor")
@@ -53,5 +67,14 @@ react func main() {
     assert describe(pass, 1, "Saved", 2) panic "explicit invalidation must force recomposition"
     assert pass.dispose() == 6 panic "owner disposal must remove its whole tree"
     assert pass.nodeCount() == 0 panic "disposed owner must own no nodes"
+
+    var tiles = Composition::of(world, "tiles")
+    describeTiles(tiles)
+    fin list = tiles.findChild(::invalid, "root")
+    tiles.arrange(list, 0.0, 0.0, 100.0, 600.0)
+    fin after = storageGet<Rect>(store(tiles), tiles.findChild(list, "after"))
+    assert after.y == 45.0 panic "two lines of tiles are 45 high, and what follows is at ${after.y}"
+    fin scroll = storageGet<Scroll>(store(tiles), list)
+    assert scroll.contentExtent == 55.0 panic "all of it is 55 high, and scrolls ${scroll.contentExtent}"
     println("constructor ui passed")
 }

@@ -1,0 +1,109 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0.
+ */
+
+/**
+ * A buffer the CPU writes for a view while the GPU still reads what it wrote for the last ones.
+ *
+ * It is cut into regions. One that no frame on its way can still read is handed out again; where there is none, the
+ * buffer is made anew with more. Behind the regions there is room for what the GPU itself writes and keeps.
+ */
+module engine.gpu.framemem
+
+import std.math
+import engine.core
+import engine.io
+import engine.objc.device
+
+/** Frames after which nothing reads a region any more: one more than may be on their way to the screen. */
+inline fin framesOnTheWay: Int = 4
+
+/** The regions and the buffer they are in. */
+pack FrameMemory {
+    var buffer: Long = 0
+    /** Bytes of one region, and of what is kept behind them all. */
+    var bytes: Int = 0
+    var kept: Int = 0
+    /** The frame each region was last handed out in. */
+    var frames: Array<Int> = []
+    /** The region [part] hands out pieces of, how much of it is gone, and its frame. */
+    var open: Int = -1
+    var used: Int = 0
+    var opened: Int = -1
+}
+
+impl FrameMemory {
+    /** Where the kept part begins, in bytes. */
+    prop &.tail: Int = self.bytes * self.frames.size
+
+    /**
+     * A region of at least [bytes] for a view of [frame], as its offset in [buffer]; -1 where there is no memory.
+     * [kept] bytes stay behind the regions, with what was in them when the buffer is made anew.
+     */
+    func !.region(device: Long, queue: Long, frame: Int, bytes: Int, kept: Int = 0): Int {
+        if self.buffer == 0 || bytes > self.bytes || kept > self.kept
+            then if !self.make(device, queue, max(bytes, self.bytes), max(kept, self.kept), max(self.frames.size, 5))
+                then return -1
+        for i: Int in 0..<self.frames.size {
+            // A frame before the last one asked: another run of frames has begun.
+            if self.frames[i] >= 0 && frame >= self.frames[i] && frame - self.frames[i] < framesOnTheWay then continue
+            self.frames[i] = frame
+            return i * self.bytes
+        }
+        if !self.make(device, queue, self.bytes, self.kept, self.frames.size * 2) then return -1
+        self.frames[0] = frame
+        return 0
+    }
+
+    /**
+     * A piece of [bytes] for [frame], several to a region; -1 where there is no memory. A buffer is used by this or
+     * [region].
+     */
+    func !.part(device: Long, queue: Long, frame: Int, bytes: Int): Int {
+        if self.opened != frame || self.open < 0 || self.used + bytes > self.bytes {
+            self.open = self.region(device, queue, frame, bytes)
+            self.opened = frame
+            self.used = 0
+        }
+        if self.open < 0 then return -1
+        fin at = self.open + self.used
+        self.used += (bytes + 255) / 256 * 256
+        return at
+    }
+
+    /** The address the CPU writes a region at. */
+    func &.address(at: Int): Long = gfxContents(self.buffer) + (at as Long)
+
+    /** Another buffer, with the kept part of the last one. Whatever still reads that one holds on to it. */
+    func !.make(device: Long, queue: Long, bytes: Int, kept: Int, regions: Int): Bool {
+        var size = 4096
+        while size < bytes then size *= 2
+        fin buffer = gfxCreateBuffer(device, ((size * regions + kept) as Long), 0)
+        if buffer == 0 then return false
+        if self.buffer != 0 && self.kept > 0 {
+            fin commands = gfxCommandBuffer(queue)
+            fin blit = gfxBlitCommandEncoder(commands)
+            gfxCopyBuffer(blit, self.buffer, self.tail as Long, buffer, (size * regions) as Long, self.kept as Long)
+            gfxEndEncoding(blit)
+            gfxCommit(commands)
+        }
+        self.release()
+        self.buffer = buffer
+        self.bytes = size
+        self.kept = kept
+        self.frames = .() * regions
+        for i: Int in 0..<regions then self.frames[i] = -1
+        return true
+    }
+
+    func !.release() {
+        if self.buffer != 0 then gfxRelease(self.buffer)
+        self.buffer = 0
+        self.bytes = 0
+        self.kept = 0
+        self.frames.clear()
+        self.open = -1
+    }
+}

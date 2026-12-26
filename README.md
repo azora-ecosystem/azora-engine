@@ -212,7 +212,7 @@ bash tools/build.sh templates/third-person run
 | Driving and racing | [Driving](packages/azora-driving/README.md): drivers, traffic, races, gates, starting grids |
 | Chases | [Pursuit](packages/azora-pursuit/README.md): who is after whom, heat levels, tactics, roadblocks, spike strips |
 | Window and interaction | [Platform](packages/azora-platform/), [input](packages/azora-input/), [UI](packages/azora-ui/src/) |
-| Rendering | [GPU resources and drawing](packages/azora-gpu/src/), [rendering](packages/azora-render/src/), [materials](packages/azora-material-fusion/README.md), [Photon Field](packages/azora-photon-field/README.md) |
+| Rendering | [GPU resources and drawing](packages/azora-gpu/src/), [rendering](packages/azora-render/src/), [materials](packages/azora-material-fusion/README.md), [decals](packages/azora-decals/README.md), [Photon Field](packages/azora-photon-field/README.md) |
 | Animation and 2D | [Animation Core](packages/azora-animation-core/README.md), [sprite animation](packages/azora-animation-2d/src/), [TileMap](packages/azora-tilemap/README.md), [2D physics](packages/azora-physics-2d/src/) |
 | Simulation and sound | [3D physics](packages/azora-physics-3d/src/), [vehicles](packages/azora-vehicles/src/), [audio](packages/azora-audio/src/), [offline speech](runtime/voice/README.md) |
 | Native integration | [Runtime bindings](runtime/src/), [Vulkan driver](runtime/src/vulkan/), [packaging](tools/package.sh) |
@@ -329,6 +329,7 @@ scripts accept `AZORA_COMPILER_BIN`.
 | `bash tools/build.sh tests/gameplay run` | A whole run played without a window, at three frame rates; compare with its `expected.txt` |
 | `bash tools/build.sh tests/ecs-benchmark release` | What the ECS costs; run the executable it builds |
 | `bash tests/qualify-native.sh foundation` | Ownership, scheduling, UI, scene I/O, materials and lighting |
+| `bash tools/harness.sh tests/lamps` | Lamps, and what stops their light, read from pictures; the same for `tests/decals`, `tests/instances` and `tests/night-cells` |
 | `bash tests/qualify-vulkan.sh` | Vulkan render stages, particles, game loop and frame readback |
 
 To capture a frame without opening a desktop window, run the game with an

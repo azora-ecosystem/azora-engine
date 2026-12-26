@@ -33,6 +33,7 @@ module engine.math.mat
 
 import std.math
 import std.reflection
+import std.traits::{Arithmetic, UnaryPlus, UnaryNeg, PartialEqual}
 import engine.math.vec
 
 /** Which neighbours in memory are neighbours in the matrix. */
@@ -65,69 +66,6 @@ impl Mat<T, R, C, O> {
     where R == C = .(inline for r in 0..<R then inline for c in 0..<C then m$r$c: if r == c then 1 as T else 0 as T)
 
     /**
-     * Element-wise arithmetic against another matrix of the same shape.
-     */
-    inline for op in ["+", "-"] {
-        inline fin assignOp = "${op}="
-
-        oper$op &.(rhs: Self&): Self = .(inline for f in reflect<Self>.fields then self.${f.name} $op rhs.${f.name})
-
-        oper$assignOp !.(rhs: Self&): Unit
-        scope inline for f in reflect<Self>.fields then self.${f.name} $assignOp rhs.${f.name}
-    }
-
-    /**
-     * Every element against a number. Integers divided by zero fail, and then a
-     * compound division leaves the matrix as it was.
-     */
-    oper* &.(rhs: T&): Self = .(inline for f in reflect<Self>.fields then self.${f.name} * rhs)
-
-    oper*= !.(rhs: T&): Unit
-    scope inline for f in reflect<Self>.fields then self.${f.name} *= rhs
-
-    oper/ &.(rhs: T&): Self
-    inline if T is Integer { inline "?! MathError" } {
-        inline if T is Integer then if rhs == 0 then return .DivisionByZero
-        return .(inline for f in reflect<Self>.fields then self.${f.name} / rhs)
-    }
-
-    oper/= !.(rhs: T&): Unit
-    inline if T is Integer { inline "?! MathError" } {
-        inline if T is Integer then if rhs == 0 then return .DivisionByZero
-        inline for f in reflect<Self>.fields then self.${f.name} /= rhs
-    }
-
-    oper+ &.(): Self = self
-
-    oper- &.(): Self where T is SignedNumber = .(inline for f in reflect<Self>.fields then -self.${f.name})
-
-    oper== &.(rhs: Self&): Bool {
-        inline for f in reflect<Self>.fields then if self.${f.name} != rhs.${f.name} then return false
-        return true
-    }
-
-    /**
-     * The matrix product: [rhs] has as many rows as this has columns. As
-     * transforms, `a * b` applies [rhs] first.
-     */
-    oper*<K: Int> &.(rhs: Mat<T, C, K, O>&): Mat<T, R, K, O> where K in 2..4 {
-        var product: Mat<T, R, K, O> = .(0 as T)
-        inline for r in 0..<R then inline for c in 0..<K then inline for k in 0..<C {
-            product.m$r$c += self.m$r$k * rhs.m$k$c
-        }
-        return product
-    }
-
-    /** The product with [rhs] as a column of numbers. */
-    oper* &.(rhs: Vec<T, C>&): Vec<T, R> {
-        var product: Vec<T, R> = .(0 as T)
-        inline for f in reflect<Vec<T, R>>.fields with r {
-            inline for g in reflect<Vec<T, C>>.fields with c then product.${f.name} += self.m$r$c * rhs.${g.name}
-        }
-        return product
-    }
-
-    /**
      * This matrix with rows and columns exchanged.
      */
     prop &.transposed: Mat<T, C, R, O> =
@@ -155,6 +93,79 @@ impl Mat<T, R, C, O> {
         self.m10 * direction.x + self.m11 * direction.y + self.m12 * direction.z
         self.m20 * direction.x + self.m21 * direction.y + self.m22 * direction.z
     )
+}
+
+/** Element by element against another matrix of the same shape. */
+impl Arithmetic for Mat<T, R, C, O> {
+    inline for op in ["+", "-"] {
+        inline fin assignOp = "${op}="
+
+        oper$op &.(rhs: Self&): Self = .(inline for f in reflect<Self>.fields then self.${f.name} $op rhs.${f.name})
+
+        oper$assignOp !.(rhs: Self&): Unit
+        scope inline for f in reflect<Self>.fields then self.${f.name} $assignOp rhs.${f.name}
+    }
+}
+
+/**
+ * Every element against a number. Integers divided by zero fail, and then a
+ * compound division leaves the matrix as it was.
+ */
+impl Arithmetic<T> for Mat<T, R, C, O> {
+    oper* &.(rhs: T&): Self = .(inline for f in reflect<Self>.fields then self.${f.name} * rhs)
+
+    oper*= !.(rhs: T&): Unit
+    scope inline for f in reflect<Self>.fields then self.${f.name} *= rhs
+
+    oper/ &.(rhs: T&): Self
+    inline if T is Integer { inline "?! MathError" } {
+        inline if T is Integer then if rhs == 0 then return .DivisionByZero
+        return .(inline for f in reflect<Self>.fields then self.${f.name} / rhs)
+    }
+
+    oper/= !.(rhs: T&): Unit
+    inline if T is Integer { inline "?! MathError" } {
+        inline if T is Integer then if rhs == 0 then return .DivisionByZero
+        inline for f in reflect<Self>.fields then self.${f.name} /= rhs
+    }
+}
+
+/**
+ * The matrix product: the other has as many rows as this has columns. As
+ * transforms, `a * b` applies `b` first.
+ */
+impl Arithmetic<Mat<T, C, K, O>, Mat<T, R, K, O>> for Mat<T, R, C, O> {
+    oper*<K: Int> &.(rhs: Mat<T, C, K, O>&): Mat<T, R, K, O> where K in 2..4 {
+        var product: Mat<T, R, K, O> = .(0 as T)
+        inline for r in 0..<R then inline for c in 0..<K then inline for k in 0..<C {
+            product.m$r$c += self.m$r$k * rhs.m$k$c
+        }
+        return product
+    }
+}
+
+/** The product with a column of numbers. */
+impl Arithmetic<Vec<T, C>, Vec<T, R>> for Mat<T, R, C, O> {
+    oper* &.(rhs: Vec<T, C>&): Vec<T, R> {
+        var product: Vec<T, R> = .(0 as T)
+        inline for f in reflect<Vec<T, R>>.fields with r {
+            inline for g in reflect<Vec<T, C>>.fields with c then product.${f.name} += self.m$r$c * rhs.${g.name}
+        }
+        return product
+    }
+}
+
+impl UnaryPlus for Mat<T, R, C, O> { oper+ &.(): Self = self }
+
+impl UnaryNeg for Mat<T, R, C, O> {
+    oper- &.(): Self where T is SignedNumber = .(inline for f in reflect<Self>.fields then -self.${f.name})
+}
+
+impl PartialEqual for Mat<T, R, C, O> {
+    oper== &.(rhs: Self&): Bool {
+        inline for f in reflect<Self>.fields then if self.${f.name} != rhs.${f.name} then return false
+        return true
+    }
 }
 
 inline for [t, Ty] in [["i", "u", "f", ""], [Int, UInt, Float, Double]] {

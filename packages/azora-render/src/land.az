@@ -25,6 +25,7 @@ import engine.foliage.gpu
 import engine.foliage.land
 import engine.gpu
 import engine.gpu.draw
+import engine.io
 import engine.landscape.block
 import engine.landscape.brushes
 import engine.landscape.field
@@ -85,6 +86,8 @@ pack LandColumn {
     /** Whether all it needs to be made is there; whether it was made at all; and whether it is as it should be. */
     var loaded: Bool = false
     var made: Bool = false
+    /** How often its triangles were made. */
+    var builds: Int = 0
     var fresh: Bool = false
     /** The frame that last wanted it. */
     var frame: Int = 0
@@ -186,6 +189,7 @@ impl LandMeshes {
         }
         column.nodes = take nodes
         column.made = true
+        column.builds++
         column.fresh = true
         return built
     }
@@ -386,6 +390,50 @@ func drawChosenLands(app: App!, world: World!): Int {
     return drawn
 }
 
+/** Another value once other triangles of the lands are drawn anywhere, or in another place. */
+func landsDrawn(world: World!): Long {
+    let meshes = ensureStorage<LandMeshes>(world)
+    var print: Fingerprint = .()
+    print.add(ensureStorage<Visibility>(world).revision)
+    for i: Int in 0..<storageLength<LandMeshes>(meshes) {
+        fin model = worldMatrix(world, storageEntityAt<LandMeshes>(meshes, i))
+        for value in [model.m03, model.m13, model.m23, model.m00, model.m02] then print.addReal(value)
+        for k in meshes.values[i].chosen {
+            fin column = meshes.values[i].columns[k].&
+            print.add(columnKey(column.level, column.a, column.c))
+            print.addInt(column.builds)
+        }
+    }
+    return print.value
+}
+
+/** Another value once other triangles of the lands are drawn within [reach] of a place. */
+func landsPrint(world: World!, at: Vec3&, reach: Double): Long {
+    let meshes = ensureStorage<LandMeshes>(world)
+    var print: Fingerprint = .()
+    for i: Int in 0..<storageLength<LandMeshes>(meshes) {
+        fin entity = storageEntityAt<LandMeshes>(meshes, i)
+        if !world.isAlive(entity) || !visibleInWorld(world, entity) then continue
+        fin model = worldMatrix(world, entity)
+        fin inverse = mat4Inverse(model)
+        fin local = inverse.transformPoint(at)
+        // In the land's own metres.
+        fin near = reach * length(inverse.m00, inverse.m10, inverse.m20)
+        for value in [model.m03, model.m13, model.m23, model.m00, model.m02] then print.addReal(value)
+        for k in meshes.values[i].chosen {
+            fin column = meshes.values[i].columns[k].&
+            for node in column.nodes {
+                if length(higher(higher(node.low.x - local.x, local.x - node.high.x), 0.0),
+                    higher(higher(node.low.y - local.y, local.y - node.high.y), 0.0),
+                    higher(higher(node.low.z - local.z, local.z - node.high.z), 0.0)) > near then continue
+                print.addInt(column.level)
+                print.add(node.print)
+            }
+        }
+    }
+    return print.value
+}
+
 /** The lands' shadows, into the sun's cascade. */
 @System(phase: .RenderShadow, editor: true)
 func castLands(app: App!, world: World!) {
@@ -393,10 +441,10 @@ func castLands(app: App!, world: World!) {
 }
 
 /** The lands with the opaque scene, in the game and in the editor. */
-@System(phase: .RenderOpaque, editor: true)
+@System(phase: .RenderOpaque, order: -40, editor: true)
 func drawLands(app: App!, world: World!) {
     app.gpu.terrainTriangles += drawChosenLands(app, world)
-    if !app.gpu.casting then drawLandPlants(app, world)
+    if !app.gpu.casting && !app.gpu.layered then drawLandPlants(app, world)
 }
 
 /** The grass and the trees on them. */

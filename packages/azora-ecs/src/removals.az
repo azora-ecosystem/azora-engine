@@ -39,7 +39,7 @@ module engine.ecs.removals
 
 import std.container.array
 import std.reflection
-import std.traits::{Copy, Clone}
+import std.traits::{Copy, Clone, Index}
 import engine.ecs.access
 import engine.ecs.component
 import engine.ecs.entity
@@ -65,11 +65,13 @@ impl Removals<T> {
 
     prop &.isEmpty: Bool = self.size == 0
 
-    /** The entity at [index], in the order they lost it. */
-    oper[] &.(index: Int): Entity = self.store.removed[self.from + index]
-
     func !.forEach(body: inline (Entity) -> Unit)
     scope for i: Int in self.from..<self.store.removed.size then body(self.store.removed[i])
+}
+
+/** The entity at an index, in the order they lost it. */
+impl Index<Int, Entity> for Removals<T> {
+    oper[] &.(index: Int): Entity = self.store.removed[self.from + index]
 }
 
 impl SystemParam for Removals<T> {

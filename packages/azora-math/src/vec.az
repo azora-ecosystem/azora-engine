@@ -33,6 +33,7 @@ module engine.math.vec
 import std.math
 import std.error
 import std.reflection
+import std.traits::{Arithmetic, Bitwise, UnaryPlus, UnaryNeg, PartialEqual, Index}
 
 /** What vector arithmetic can fail with. */
 error MathError {
@@ -62,111 +63,6 @@ impl Vec<T, N> { // automatically inherit Vec’s declaration constraints
 
     /** Returns this vector multiplied by a scalar. */
     func &.scale(factor: T): Self = self * factor
-
-    /**
-     * Lane by lane against another vector, and every lane against one number.
-     */
-    inline for op in ["+", "-", "*"] {
-        inline fin assignOp = "${op}="
-
-        oper$op &.(rhs: Self&): Self = .(inline for f in reflect<Self>.fields then self.${f.name} $op rhs.${f.name})
-
-        oper$op &.(rhs: T&): Self = .(inline for f in reflect<Self>.fields then self.${f.name} $op rhs)
-
-        oper$assignOp !.(rhs: Self&): Unit
-        scope inline for f in reflect<Self>.fields then self.${f.name} $assignOp rhs.${f.name}
-
-        oper$assignOp !.(rhs: T&): Unit
-        scope inline for f in reflect<Self>.fields then self.${f.name} $assignOp rhs
-    }
-
-    /**
-     * Division and remainder, which fail for integers when a divisor is zero.
-     * A compound one that fails leaves the vector as it was.
-     */
-    inline for op in ["/", "%"] {
-        inline fin assignOp = "${op}="
-
-        oper$op &.(rhs: Self&): Self
-        inline if T is Integer { inline "?! MathError" } {
-            inline if T is Integer {
-                inline for f in reflect<Self>.fields then if rhs.${f.name} == 0 then return .DivisionByZero
-            }
-            return .(inline for f in reflect<Self>.fields then self.${f.name} $op rhs.${f.name})
-        }
-
-        oper$op &.(rhs: T&): Self
-        inline if T is Integer { inline "?! MathError" } {
-            inline if T is Integer then if rhs == 0 then return .DivisionByZero
-            return .(inline for f in reflect<Self>.fields then self.${f.name} $op rhs)
-        }
-
-        oper$assignOp !.(rhs: Self&): Unit
-        inline if T is Integer { inline "?! MathError" } {
-            inline if T is Integer {
-                inline for f in reflect<Self>.fields then if rhs.${f.name} == 0 then return .DivisionByZero
-            }
-            inline for f in reflect<Self>.fields then self.${f.name} $assignOp rhs.${f.name}
-        }
-
-        oper$assignOp !.(rhs: T&): Unit
-        inline if T is Integer { inline "?! MathError" } {
-            inline if T is Integer then if rhs == 0 then return .DivisionByZero
-            inline for f in reflect<Self>.fields then self.${f.name} $assignOp rhs
-        }
-    }
-
-    inline for op in ["&", "|", "^"] {
-        inline fin assignOp = "${op}="
-
-        oper$op &.(rhs: Self&): Self
-        where T is Integer = .(inline for f in reflect<Self>.fields then self.${f.name} $op rhs.${f.name})
-
-        oper$op &.(rhs: T&): Self
-        where T is Integer = .(inline for f in reflect<Self>.fields then self.${f.name} $op rhs)
-
-        oper$assignOp !.(rhs: Self&) where T is Integer
-        scope inline for f in reflect<Self>.fields then self.${f.name} $assignOp rhs.${f.name}
-
-        oper$assignOp !.(rhs: T&) where T is Integer
-        scope inline for f in reflect<Self>.fields then self.${f.name} $assignOp rhs
-    }
-
-    inline for op in ["<<", ">>"] {
-        inline fin assignOp = "${op}="
-
-        oper$op &.(rhs: Int&): Self
-        where T is Integer = .(inline for f in reflect<Self>.fields then self.${f.name} $op rhs)
-
-        oper$assignOp !.(rhs: Int&) where T is Integer
-        scope inline for f in reflect<Self>.fields then self.${f.name} $assignOp rhs
-    }
-
-    oper+ &.(): Self = self
-
-    oper- &.(): Self where T is SignedNumber = .(inline for f in reflect<Self>.fields then -self.${f.name})
-
-    oper~ &.(): Self where T is Integer = .(inline for f in reflect<Self>.fields then ~self.${f.name})
-
-    oper== &.(rhs: Self&): Bool {
-        inline for f in reflect<Self>.fields then if self.${f.name} != rhs.${f.name} then return false
-        return true
-    }
-
-    oper[] &.(index: Int): T ?! IndexError {
-        inline for f in reflect<Self>.fields with i then if index == i then return self.${f.name}
-        return .OutOfBounds(index, N)
-    }
-
-    oper[]= !.(index: Int, value: T): Unit ?! IndexError {
-        inline for f in reflect<Self>.fields with i {
-            if index == i {
-                self.${f.name} = value
-                return
-            }
-        }
-        return .OutOfBounds(index, N)
-    }
 
     /**
      * Vector magnitude.
@@ -220,22 +116,153 @@ impl Vec<T, N> { // automatically inherit Vec’s declaration constraints
 }
 
 /**
- * A number on the left stands for itself in every lane: `1 - v`, `2 * v`.
+ * Lane by lane against another vector. Division and remainder fail for integers
+ * when a divisor is zero; a compound one that fails leaves the vector as it was.
  */
-inline for Ty in Numbers {
+impl Arithmetic for Vec<T, N> {
     inline for op in ["+", "-", "*"] {
-        oper$op<N: Int> Ty&.(rhs: Vec<Ty, N>&): Vec<Ty, N>
-        where N in 2..4 = .(inline for f in reflect<Vec<Ty, N>>.fields then self $op rhs.${f.name})
+        inline fin assignOp = "${op}="
+
+        oper$op &.(rhs: Self&): Self = .(inline for f in reflect<Self>.fields then self.${f.name} $op rhs.${f.name})
+
+        oper$assignOp !.(rhs: Self&): Unit
+        scope inline for f in reflect<Self>.fields then self.${f.name} $assignOp rhs.${f.name}
     }
 
     inline for op in ["/", "%"] {
-        oper$op<N: Int> Ty&.(rhs: Vec<Ty, N>&): Vec<Ty, N>
-        inline if Ty is Integer then inline "?! MathError"
-        where N in 2..4 {
-            inline if Ty is Integer {
-                inline for f in reflect<Vec<Ty, N>>.fields then if rhs.${f.name} == 0 then return .DivisionByZero
+        inline fin assignOp = "${op}="
+
+        oper$op &.(rhs: Self&): Self
+        inline if T is Integer { inline "?! MathError" } {
+            inline if T is Integer {
+                inline for f in reflect<Self>.fields then if rhs.${f.name} == 0 then return .DivisionByZero
             }
-            return .(inline for f in reflect<Vec<Ty, N>>.fields then self $op rhs.${f.name})
+            return .(inline for f in reflect<Self>.fields then self.${f.name} $op rhs.${f.name})
+        }
+
+        oper$assignOp !.(rhs: Self&): Unit
+        inline if T is Integer { inline "?! MathError" } {
+            inline if T is Integer {
+                inline for f in reflect<Self>.fields then if rhs.${f.name} == 0 then return .DivisionByZero
+            }
+            inline for f in reflect<Self>.fields then self.${f.name} $assignOp rhs.${f.name}
+        }
+    }
+}
+
+/** Every lane against one number. */
+impl Arithmetic<T> for Vec<T, N> {
+    inline for op in ["+", "-", "*"] {
+        inline fin assignOp = "${op}="
+
+        oper$op &.(rhs: T&): Self = .(inline for f in reflect<Self>.fields then self.${f.name} $op rhs)
+
+        oper$assignOp !.(rhs: T&): Unit
+        scope inline for f in reflect<Self>.fields then self.${f.name} $assignOp rhs
+    }
+
+    inline for op in ["/", "%"] {
+        inline fin assignOp = "${op}="
+
+        oper$op &.(rhs: T&): Self
+        inline if T is Integer { inline "?! MathError" } {
+            inline if T is Integer then if rhs == 0 then return .DivisionByZero
+            return .(inline for f in reflect<Self>.fields then self.${f.name} $op rhs)
+        }
+
+        oper$assignOp !.(rhs: T&): Unit
+        inline if T is Integer { inline "?! MathError" } {
+            inline if T is Integer then if rhs == 0 then return .DivisionByZero
+            inline for f in reflect<Self>.fields then self.${f.name} $assignOp rhs
+        }
+    }
+}
+
+impl Bitwise<Self, Int> for Vec<T, N> {
+    inline for op in ["&", "|", "^"] {
+        inline fin assignOp = "${op}="
+
+        oper$op &.(rhs: Self&): Self
+        where T is Integer = .(inline for f in reflect<Self>.fields then self.${f.name} $op rhs.${f.name})
+
+        oper$assignOp !.(rhs: Self&) where T is Integer
+        scope inline for f in reflect<Self>.fields then self.${f.name} $assignOp rhs.${f.name}
+    }
+
+    inline for op in ["<<", ">>"] {
+        inline fin assignOp = "${op}="
+
+        oper$op &.(rhs: Int&): Self
+        where T is Integer = .(inline for f in reflect<Self>.fields then self.${f.name} $op rhs)
+
+        oper$assignOp !.(rhs: Int&) where T is Integer
+        scope inline for f in reflect<Self>.fields then self.${f.name} $assignOp rhs
+    }
+
+    oper~ &.(): Self where T is Integer = .(inline for f in reflect<Self>.fields then ~self.${f.name})
+}
+
+impl Bitwise<T, Int> for Vec<T, N> {
+    inline for op in ["&", "|", "^"] {
+        inline fin assignOp = "${op}="
+
+        oper$op &.(rhs: T&): Self
+        where T is Integer = .(inline for f in reflect<Self>.fields then self.${f.name} $op rhs)
+
+        oper$assignOp !.(rhs: T&) where T is Integer
+        scope inline for f in reflect<Self>.fields then self.${f.name} $assignOp rhs
+    }
+}
+
+impl UnaryPlus for Vec<T, N> { oper+ &.(): Self = self }
+
+impl UnaryNeg for Vec<T, N> {
+    oper- &.(): Self where T is SignedNumber = .(inline for f in reflect<Self>.fields then -self.${f.name})
+}
+
+impl PartialEqual for Vec<T, N> {
+    oper== &.(rhs: Self&): Bool {
+        inline for f in reflect<Self>.fields then if self.${f.name} != rhs.${f.name} then return false
+        return true
+    }
+}
+
+impl Index<Int, T> for Vec<T, N> {
+    oper[] &.(index: Int): T ?! IndexError {
+        inline for f in reflect<Self>.fields with i then if index == i then return self.${f.name}
+        return .OutOfBounds(index, N)
+    }
+
+    oper[]= !.(index: Int, value: T): Unit ?! IndexError {
+        inline for f in reflect<Self>.fields with i {
+            if index == i {
+                self.${f.name} = value
+                return
+            }
+        }
+        return .OutOfBounds(index, N)
+    }
+}
+
+/**
+ * A number on the left stands for itself in every lane: `1 - v`, `2 * v`.
+ */
+inline for Ty in Numbers {
+    impl Arithmetic<Vec<Ty, N>, Vec<Ty, N>> for Ty {
+        inline for op in ["+", "-", "*"] {
+            oper$op<N: Int> &.(rhs: Vec<Ty, N>&): Vec<Ty, N>
+            where N in 2..4 = .(inline for f in reflect<Vec<Ty, N>>.fields then self $op rhs.${f.name})
+        }
+
+        inline for op in ["/", "%"] {
+            oper$op<N: Int> &.(rhs: Vec<Ty, N>&): Vec<Ty, N>
+            inline if Ty is Integer then inline "?! MathError"
+            where N in 2..4 {
+                inline if Ty is Integer {
+                    inline for f in reflect<Vec<Ty, N>>.fields then if rhs.${f.name} == 0 then return .DivisionByZero
+                }
+                return .(inline for f in reflect<Vec<Ty, N>>.fields then self $op rhs.${f.name})
+            }
         }
     }
 }

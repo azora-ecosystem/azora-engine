@@ -67,7 +67,9 @@ def cook(path, samplers):
         records.extend(bytes((kind, slot, flags, 0)))
         words[sets[identifier]] = int(stage == 16)
         words[address] = dense
-    target = path.with_suffix(".vk")
+    # A source with one entry gives a file without its name, which the driver asks for all the same.
+    named = path.stem.endswith("." + entry)
+    target = path.with_name(path.stem + ("" if named else "." + entry) + ".vk")
     if len(entry.encode()) >= 128:
         raise ValueError(f"{path}: entry name too long")
     data = struct.pack("<4sII128s", b"AZV1", stage, len(bindings), entry.encode())

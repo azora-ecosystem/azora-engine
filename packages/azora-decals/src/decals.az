@@ -1,0 +1,140 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0.
+ */
+
+/**
+ * Pictures that lie on what is there already: dirt, cracks, oil, tyre marks and leaves on anything, and the paint of
+ * roads.
+ *
+ * A decal is an entity with a [Decal] and a transform. Its box is the unit cube at that transform, and the picture is
+ * thrown through it along the box's own -y: with no turn it falls straight down, x to the right and z towards the
+ * reader.
+ *
+ * ```azora
+ * fin stain = world.spawn()
+ * storageInsert<Transform>(ensureStorage(world), stain, .(translation: .(4.0, 0.0, 2.0), scale: .(2.0, 1.0, 2.0)))
+ * storageInsert<Decal>(ensureStorage(world), stain, .("Textures/Decals/oil/surface.aztexture"))
+ * ```
+ *
+ * It lies on what stands still. Cars, people and plants are drawn after it, so one that drives over a stain is not
+ * painted with it; a decal below a parent that moves lies on that too.
+ */
+module engine.decals
+
+import std.math
+import std.traits::Clone
+import engine.core
+import engine.ecs
+import engine.math
+import engine.scene
+
+/** How a decal finds the surface it lies on. */
+@SceneEnum
+enum DecalKind: Int {
+    /** On everything in its box, by the depth of the picture: land, roads, walls, props. */
+    Projected(0)
+    /** On the paving below its box alone, cut from its triangles: exact on bends and slopes, sharp at any distance. */
+    Laid(1)
+}
+
+/** A picture on the surfaces in the entity's box. */
+@Component
+@Inspectable(title: "Decal", icon: "palette", category: "Rendering", order: 13)
+pack Decal derives Clone {
+    /**
+     * The texture set it shows, below the project: `Textures/…/surface.aztexture`. Its colour's alpha is
+     * what it covers.
+     */
+    var material: String = ""
+    var kind: DecalKind = .Projected
+    /** Of two that overlap the one with the higher number is on top. */
+    @Range(min: -100, max: 100, step: 1)
+    var order: Int = 0
+    /** Times the picture's own colour. */
+    var color: Rgba = .(1.0, 1.0, 1.0, 1.0)
+    @Range(min: 0.0, max: 1.0, step: 0.01)
+    var opacity: Double = 1.0
+    /** How often the picture is repeated along x and z of the box: a long tyre mark is one box. */
+    @Range(min: 0.01, max: 1000.0, step: 0.1)
+    var repeatX: Double = 1.0
+    @Range(min: 0.01, max: 1000.0, step: 0.1)
+    var repeatZ: Double = 1.0
+    /** Surfaces turned further from the box's up than this, in degrees, stay clean; it fades over the last fifteen. */
+    @Range(min: 1.0, max: 180.0, step: 1.0)
+    var maxAngle: Double = 65.0
+    /** How deep its relief looks. */
+    @Range(min: 0.0, max: 2.0, step: 0.05)
+    var relief: Double = 1.0
+    /** Gone at this many metres from the eye, and fading over the last fifth of them. */
+    @Range(min: 1.0, max: 10000.0, step: 1.0)
+    var fadeDistance: Double = 120.0
+}
+
+/** How many decals a view shows, and how sharp they are. One in a scene; without it these are the numbers. */
+@Component
+@Inspectable(title: "Decal Settings", icon: "palette", category: "Rendering", order: 14)
+pack DecalSettings derives Clone {
+    /** Projected decals in a view. Where there are more, the smallest on the screen fade and go. */
+    @Range(min: 0, max: 8192, step: 1)
+    var most: Int = 1024
+    /** Decals over each other in one place of the view; more are cut from the bottom. */
+    @Range(min: 1, max: 255, step: 1)
+    var perCell: Int = 48
+    /** Texels along a side that each picture is kept at; larger ones are made smaller. A power of two. */
+    @Range(min: 64, max: 2048, step: 64)
+    var texels: Int = 512
+    /** Different texture sets kept at once. One more takes the place of the one longest out of sight. */
+    @Range(min: 1, max: 256, step: 1)
+    var materials: Int = 64
+    /** Times every decal's own fade distance. */
+    @Range(min: 0.0, max: 10.0, step: 0.05)
+    var distance: Double = 1.0
+}
+
+/** The settings of [world], or the usual ones. */
+func decalSettings(world: World!): DecalSettings {
+    let all = ensureStorage<DecalSettings>(world)
+    return if storageLength<DecalSettings>(all) > 0 then all.values[0].clone() else .()
+}
+
+/** How much of a decal is left [away] metres from the eye when it is gone at [gone]: all of it up to four fifths. */
+func decalFade(away: Double, gone: Double): Double =
+    if gone <= 0.0 then 0.0 else clamp((gone - away) / (gone * 0.2), 0.0, 1.0)
+
+/**
+ * The rotation of a decal's box on a surface that faces [normal], with the picture turned [turn] degrees on it. Without
+ * a turn the picture's foot is towards +z on a floor or a ceiling, and down on a wall.
+ */
+func decalTurn(normal: Vec3&, turn: Double = 0.0): Vec3 {
+    fin up = normal.normalized
+    fin foot = if up.y * up.y > 0.5 then Vec3::forward else -Vec3::up
+    fin front = (foot - up * foot.dot(up)).normalized
+    fin right = up.cross(front)
+    fin angle = turn * degreesToRadians
+    return axesDegrees(right * cos(angle) - front * sin(angle), up, front * cos(angle) + right * sin(angle))
+}
+
+test "a decal's box stands on whatever surface it is put on" {
+    fin turns: Array<Double> = [0.0, 35.0, 180.0]
+    for normal in [Vec3(0.0, 1.0, 0.0), Vec3(-1.0, 0.0, 0.0), Vec3(1.0, 0.0, 0.0), Vec3(0.0, 0.0, -1.0),
+        Vec3(0.3, 0.9, -0.2), Vec3(0.0, -1.0, 0.0)] {
+        for turn in turns {
+            fin up = transformQuat(decalTurn(normal, turn)).rotate(Vec3::up)
+            assert up.dot(normal.normalized) > 0.999999 panic "It leans on (${normal.x}, ${normal.y}, ${normal.z})"
+        }
+    }
+    fin wall = transformQuat(decalTurn(.(-1.0, 0.0, 0.0))).rotate(Vec3::forward)
+    assert wall.y < -0.999999 panic "The foot of a picture on a wall is down"
+    fin floor = transformQuat(decalTurn(Vec3::up, 90.0)).rotate(Vec3::forward)
+    assert floor.x > 0.999999 panic "A quarter turn brings the foot from +z to +x"
+}
+
+test "a decal fades over the last fifth of its distance" {
+    assert decalFade(0.0, 100.0) == 1.0 && decalFade(80.0, 100.0) == 1.0 panic "It is whole up to four fifths"
+    fin half = decalFade(90.0, 100.0)
+    assert half > 0.49 && half < 0.51 panic "It is ${half} in the middle of the fade"
+    assert decalFade(100.0, 100.0) == 0.0 && decalFade(5000.0, 100.0) == 0.0 panic "It is gone beyond"
+    assert decalFade(0.0, 0.0) == 0.0 panic "One with no distance is never seen"
+}

@@ -1,0 +1,188 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0.
+ */
+
+/**
+ * What the view shows at a place of it: the surface a decal put there would lie on, whatever draws it. The depth of the
+ * picture tells, so the answer comes a few frames after the question.
+ *
+ * ```azora
+ * fin question = probe.ask(0.5, 0.5)       // the middle of the view
+ * …
+ * if probe.answered >= question && probe.found then …   // probe.at, probe.normal
+ * ```
+ */
+module engine.decals.probe
+
+import std.math
+import engine.core
+import engine.decals.drawing
+import engine.ecs
+import engine.gpu
+import engine.gpu.draw
+import engine.gpu.framemem
+import engine.io
+import engine.math
+import engine.math.mat
+import engine.objc.device
+import engine.platform
+import engine.render.clip
+
+/** Texels along a side of the window that is read around the place. */
+inline fin probeSide: Int = 16
+inline fin probeBytes: Int = 1024
+
+/** A question on its way: its number and frame, where its window is in the memory, and what the window shows. */
+pack ProbeSent {
+    var number: Int = 0
+    var frame: Int = 0
+    var part: Int = 0
+    /** The place among the window's texels, and the window's first texel in the picture. */
+    var column: Int = 0
+    var row: Int = 0
+    var left: Int = 0
+    var top: Int = 0
+    /** From the picture back to the world, how large the picture is, and the eye. */
+    var back: Mat4 = mat4Identity()
+    var width: Double = 1.0
+    var height: Double = 1.0
+    var eye: Vec3 = .(0.0, 0.0, 0.0)
+}
+
+/** Asks what the view shows, and has the answer. A resource of the world that is seen. */
+@Resource
+pack SurfaceProbe {
+    /** The last question, and the one the answer below is of. */
+    var asked: Int = 0
+    var answered: Int = 0
+    /** Whether anything was there, where it is, and which way it faces. */
+    var found: Bool = false
+    var at: Vec3 = .(0.0, 0.0, 0.0)
+    var normal: Vec3 = .(0.0, 1.0, 0.0)
+    /** Where in the view the last question was asked, from 0 to 1 across and down. */
+    var x: Double = 0.0
+    var y: Double = 0.0
+    var sent: Int = 0
+    var onTheWay: Array<ProbeSent> = []
+    var memory: FrameMemory = .()
+}
+
+impl SurfaceProbe {
+    /** Asks for [x] and [y], from 0 to 1 across the view and down it. Answers the question's number. */
+    func !.ask(x: Double, y: Double): Int {
+        self.x = clamp(x, 0.0, 1.0)
+        self.y = clamp(y, 0.0, 1.0)
+        self.asked++
+        return self.asked
+    }
+
+    dtor .() { self.memory.release() }
+}
+
+/** The place in the world a texel of the window shows, or none where nothing is drawn. */
+func probedPlace(sent: ProbeSent&, texels: Long, column: Int, row: Int): Vec3? {
+    if column < 0 || row < 0 || column >= probeSide || row >= probeSide then return null
+    fin depth = azPeekF32(texels, ((row * probeSide + column) * 4) as Long)
+    if depth <= 0.0 then return null
+    fin x = ((sent.left + column) as Double + 0.5) / sent.width * 2.0 - 1.0
+    fin y = 1.0 - ((sent.top + row) as Double + 0.5) / sent.height * 2.0
+    fin m = sent.back.&
+    fin w = m.m30 * x + m.m31 * y + m.m32 * depth + m.m33
+    return Vec3(m.m00 * x + m.m01 * y + m.m02 * depth + m.m03, m.m10 * x + m.m11 * y + m.m12 * depth + m.m13,
+        m.m20 * x + m.m21 * y + m.m22 * depth + m.m23) / w
+}
+
+/** How the place changes from a texel to the next one along a line, by the neighbour that is on the same surface. */
+func probedStep(sent: ProbeSent&, texels: Long, at: Vec3&, column: Int, row: Int): Vec3 {
+    var step: Vec3 = .(0.0, 0.0, 0.0)
+    var least: Double = 1.0e30
+    for way: Int in [1, -1] {
+        fin next = probedPlace(sent, texels, sent.column + column * way, sent.row + row * way)
+        if next == null then continue
+        fin one = ((next ?? at.clone()) - at) * (way as Double)
+        if one.dot(one) >= least then continue
+        least = one.dot(one)
+        step = one.clone()
+    }
+    return take step
+}
+
+impl SurfaceProbe {
+    /** Takes the answers that have come by [frame]. */
+    func !.receive(frame: Int) {
+        while self.onTheWay.size > 0 && (frame - self.onTheWay[0].frame >= framesOnTheWay - 1 ||
+            frame < self.onTheWay[0].frame) {
+            fin sent = self.onTheWay.removeAt(0)
+            fin texels = self.memory.address(sent.part)
+            fin place = probedPlace(sent, texels, sent.column, sent.row)
+            self.answered = sent.number
+            self.found = place != null
+            if place == null then continue
+            self.at = place ?? .(0.0, 0.0, 0.0)
+            fin across = probedStep(sent, texels, self.at, 1, 0)
+            fin down = probedStep(sent, texels, self.at, 0, 1)
+            fin normal = down.cross(across)
+            if normal.dot(normal) < 1.0e-24 then continue
+            self.normal = normal.normalized
+            if self.normal.dot(sent.eye - self.at) < 0.0 then self.normal = -self.normal
+        }
+    }
+}
+
+/** Reads the depth around the place asked for, once what stands still is drawn: before cars, people and plants. */
+@System(phase: .RenderOpaque, order: -9, editor: true)
+func probeSurface(app: App!, world: World!) {
+    if !hasResource<SurfaceProbe>(world) then return
+    var probe = takeResource<SurfaceProbe>(world)
+    probe.receive(app.framesRun)
+    if probe.asked != probe.sent && app.gpu.layered && !app.gpu.casting && app.gpu.scenePass.active &&
+        !app.gpu.sceneSuspended && app.gpu.lamps.copying != 0 then sendProbe(app, probe)
+    insertResource(world, take probe)
+}
+
+func sendProbe(app: App!, probe: SurfaceProbe!) {
+    fin part = probe.memory.part(app.gpu.device, app.gpu.queue, app.framesRun, probeBytes)
+    if part < 0 then return
+    fin scene = app.gpu.scenePass.&
+    fin wide = scene.width as Int
+    fin tall = scene.height as Int
+    if wide < probeSide || tall < probeSide then return
+    // The view may be a part of the window; its rectangle is in the window's points.
+    fin whole = scene.rectWidth <= 0.0 || scene.rectHeight <= 0.0
+    fin across = if whole then probe.x else (scene.rectX + probe.x * scene.rectWidth) / (app.width() as Double)
+    fin down = if whole then probe.y else (scene.rectY + probe.y * scene.rectHeight) / (app.height() as Double)
+    fin x = across * (scene.width as Double)
+    fin y = down * (scene.height as Double)
+    var sent: ProbeSent = .(probe.asked, app.framesRun, part)
+    sent.left = clamp((x as Int) - probeSide / 2, 0, wide - probeSide)
+    sent.top = clamp((y as Int) - probeSide / 2, 0, tall - probeSide)
+    sent.column = clamp((x as Int) - sent.left, 0, probeSide - 1)
+    sent.row = clamp((y as Int) - sent.top, 0, probeSide - 1)
+    sent.back = mat4Inverse(scene.jittered)
+    sent.width = scene.width as Double
+    sent.height = scene.height as Double
+    sent.eye = viewEye(app)
+    app.suspendScenePass()
+    // The program that keeps a lamp's picture copies any window of a depth picture.
+    fin encoder = gfxComputeCommandEncoder(app.gpu.cmd)
+    gfxSetComputePipelineState(encoder, app.gpu.lamps.copying)
+    gfxSetComputeTexture(encoder, scene.depth, 0)
+    gfxSetBuffer(encoder, probe.memory.buffer, 0, 0)
+    fin words = azAlloc(64)
+    azPokeF32(words, 0, sent.left as Double)
+    azPokeF32(words, 4, sent.top as Double)
+    azPokeF32(words, 8, probeSide as Double)
+    azPokeF32(words, 12, (part / 16) as Double)
+    gfxSetBytes(encoder, words, 16, 1)
+    fin sizes: Array<Long> = [1, 1, 1, 64, 1, 1]
+    for i: Int in 0..<6 then azPoke64(words, (16 + i * 8) as Long, sizes[i])
+    gfxDispatch(encoder, words + 16, words + 40)
+    azFree(words)
+    gfxEndEncoding(encoder)
+    app.resumeScenePass()
+    app.setScissor(scene.rectX, scene.rectY, scene.rectWidth, scene.rectHeight)
+    probe.sent = probe.asked
+    probe.onTheWay.add(take sent)
+}

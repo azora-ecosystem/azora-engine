@@ -7,7 +7,8 @@ tunnels, that follows the land when the land changes, and every part of which ca
 only land new work is built on, in place of the heightfield this plan first proposed. It replaces R1–R8 of the
 [plan of 24 November](WATER_ROADS_VEGETATION_PLAN_2026_11_24.md) and answers the open items of the
 [road roadmap](0.1/roads/README.md). Steps of the stages done:
-[stage 0](ROADS_STAGE_0_GROUND_2026_12_24.md), [stage 1](ROADS_STAGE_1_LANDSCAPE_2026_12_24.md).
+[stage 0](ROADS_STAGE_0_GROUND_2026_12_24.md), [stage 1](ROADS_STAGE_1_LANDSCAPE_2026_12_24.md),
+[stage 2](ROADS_STAGE_2_DECALS_LIGHTS_2026_12_26.md).
 
 ## Goal
 
@@ -344,8 +345,9 @@ the same. From stage 3 on, so is a world loaded cell by cell, in several orders,
   the dense grid, so it grows to a town's size; distance levels; plants on it; cut, fill and tubes by
   `engine.scene.ground`, first with the roads of today; Studio's size limit goes. The ground says where it changed;
   blocks of land come and go with the cells of World Partition. *Usable: a large sculpted land with a road through it.*
-- [ ] **2. Decals and lights.** `azora-decals` with both kinds, fading, limits, a tool to place them; lights and decals by
-  cell; instances. *Usable: decals on anything, streets full of lamps.*
+- [x] **2. Decals and lights** (2026-12-26, [evidence](ROADS_STAGE_2_DECALS_LIGHTS_2026_12_26.md#evidence)).
+  `azora-decals` with both kinds, fading, limits, a tool to place them; lights and decals by cell; instances. *Usable:
+  decals on anything, streets full of lamps.*
 - [ ] **3. The network.** Nodes, segments, types, curves, curbs and sidewalks, contact, lanes, old scenes, local rebuild;
   the panel, straight, curve, free, grid and parallel, snapping, height, undo; the cross-section editor. Saved and loaded by cell, drawn
   across cells. *Usable: draw any street.*

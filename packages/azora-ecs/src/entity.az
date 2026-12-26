@@ -24,7 +24,7 @@ module engine.ecs.entity
 
 import std.container.array
 import std.format::{Display, Formatter}
-import std.traits::{Copy, Clone, Equal, Hash}
+import std.traits::{Copy, Clone, Equal, Hash, Index}
 
 /**
  * One thing in a world.
@@ -67,8 +67,6 @@ pack EntityList { var rows: Array<EntityRow> = [] }
 impl EntityList {
     prop &.size: Int = self.rows.size
 
-    oper[] &.(index: Int): Entity = .(self.rows[index].id, self.rows[index].generation)
-
     /** The id of the entity at [index]. */
     func &.idAt(index: Int): Int = self.rows[index].id
 
@@ -89,6 +87,10 @@ impl EntityList {
         for i: Int in 0..<self.size then handles.add(self[i])
         return handles
     }
+}
+
+impl Index<Int, Entity> for EntityList {
+    oper[] &.(index: Int): Entity = .(self.rows[index].id, self.rows[index].generation)
 }
 
 test "a list keeps entities in the order they came" {

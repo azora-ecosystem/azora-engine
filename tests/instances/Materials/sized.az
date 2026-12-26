@@ -1,0 +1,29 @@
+/** One that asks how large its mesh is, so that each has to be drawn alone. */
+@Execution("GPU")
+module project.materials.sized
+
+import engine.shaders.sceneUniforms
+import engine.material.surface
+
+@Vertex
+func materialVertex(id: @VertexIndex UInt, vertices: @ReadOnlyStorage(0) Float, u: @Uniform(1) U3): MaterialVertex =
+    materialMesh(id, vertices, u)
+
+@Fragment
+func materialFragment(
+    input: MaterialVertex
+    u: @Uniform(1) U3
+    photons: @ReadOnlyStorage(2) Float
+    baked: @ReadOnlyStorage(3) Float
+    detailLight: @Constant(4) Float4
+    spots: @Constant(5) Float4
+    env: @Constant(6) Float4
+    detail: @Texture(30) DepthTexture2D
+    clouds: @Texture(31) Texture2D
+): Float4 {
+    fin context = materialContext(input, u, photons, baked, detailLight, env, detail, clouds)
+    // Stripes a quarter of a metre wide, whatever the size of the mesh.
+    fin tall = length(u.model[1].xyz)
+    fin stripe = step(0.5, fract((input.local.y + 0.5) * tall * 2.0))
+    return materialColor(slab(context, Float3(0.1 + 0.7 * stripe), 0.5, 0.0, 0.0), input, context, u, spots)
+}

@@ -1,0 +1,170 @@
+/**
+ * Meshes drawn many at once look as they do one by one: the same scene is drawn both ways, and the pictures compared
+ * pixel by pixel. What cannot be drawn so is noticed and drawn alone.
+ */
+module instances
+
+import std.io
+import std.math
+import engine.core
+import engine.ecs
+import engine.game
+import engine.gpu
+import engine.io
+import engine.math
+import engine.math.mat
+import engine.objc
+import engine.objc.device
+import engine.platform
+import engine.scene
+
+fin game: GameConfig = .(title: "Instances", width: 480, height: 320)
+
+/** Frames a stage takes; its picture is taken at [settling], and read at the last. */
+fin shown: Int = 60
+fin settling: Int = 50
+
+/** The second of three pictures is drawn one by one; the first and the last tell how alike two pictures can be. */
+fin alone: Int = 1
+
+@Component
+pack Pictures {
+    var textures: Array<Long> = []
+    /** The stages drawn one by one take these from the Engine, and give them back. */
+    var kept: Array<Long> = []
+}
+
+func put(world: World!, at: Vec3, scale: Vec3, shape: MeshShape, color: Rgba, material: String = "",
+    emission: Double = 0.0) {
+    fin one = world.spawn()
+    storageInsert<Transform>(ensureStorage(world), one, .(translation: take at, rotation: .(0.0, 25.0, 0.0),
+        scale: take scale))
+    storageInsert<Mesh3d>(ensureStorage(world), one, .(shape: shape))
+    storageInsert<StandardMaterial>(ensureStorage(world), one, .(color: take color, emission: emission))
+    if material != "" then storageInsert<FusionMaterial>(ensureStorage(world), one, .(asset: material))
+}
+
+/** Rows of ten: cubes, cylinders, ones turned inside out, ones that glow, and the three materials. */
+@System(phase: .Startup)
+func setup(frame: Game!) {
+    let world = frame.world.!
+    put(world, .(0.0, -0.1, 0.0), .(60.0, 0.2, 60.0), .Cube, .(0.5, 0.5, 0.5, 1.0))
+    fin sun = world.spawn()
+    storageInsert<Transform>(ensureStorage(world), sun, .(rotation: .(-45.0, 35.0, 0.0)))
+    storageInsert<Light3d>(ensureStorage(world), sun, .())
+    for i: Int in 0..<10 {
+        fin x = (i as Double) * 1.6 - 7.2
+        fin tall = 0.6 + ((i % 4) as Double) * 0.4
+        put(world, .(x, tall * 0.5, 4.0), .(0.8, tall, 0.8), .Cube, .(0.8, 0.3, 0.2, 1.0))
+        put(world, .(x, 0.5, 2.0), .(0.8, 0.8, 0.8), .Cylinder, .(0.2, 0.5, 0.8, 1.0))
+        put(world, .(x, tall * 0.5, 0.0), .(-0.8, tall, 0.8), .Cube, .(0.3, 0.7, 0.3, 1.0))
+        put(world, .(x, 0.5, -2.0), .(0.7, 0.7, 0.7), .Sphere, .(0.9, 0.8, 0.3, 1.0), emission: 0.6)
+        put(world, .(x, tall * 0.5, -4.0), .(0.8, tall, 0.8), .Cube, .(0.7, 0.7, 0.2, 1.0), "Materials/plain.az")
+        put(world, .(x, tall * 0.5, -6.0), .(0.8, tall, 0.8), .Cube, .(0.7, 0.7, 0.7, 1.0), "Materials/sized.az")
+        put(world, .(x, tall * 0.5, -8.0), .(0.8, tall, 0.8), .Cube, .(0.6, 0.3, 0.7, 1.0), "Materials/bent.az")
+    }
+    storageInsert<Pictures>(ensureStorage(world), world.spawn(), .())
+}
+
+@System(phase: .PreUpdate)
+func look(frame: Game!, pictures: @query [Pictures!]) {
+    // Without the shake of temporal upscaling two pictures of the same are the same.
+    frame.window.gpu.upscale = false
+    frame.camera.distance = 17.0
+    frame.camera.yaw = 0.0
+    frame.camera.pitch = -38.0
+    frame.camera.target = .(0.0, 0.0, -1.0)
+    if frame.window.framesRun % shown != 1 then return
+    let gpu: AzGpu! = frame.window.gpu
+    pictures.unpack { owner, seen ->
+        if frame.window.framesRun / shown == alone {
+            seen.kept = [gpu.meshInstances, gpu.detailInstances]
+            gpu.meshInstances = 0
+            gpu.detailInstances = 0
+            for item in gpu.fusion.items {
+                seen.kept.add(item.pipeline.instanced)
+                item.pipeline.instanced = 0
+            }
+        } else if seen.kept.size > 0 {
+            gpu.meshInstances = seen.kept[0]
+            gpu.detailInstances = seen.kept[1]
+            for i: Int in 0..<gpu.fusion.items.size then gpu.fusion.items[i].pipeline.instanced = seen.kept[i + 2]
+            seen.kept.clear()
+        }
+    }
+}
+
+/** Has the GPU copy the scene as it is drawn so far to where it can be read. */
+@System(phase: .RenderVolumes)
+func takePicture(frame: Game!, pictures: @query [Pictures!]) {
+    if frame.window.framesRun % shown != settling then return
+    pictures.unpack { owner, seen ->
+        fin form = gfxTexture2D(gfxPixelFormat(frame.view.color), frame.view.width as Long, frame.view.height as Long,
+            0)
+        // Shared with the CPU, which reads it.
+        gfxSetStorageMode(form, 0)
+        fin texture = gfxCreateTexture(frame.window.gpu.device, form)
+        fin copy = gfxBlitCommandEncoder(frame.view.commands)
+        gfxCopyTexture(copy, frame.view.color, texture)
+        gfxEndEncoding(copy)
+        seen.textures.add(texture)
+    }
+}
+
+/** The pixels of [texture], a word each. */
+func pixelsOf(texture: Long): Long {
+    fin width = gfxWidth(texture)
+    fin height = gfxHeight(texture)
+    fin pixels = azAlloc(width * height * 4)
+    // MTLRegion: origin (0, 0, 0), size (width, height, 1); larger than 16 bytes, so it goes by address.
+    fin region = azAlloc(48)
+    azPoke64(region, 24, width)
+    azPoke64(region, 32, height)
+    azPoke64(region, 40, 1)
+    send4(texture, sel("getBytes:bytesPerRow:fromRegion:mipmapLevel:"), pixels, width * 4, region, 0)
+    azFree(region)
+    return pixels
+}
+
+/** How many pixels of two pictures differ by more than [slack] of 255 in some colour. */
+func different(a: Long, b: Long, slack: Int): Int {
+    fin first = pixelsOf(a)
+    fin second = pixelsOf(b)
+    var count = 0
+    for i: Int in 0..<(gfxWidth(a) * gfxHeight(a)) as Int {
+        fin one = azPeek32(first, (i as Long) * 4)
+        fin other = azPeek32(second, (i as Long) * 4)
+        var most = 0
+        for part: Int in 0..<3 {
+            fin away = ((one >> (part * 8)) & 255) - ((other >> (part * 8)) & 255)
+            most = max(most, if away < 0 then -away else away)
+        }
+        if most > slack then count++
+    }
+    azFree(first)
+    azFree(second)
+    return count
+}
+
+@System(phase: .Last)
+func compare(frame: Game!, pictures: @query [Pictures!]) {
+    if frame.window.framesRun == shown - 1 {
+        let gpu: AzGpu! = frame.window.gpu
+        fin draws = gpu.batches.batches.size
+        fin meshes = gpu.batches.things.size
+        println(if meshes == 71 && draws == 8 then "seventy meshes and the ground are eight draws"
+            else "NOT eight draws: ${draws} for ${meshes} meshes")
+        var many = 0
+        for item in gpu.fusion.items then if item.pipeline.instanced != 0 then many++
+        println(if many == 1 then "one of three materials is drawn many at once" else "NOT one material but ${many}")
+    }
+    if frame.window.framesRun != shown * 3 - 1 then return
+    pictures.unpack { owner, seen ->
+        fin noise = different(seen.textures[0], seen.textures[2], 2)
+        fin off = different(seen.textures[0], seen.textures[1], 2)
+        println(if noise == 0 then "two pictures of the same are the same"
+            else "NOT the same: ${noise} pixels of two alike")
+        println(if off <= 20 then "many at once look as they do alone" else "NOT alike: ${off} pixels differ")
+    }
+    frame.window.quit()
+}

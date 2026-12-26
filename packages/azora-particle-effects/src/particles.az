@@ -189,10 +189,10 @@ func particleDrawPipeline(device: Long, library: Long, additive: Bool): Long {
 func makeParticlePipelines(device: Long): ParticlePipelines {
     var pipes: ParticlePipelines = .()
     pipes.block = azAlloc(particleBlockBytes)
-    pipes.dark = azAlloc(528)
+    pipes.dark = azAlloc(16)
     pipes.sizes = azAlloc(64)
     var i: Long = 0
-    while i < 528 {
+    while i < 16 {
         azPoke32(pipes.dark, i, 0)
         i += 4
     }
@@ -252,8 +252,9 @@ pack ParticleView {
     var airRed: Double = 0.6
     var airGreen: Double = 0.7
     var airBlue: Double = 0.8
-    /** The Engine's point and spot lights (528 bytes, fragment buffer 5's layout); 0 for none. */
+    /** The buffer the Engine's point and spot lights are in (`lamps.az`), and where they begin; 0 for none. */
     var lights: Long = 0
+    var lightsAt: Long = 0
 }
 
 /** One pool of particles and the buffers it lives in. */
@@ -476,7 +477,8 @@ func ParticleSystem&.draw(pipes: ParticlePipelines&, emitter: ParticleEmitter&, 
     fin offset: Long = if self.onGpu then 0 else (self.region as Long) * (self.capacity as Long) * particleBytes
     gfxSetVertexBuffer(encoder, self.particles, offset, 0)
     gfxSetVertexBytes(encoder, pipes.block, particleBlockBytes, 1)
-    gfxSetVertexBytes(encoder, if view.lights != 0 then view.lights else pipes.dark, 528, 2)
+    if view.lights != 0 then gfxSetVertexBuffer(encoder, view.lights, view.lightsAt, 2)
+    else gfxSetVertexBytes(encoder, pipes.dark, 16, 2)
     gfxSetFragmentBytes(encoder, pipes.block, particleBlockBytes, 1)
     gfxSetFragmentTexture(encoder, depth, 0)
     // 4 = triangle strip: four vertices a particle; only the active are instanced.

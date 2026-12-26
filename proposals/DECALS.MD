@@ -1,6 +1,9 @@
 # Azora Decals — Projected and Mesh-Bound Surface Layers
 
-Status: Proposal
+Status: Proposal; a first part is built (2026-12-26): projected and laid decals, their limits, cells of the view and
+Studio's tool. What there is stands in [the package](../packages/azora-decals/README.md) and in
+[the plan of roads, stage 2](../ROADMAPs/ROADS_STAGE_2_DECALS_LIGHTS_2026_12_26.md); where they differ from this text,
+they hold. Emissive decals, decals on transparent things and per-receiver layers are still only proposed.
 Primary package: `azora-decals`
 Primary module: `engine.decals`
 

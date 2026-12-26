@@ -14,6 +14,8 @@ pack FusionPipeline derives Clone {
     var diagnostic: String = ""
     var albedo: Rgba = .(0.8, 0.8, 0.82, 1.0)
     var textures: Array<Long> = []
+    /** The same for meshes drawn many at once; 0 where the material places its vertices itself. */
+    var instanced: Long = 0
 }
 
 pack FusionPipelineEntry derives Clone {
@@ -39,12 +41,16 @@ func fusionReadText(path: String, limit: Int = 262144): String {
     return if blob.size > limit || !blob.ok() then "" else blob.text(0, blob.size)
 }
 
-func buildFusionPipeline(device: Long, compiled: String, alphaBlend: Bool = false): FusionPipeline {
+func buildFusionPipeline(device: Long, compiled: String, alphaBlend: Bool = false,
+    instanced: Bool = false): FusionPipeline {
     if device == 0 then return .(diagnostic: "A graphics device is required")
     fin library = loadShaderLibrary(device, compiled)
     if library == 0 then return .(diagnostic: "Could not load ${compiled}")
     defer { gfxRelease(library) }
-    fin vertex = gfxFunction(library, "materialVertex")
+    fin stages = if instanced then shaderLibrary(device, "material_instances") else 0
+    defer { if stages != 0 then gfxRelease(stages) }
+    fin vertex = if instanced then (if stages == 0 then 0 else gfxFunction(stages, "materialInstances"))
+        else gfxFunction(library, "materialVertex")
     fin fragment = gfxFunction(library, "materialFragment")
     defer {
         gfxRelease(vertex)
@@ -74,12 +80,17 @@ func buildFusionPipeline(device: Long, compiled: String, alphaBlend: Bool = fals
     return if pipeline == 0 then .(diagnostic: metalError(diagnostic, "Render pipeline creation failed")) else .(handle: pipeline)
 }
 
-func loadMaterialBindings(path: String, root: String, device: Long, queue: Long, built: FusionPipeline!): String {
+func loadMaterialBindings(compiled: String, root: String, device: Long, queue: Long, built: FusionPipeline!,
+    alphaBlend: Bool): String {
+    fin path = compiled + ".bindings"
     fin text = fusionReadText(path, 32768)
     if text == "" then return ""
     fin manifest = decodeSerialValue(text, serializerOptions()) catch SerialValue.Null
     when manifest {
         .Object(fields) {
+            fin instances = fusionMember(fields, "instances")
+            if instances >= 0 && !alphaBlend
+                then built.instanced = buildFusionPipeline(device, compiled, instanced: true).handle
             fin colors = fusionMember(fields, "albedo")
             if colors >= 0 {
                 when fields[colors].value {
@@ -116,6 +127,7 @@ func loadMaterialBindings(path: String, root: String, device: Long, queue: Long,
 func releaseFusionPipeline(pipeline: FusionPipeline&) {
     for texture in pipeline.textures then gfxRelease(texture)
     if pipeline.handle != 0 then gfxRelease(pipeline.handle)
+    if pipeline.instanced != 0 then gfxRelease(pipeline.instanced)
 }
 
 impl FusionLibrary {
@@ -139,10 +151,11 @@ impl FusionLibrary {
         fin compiled = if probe != 0 then projectLibrary else shaderFolder() + "/" + relative
         var built = buildFusionPipeline(device, compiled, alphaBlend)
         if built.handle != 0 {
-            built.diagnostic = loadMaterialBindings(compiled + ".bindings", self.root, device, self.queue, built)
+            built.diagnostic = loadMaterialBindings(compiled, self.root, device, self.queue, built, alphaBlend)
             if built.diagnostic != "" {
                 releaseFusionPipeline(built)
                 built.handle = 0
+                built.instanced = 0
                 built.textures.clear()
             }
         }
@@ -161,6 +174,12 @@ impl FusionLibrary {
         fin index = self.index(path, alphaBlend)
         if index >= 0 then return self.items[index].pipeline.handle
         return if fusionAssetPath(path) then self.reload(device, path, alphaBlend).handle else 0
+    }
+
+    /** The pipeline that draws many meshes at once with the material of [pipeline]; 0 where there is none. */
+    func &.instancesOf(pipeline: Long): Long {
+        for item in self.items then if item.pipeline.handle == pipeline then return item.pipeline.instanced
+        return 0
     }
 
     func !.reloadAll(device: Long) {

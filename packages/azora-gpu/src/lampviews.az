@@ -1,0 +1,179 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0.
+ */
+
+/**
+ * What the lamps of a scene see: for each of them one square picture, or six around a point light, of one over the
+ * distance to the nearest thing that stands still. They are kept in the lamps' own buffer (`lamps.az`), so whoever
+ * asks for a lamp's light has them at hand.
+ *
+ * A picture stays until its lamp moves or something near it changes. When all places are taken, the lamp that was not
+ * seen for longest gives up its own.
+ */
+module engine.gpu.lampviews
+
+import std.container.map
+import std.math
+import engine.core
+import engine.gpu.framemem
+import engine.objc.device
+
+/** One lamp's pictures. */
+pack LampView {
+    var owner: Long
+    /** Its first place, and how many it has: 0 none, 1, or 6. */
+    var place: Int = -1
+    var places: Int = 0
+    /** Prints of the lamp and of what is around it when they were made. */
+    var lamp: Long = 0
+    var around: Long = 0
+    /** What stood anywhere when [around] was last found right. */
+    var looked: Long = 0
+    var made: Bool = false
+    /** How much of what they say counts by now, from 0 to 1. */
+    var strength: Double = 0.0
+    /** The frame that last saw the lamp, the one its pictures last were right in, and the first it was seen in. */
+    var seen: Int = -1
+    var right: Int = -2
+    var since: Int = 0
+}
+
+/** The lamps' buffer, and all that is needed to make their pictures. */
+pack LampMemory {
+    var memory: FrameMemory = .()
+    /** Where the lamps of the view being drawn begin in it; -1 where there are none. */
+    var at: Int = -1
+    /** Texels along the side of a picture. */
+    var side: Int = 0
+    /** Which places are taken. */
+    var taken: Array<Bool> = []
+    var views: Array<LampView> = []
+    var known: HashMap<Long, Int> = .()
+    /** The depth they are drawn into, eight across and eight down, and what copies it to the buffer. */
+    var sheet: Long = 0
+    var copying: Long = 0
+}
+
+/** Pictures across, and down, the sheet they are drawn into. */
+inline fin lampSheet: Int = 8
+
+impl LampMemory {
+    prop &.pictureBytes: Int = self.side * self.side * 4
+
+    /** Bytes that all places need. */
+    prop &.keptBytes: Int = self.taken.size * self.pictureBytes
+
+    /** Forgets every picture where they have another size than [side]. */
+    func !.sized(side: Int) {
+        if self.side == side then return
+        self.release()
+        self.side = side
+    }
+
+    /** The lamp [owner]'s record, made where there is none. */
+    func !.viewOf(owner: Long, frame: Int): Int {
+        fin found = self.known.getOrDefault(owner, -1)
+        if found >= 0 then return found
+        self.known.put(owner, self.views.size)
+        self.views.add(.(owner, since: frame))
+        return self.views.size - 1
+    }
+
+    /** Whether [view] has [places], given to it now where they are free or can be had from lamps out of sight. */
+    func !.settle(view: Int, places: Int, most: Int, frame: Int): Bool {
+        if self.views[view].places == places then return true
+        self.vacate(view)
+        var at = self.free(places)
+        while at < 0 && self.taken.size < most {
+            for i: Int in 0..<min(max(self.taken.size, 16), max(most - self.taken.size, 1)) then self.taken.add(false)
+            at = self.free(places)
+        }
+        while at < 0 {
+            var oldest = -1
+            for i: Int in 0..<self.views.size {
+                if self.views[i].places == 0 || self.views[i].seen >= frame then continue
+                if oldest < 0 || self.views[i].seen < self.views[oldest].seen then oldest = i
+            }
+            if oldest < 0 then return false
+            self.vacate(oldest)
+            at = self.free(places)
+        }
+        for i: Int in at..<at + places then self.taken[i] = true
+        self.views[view].place = at
+        self.views[view].places = places
+        return true
+    }
+
+    /** The first of [places] free places in a row, or -1. */
+    func &.free(places: Int): Int {
+        var run = 0
+        for i: Int in 0..<self.taken.size {
+            run = if self.taken[i] then 0 else run + 1
+            if run == places then return i + 1 - places
+        }
+        return -1
+    }
+
+    func !.vacate(view: Int) {
+        for i: Int in 0..<self.views[view].places then self.taken[self.views[view].place + i] = false
+        self.views[view].place = -1
+        self.views[view].places = 0
+        self.views[view].made = false
+        self.views[view].strength = 0.0
+    }
+
+    /** Forgets lamps that no view had for [frames]. */
+    func !.forget(frame: Int, frames: Int) {
+        var gone = false
+        var i = 0
+        while i < self.views.size {
+            if self.views[i].seen <= frame && frame - self.views[i].seen <= frames {
+                i++
+                continue
+            }
+            self.vacate(i)
+            self.views.removeAt(i)
+            gone = true
+        }
+        if !gone then return
+        self.known.clear()
+        for i: Int in 0..<self.views.size then self.known.put(self.views[i].owner, i)
+    }
+
+    func !.release() {
+        self.memory.release()
+        self.at = -1
+        self.side = 0
+        self.taken.clear()
+        self.views.clear()
+        self.known.clear()
+        if self.sheet != 0 then gfxRelease(self.sheet)
+        self.sheet = 0
+    }
+}
+
+test "places are given, taken back from who was not seen, and never twice" {
+    var lamps: LampMemory = .()
+    lamps.side = 64
+    for i: Int in 0..<12 {
+        fin view = lamps.viewOf(i as Long, i)
+        lamps.views[view].seen = i
+        assert lamps.settle(view, if i == 3 then 6 else 1, 17, i) panic "lamp ${i} has no place"
+    }
+    assert lamps.taken.size == 17 && lamps.free(1) < 0 panic "all 17 are taken: ${lamps.taken.size}"
+    // One more for six: from the oldest on, until six in a row are free.
+    fin next = lamps.viewOf(100, 20)
+    lamps.views[next].seen = 20
+    assert lamps.settle(next, 6, 17, 20) panic "it gets the places of those not seen"
+    var held: Array<Int> = .() * 17
+    for view in lamps.views then for i: Int in 0..<view.places then held[view.place + i] += 1
+    for i: Int in 0..<17 then assert held[i] == (if lamps.taken[i] then 1 else 0) panic "place ${i} has ${held[i]}"
+    // Lamps in sight keep theirs.
+    for i: Int in 0..<lamps.views.size then lamps.views[i].seen = 21
+    fin late = lamps.viewOf(200, 21)
+    assert !lamps.settle(late, 6, 17, 21) panic "nobody in sight gives up a place"
+    lamps.forget(1000, 60)
+    assert lamps.views.size == 0 && lamps.free(17) == 0 panic "nothing is left behind"
+}

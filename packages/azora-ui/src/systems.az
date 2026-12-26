@@ -32,6 +32,7 @@
 module engine.ui.systems
 
 import std.container.array
+import std.math::max
 import engine.core
 import engine.ecs
 import engine.ui.node
@@ -144,7 +145,9 @@ impl Composition {
                 // A container that asked for nothing wraps what it holds: a bar of
                 // fixed buttons is as wide as the buttons. Only a child with no
                 // extent of its own to offer shares what is left.
-                fin wrapped = self.intrinsicExtent(child, layout.direction == layoutRow)
+                fin wrapped = if layout.direction == layoutColumn && self.isFlow(child)
+                    then self.flowHeight(child, crossExtent(size.width, size.fillWidth, innerWidth))
+                    else self.intrinsicExtent(child, layout.direction == layoutRow)
                 if wrapped > 0.0 {
                     extents[index] = wrapped
                     fixedTotal += wrapped
@@ -267,6 +270,31 @@ impl Composition {
         if along && count > 1 then total += layout.spacing * ((count - 1) as Double)
         fin pad = storageGetOrDefault<Padding>(store(self), node, .(0.0, 0.0, 0.0, 0.0))
         return total + if horizontal then pad.start + pad.end else pad.top + pad.bottom
+    }
+
+    func Composition!.isFlow(node: Entity): Bool =
+        storageGetOrDefault<Layout>(store(self), node, .(-1, .Start, .Start, 0.0)).direction == layoutFlow
+
+    /** How high the lines are that the flow [node] breaks its children into, [width] across. */
+    func Composition!.flowHeight(node: Entity, width: Double): Double {
+        fin spacing = storageGet<Layout>(store(self), node).spacing
+        fin pad = storageGetOrDefault<Padding>(store(self), node, .(0.0, 0.0, 0.0, 0.0))
+        fin inner = width - pad.start - pad.end
+        var across: Double = 0.0
+        var height: Double = 0.0
+        var line: Double = 0.0
+        for i: Int in 0..<self.childCount(node) {
+            fin size = storageGetOrDefault<Size>(store(self), self.childAt(node, i), .(false, false, 0.0, 0.0, 0.0))
+            fin wide = if size.width > 0.0 then size.width else inner
+            if across > 0.0 && across + wide > inner {
+                height += line + spacing
+                across = 0.0
+                line = 0.0
+            }
+            across += wide + spacing
+            line = max(line, if size.height > 0.0 then size.height else 24.0)
+        }
+        return height + line + pad.top + pad.bottom
     }
 
     /**

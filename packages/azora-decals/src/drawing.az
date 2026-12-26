@@ -1,0 +1,439 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0.
+ */
+
+/**
+ * The decals of the world with the opaque scene, in the game and in the editor: laid ones and then projected ones on
+ * what stands still, and after what moves those that ride on it.
+ */
+module engine.decals.drawing
+
+import std.math
+import std.traits::Clone
+import engine.core
+import engine.decals
+import engine.decals.laid
+import engine.decals.materials
+import engine.ecs
+import engine.gpu
+import engine.gpu.draw
+import engine.gpu.framemem
+import engine.gpu.viewcells
+import engine.io
+import engine.landscape.field::{length}
+import engine.landscape.land::{nearestFirst}
+import engine.math
+import engine.math.mat
+import engine.objc.device
+import engine.objc.shader
+import engine.platform
+import engine.render.clip
+import engine.render.lamps
+import engine.render.scene
+import engine.render.slots
+import engine.scene
+import engine.scene.ground
+import engine.scene.transforms
+
+/** A projected decal that a view shows. */
+pack SeenDecal {
+    /** Its row among the [Decal]s, and the slot its place is in. */
+    var row: Int
+    var slot: Int
+    /** How large it is on the screen, and how much of it is left at its distance and within the limit. */
+    var size: Double
+    var left: Double
+}
+
+/** A mesh of laid marks on the GPU, and which texture sets its corners' numbers are. */
+pack DrawnMarks {
+    var buffer: Long = 0
+    var count: Int = 0
+    var materials: Array<String> = []
+}
+
+impl DrawnMarks {
+    dtor .() { if self.buffer != 0 then gfxRelease(self.buffer) }
+}
+
+/** What drawing a world's decals takes: the programs, the pictures, and the cells of the view at hand. */
+@Resource
+pack DecalsDrawn {
+    var projected: Long = 0
+    var laid: Long = 0
+    /** Whether the programs were looked for: where there are none, no decal is drawn. */
+    var tried: Bool = false
+    var materials: DecalMaterials = .()
+    var cells: ViewCells = .()
+    var memory: FrameMemory = .()
+    /** The world's `.Laid` decals, and what they were cut from. */
+    var marks: DrawnMarks = .()
+    var print: Long = 0
+}
+
+impl DecalsDrawn {
+    dtor .() {
+        if self.projected != 0 then gfxRelease(self.projected)
+        if self.laid != 0 then gfxRelease(self.laid)
+        self.memory.release()
+    }
+}
+
+/** Floats a projected decal has in the block, and entries all lists of the view have at most. */
+inline fin decalFloats: Int = 28
+inline fin decalEntries: Int = 65536
+
+/** A pipeline of `decals.az` that lays its colour over the scene's; [depth] where it is depth tested. */
+func decalPipeline(device: Long, library: Long, vertex: String, fragment: String, depth: Bool): Long {
+    fin first = gfxFunction(library, vertex)
+    fin second = gfxFunction(library, fragment)
+    defer {
+        if first != 0 then gfxRelease(first)
+        if second != 0 then gfxRelease(second)
+    }
+    if first == 0 || second == 0 then return 0
+    fin descriptor = gfxRenderPipelineDescriptor()
+    defer { gfxRelease(descriptor) }
+    gfxSetVertexFunction(descriptor, first)
+    gfxSetFragmentFunction(descriptor, second)
+    fin color = gfxColor(descriptor, 0)
+    gfxSetPixelFormat(color, 80)
+    gfxSetBlendingEnabled(color, 1)
+    // Over what is there by its alpha; the scene's own alpha stays, it tells where the scene is.
+    gfxSetSourceRGBBlendFactor(color, 4)
+    gfxSetDestinationRGBBlendFactor(color, 5)
+    gfxSetSourceAlphaBlendFactor(color, 0)
+    gfxSetDestinationAlphaBlendFactor(color, 1)
+    if depth then gfxSetDepthAttachmentPixelFormat(descriptor, 252)
+    return gfxRenderPipeline(device, descriptor, 0)
+}
+
+/** Whether [state] can draw; looks for the programs the first time. Never on a driver whose textures have no layers. */
+func readyToDraw(gpu: AzGpu&, state: DecalsDrawn!): Bool {
+    if !state.tried {
+        state.tried = true
+        fin library = if gfxLayers then shaderLibrary(gpu.device, "decals") else 0
+        if library != 0 {
+            state.projected = decalPipeline(gpu.device, library, "decalsVertex", "decalsFragment", false)
+            state.laid = decalPipeline(gpu.device, library, "laidVertex", "laidFragment", true)
+            gfxRelease(library)
+        }
+    }
+    return state.projected != 0 && state.laid != 0
+}
+
+/**
+ * The projected decals that the view shows from [eye], those that ride on something [moving] or the others:
+ * from the lowest order up, and within an order the older first. Where there are more than the settings allow, the
+ * largest on the screen stay, and the last eighth of them thins out towards the first that is left out.
+ */
+func decalsOf(world: World!, app: App!, eye: Vec3&, settings: DecalSettings&, moving: Bool): Array<SeenDecal> {
+    let decals = ensureStorage<Decal>(world)
+    let transforms = ensureStorage<Transform>(world)
+    let visibility = ensureStorage<Visibility>(world)
+    var product = mat4Identity()
+    fin clip = copyMat4(app.gpu.view)
+    var found: Array<SeenDecal> = []
+    for i: Int in 0..<storageLength<Decal>(decals) {
+        fin decal = decals.values[i].&
+        if decal.kind != .Projected || decal.opacity <= 0.0 || decal.material == "" then continue
+        fin entity = storageEntityAt<Decal>(decals, i)
+        if !world.isAlive(entity) then continue
+        fin slot = sceneSlot(app.gpu.sceneMeshes, world, entity, app.gpu.sceneMeshes.pass, transforms, visibility,
+            product)
+        if slot < 0 || app.gpu.sceneMeshes.hidden[slot] || app.meshMoves(slot) != moving then continue
+        fin m = app.gpu.sceneMeshes.worlds[slot].&
+        // A box without a height, a width or a depth holds nothing.
+        fin wide = length(m.m00, m.m10, m.m20)
+        fin tall = length(m.m01, m.m11, m.m21)
+        fin deep = length(m.m02, m.m12, m.m22)
+        if min(min(wide, tall), deep) < 0.001 then continue
+        fin reach = 0.5 * length(wide, tall, deep)
+        if !sphereInClip(clip, m.m03, m.m13, m.m23, reach) then continue
+        fin away = max(length(m.m03 - eye.x, m.m13 - eye.y, m.m23 - eye.z) - reach, 0.0)
+        fin left = decalFade(away, decal.fadeDistance * settings.distance)
+        if left > 0.0 then found.add(.(i, slot, reach / max(away, 0.1), left))
+    }
+    fin most = clamp(settings.most, 0, 8192)
+    if found.size > most {
+        var sizes: Array<Double> = []
+        for one in found then sizes.add(-one.size)
+        fin largest = nearestFirst(sizes)
+        fin cut = if most == 0 then 1.0e30 else found[largest[most]].size
+        fin whole = if most == 0 then 1.0 else max(found[largest[most - 1 - most / 8]].size - cut, 0.000001)
+        for one in found then one.left *= clamp((one.size - cut) / whole, 0.0, 1.0)
+    }
+    var keys: Array<Double> = []
+    for one in found then keys.add((decals.values[one.row].order as Double) * 4294967296.0 +
+        (storageEntityAt<Decal>(decals, one.row).id as Double))
+    var seen: Array<SeenDecal> = []
+    for i in nearestFirst(keys) then if found[i].left > 0.0
+        then seen.add(.(found[i].row, found[i].slot, found[i].size, found[i].left))
+    return take seen
+}
+
+/** Lays the projected decals of the view over what is drawn so far. */
+func projectDecals(app: App!, world: World!, moving: Bool) {
+    if !app.gpu.layered || app.gpu.casting || !app.gpu.scenePass.active || app.gpu.sceneSuspended then return
+    if storageLength<Decal>(ensureStorage(world)) == 0 then return
+    fin settings = decalSettings(world)
+    fin eye = viewEye(app)
+    fin seen = decalsOf(world, app, eye, settings, moving)
+    if seen.size == 0 then return
+    var state: DecalsDrawn = if hasResource<DecalsDrawn>(world) then takeResource<DecalsDrawn>(world) else .()
+    if readyToDraw(app.gpu, state) then drawProjected(app, world, state, settings, eye, seen)
+    insertResource(world, take state)
+}
+
+func drawProjected(app: App!, world: World!, state: DecalsDrawn!, settings: DecalSettings&, eye: Vec3&,
+    seen: Array<SeenDecal>&) {
+    let decals = ensureStorage<Decal>(world)
+    fin whole = app.viewWithin()
+    state.cells.begin(whole, eye, viewForward(whole))
+    var layers: Array<Int> = []
+    var shown: Array<Int> = []
+    for i: Int in 0..<seen.size {
+        fin layer = state.materials.layerOf(app.gpu.device, app.gpu.queue, app.gpu.fusion.root,
+            decals.values[seen[i].row].material, app.framesRun, decalTexels(settings),
+            clamp(settings.materials, 1, 256))
+        if layer < 0 then continue
+        layers.add(layer)
+        shown.add(i)
+        state.cells.addBox(app.gpu.sceneMeshes.worlds[seen[i].slot])
+    }
+    if shown.size == 0 then return
+    // Where a list is full, the lowest of them are left out.
+    var ranked: Array<Int> = []
+    for i: Int in 0..<shown.size then ranked.add(shown.size - 1 - i)
+    state.cells.finish(settings.perCell, decalEntries, ranked)
+    if state.cells.used == 0 then return
+    fin first = state.cells.bytes
+    fin at = state.memory.part(app.gpu.device, app.gpu.queue, app.framesRun, first + 64 + shown.size * decalFloats * 4)
+    if at < 0 then return
+    fin block = state.memory.address(at)
+    state.cells.write(block)
+    azPokeF32(block, 96, ((first + 64) / 16) as Double)
+    azPokeF32(block, 100, (first / 16) as Double)
+    azPokeF32(block, 104, app.gpu.scenePass.width as Double)
+    azPokeF32(block, 108, app.gpu.scenePass.height as Double)
+    azPokeF32(block, 112, state.materials.texels as Double)
+    fin back = mat4Inverse(app.gpu.scenePass.jittered)
+    pokeRows(block + first as Long, back)
+    azPokeF32(block + first as Long, 48, back.m30)
+    azPokeF32(block + first as Long, 52, back.m31)
+    azPokeF32(block + first as Long, 56, back.m32)
+    azPokeF32(block + first as Long, 60, back.m33)
+    for i: Int in 0..<shown.size {
+        fin one = seen[shown[i]].&
+        writeDecal(block + (first + 64 + i * decalFloats * 4) as Long, decals.values[one.row],
+            app.gpu.sceneMeshes.worlds[one.slot], layers[i], one.left)
+    }
+    app.suspendScenePass()
+    fin pass = gfxRenderPassDescriptor()
+    fin color = gfxColor(pass, 0)
+    gfxSetTexture(color, app.gpu.scenePass.color)
+    gfxSetLoadAction(color, 1)
+    gfxSetStoreAction(color, 1)
+    app.gpu.enc = gfxRenderEncoder(app.gpu.cmd, pass)
+    fin rect = app.gpu.scenePass.&
+    app.setScissor(rect.rectX, rect.rectY, rect.rectWidth, rect.rectHeight)
+    gfxSetRenderPipelineState(app.gpu.enc, state.projected)
+    app.writeSceneUniforms(app.gpu.scratch, mat4Identity(), 1.0, 1.0, 1.0)
+    gfxSetFragmentBytes(app.gpu.enc, app.gpu.scratch, sceneUniformBytes, 1)
+    app.bindSceneLighting()
+    gfxSetFragmentBuffer(app.gpu.enc, state.memory.buffer, at as Long, 7)
+    gfxSetFragmentTexture(app.gpu.enc, rect.depth, 0)
+    gfxSetFragmentTexture(app.gpu.enc, state.materials.colors, 1)
+    gfxSetFragmentTexture(app.gpu.enc, state.materials.surfaces, 2)
+    gfxDraw(app.gpu.enc, 3, 0, 3)
+    gfxEndEncoding(app.gpu.enc)
+    app.gpu.enc = 0
+    app.resumeScenePass()
+    app.setScissor(rect.rectX, rect.rectY, rect.rectWidth, rect.rectHeight)
+}
+
+/** [DecalSettings.texels] as a power of two. */
+func decalTexels(settings: DecalSettings&): Int {
+    var texels = 64
+    while texels * 2 <= clamp(settings.texels, 64, 2048) then texels *= 2
+    return texels
+}
+
+/** The upper three rows of [m], four floats each. */
+func pokeRows(into: Long, m: Mat4&) {
+    fin all = [m.m00, m.m01, m.m02, m.m03, m.m10, m.m11, m.m12, m.m13, m.m20, m.m21, m.m22, m.m23]
+    for i: Int in 0..<12 then azPokeF32(into, (i * 4) as Long, all[i])
+}
+
+/** Writes a decal's seven rows, as `decals.az` reads them. */
+func writeDecal(into: Long, decal: Decal&, place: Mat4&, layer: Int, left: Double) {
+    pokeRows(into, mat4Inverse(place))
+    azPokeF32(into, 48, decal.color.r)
+    azPokeF32(into, 52, decal.color.g)
+    azPokeF32(into, 56, decal.color.b)
+    azPokeF32(into, 60, clamp(decal.opacity * decal.color.a * left, 0.0, 1.0))
+    azPokeF32(into, 64, layer as Double)
+    fin all = decal.maxAngle >= 180.0
+    azPokeF32(into, 68, if all then -3.0 else cos(decal.maxAngle * degreesToRadians))
+    azPokeF32(into, 72, if all then -2.0 else cos(max(decal.maxAngle - 15.0, 0.0) * degreesToRadians))
+    azPokeF32(into, 76, decal.relief)
+    fin up = Vec3(place.m01, place.m11, place.m21).normalized
+    azPokeF32(into, 80, up.x)
+    azPokeF32(into, 84, up.y)
+    azPokeF32(into, 88, up.z)
+    azPokeF32(into, 92, 0.0)
+    azPokeF32(into, 96, decal.repeatX)
+    azPokeF32(into, 100, decal.repeatZ)
+    azPokeF32(into, 104, 0.0)
+    azPokeF32(into, 108, 0.0)
+}
+
+/** Another value once the world's `.Laid` decals would be cut differently; 0 where it has none. */
+func laidPrint(app: App!, world: World!): Long {
+    let decals = ensureStorage<Decal>(world)
+    let transforms = ensureStorage<Transform>(world)
+    let visibility = ensureStorage<Visibility>(world)
+    var product = mat4Identity()
+    var print: Fingerprint = .()
+    var some = false
+    for i: Int in 0..<storageLength<Decal>(decals) {
+        fin decal = decals.values[i].&
+        if decal.kind != .Laid || decal.material == "" then continue
+        fin entity = storageEntityAt<Decal>(decals, i)
+        if !world.isAlive(entity) then continue
+        fin slot = sceneSlot(app.gpu.sceneMeshes, world, entity, app.gpu.sceneMeshes.pass, transforms, visibility,
+            product)
+        if slot < 0 || app.gpu.sceneMeshes.hidden[slot] then continue
+        some = true
+        fin m = app.gpu.sceneMeshes.worlds[slot].&
+        for value in [m.m00, m.m01, m.m02, m.m03, m.m10, m.m11, m.m12, m.m13, m.m20, m.m21, m.m22, m.m23, decal.color.r
+            decal.color.g, decal.color.b, decal.color.a, decal.opacity, decal.repeatX, decal.repeatZ, decal.maxAngle
+            decal.relief, decal.fadeDistance] then print.addReal(value)
+        print.addInt(decal.order)
+        print.addInt(entity.id)
+        print.addText(decal.material)
+    }
+    if !some then return 0
+    print.addReal(decalSettings(world).distance)
+    print.add(groundLayout(world))
+    return print.value
+}
+
+/** The world's `.Laid` decals cut out of the paving below them, the lowest order first. */
+func layDecals(app: App!, world: World!, settings: DecalSettings&): MarkMesh {
+    var mesh: MarkMesh = .()
+    // What stands on the land is usually looked at without its triangles.
+    refreshGround(world, .(paving: true))
+    let decals = ensureStorage<Decal>(world)
+    var rows: Array<Int> = []
+    var keys: Array<Double> = []
+    for i: Int in 0..<storageLength<Decal>(decals) {
+        fin entity = storageEntityAt<Decal>(decals, i)
+        if decals.values[i].kind != .Laid || decals.values[i].material == "" || !world.isAlive(entity) ||
+            !visibleInWorld(world, entity) then continue
+        rows.add(i)
+        keys.add((decals.values[i].order as Double) * 4294967296.0 + (entity.id as Double))
+    }
+    fin ground = groundOf(world)
+    for i in nearestFirst(keys) {
+        fin decal = decals.values[rows[i]].&
+        fin place = worldMatrix(world, storageEntityAt<Decal>(decals, rows[i]))
+        fin wide = 0.5 * (absValue(place.m00) + absValue(place.m01) + absValue(place.m02))
+        fin deep = 0.5 * (absValue(place.m20) + absValue(place.m21) + absValue(place.m22))
+        fin up: Vec3 = .(place.m01, place.m11, place.m21)
+        if up.length < 0.001 || length(place.m00, place.m10, place.m20) < 0.001 ||
+            length(place.m02, place.m12, place.m22) < 0.001 then continue
+        fin inverse = mat4Inverse(place)
+        fin steepest = cos(min(decal.maxAngle, 180.0) * degreesToRadians)
+        fin look: MarkLook = .(decal.material, decal.color.clone(), decal.opacity, decal.relief, decal.repeatX,
+            decal.repeatZ, decal.fadeDistance * settings.distance)
+        for layer in ground.layers {
+            fin area: GroundArea = .(place.m03 - wide, place.m23 - deep, place.m03 + wide, place.m23 + deep)
+            for t in groundNear(layer.paving.grid, area) {
+                fin triangle = layer.paving.triangles[t].&
+                if triangle.material == 0 && pavedNormal(triangle).dot(up) >= steepest * up.length
+                    then mesh.layInBox(triangle, inverse, look)
+            }
+        }
+    }
+    return take mesh
+}
+
+/** Puts [mesh] on the GPU. */
+func uploadMarks(device: Long, mesh: MarkMesh&): DrawnMarks {
+    if mesh.count == 0 then return .()
+    var drawn: DrawnMarks = .(gfxUploadBuffer(device, mesh.data, (mesh.count as Long) * markFloats * 4, 0), mesh.count)
+    for path in mesh.materials then drawn.materials.add(path)
+    return take drawn
+}
+
+/**
+ * Draws laid marks with the scene pass that is open: wet and lit as the surface below them is. Another package's marks
+ * are drawn so too, from a `RenderOpaque` system with an order between -30, where roads are, and -10.
+ */
+func drawMarks(app: App!, world: World!, marks: DrawnMarks&) {
+    if marks.buffer == 0 || !app.gpu.hasEncoder || app.gpu.casting then return
+    fin settings = decalSettings(world)
+    var state: DecalsDrawn = if hasResource<DecalsDrawn>(world) then takeResource<DecalsDrawn>(world) else .()
+    if readyToDraw(app.gpu, state) then drawLaid(app, state, settings, marks)
+    insertResource(world, take state)
+}
+
+func drawLaid(app: App!, state: DecalsDrawn!, settings: DecalSettings&, marks: DrawnMarks&) {
+    fin count = min(marks.materials.size, 255)
+    fin table = app.gpu.scratch + 1024
+    var ready = false
+    for i: Int in 0..<count {
+        fin layer = state.materials.layerOf(app.gpu.device, app.gpu.queue, app.gpu.fusion.root, marks.materials[i],
+            app.framesRun, decalTexels(settings), clamp(settings.materials, 1, 256))
+        azPokeF32(table, ((i + 1) * 4) as Long, layer as Double)
+        if layer >= 0 then ready = true
+    }
+    if !ready then return
+    azPokeF32(table, 0, state.materials.texels as Double)
+    gfxSetRenderPipelineState(app.gpu.enc, state.laid)
+    // At least as near as what is there, and leaving its depth as it is.
+    gfxSetDepthStencilState(app.gpu.enc, app.gpu.velocityDepth)
+    app.writeSceneUniforms(app.gpu.scratch, mat4Identity(), 1.0, 1.0, 1.0)
+    gfxSetVertexBuffer(app.gpu.enc, marks.buffer, 0, 0)
+    gfxSetVertexBytes(app.gpu.enc, app.gpu.scratch, sceneUniformBytes, 1)
+    gfxSetFragmentBytes(app.gpu.enc, app.gpu.scratch, sceneUniformBytes, 1)
+    app.bindSceneLighting()
+    gfxSetFragmentBytes(app.gpu.enc, table, ((count + 4) / 4 * 16) as Long, 7)
+    gfxSetFragmentTexture(app.gpu.enc, state.materials.colors, 1)
+    gfxSetFragmentTexture(app.gpu.enc, state.materials.surfaces, 2)
+    gfxDraw(app.gpu.enc, 3, 0, marks.count as Long)
+    // The next mesh sets its own.
+    app.gpu.mode = -1
+    app.gpu.meshPipeline = 0
+}
+
+/** The world's `.Laid` decals, on the roads and before the projected ones. */
+@System(phase: .RenderOpaque, order: -20, editor: true)
+func drawLaidDecals(app: App!, world: World!) {
+    if storageLength<Decal>(ensureStorage(world)) == 0 || app.gpu.mobilePerformance then return
+    fin print = laidPrint(app, world)
+    var state: DecalsDrawn = if hasResource<DecalsDrawn>(world) then takeResource<DecalsDrawn>(world) else .()
+    if state.print != print {
+        state.print = print
+        state.marks = if print == 0 then .()
+            else uploadMarks(app.gpu.device, layDecals(app, world, decalSettings(world)))
+    }
+    if state.marks.buffer != 0 && readyToDraw(app.gpu, state) {
+        fin marks = take state.marks
+        state.marks = .()
+        drawLaid(app, state, decalSettings(world), marks)
+        state.marks = take marks
+    }
+    insertResource(world, take state)
+}
+
+/** The projected decals on what stands still. */
+@System(phase: .RenderOpaque, order: -10, editor: true)
+func drawDecals(app: App!, world: World!) = projectDecals(app, world, moving: false)
+
+/** The projected decals that ride on something, once it is drawn. */
+@System(phase: .RenderOpaque, order: -4, editor: true)
+func drawMovingDecals(app: App!, world: World!) = projectDecals(app, world, moving: true)

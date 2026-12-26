@@ -1,0 +1,124 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0.
+ */
+
+/**
+ * Where the things of a scene are, kept from frame to frame in [SceneMeshCache]: whoever draws it asks
+ * for a world matrix here, and one is worked out only for what moved.
+ */
+module engine.render.slots
+
+import engine.core
+import engine.ecs
+import engine.gpu
+import engine.math
+import engine.math.mat
+import engine.scene
+import engine.scene.transforms
+
+/** [entity]'s slot in [cache], made (or taken over from a despawned entity of the same id) when it has none. */
+func sceneSlotOf(cache: SceneMeshCache!, entity: Entity): Int {
+    while cache.slots.size <= entity.id then cache.slots.add(0)
+    var slot = cache.slots[entity.id] - 1
+    if slot < 0 {
+        slot = cache.ids.size
+        cache.slots[entity.id] = slot + 1
+        cache.ids.add(entity.id)
+        cache.generations.add(entity.generation)
+        cache.fresh.add(true)
+        for k: Int in 0..<9 then cache.values.add(0.0)
+        cache.placed.add(false)
+        cache.locals.add(mat4Identity())
+        cache.worlds.add(mat4Identity())
+        cache.updated.add(-1)
+        cache.moved.add(true)
+        cache.still.add(0.0)
+        cache.changed.add(-1)
+        cache.before.add(mat4Identity())
+        cache.parents.add(-1)
+        cache.hidden.add(false)
+        cache.models.add(mat4Identity())
+        cache.radii.add(0.0)
+        cache.sizes.add(-1.0)
+        cache.shapes.add(-1)
+    } else if cache.generations[slot] != entity.generation {
+        cache.generations[slot] = entity.generation
+        cache.fresh[slot] = true
+        cache.updated[slot] = -1
+        cache.sizes[slot] = -1.0
+    }
+    return slot
+}
+
+/**
+ * Brings the slots of [entity] and its parents up to date for gathering
+ * [pass] and answers [entity]'s (-1 when it is not alive): a slot's own
+ * matrix is made again only when its Transform values changed, its world only
+ * when that or a parent's world changed, and a parent already brought up to
+ * date in this pass is not walked again. A world is worked out in [product] and
+ * copied into its slot, so bringing it up to date makes no new matrix.
+ */
+func sceneSlot(cache: SceneMeshCache!, world: World!, entity: Entity, pass: Int,
+               transforms: Storage<Transform>&, visibility: Storage<Visibility>&, product: Mat4!): Int {
+    cache.chain.clear()
+    var node = entity
+    var parent = -1
+    while world.isAlive(node) && cache.chain.size < 64 {
+        fin slot = sceneSlotOf(cache, node)
+        if cache.updated[slot] == pass {
+            parent = slot
+            break
+        }
+        cache.chain.add(slot)
+        node = world.getParent(node)
+    }
+    var k = cache.chain.size - 1
+    while k >= 0 {
+        fin slot = cache.chain[k]
+        fin current: Entity = .(cache.ids[slot], cache.generations[slot])
+        fin at = storageIndexOf<Transform>(transforms, current)
+        var local = cache.fresh[slot] || cache.placed[slot] != (at >= 0)
+        if at >= 0 {
+            fin t = transforms.values[at].&
+            fin base = slot * 9
+            if local || cache.values[base] != t.translation.x || cache.values[base + 1] != t.translation.y ||
+                cache.values[base + 2] != t.translation.z || cache.values[base + 3] != t.rotation.x ||
+                cache.values[base + 4] != t.rotation.y || cache.values[base + 5] != t.rotation.z ||
+                cache.values[base + 6] != t.scale.x || cache.values[base + 7] != t.scale.y ||
+                    cache.values[base + 8] != t.scale.z {
+                local = true
+                cache.values[base] = t.translation.x
+                cache.values[base + 1] = t.translation.y
+                cache.values[base + 2] = t.translation.z
+                cache.values[base + 3] = t.rotation.x
+                cache.values[base + 4] = t.rotation.y
+                cache.values[base + 5] = t.rotation.z
+                cache.values[base + 6] = t.scale.x
+                cache.values[base + 7] = t.scale.y
+                cache.values[base + 8] = t.scale.z
+                cache.locals[slot] = trsMatrix(t.translation, t.rotation, t.scale)
+            }
+        } else if local {
+            cache.locals[slot] = mat4Identity()
+        }
+        cache.placed[slot] = at >= 0
+        fin moved = local || cache.parents[slot] != parent || (parent >= 0 && cache.moved[parent])
+        if moved {
+            if parent >= 0 then mat4MulInto(product, cache.worlds[parent], cache.locals[slot])
+                else mat4CopyInto(product, cache.locals[slot])
+            mat4CopyInto(cache.worlds[slot], product)
+        }
+        cache.moved[slot] = moved
+        if moved then cache.still[slot] = if cache.fresh[slot] then -1.0e9 else cache.now
+        cache.parents[slot] = parent
+        cache.fresh[slot] = false
+        fin shown = storageIndexOf<Visibility>(visibility, current)
+        cache.hidden[slot] = (parent >= 0 && cache.hidden[parent]) || (shown >= 0 && !visibility.values[shown].visible)
+        cache.updated[slot] = pass
+        parent = slot
+        k--
+    }
+    return parent
+}

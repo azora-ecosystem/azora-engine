@@ -1,0 +1,128 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0.
+ */
+
+/**
+ * Meshes that repeat, gathered so each kind is one draw with a table of places: the posts of a street, its lamps,
+ * signs and barriers. What is drawn alike, the same triangles with the same pipeline, colour and glow, is one batch.
+ */
+module engine.gpu.batches
+
+import std.container.map
+import std.traits::Clone
+import engine.core
+import engine.io
+
+/** What the meshes of one draw have in common, and which rows of the table are theirs. */
+pack MeshBatch derives Clone {
+    var buffer: Long
+    /** Vertices of the mesh. */
+    var vertices: Int
+    var pipeline: Long = 0
+    var red: Double = 0.0
+    var green: Double = 0.0
+    var blue: Double = 0.0
+    var emission: Double = 0.0
+    /** Whether its places turn the mesh inside out. */
+    var mirrored: Bool = false
+    var first: Int = 0
+    var count: Int = 0
+}
+
+impl MeshBatch {
+    func &.like(other: Self&): Bool = self.buffer == other.buffer && self.vertices == other.vertices &&
+        self.pipeline == other.pipeline && self.red == other.red && self.green == other.green &&
+        self.blue == other.blue && self.emission == other.emission && self.mirrored == other.mirrored
+}
+
+/** The batches of one view, in the order their first meshes came. Its arrays are kept from view to view. */
+pack MeshBatches {
+    var batches: Array<MeshBatch> = []
+    var known: HashMap<Long, Int> = .()
+    /** By mesh: its batch, and the number its owner knows it by. */
+    var members: Array<Int> = []
+    var things: Array<Int> = []
+    /** Rows written so far, by batch. */
+    var filled: Array<Int> = []
+}
+
+impl MeshBatches {
+    func !.begin() {
+        self.batches.clear()
+        self.known.clear()
+        self.members.clear()
+        self.things.clear()
+    }
+
+    /** Adds the mesh its owner knows as [thing], drawn as [look] says. */
+    func !.add(look: MeshBatch&, thing: Int) {
+        var print: Fingerprint = .()
+        print.add(look.buffer)
+        print.add(look.pipeline)
+        print.addReal(look.red)
+        print.addReal(look.green)
+        print.addReal(look.blue)
+        print.addReal(look.emission)
+        print.addBool(look.mirrored)
+        var key = print.value
+        var at = self.known.getOrDefault(key, -1)
+        // Two looks of one print: the next free key is the second one's.
+        while at >= 0 && !self.batches[at].like(look) {
+            key++
+            at = self.known.getOrDefault(key, -1)
+        }
+        if at < 0 {
+            at = self.batches.size
+            self.batches.add(look.clone())
+            self.known.put(key, at)
+        }
+        self.batches[at].count++
+        self.members.add(at)
+        self.things.add(thing)
+    }
+
+    /** Gives each batch its rows of the table, one after the other. */
+    func !.arrange() {
+        self.filled.clear()
+        var first = 0
+        for i: Int in 0..<self.batches.size {
+            self.batches[i].first = first
+            first += self.batches[i].count
+            self.filled.add(0)
+        }
+    }
+
+    /** The row of the table for the [i]th mesh; asked once for each, in order. */
+    func !.rowOf(i: Int): Int {
+        fin batch = self.members[i]
+        self.filled[batch] += 1
+        return self.batches[batch].first + self.filled[batch] - 1
+    }
+}
+
+test "what is drawn alike is one batch, and every mesh has a row of its own" {
+    var batches: MeshBatches = .()
+    for round: Int in 0..<2 {
+        batches.begin()
+        for i: Int in 0..<12 {
+            var look: MeshBatch = .(100 + (i % 2) as Long, 36, red: if i % 3 == 0 then 0.5 else 0.25)
+            look.mirrored = i == 5
+            batches.add(look, i * 10)
+        }
+        // Two meshes in two colours, and one of them inside out.
+        assert batches.batches.size == 5 panic "${batches.batches.size} batches"
+        batches.arrange()
+        var taken: Array<Int> = .() * 12
+        for i: Int in 0..<12 {
+            fin row = batches.rowOf(i)
+            fin batch = batches.batches[batches.members[i]].&
+            assert row >= batch.first && row < batch.first + batch.count panic "mesh ${i} is outside its batch"
+            assert batch.buffer == 100 + (i % 2) as Long && batches.things[i] == i * 10 panic
+                "mesh ${i} is in another's"
+            taken[row] += 1
+        }
+        for i: Int in 0..<12 then assert taken[i] == 1 panic "row ${i} has ${taken[i]} meshes"
+    }
+}
