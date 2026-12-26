@@ -241,19 +241,19 @@ func navSampleMotion(
     fin amount = if entering then 1.0 - p else p
 
     return when motion {
-        .None -> .(1.0, 0.0, 0.0, 1.0, 1.0)
-        .Fade -> .(if entering then p else 1.0 - p, 0.0, 0.0, 1.0, 1.0)
-        .Scale(from) -> {
+        .None then .(1.0, 0.0, 0.0, 1.0, 1.0)
+        .Fade then .(if entering then p else 1.0 - p, 0.0, 0.0, 1.0, 1.0)
+        .Scale(from) {
             fin scale = if entering then from + (1.0 - from) * p else 1.0 + (from - 1.0) * p
             return .(1.0, 0.0, 0.0, scale, scale)
         }
-        .Shared(group) -> .(1.0, 0.0, 0.0, 1.0, 1.0)
-        .Slide(edge, distance) -> {
+        .Shared(group) then .(1.0, 0.0, 0.0, 1.0, 1.0)
+        .Slide(edge, distance) {
             fin frame: NavMotionFrame = when edge {
-                .Start -> .(1.0, -distance * amount, 0.0, 1.0, 1.0)
-                .End -> .(1.0, distance * amount, 0.0, 1.0, 1.0)
-                .Top -> .(1.0, 0.0, -distance * amount, 1.0, 1.0)
-                .Bottom -> .(1.0, 0.0, distance * amount, 1.0, 1.0)
+                .Start then .(1.0, -distance * amount, 0.0, 1.0, 1.0)
+                .End then .(1.0, distance * amount, 0.0, 1.0, 1.0)
+                .Top then .(1.0, 0.0, -distance * amount, 1.0, 1.0)
+                .Bottom then .(1.0, 0.0, distance * amount, 1.0, 1.0)
             }
             return frame
         }
@@ -529,10 +529,10 @@ impl NavMutation<K> {
     func !.commit(stack: NavBackStack<K>!): NavChange ?! NavError {
         if self._failed {
             return when {
-                self._fault == 1 -> .CapacityExceeded
-                self._fault == 2 -> .CannotPopRoot
-                self._fault == 3 -> .EntryNotFound
-                else -> .InvalidMutation
+                self._fault == 1 then .CapacityExceeded
+                self._fault == 2 then .CannotPopRoot
+                self._fault == 3 then .EntryNotFound
+                else .InvalidMutation
             }
         }
         if self._direction == .None then return stack.lastChange
@@ -947,8 +947,8 @@ pack NavScenePlan {
 
 func navPresentationIsOverlay(presentation: NavPresentation&): Bool {
     return when presentation {
-        .Screen -> false
-        else -> true
+        .Screen then false
+        else true
     }
 }
 
@@ -967,10 +967,10 @@ func<K> navSelectScene(
     var supporting = -1
     for i: Int in 0..<baseCount {
         when entries[i].metadata.pane {
-            .Primary -> { primary = i }
-            .Detail -> { detail = i }
-            .Supporting -> { supporting = i }
-            else -> { }
+            .Primary { primary = i }
+            .Detail { detail = i }
+            .Supporting { supporting = i }
+            else { }
         }
     }
 
@@ -1200,28 +1200,28 @@ func navCanDismiss(
     reason: NavDismissReason
 ): Bool {
     return when metadata.presentation {
-        .Screen -> false
-        .FullscreenOverlay -> metadata.backPolicy == .Dismiss
-        .Dialog(properties) -> when reason {
-            .Back -> properties.dismissOnBack
-            .Escape -> properties.dismissOnEscape
-            .OutsidePress -> properties.dismissOnOutsidePress
-            else -> true
+        .Screen then false
+        .FullscreenOverlay then metadata.backPolicy == .Dismiss
+        .Dialog(properties) then when reason {
+            .Back then properties.dismissOnBack
+            .Escape then properties.dismissOnEscape
+            .OutsidePress then properties.dismissOnOutsidePress
+            else true
         }
-        .BottomSheet(properties) -> when reason {
-            .Back -> properties.dismissOnBack
-            .OutsidePress -> properties.dismissOnOutsidePress
-            else -> true
+        .BottomSheet(properties) then when reason {
+            .Back then properties.dismissOnBack
+            .OutsidePress then properties.dismissOnOutsidePress
+            else true
         }
-        .SideSheet(properties) -> when reason {
-            .Back -> properties.dismissOnBack
-            .OutsidePress -> properties.dismissOnOutsidePress
-            else -> true
+        .SideSheet(properties) then when reason {
+            .Back then properties.dismissOnBack
+            .OutsidePress then properties.dismissOnOutsidePress
+            else true
         }
-        .Popover(anchor, properties) -> when reason {
-            .Back -> properties.dismissOnBack
-            .OutsidePress -> properties.dismissOnOutsidePress
-            else -> true
+        .Popover(anchor, properties) then when reason {
+            .Back then properties.dismissOnBack
+            .OutsidePress then properties.dismissOnOutsidePress
+            else true
         }
     }
 }
@@ -1282,11 +1282,11 @@ enum NavBackPriority {
 }
 
 func navBackPriorityRank(priority: NavBackPriority): Int = when priority {
-    .PlatformExit -> 0
-    .Display -> 1
-    .Screen -> 2
-    .Nested -> 3
-    .Overlay -> 4
+    .PlatformExit then 0
+    .Display then 1
+    .Screen then 2
+    .Nested then 3
+    .Overlay then 4
 }
 
 spec NavBackHandler {
@@ -1757,9 +1757,9 @@ func<K> navInspect(display: NavDisplay<K>&): NavInspection {
     var suspended = 0
     for i: Int in 0..<display.owners.size {
         when display.owners.owners[i].lifecycle {
-            .Active -> { active = active + 1 }
-            .Suspended -> { suspended = suspended + 1 }
-            else -> { }
+            .Active { active = active + 1 }
+            .Suspended { suspended = suspended + 1 }
+            else { }
         }
     }
     return .(
@@ -1809,9 +1809,9 @@ test scope {
     func navTestEntry(item: NavStackItem<Int>&): NavEntry<Int> ?! NavError {
         var metadata = navMetadata()
         metadata = when item.key {
-            1 -> metadata.inPane(.Primary)
-            2 -> metadata.inPane(.Detail)
-            3 -> metadata.asDialog()
+            1 then metadata.inPane(.Primary)
+            2 then metadata.inPane(.Detail)
+            3 then metadata.asDialog()
         }
         return navEntry<Int>(item, { context -> navTestContent(context) }, take metadata)
     }

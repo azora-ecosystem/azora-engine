@@ -86,13 +86,13 @@ impl TileAnimation {
         if frames <= 1 || self.fps <= 0.0 || seconds <= 0.0 then return self.first
         fin ticks = realFloorToInt(seconds * self.fps)
         when self.mode {
-            .Repeat -> {
+            .Repeat {
                 return self.first + tileFloorMod(ticks, frames)
             }
-            .Once -> {
+            .Once {
                 return self.first + intMin(ticks, frames - 1)
             }
-            .PingPong -> {
+            .PingPong {
                 // A ping-pong cycle is twice the run minus the two frames that
                 // would otherwise be shown twice at the turning points.
                 fin period = intMax(frames * 2 - 2, 1)

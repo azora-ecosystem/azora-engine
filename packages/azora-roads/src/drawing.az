@@ -51,20 +51,20 @@ pack RoadPaint {
 
 /** White and centre paint, concrete, barriers, signal boxes, then red, amber and green of side and through road. */
 func roadPaint(material: Int): RoadPaint = when material {
-    1 -> .(.(0.83, 0.81, 0.73))
-    2 -> .(.(0.93, 0.73, 0.25))
-    3 -> .(.(0.37, 0.39, 0.4))
-    4 -> .(.(0.53, 0.56, 0.57))
-    5 -> .(.(0.115, 0.14, 0.17))
-    else -> signalPaint(material - 6)
+    1 then .(.(0.83, 0.81, 0.73))
+    2 then .(.(0.93, 0.73, 0.25))
+    3 then .(.(0.37, 0.39, 0.4))
+    4 then .(.(0.53, 0.56, 0.57))
+    5 then .(.(0.115, 0.14, 0.17))
+    else signalPaint(material - 6)
 }
 
 /** The through route has priority, closed side streets stay red. */
 func signalPaint(lens: Int): RoadPaint {
     fin tint: Vec3 = when lens % 3 {
-        0 -> .(1.0, 0.085, 0.035)
-        1 -> .(1.0, 0.62, 0.08)
-        else -> .(0.035, 1.0, 0.55)
+        0 then .(1.0, 0.085, 0.035)
+        1 then .(1.0, 0.62, 0.08)
+        else .(0.035, 1.0, 0.55)
     }
     return if lens == 2 || lens == 3 then .(take tint, 0.7) else .(tint.scale(0.19))
 }

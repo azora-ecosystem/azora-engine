@@ -387,9 +387,9 @@ func dockMove(world: World!, tab: Entity, target: Entity, zone: DockZone, slot: 
     dockClose(world, tab)
     if !world.isAlive(target) then return
     when zone {
-        .Center -> { dockAddTab(world, target, data.panel, insertAt, data.title) }
-        .None -> { dockAddTab(world, target, data.panel, insertAt, data.title) }
-        else -> {
+        .Center { dockAddTab(world, target, data.panel, insertAt, data.title) }
+        .None { dockAddTab(world, target, data.panel, insertAt, data.title) }
+        else {
             fin vertical = zone == .Top || zone == .Bottom
             fin first = zone == .Left || zone == .Top
             fin split = dockNewSplit(world, vertical, 0.5)
@@ -427,10 +427,10 @@ pack DockSeed derives Clone {
 
 func dockAreaIndex(area: DockArea): Int {
     return when area {
-        .Left -> 0
-        .Right -> 1
-        .Bottom -> 2
-        else -> 3
+        .Left then 0
+        .Right then 1
+        .Bottom then 2
+        else 3
     }
 }
 
@@ -627,12 +627,12 @@ func dockReal(fields: List<SerialField>&, name: String, fallback: Double): Doubl
 /** Builds [value]'s subtree; invalid when nothing in it names a declared panel. */
 func dockReadNode(world: World!, value: SerialValue&, dynamicPrefix: String): Entity {
     when value {
-        .Object(fields) -> {
+        .Object(fields) {
             fin tabsAt = dockMember(fields, "tabs")
             if tabsAt >= 0 {
                 fin group = dockNewTabs(world)
                 when fields[tabsAt].value {
-                    .Array(names) -> {
+                    .Array(names) {
                         var index = 0
                         while index < names.size {
                             fin panel = serialAsText(names[index]) catch ""
@@ -642,7 +642,7 @@ func dockReadNode(world: World!, value: SerialValue&, dynamicPrefix: String): En
                             index++
                         }
                     }
-                    else -> { }
+                    else { }
                 }
                 fin count = dockChildren(world, group).size
                 if count == 0 {
@@ -658,7 +658,7 @@ func dockReadNode(world: World!, value: SerialValue&, dynamicPrefix: String): En
             if childrenAt < 0 then return Entity::invalid
             var parts: Array<Entity> = []
             when fields[childrenAt].value {
-                .Array(children) -> {
+                .Array(children) {
                     var index = 0
                     while index < children.size {
                         fin part = dockReadNode(world, children[index], dynamicPrefix)
@@ -666,7 +666,7 @@ func dockReadNode(world: World!, value: SerialValue&, dynamicPrefix: String): En
                         index++
                     }
                 }
-                else -> { }
+                else { }
             }
             if parts.size == 0 then return Entity::invalid
             if parts.size == 1 then return parts[0]
@@ -677,7 +677,7 @@ func dockReadNode(world: World!, value: SerialValue&, dynamicPrefix: String): En
             if ratio > 0.95 then ratio = 0.95
             return dockJoin(world, parts[0], parts[1], vertical, ratio)
         }
-        else -> return Entity::invalid
+        else return Entity::invalid
     }
 }
 
@@ -690,18 +690,18 @@ func dockReadNode(world: World!, value: SerialValue&, dynamicPrefix: String): En
 func readDockLayout(world: World!, text: String, dynamicPrefix: String = "", addOptional: Bool = true): Bool {
     fin root = decodeSerialValue(text, serializerOptions()) catch SerialValue.Null
     when root {
-        .Object(members) -> {
+        .Object(members) {
             fin format = dockMember(members, "format")
             fin windowsAt = dockMember(members, "windows")
             if format < 0 || windowsAt < 0 then return false
             if (serialAsText(members[format].value) catch "") != "azora-dock" then return false
             var main = false
             when members[windowsAt].value {
-                .Array(windows) -> {
+                .Array(windows) {
                     var index = 0
                     while index < windows.size {
                         when windows[index] {
-                            .Object(fields) -> {
+                            .Object(fields) {
                                 fin floatingAt = dockMember(fields, "floating")
                                 fin floating = floatingAt >= 0 && (serialAsBool(fields[floatingAt].value) catch false)
                                 fin nodeAt = dockMember(fields, "node")
@@ -716,12 +716,12 @@ func readDockLayout(world: World!, text: String, dynamicPrefix: String = "", add
                                     if !floating then main = true
                                 }
                             }
-                            else -> { }
+                            else { }
                         }
                         index++
                     }
                 }
-                else -> return false
+                else return false
             }
             if !main {
                 fin window = world.spawn()
@@ -731,6 +731,6 @@ func readDockLayout(world: World!, text: String, dynamicPrefix: String = "", add
             dockEnsurePanels(world, addOptional)
             return true
         }
-        else -> return false
+        else return false
     }
 }

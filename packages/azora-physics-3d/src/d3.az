@@ -240,13 +240,13 @@ func colliderAsSensor3d(collider: Collider3D): Collider3D =
 
 /** The box half-extents a collider is treated as for a box-vs-box test. */
 func boxHalfOf3d(collider: Collider3D&): Vec3 = when collider.shape {
-    .Sphere -> .(collider.radius, collider.radius, collider.radius)
-    .Capsule -> .(
+    .Sphere then .(collider.radius, collider.radius, collider.radius)
+    .Capsule then .(
         collider.radius
         collider.halfExtents.y + collider.radius
         collider.radius
     )
-    else -> collider.halfExtents
+    else collider.halfExtents
 }
 
 /** The world-space bounding box of [collider] on a body at [position]. */
@@ -270,11 +270,11 @@ func forces3d(): Forces3D = .(vec3Zero(), vec3Zero())
  */
 func inertiaOf3d(collider: Collider3D&, mass: Double): Vec3 {
     return when collider.shape {
-        .Sphere -> {
+        .Sphere {
             fin i = realMaxOf(0.4 * mass * collider.radius * collider.radius, 0.000001)
             Vec3(i, i, i)
         }
-        else -> {
+        else {
             fin half = boxHalfOf3d(collider)
             fin w = half.x * 2.0
             fin h = half.y * 2.0
@@ -370,20 +370,20 @@ func sphereBoxContact3d(sphereCenter: Vec3, radius: Double, boxCenter: Vec3, box
 /** [overlap] with its normal reversed, for a test performed the other way round. */
 func flipOverlap3d(overlap: Overlap3D&): Overlap3D {
     return when overlap {
-        .Touching(contact) -> Overlap3D.Touching(
+        .Touching(contact) then Overlap3D.Touching(
             Contact3D(contact.normal.scale(-1.0), contact.point, contact.penetration, contact.sensor)
         )
-        else -> Overlap3D.Separate
+        else Overlap3D.Separate
     }
 }
 
 /** [overlap] tagged as a sensor contact. */
 func markSensor3d(overlap: Overlap3D&, sensor: Bool): Overlap3D {
     return when overlap {
-        .Touching(contact) -> Overlap3D.Touching(
+        .Touching(contact) then Overlap3D.Touching(
             Contact3D(contact.normal, contact.point, contact.penetration, sensor)
         )
-        else -> Overlap3D.Separate
+        else Overlap3D.Separate
     }
 }
 
@@ -400,15 +400,15 @@ func colliderContact3d(
     fin sensor = colliderA.sensor || colliderB.sensor
 
     fin found = when colliderA.shape {
-        .Sphere -> when colliderB.shape {
-            .Sphere -> sphereContact3d(centerA, colliderA.radius, centerB, colliderB.radius)
-            else -> sphereBoxContact3d(centerA, colliderA.radius, centerB, boxHalfOf3d(colliderB))
+        .Sphere then when colliderB.shape {
+            .Sphere then sphereContact3d(centerA, colliderA.radius, centerB, colliderB.radius)
+            else sphereBoxContact3d(centerA, colliderA.radius, centerB, boxHalfOf3d(colliderB))
         }
-        else -> when colliderB.shape {
-            .Sphere -> flipOverlap3d(
+        else when colliderB.shape {
+            .Sphere then flipOverlap3d(
                 sphereBoxContact3d(centerB, colliderB.radius, centerA, boxHalfOf3d(colliderA))
             )
-            else -> boxContact3d(centerA, boxHalfOf3d(colliderA), centerB, boxHalfOf3d(colliderB))
+            else boxContact3d(centerA, boxHalfOf3d(colliderA), centerB, boxHalfOf3d(colliderB))
         }
     }
     return markSensor3d(found, sensor)
@@ -417,16 +417,16 @@ func colliderContact3d(
 /** True when [overlap] found a contact. */
 func overlapTouching3d(overlap: Overlap3D&): Bool {
     return when overlap {
-        .Touching(contact) -> true
-        else -> false
+        .Touching(contact) then true
+        else false
     }
 }
 
 /** The contact of [overlap], or a zero contact when the shapes were apart. */
 func overlapContact3d(overlap: Overlap3D&): Contact3D {
     return when overlap {
-        .Touching(contact) -> contact
-        else -> Contact3D(vec3Zero(), vec3Zero(), 0.0, false)
+        .Touching(contact) then contact
+        else Contact3D(vec3Zero(), vec3Zero(), 0.0, false)
     }
 }
 
@@ -492,22 +492,22 @@ func sweepBox3d(moving: Aabb3D, motion: Vec3, target: Aabb3D): Sweep3D {
 /** True when [sweep] was interrupted. */
 func sweepBlocked3d(sweep: Sweep3D): Bool
 scope return when sweep {
-    .Blocked(t, normal, point) -> true
-    else -> false
+    .Blocked(t, normal, point) then true
+    else false
 }
 
 /** The safe fraction of the motion [sweep] permits. */
 func sweepFraction3d(sweep: Sweep3D): Double
 scope return when sweep {
-    .Blocked(t, normal, point) -> t
-    else -> 1.0
+    .Blocked(t, normal, point) then t
+    else 1.0
 }
 
 /** The surface normal [sweep] struck, or zero. */
 func sweepNormal3d(sweep: Sweep3D): Vec3
 scope return when sweep {
-    .Blocked(t, normal, point) -> normal
-    else -> vec3Zero()
+    .Blocked(t, normal, point) then normal
+    else vec3Zero()
 }
 
 /**
@@ -518,8 +518,8 @@ scope return when sweep {
  */
 func rayBox3d(origin: Vec3, direction: Vec3, target: Aabb3D): RayHit3D
 scope return when sweepBox3d(.(origin, origin), direction, target) {
-    .Blocked(t, normal, point) -> RayHit3D.Hit(t, normal, origin.add(direction.scale(t)))
-    else -> RayHit3D.Miss
+    .Blocked(t, normal, point) then RayHit3D.Hit(t, normal, origin.add(direction.scale(t)))
+    else RayHit3D.Miss
 }
 
 /** Casts a ray against a sphere. */
@@ -544,16 +544,16 @@ func raySphere3d(origin: Vec3, direction: Vec3, center: Vec3, radius: Double): R
 /** True when [hit] met something. */
 func rayHit3d(hit: RayHit3D&): Bool {
     return when hit {
-        .Hit(t, normal, point) -> true
-        else -> false
+        .Hit(t, normal, point) then true
+        else false
     }
 }
 
 /** The fraction of the ray travelled before the hit, or `-1`. */
 func rayFraction3d(hit: RayHit3D&): Double
 scope return when hit {
-    .Hit(t, normal, point) -> t
-    else -> -1.0
+    .Hit(t, normal, point) then t
+    else -1.0
 }
 
 // ── Response ────────────────────────────────────────────────────────────
@@ -608,11 +608,11 @@ func resolvePenetration3d(
 test "box contacts resolve along the shallowest axis" {
     // Overlapping by 2 in x and much more in y and z.
     when boxContact3d(.(0.0, 0.0, 0.0), .(5.0, 5.0, 5.0), .(8.0, 1.0, 1.0), .(5.0, 5.0, 5.0)) {
-        .Touching(contact) -> {
+        .Touching(contact) {
             assert contact.normal.x < 0.0 panic "the shallowest axis must be the one resolved along"
             assert contact.penetration > 1.99 && contact.penetration < 2.01 panic "the penetration must be the overlap on that axis"
         }
-        .Separate() -> { assert false panic "overlapping boxes must report a contact" }
+        .Separate() { assert false panic "overlapping boxes must report a contact" }
     }
     assert !overlapTouching3d(
         boxContact3d(.(0.0, 0.0, 0.0), .(1.0, 1.0, 1.0), .(50.0, 0.0, 0.0), .(1.0, 1.0, 1.0))
@@ -621,11 +621,11 @@ test "box contacts resolve along the shallowest axis" {
 
 test "sphere contacts measure from the surfaces" {
     when sphereContact3d(.(0.0, 0.0, 0.0), 5.0, .(8.0, 0.0, 0.0), 5.0) {
-        .Touching(contact) -> {
+        .Touching(contact) {
             assert contact.penetration > 1.99 && contact.penetration < 2.01 panic "two 5-radius spheres 8 apart overlap by 2"
             assert contact.normal.x < -0.99 panic "the normal must separate A from B"
         }
-        .Separate() -> { assert false panic "overlapping spheres must report a contact" }
+        .Separate() { assert false panic "overlapping spheres must report a contact" }
     }
     assert overlapTouching3d(sphereContact3d(vec3Zero(), 1.0, vec3Zero(), 1.0)) panic "coincident spheres must still produce a contact rather than dividing by zero"
 }
@@ -635,11 +635,11 @@ test "a sweep stops a fast box at the first thing it meets" {
     fin wall = aabbAround3d(.(105.0, 0.0, 0.0), .(10.0, 100.0, 100.0))
 
     when sweepBox3d(body, .(1000.0, 0.0, 0.0), wall) {
-        .Blocked(t, normal, point) -> {
+        .Blocked(t, normal, point) {
             assert t > 0.094 && t < 0.096 panic "the box must stop where the wall is, not where it aimed"
             assert normal.x < -0.99 panic "the normal must face back along the motion"
         }
-        .Clear() -> { assert false panic "a fast box must not tunnel through a wall" }
+        .Clear() { assert false panic "a fast box must not tunnel through a wall" }
     }
     assert !sweepBlocked3d(sweepBox3d(body, .(0.0, 0.0, 1000.0), wall)) panic "a sweep that misses the wall must be clear"
 }
@@ -647,19 +647,19 @@ test "a sweep stops a fast box at the first thing it meets" {
 test "rays hit boxes and spheres where the geometry says" {
     fin wall = aabbAround3d(.(55.0, 0.0, 0.0), .(10.0, 100.0, 100.0))
     when rayBox3d(.(0.0, 0.0, 0.0), .(100.0, 0.0, 0.0), wall) {
-        .Hit(t, normal, point) -> {
+        .Hit(t, normal, point) {
             assert t > 0.49 && t < 0.51 panic "the ray must hit the near face at 50 units"
             assert normal.x < -0.99 panic "the normal must face the ray"
         }
-        .Miss() -> { assert false panic "a ray into a wall must hit" }
+        .Miss() { assert false panic "a ray into a wall must hit" }
     }
 
     when raySphere3d(.(0.0, 0.0, 0.0), .(100.0, 0.0, 0.0), .(50.0, 0.0, 0.0), 10.0) {
-        .Hit(t, normal, point) -> {
+        .Hit(t, normal, point) {
             assert t > 0.39 && t < 0.41 panic "the ray must enter the sphere at 40 units"
             assert normal.x < -0.99 panic "the surface normal must face the ray"
         }
-        .Miss() -> { assert false panic "a ray into a sphere must hit" }
+        .Miss() { assert false panic "a ray into a sphere must hit" }
     }
     assert !rayHit3d(raySphere3d(vec3Zero(), .(100.0, 0.0, 0.0), .(50.0, 90.0, 0.0), 10.0)) panic "a ray passing wide of a sphere must miss"
 }

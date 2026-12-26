@@ -44,8 +44,8 @@ type-checks with it:
 
 ```azora
 fin interval: SystemInterval = when phase {
-    .Startup -> seal .Once
-    else -> .EveryFrame
+    .Startup then seal .Once
+    else .EveryFrame
 }
 ```
 

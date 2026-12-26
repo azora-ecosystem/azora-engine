@@ -207,15 +207,15 @@ func portraitHead(world: World!, head: Entity, look: Anatomy&, asset: LifeSkin&)
     fin channels: Array<FaceChannel> = [.BlinkLeft,.BlinkRight,.BrowLeft,.BrowRight,.Smile,.JawOpen,.Pucker,.LookX,.LookY]
     for channel in channels {
         fin label = when channel {
-            .BlinkLeft -> "Blink L"
-            .BlinkRight -> "Blink R"
-            .BrowLeft -> "Raise brow L"
-            .BrowRight -> "Raise brow R"
-            .Smile -> "Smile"
-            .JawOpen -> "Jaw open"
-            .Pucker -> "Pucker"
-            .LookX -> "Gaze horizontal"
-            else -> "Gaze vertical"
+            .BlinkLeft then "Blink L"
+            .BlinkRight then "Blink R"
+            .BrowLeft then "Raise brow L"
+            .BrowRight then "Raise brow R"
+            .Smile then "Smile"
+            .JawOpen then "Jaw open"
+            .Pucker then "Pucker"
+            .LookX then "Gaze horizontal"
+            else "Gaze vertical"
         }
         fin control = lifeNode(world,head,label,.(0.0,0.0,0.0))
         storageInsert<FaceTrack>(ensureStorage(world),control,.(channel))
@@ -260,12 +260,12 @@ func portraitHead(world: World!, head: Entity, look: Anatomy&, asset: LifeSkin&)
 func garment(world: World!, joint: Entity, name: String, at: Vec3, size: Vec3, color: Rgba, shape: MeshShape = .Sphere): Entity {
     fin piece = lifeShape(world,joint,name,at,size,color,shape)
     fin pattern = when name {
-        "Shirt" -> "life.shirt"
-        "Coat" -> "life.coat"
-        "Sleeve" -> "life.sleeve"
-        "Trousers" -> "life.jeans"
-        "Trouser cuff" -> "life.sleeve"
-        else -> ""
+        "Shirt" then "life.shirt"
+        "Coat" then "life.coat"
+        "Sleeve" then "life.sleeve"
+        "Trousers" then "life.jeans"
+        "Trouser cuff" then "life.sleeve"
+        else ""
     }
     if pattern != "" {
         tailorPatterns(world)
@@ -292,10 +292,10 @@ pack WardrobePart derives Clone {
 func dressPart(world: World!, part: Entity, slot: WardrobePart&, outfit: Outfit, fabric: Rgba&) {
     fin layer = slot.slot
     fin visible = when layer {
-        .Coat -> outfit == .Coat
-        .Button -> outfit == .Coat
-        .Harness -> outfit != .Base
-        else -> true
+        .Coat then outfit == .Coat
+        .Button then outfit == .Coat
+        .Harness then outfit != .Base
+        else true
     }
     storageInsert<Visibility>(ensureStorage(world),part,.(visible: visible))
     if layer == .Button then return
@@ -331,17 +331,17 @@ func strideTrack(world: World!, node: Entity, role: GaitJoint, phase: Double) {
             fin lift = realMaxOf(0.0,phase*sin(a))
             var pose = rest.clone()
             when role {
-                .Spine -> {
+                .Spine {
                     pose.translation.y += (if run then 0.045 else 0.018)*(0.5-0.5*cos(2.0*a))
                     pose.translation.x += (if run then 0.012 else 0.019)*sin(a)
                     pose.rotation = .(if run then 9.0 else 2.0,cos(a)*(if run then 8.0 else 4.0),sin(a)*2.0)
                 }
-                .Head -> pose.rotation = .(if run then -7.0+1.6*sin(2.0*a) else -1.5,-cos(a)*3.2,-sin(a)*1.5)
-                .Arm -> pose.rotation.x = swing*(if run then 36.0 else 19.0)
-                .Elbow -> pose.rotation.x = if run then -76.0-12.0*swing else -16.0-7.0*swing
-                .Hip -> pose.rotation.x = swing*(if run then 43.0 else 24.0)-(if run then 24.0 else 8.0)
-                .Knee -> pose.rotation.x = (if run then 16.0 else 7.0)+lift*(if run then 79.0 else 38.0)
-                .Ankle -> pose.rotation.x = -swing*13.0-lift*18.0
+                .Head then pose.rotation = .(if run then -7.0+1.6*sin(2.0*a) else -1.5,-cos(a)*3.2,-sin(a)*1.5)
+                .Arm then pose.rotation.x = swing*(if run then 36.0 else 19.0)
+                .Elbow then pose.rotation.x = if run then -76.0-12.0*swing else -16.0-7.0*swing
+                .Hip then pose.rotation.x = swing*(if run then 43.0 else 24.0)-(if run then 24.0 else 8.0)
+                .Knee then pose.rotation.x = (if run then 16.0 else 7.0)+lift*(if run then 79.0 else 38.0)
+                .Ankle then pose.rotation.x = -swing*13.0-lift*18.0
             }
             // Appending in time order avoids reparsing the whole clip at every sample.
             fin frame = (k*90+samples/2)/samples

@@ -253,9 +253,9 @@ impl LaneBuild {
             for i: Int in 0..<arriving.size {
                 // Beside a way straight on only the outer lanes turn; without one the lanes share the turns.
                 fin turns = when ways[k] {
-                    .Straight -> true
-                    .Left -> if straight then i == 0 else i < (arriving.size + 1) / 2
-                    .Right -> if straight then i == arriving.size - 1 else i >= arriving.size / 2
+                    .Straight then true
+                    .Left then if straight then i == 0 else i < (arriving.size + 1) / 2
+                    .Right then if straight then i == arriving.size - 1 else i >= arriving.size / 2
                 }
                 if !turns && others > 1 then continue
                 fin into = if ways[k] == .Right then leaving.size - arriving.size + i else i
@@ -484,9 +484,9 @@ test "a crossroads leads every way to every other" {
         let across = net.lanes[next].&
         fin to = net.lanes[across.next[0]].line.directionAt(5.0)
         fin turned = when across.turning {
-            .Left -> to.x < -0.99
-            .Right -> to.x > 0.99
-            .Straight -> to.z < -0.99
+            .Left then to.x < -0.99
+            .Right then to.x > 0.99
+            .Straight then to.z < -0.99
         }
         assert turned panic "goes where it says: ${to.x}, ${to.z}"
     }

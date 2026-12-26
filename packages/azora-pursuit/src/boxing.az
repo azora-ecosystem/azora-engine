@@ -79,16 +79,16 @@ func box(route: Route&, car: TrafficCar&, boxing: Boxing&, quarry: Neighbor&, sl
     fin ends = reachOf(quarry) + boxing.gap
     // How far before the quarry its place is, and how far before the quarry it is itself.
     fin wanted: Double = when slot {
-        boxFront -> ends
-        boxRear -> -ends
-        else -> 0.0
+        boxFront then ends
+        boxRear then -ends
+        else 0.0
     }
     fin now = -quarry.offset
     fin sides = besideOf(route, car, quarry) + boxing.gap * 0.6
     fin side: Double = when slot {
-        boxLeft -> -sides
-        boxRight -> sides
-        else -> 0.0
+        boxLeft then -sides
+        boxRight then sides
+        else 0.0
     }
     // Not through it: who has to go to its other end goes around.
     fin around = (slot == boxFront && now < ends - 0.6) || (slot == boxRear && now > 0.6 - ends)

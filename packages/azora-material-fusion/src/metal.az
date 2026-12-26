@@ -79,11 +79,11 @@ func loadMaterialBindings(path: String, root: String, device: Long, queue: Long,
     if text == "" then return ""
     fin manifest = decodeSerialValue(text, serializerOptions()) catch SerialValue.Null
     when manifest {
-        .Object(fields) -> {
+        .Object(fields) {
             fin colors = fusionMember(fields, "albedo")
             if colors >= 0 {
                 when fields[colors].value {
-                    .Array(values) -> {
+                    .Array(values) {
                         if values.size == 3 {
                             fin red = serialAsReal(values[0]) catch 0.8
                             fin green = serialAsReal(values[1]) catch 0.8
@@ -91,13 +91,13 @@ func loadMaterialBindings(path: String, root: String, device: Long, queue: Long,
                             built.albedo = .(red, green, blue, 1.0)
                         }
                     }
-                    else -> {}
+                    else {}
                 }
             }
             fin sets = fusionMember(fields, "textures")
             if sets < 0 then return "Invalid material texture bindings"
             when fields[sets].value {
-                .Array(values) -> {
+                .Array(values) {
                     if values.size > 8 then return "Too many material texture sets"
                     for index: Int in 0..<values.size {
                         fin asset = serialAsText(values[index]) catch ""
@@ -105,10 +105,10 @@ func loadMaterialBindings(path: String, root: String, device: Long, queue: Long,
                             return "Could not load ${asset}"
                     }
                 }
-                else -> return "Invalid material texture bindings"
+                else return "Invalid material texture bindings"
             }
         }
-        else -> return "Invalid material bindings: ${path}"
+        else return "Invalid material bindings: ${path}"
     }
     return ""
 }

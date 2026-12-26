@@ -296,8 +296,8 @@ func membersOf(body: String): ArrayList<SerialField> {
     if body == "" then return fields
     fin document = decodeSerialValue(body, saveOptions()) catch SerialValue.Null
     when document {
-        .Object(read) -> { for each in read then fields.add(each.clone()) }
-        else -> {}
+        .Object(read) { for each in read then fields.add(each.clone()) }
+        else {}
     }
     return fields
 }
@@ -340,8 +340,8 @@ func applySaved(world: World!) {
 func restoreThing(world: World!, entity: Entity, text: String) {
     fin components = decodeSerialValue(text, saveOptions()) catch SerialValue.Null
     when components {
-        .Object(fields) -> readComponents(world, entity, fields)
-        else -> return
+        .Object(fields) then readComponents(world, entity, fields)
+        else return
     }
     // It was put where it is, not moved there.
     forgetWay(world, entity)
@@ -499,8 +499,8 @@ func textsOf(fields: List<SerialField>&, name: String): Array<String> {
     fin at = memberIndex(fields, name)
     if at < 0 then return found
     when fields[at].value {
-        .Array(elements) -> { for each in elements then found.add(serialAsText(each) catch "") }
-        else -> {}
+        .Array(elements) { for each in elements then found.add(serialAsText(each) catch "") }
+        else {}
     }
     return found
 }
@@ -510,19 +510,19 @@ func playersIn(fields: List<SerialField>&): Array<SavedPlayer> {
     fin at = memberIndex(fields, "players")
     if at < 0 then return found
     when fields[at].value {
-        .Array(elements) -> { for each in elements then found.add(playerIn(each)) }
-        else -> {}
+        .Array(elements) { for each in elements then found.add(playerIn(each)) }
+        else {}
     }
     return found
 }
 
 func playerIn(value: SerialValue&): SavedPlayer {
     when value {
-        .Object(player) -> {
+        .Object(player) {
             fin index = intOf(player, "index", 0)
             return .(index, textOf(player, "body"), textOf(player, "controls"), textOf(player, "seat"))
         }
-        else -> return .(-1, "", "", "")
+        else return .(-1, "", "", "")
     }
 }
 
@@ -532,7 +532,7 @@ func thingsIn(fields: List<SerialField>&): Array<SavedThing>? {
     fin at = memberIndex(fields, "things")
     if at < 0 then return null
     when fields[at].value {
-        .Array(elements) -> {
+        .Array(elements) {
             for each in elements {
                 fin thing = thingIn(each)
                 for known in found then if known.id == thing.id then return null
@@ -540,7 +540,7 @@ func thingsIn(fields: List<SerialField>&): Array<SavedThing>? {
                 found.add(thing.clone())
             }
         }
-        else -> return null
+        else return null
     }
     return found
 }
@@ -548,12 +548,12 @@ func thingsIn(fields: List<SerialField>&): Array<SavedThing>? {
 /** One thing a save tells of; without an id where it is none. */
 func thingIn(value: SerialValue&): SavedThing {
     when value {
-        .Object(thing) -> {
+        .Object(thing) {
             fin components = memberIndex(thing, "components")
             if components < 0 then return .("", "")
             return .(textOf(thing, "id"), encodeSerialValue(thing[components].value, saveOptions()) catch "{}")
         }
-        else -> return .("", "")
+        else return .("", "")
     }
 }
 

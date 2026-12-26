@@ -167,24 +167,24 @@ impl HexCube {
 func hexDelta(index: Int): HexAxial {
     fin i = tileFloorMod(index, 6)
     return when {
-        i == 0 -> .(1, 0)
-        i == 1 -> .(1, -1)
-        i == 2 -> .(0, -1)
-        i == 3 -> .(-1, 0)
-        i == 4 -> .(-1, 1)
-        else -> .(0, 1)
+        i == 0 then .(1, 0)
+        i == 1 then .(1, -1)
+        i == 2 then .(0, -1)
+        i == 3 then .(-1, 0)
+        i == 4 then .(-1, 1)
+        else .(0, 1)
     }
 }
 
 /** The neighbour index of a pointy-top direction. */
 func hexRowDirectionIndex(direction: HexRowDirection): Int {
     when direction {
-        .East -> { return 0 }
-        .NorthEast -> { return 1 }
-        .NorthWest -> { return 2 }
-        .West -> { return 3 }
-        .SouthWest -> { return 4 }
-        .SouthEast -> { return 5 }
+        .East { return 0 }
+        .NorthEast { return 1 }
+        .NorthWest { return 2 }
+        .West { return 3 }
+        .SouthWest { return 4 }
+        .SouthEast { return 5 }
     }
     return 0
 }
@@ -192,12 +192,12 @@ func hexRowDirectionIndex(direction: HexRowDirection): Int {
 /** The neighbour index of a flat-top direction. */
 func hexColumnDirectionIndex(direction: HexColumnDirection): Int {
     when direction {
-        .SouthEast -> { return 0 }
-        .NorthEast -> { return 1 }
-        .North -> { return 2 }
-        .NorthWest -> { return 3 }
-        .SouthWest -> { return 4 }
-        .South -> { return 5 }
+        .SouthEast { return 0 }
+        .NorthEast { return 1 }
+        .North { return 2 }
+        .NorthWest { return 3 }
+        .SouthWest { return 4 }
+        .South { return 5 }
     }
     return 0
 }
@@ -301,22 +301,22 @@ func hexLerp(a: HexAxial, b: HexAxial, t: Double): HexFrac {
  */
 func hexToAxial(pos: TilePos, system: HexCoordSystem): HexAxial {
     when system {
-        .Row -> {
+        .Row {
             return .(pos.x, pos.y)
         }
-        .Column -> {
+        .Column {
             return .(pos.x, pos.y)
         }
-        .RowOdd -> {
+        .RowOdd {
             return .(pos.x - (pos.y - tileFloorMod(pos.y, 2)) / 2, pos.y)
         }
-        .RowEven -> {
+        .RowEven {
             return .(pos.x - (pos.y + tileFloorMod(pos.y, 2)) / 2, pos.y)
         }
-        .ColumnOdd -> {
+        .ColumnOdd {
             return .(pos.x, pos.y - (pos.x - tileFloorMod(pos.x, 2)) / 2)
         }
-        .ColumnEven -> {
+        .ColumnEven {
             return .(pos.x, pos.y - (pos.x + tileFloorMod(pos.x, 2)) / 2)
         }
     }
@@ -326,22 +326,22 @@ func hexToAxial(pos: TilePos, system: HexCoordSystem): HexAxial {
 /** The stored position of the axial coordinate [axial] under [system]. */
 func hexFromAxial(axial: HexAxial, system: HexCoordSystem): TilePos {
     when system {
-        .Row -> {
+        .Row {
             return .(axial.q, axial.r)
         }
-        .Column -> {
+        .Column {
             return .(axial.q, axial.r)
         }
-        .RowOdd -> {
+        .RowOdd {
             return .(axial.q + (axial.r - tileFloorMod(axial.r, 2)) / 2, axial.r)
         }
-        .RowEven -> {
+        .RowEven {
             return .(axial.q + (axial.r + tileFloorMod(axial.r, 2)) / 2, axial.r)
         }
-        .ColumnOdd -> {
+        .ColumnOdd {
             return .(axial.q, axial.r + (axial.q - tileFloorMod(axial.q, 2)) / 2)
         }
-        .ColumnEven -> {
+        .ColumnEven {
             return .(axial.q, axial.r + (axial.q + tileFloorMod(axial.q, 2)) / 2)
         }
     }
@@ -351,10 +351,10 @@ func hexFromAxial(axial: HexAxial, system: HexCoordSystem): TilePos {
 /** True when [system] describes a pointy-top lattice. */
 func hexIsPointyTop(system: HexCoordSystem): Bool {
     when system {
-        .Row -> { return true }
-        .RowEven -> { return true }
-        .RowOdd -> { return true }
-        else -> { return false }
+        .Row { return true }
+        .RowEven { return true }
+        .RowOdd { return true }
+        else { return false }
     }
     return false
 }

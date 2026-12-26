@@ -362,8 +362,8 @@ func tilemapTextureVector(sheets: TileAtlasSet): TilemapTexture = TilemapTexture
 /** The sheet owning the global tile [index], whichever form [texture] takes. */
 func textureFind(texture: TilemapTexture&, index: Int): AtlasPick {
     when texture {
-        .Single(atlas) -> { return atlasFindIn(atlas, index) }
-        .Vector(sheets) -> {
+        .Single(atlas) { return atlasFindIn(atlas, index) }
+        .Vector(sheets) {
             return atlasSetFind(sheets, index)
         }
     }
@@ -373,8 +373,8 @@ func textureFind(texture: TilemapTexture&, index: Int): AtlasPick {
 /** The number of tiles [texture] can address. */
 func textureTileCount(texture: TilemapTexture&): Int {
     when texture {
-        .Single(atlas) -> { return atlasTileCount(atlas) }
-        .Vector(sheets) -> { return atlasSetTotal(sheets) }
+        .Single(atlas) { return atlasTileCount(atlas) }
+        .Vector(sheets) { return atlasSetTotal(sheets) }
     }
     return 0
 }
@@ -382,8 +382,8 @@ func textureTileCount(texture: TilemapTexture&): Int {
 /** True when [texture] has at least one usable sheet. */
 func textureOk(texture: TilemapTexture&): Bool {
     when texture {
-        .Single(atlas) -> { return atlasUsable(atlas) }
-        .Vector(sheets) -> { return atlasSetOk(sheets) }
+        .Single(atlas) { return atlasUsable(atlas) }
+        .Vector(sheets) { return atlasSetOk(sheets) }
     }
     return false
 }
@@ -391,8 +391,8 @@ func textureOk(texture: TilemapTexture&): Bool {
 /** Releases every GPU texture [texture] owns. */
 func textureRelease(app: App&, texture: TilemapTexture!) {
     when texture {
-        .Single(atlas) -> { tileAtlasRelease(app, atlas) }
-        .Vector(sheets) -> { atlasSetRelease(app, sheets) }
+        .Single(atlas) { tileAtlasRelease(app, atlas) }
+        .Vector(sheets) { atlasSetRelease(app, sheets) }
     }
 }
 
@@ -435,11 +435,11 @@ test "a set chains sheets into one continuous index space" {
     assert sheets.at(1).firstIndex == 4 panic "the second sheet must start after the first"
 
     when sheets.find(5) {
-        .Found(atlas, local) -> {
+        .Found(atlas, local) {
             assert atlas.texture == 2 panic "index 5 belongs to the second sheet"
             assert local == 1 panic "index 5 is the second tile of that sheet"
         }
-        .Missing() -> { assert false panic "index 5 must be found" }
+        .Missing() { assert false panic "index 5 must be found" }
     }
 
     assert !atlasPickFound(sheets.find(6)) panic "an index past the last tile must not resolve"
@@ -448,8 +448,8 @@ test "a set chains sheets into one continuous index space" {
 /** True when [pick] resolved to a sheet. */
 func atlasPickFound(pick: AtlasPick&): Bool {
     when pick {
-        .Found(atlas, local) -> { return true }
-        else -> { return false }
+        .Found(atlas, local) { return true }
+        else { return false }
     }
     return false
 }
@@ -465,10 +465,10 @@ test "growing a sheet set keeps all global ranges and their texture handles" {
     assert textureTileCount(texture) == 18 panic "all sheets transferred"
     for i: Int in 0..<18 {
         when textureFind(texture, i) {
-            .Found(atlas, local) -> {
+            .Found(atlas, local) {
                 assert atlas.texture == ((i / 2 + 1) as Long) && local == i % 2 panic "wrong sheet or local index"
             }
-            else -> { assert false panic "missing sheet" }
+            else { assert false panic "missing sheet" }
         }
     }
     assert !atlasPickFound(textureFind(texture, -1)) && !atlasPickFound(textureFind(texture, 18)) panic "outside range"
@@ -478,10 +478,10 @@ test "single-sheet lookups retain the handle across repeated reads" {
     fin texture = tilemapTextureSingle(tileAtlasSimple(Long(41), 64, 32, 16, 16))
     for i: Int in 0..<8 {
         when textureFind(texture, i) {
-            .Found(atlas, local) -> {
+            .Found(atlas, local) {
                 assert atlas.texture == 41 && local == i panic "stable single sheet"
             }
-            else -> { assert false panic "missing single sheet" }
+            else { assert false panic "missing single sheet" }
         }
         assert textureOk(texture) && textureTileCount(texture) == 8 panic "lookup must preserve the sheet"
     }

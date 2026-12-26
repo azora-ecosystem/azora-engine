@@ -94,18 +94,18 @@ func mediaTimeCompare(left: MediaTime&, right: MediaTime&): Int {
     fin leftValue = left.ticks * (left.timeBaseNum as Long) * (right.timeBaseDen as Long)
     fin rightValue = right.ticks * (right.timeBaseNum as Long) * (left.timeBaseDen as Long)
     return when {
-        leftValue < rightValue -> -1
-        leftValue > rightValue -> 1
-        else -> 0
+        leftValue < rightValue then -1
+        leftValue > rightValue then 1
+        else 0
     }
 }
 
 /** Restricts a timestamp to an inclusive interval. */
 func mediaTimeClamp(value: MediaTime&, minimum: MediaTime&, maximum: MediaTime&): MediaTime {
     return when {
-        mediaTimeCompare(value, minimum) < 0 -> .(minimum.ticks, minimum.timeBaseNum, minimum.timeBaseDen)
-        mediaTimeCompare(value, maximum) > 0 -> .(maximum.ticks, maximum.timeBaseNum, maximum.timeBaseDen)
-        else -> .(value.ticks, value.timeBaseNum, value.timeBaseDen)
+        mediaTimeCompare(value, minimum) < 0 then .(minimum.ticks, minimum.timeBaseNum, minimum.timeBaseDen)
+        mediaTimeCompare(value, maximum) > 0 then .(maximum.ticks, maximum.timeBaseNum, maximum.timeBaseDen)
+        else .(value.ticks, value.timeBaseNum, value.timeBaseDen)
     }
 }
 
@@ -167,9 +167,9 @@ func mediaBytesValid(bytes: Blob&): Bool = bytes.data != 0 && bytes.size > 0
 /** True when [source] contains enough information for a provider to open it. */
 func mediaSourceValid(source: MediaSource&): Bool {
     return when source {
-        .Path(path) -> path != ""
-        .Bytes(bytes) -> mediaBytesValid(bytes)
-        .Uri(uri) -> uri != ""
+        .Path(path) then path != ""
+        .Bytes(bytes) then mediaBytesValid(bytes)
+        .Uri(uri) then uri != ""
     }
 }
 
@@ -273,9 +273,9 @@ exposed test scope {
 
         func &.probe(source: MediaSource&): MediaInfo ?! MediaError {
             return when {
-                !self.available -> .ProviderUnavailable
-                !self.canOpen(source) -> .InvalidSource
-                else -> fakeMovieInfo()
+                !self.available then .ProviderUnavailable
+                !self.canOpen(source) then .InvalidSource
+                else fakeMovieInfo()
             }
         }
     }

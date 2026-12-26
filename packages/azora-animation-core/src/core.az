@@ -208,12 +208,12 @@ variant enum EventFire {
 func easeFactor(t: Double, mode: Interpolation): Double {
     fin clamped = animClamp01(t)
     return when mode {
-        .Step -> if clamped >= 1.0 then 1.0 else 0.0
-        .Linear -> clamped
-        .EaseIn -> clamped * clamped
-        .EaseOut -> clamped * (2.0 - clamped)
-        .Smooth -> clamped * clamped * (3.0 - 2.0 * clamped)
-        else -> easeInOut(clamped)
+        .Step then if clamped >= 1.0 then 1.0 else 0.0
+        .Linear then clamped
+        .EaseIn then clamped * clamped
+        .EaseOut then clamped * (2.0 - clamped)
+        .Smooth then clamped * clamped * (3.0 - 2.0 * clamped)
+        else easeInOut(clamped)
     }
 }
 
@@ -232,9 +232,9 @@ func interpolateReal(a: Double, b: Double, t: Double, mode: Interpolation): Doub
 
 func animClamp01(value: Double): Double {
     return when true {
-        value < 0.0 -> 0.0
-        value > 1.0 -> 1.0
-        else -> value
+        value < 0.0 then 0.0
+        value > 1.0 then 1.0
+        else value
     }
 }
 
@@ -309,10 +309,10 @@ func<T> trackKey(track: Track<T>!, time: Double, value: T, mode: Interpolation):
 /** Clamps [index] to the nearest key on a nonempty track. */
 func<T> trackAt(track: Track<T>&, index: Int): Keyframe<T> {
     fin safe = when true {
-        track.count <= 0 -> 0
-        index < 0 -> 0
-        index >= track.count -> track.count - 1
-        else -> index
+        track.count <= 0 then 0
+        index < 0 then 0
+        index >= track.count then track.count - 1
+        else index
     }
     return track.keys[safe]
 }
@@ -418,10 +418,10 @@ func realTrackKey(track: RealTrack!, time: Double, value: Double, mode: Interpol
 /** The key at [index], or the nearest end key. */
 func realTrackAt(track: RealTrack&, index: Int): RealKeyframe {
     fin safe = when true {
-        track.count <= 0 -> 0
-        index < 0 -> 0
-        index >= track.count -> track.count - 1
-        else -> index
+        track.count <= 0 then 0
+        index < 0 then 0
+        index >= track.count then track.count - 1
+        else index
     }
     return track.keys[safe]
 }
@@ -508,9 +508,9 @@ func clipEvent(clip: AnimationClip!, time: Double, name: String, payload: Int): 
 func clipLocalTime(clip: AnimationClip&, elapsed: Double): Double {
     if clip.duration <= animEpsilon then return 0.0
     return when clip.loopMode {
-        .Repeat -> animWrap(elapsed, clip.duration)
-        .PingPong -> pingPongTime(elapsed, clip.duration)
-        else -> animHold(elapsed, clip.duration)
+        .Repeat then animWrap(elapsed, clip.duration)
+        .PingPong then pingPongTime(elapsed, clip.duration)
+        else animHold(elapsed, clip.duration)
     }
 }
 
@@ -529,9 +529,9 @@ func pingPongTime(elapsed: Double, duration: Double): Double {
 /** [elapsed] held inside `0 .. duration`, for the non-looping modes. */
 func animHold(elapsed: Double, duration: Double): Double {
     return when true {
-        elapsed < 0.0 -> 0.0
-        elapsed > duration -> duration
-        else -> elapsed
+        elapsed < 0.0 then 0.0
+        elapsed > duration then duration
+        else elapsed
     }
 }
 
@@ -539,20 +539,20 @@ func animHold(elapsed: Double, duration: Double): Double {
 func clipDirection(clip: AnimationClip&, elapsed: Double): PlaybackDirection {
     if clip.duration <= animEpsilon then return PlaybackDirection.Forward
     return when clip.loopMode {
-        .PingPong -> if animWrap(elapsed, clip.duration * 2.0) <= clip.duration {
+        .PingPong then if animWrap(elapsed, clip.duration * 2.0) <= clip.duration {
             PlaybackDirection.Forward
         } else {
             PlaybackDirection.Backward
         }
-        else -> PlaybackDirection.Forward
+        else PlaybackDirection.Forward
     }
 }
 
 /** True when a clip started at zero has run past its end. */
 func clipHasEnded(clip: AnimationClip&, elapsed: Double): Bool {
     return when clip.loopMode {
-        .Once -> elapsed >= clip.duration
-        else -> false
+        .Once then elapsed >= clip.duration
+        else false
     }
 }
 
@@ -676,16 +676,16 @@ func playerEvent(player: AnimationPlayer&): EventFire {
 /** True when the previous playback step crossed a marker. */
 func eventFired(fire: EventFire&): Bool {
     return when fire {
-        .Fired(name, payload, at) -> true
-        else -> false
+        .Fired(name, payload, at) then true
+        else false
     }
 }
 
 /** The name of a fired event, or the empty string. */
 func eventName(fire: EventFire&): String {
     return when fire {
-        .Fired(name, payload, at) -> name
-        else -> ""
+        .Fired(name, payload, at) then name
+        else ""
     }
 }
 
@@ -714,10 +714,10 @@ impl Timeline {
     /** Borrows the nearest player on a nonempty timeline. */
     func &.at(index: Int): AnimationPlayer&|self| {
         fin safe = when true {
-            self.count <= 0 -> 0
-            index < 0 -> 0
-            index >= self.count -> self.count - 1
-            else -> index
+            self.count <= 0 then 0
+            index < 0 then 0
+            index >= self.count then self.count - 1
+            else index
         }
         return self.players[safe].&
     }

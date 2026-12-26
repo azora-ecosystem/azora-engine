@@ -579,7 +579,7 @@ func cpuSpawn(system: ParticleSystem!, slot: Int, emitter: ParticleEmitter&, vie
     var y = origin.y
     var z = origin.z
     when emitter.spawn {
-        .Sphere -> {
+        .Sphere {
             // Inside a sphere: a direction, and a radius whose cube is uniform.
             fin up = ry * 2.0 - 1.0
             fin around = rz * 6.283185307179586
@@ -589,17 +589,17 @@ func cpuSpawn(system: ParticleSystem!, slot: Int, emitter: ParticleEmitter&, vie
             y += up * radius
             z += flat * sin(around) * radius
         }
-        .Box -> {
+        .Box {
             x += (rx * 2.0 - 1.0) * emitter.extent.x
             y += (ry * 2.0 - 1.0) * emitter.extent.y
             z += (rz * 2.0 - 1.0) * emitter.extent.z
         }
-        .CameraBox -> {
+        .CameraBox {
             x = view.eyeX + (rx * 2.0 - 1.0) * emitter.extent.x
             y = if top then view.eyeY + emitter.extent.y * (1.0 - 0.1 * ry) else view.eyeY + (ry * 2.0 - 1.0) * emitter.extent.y
             z = view.eyeZ + (rz * 2.0 - 1.0) * emitter.extent.z
         }
-        else -> {}
+        else {}
     }
     fin up = system.nextRandom() * 2.0 - 1.0
     fin around = system.nextRandom() * 6.283185307179586

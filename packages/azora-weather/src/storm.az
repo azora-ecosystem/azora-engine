@@ -347,9 +347,9 @@ func mixThunder(storm: AetherStorm!, mix: Long, frames: Int, rate: Double, volum
             // Far thunder is low: the air takes its highs.
             fin cutoff = 90.0 + 2600.0 * exp(-d / 900.0)
             when s {
-                0 -> storm.low0.lowpass(cutoff, 0.6, rate)
-                1 -> storm.low1.lowpass(cutoff, 0.6, rate)
-                else -> storm.low2.lowpass(cutoff, 0.6, rate)
+                0 then storm.low0.lowpass(cutoff, 0.6, rate)
+                1 then storm.low1.lowpass(cutoff, 0.6, rate)
+                else storm.low2.lowpass(cutoff, 0.6, rate)
             }
             storm.crackFilter.highpass(700.0, 0.7, rate)
             fin level = volume * 1.7 / (1.0 + d / 900.0)
@@ -369,9 +369,9 @@ func mixThunder(storm: AetherStorm!, mix: Long, frames: Int, rate: Double, volum
                 }
                 fin noiseSample = storm.rumbleLeft.next() * 0.6 + storm.rumbleRight.next() * 0.4
                 fin rumble = when s {
-                    0 -> storm.low0.process(noiseSample)
-                    1 -> storm.low1.process(noiseSample)
-                    else -> storm.low2.process(noiseSample)
+                    0 then storm.low0.process(noiseSample)
+                    1 then storm.low1.process(noiseSample)
+                    else storm.low2.process(noiseSample)
                 }
                 // The crack: the nearest segments' sharp front, only for a close strike, in its first moments.
                 fin sharp = if crack > 0.0 && t < 0.5 then storm.crackFilter.process(storm.crackNoise.white()) * crack * envelope * (1.0 - t * 2.0) else 0.0

@@ -367,12 +367,12 @@ impl VideoSession {
     func !.presentNext(): VideoFrameRead {
         fin read = self.frames.pop()
         when read {
-            .Frame(frame) -> {
+            .Frame(frame) {
                 self.position = MediaTime(frame.pts.ticks, frame.pts.timeBaseNum, frame.pts.timeBaseDen)
                 self.presentedFrames += 1
                 if self.state == .Buffering then self.state = VideoState.Playing
             }
-            .Empty() -> {
+            .Empty() {
                 if self.state == .Playing then self.state = VideoState.Buffering
             }
         }
@@ -410,8 +410,8 @@ test "a full frame queue drops deterministically and retains order" {
     assert queue.push(fakeVideoFrame(2, 1, 0.04)) == VideoQueuePush.Accepted panic "the second frame must fit"
     assert queue.push(fakeVideoFrame(3, 1, 0.08)) == VideoQueuePush.DroppedOldest panic "a live decoder must not block behind an obsolete frame"
     when queue.pop() {
-        .Frame(frame) -> { assert frame.sequence == 2 panic "the oldest frame must have been dropped" }
-        .Empty() -> { assert false panic "two frames must remain queued" }
+        .Frame(frame) { assert frame.sequence == 2 panic "the oldest frame must have been dropped" }
+        .Empty() { assert false panic "two frames must remain queued" }
     }
 }
 

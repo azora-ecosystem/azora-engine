@@ -93,14 +93,14 @@ impl Neighbors {
 /** The step [direction] takes, in tile coordinates. */
 func squareDelta(direction: SquareDirection): TilePos {
     when direction {
-        .North -> { return TilePos(0, -1) }
-        .NorthEast -> { return TilePos(1, -1) }
-        .East -> { return TilePos(1, 0) }
-        .SouthEast -> { return TilePos(1, 1) }
-        .South -> { return TilePos(0, 1) }
-        .SouthWest -> { return TilePos(-1, 1) }
-        .West -> { return TilePos(-1, 0) }
-        .NorthWest -> { return TilePos(-1, -1) }
+        .North { return TilePos(0, -1) }
+        .NorthEast { return TilePos(1, -1) }
+        .East { return TilePos(1, 0) }
+        .SouthEast { return TilePos(1, 1) }
+        .South { return TilePos(0, 1) }
+        .SouthWest { return TilePos(-1, 1) }
+        .West { return TilePos(-1, 0) }
+        .NorthWest { return TilePos(-1, -1) }
     }
     return .(0, 0)
 }
@@ -108,14 +108,14 @@ func squareDelta(direction: SquareDirection): TilePos {
 /** The direction facing the other way. */
 func squareOpposite(direction: SquareDirection): SquareDirection {
     when direction {
-        .North -> { return SquareDirection.South }
-        .NorthEast -> { return SquareDirection.SouthWest }
-        .East -> { return SquareDirection.West }
-        .SouthEast -> { return SquareDirection.NorthWest }
-        .South -> { return SquareDirection.North }
-        .SouthWest -> { return SquareDirection.NorthEast }
-        .West -> { return SquareDirection.East }
-        .NorthWest -> { return SquareDirection.SouthEast }
+        .North { return SquareDirection.South }
+        .NorthEast { return SquareDirection.SouthWest }
+        .East { return SquareDirection.West }
+        .SouthEast { return SquareDirection.NorthWest }
+        .South { return SquareDirection.North }
+        .SouthWest { return SquareDirection.NorthEast }
+        .West { return SquareDirection.East }
+        .NorthWest { return SquareDirection.SouthEast }
     }
     return direction
 }
@@ -123,11 +123,11 @@ func squareOpposite(direction: SquareDirection): SquareDirection {
 /** True when [direction] crosses a corner rather than an edge. */
 func squareIsDiagonal(direction: SquareDirection): Bool {
     when direction {
-        .NorthEast -> { return true }
-        .SouthEast -> { return true }
-        .SouthWest -> { return true }
-        .NorthWest -> { return true }
-        else -> { return false }
+        .NorthEast { return true }
+        .SouthEast { return true }
+        .SouthWest { return true }
+        .NorthWest { return true }
+        else { return false }
     }
     return false
 }
@@ -147,14 +147,14 @@ func squareNeighbor(pos: TilePos, direction: SquareDirection): TilePos {
 func squareDirectionAt(index: Int): SquareDirection {
     fin i = tileFloorMod(index, 8)
     return when {
-        i == 0 -> SquareDirection.North
-        i == 1 -> SquareDirection.NorthEast
-        i == 2 -> SquareDirection.East
-        i == 3 -> SquareDirection.SouthEast
-        i == 4 -> SquareDirection.South
-        i == 5 -> SquareDirection.SouthWest
-        i == 6 -> SquareDirection.West
-        else -> SquareDirection.NorthWest
+        i == 0 then SquareDirection.North
+        i == 1 then SquareDirection.NorthEast
+        i == 2 then SquareDirection.East
+        i == 3 then SquareDirection.SouthEast
+        i == 4 then SquareDirection.South
+        i == 5 then SquareDirection.SouthWest
+        i == 6 then SquareDirection.West
+        else SquareDirection.NorthWest
     }
 }
 
@@ -163,8 +163,8 @@ func squareDirectionAt(index: Int): SquareDirection {
 /** How many neighbours a cell of this lattice has. */
 func neighborCount(geo: TilemapGeometry&, includeDiagonals: Bool): Int {
     when geo.kind {
-        .Hexagon(system) -> { return 6 }
-        else -> {
+        .Hexagon(system) { return 6 }
+        else {
             return if includeDiagonals then 8 else 4
         }
     }
@@ -180,10 +180,10 @@ func neighborCount(geo: TilemapGeometry&, includeDiagonals: Bool): Int {
  */
 func neighborAt(geo: TilemapGeometry&, pos: TilePos, index: Int, includeDiagonals: Bool): TilePos {
     when geo.kind {
-        .Hexagon(system) -> {
+        .Hexagon(system) {
             return hexNeighborAt(pos, system, index)
         }
-        else -> {
+        else {
             if includeDiagonals then return squareNeighbor(pos, squareDirectionAt(index))
             return squareNeighbor(pos, squareDirectionAt(tileFloorMod(index, 4) * 2))
         }
@@ -224,10 +224,10 @@ func neighborsWithin(geo: TilemapGeometry&, pos: TilePos, includeDiagonals: Bool
  */
 func tileDistance(geo: TilemapGeometry&, from: TilePos, to: TilePos, includeDiagonals: Bool): Int {
     when geo.kind {
-        .Hexagon(system) -> {
+        .Hexagon(system) {
             return hexDistanceBetween(from, to, system)
         }
-        else -> {
+        else {
             return if includeDiagonals then from.chebyshev(to) else from.manhattan(to)
         }
     }
@@ -249,7 +249,7 @@ func tilesWithin(geo: TilemapGeometry&, center: TilePos, radius: Int, includeDia
     var found = neighborsNew(intMax(radius, 0) * 8 + 1)
     if radius < 0 then return found
     when geo.kind {
-        .Hexagon(system) -> {
+        .Hexagon(system) {
             fin range = hexRange(center, system, radius)
             var i = 0
             while i < range.count {
@@ -259,7 +259,7 @@ func tilesWithin(geo: TilemapGeometry&, center: TilePos, radius: Int, includeDia
             }
             return found
         }
-        else -> {
+        else {
             var y = center.y - radius
             while y <= center.y + radius {
                 var x = center.x - radius

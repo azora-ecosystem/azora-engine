@@ -357,10 +357,10 @@ func insideTerrainBounds(surface: CollisionSurface&, l: Vec3&): Bool =
  */
 func groundDistance(surface: CollisionSurface&, l: Vec3&): Double {
     return when {
-        !insideTerrainBounds(surface, l) -> 1.0
-        surface.terrain.samples != 0 -> l.y - sampleTerrain(surface.terrain,l.x,l.z)
-        l.y < surface.bounds.min.y || l.y > surface.bounds.max.y -> 1.0
-        else -> surface.land.sample(l.x,l.y,l.z)
+        !insideTerrainBounds(surface, l) then 1.0
+        surface.terrain.samples != 0 then l.y - sampleTerrain(surface.terrain,l.x,l.z)
+        l.y < surface.bounds.min.y || l.y > surface.bounds.max.y then 1.0
+        else surface.land.sample(l.x,l.y,l.z)
     }
 }
 
@@ -481,13 +481,13 @@ func landscapeWheel(surfaces: Array<CollisionSurface>&, mount: Vec3&, down: Vec3
     var best: LandscapeGroundHit = .(t: travel)
     for sample: Int in 0..<7 {
         fin fraction = when sample {
-            0 -> 0.0
-            1 -> 0.42
-            2 -> -0.42
-            3 -> 0.74
-            4 -> -0.74
-            5 -> 0.93
-            else -> -0.93
+            0 then 0.0
+            1 then 0.42
+            2 then -0.42
+            3 then 0.74
+            4 then -0.74
+            5 then 0.93
+            else -0.93
         }
         fin along = radius*fraction
         fin drop = sqrt(radius*radius-along*along)

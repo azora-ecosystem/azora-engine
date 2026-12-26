@@ -194,13 +194,13 @@ func sweepBoxAgainstMap(
             if !blocks && oneWay && flagsAny(traits, traitOneWay) && motion.y > 0.0 then blocks = body.maxY <= quad.minY
             if blocks {
                 when sweepBox(body, motion, quad) {
-                    .Blocked(t, normal, point) -> {
+                    .Blocked(t, normal, point) {
                         if t < bestT {
                             bestT = t
                             best = Sweep2D.Blocked(t, Vec2(normal.x, normal.y), Vec2(point.x, point.y))
                         }
                     }
-                    .Clear() -> { }
+                    .Clear() { }
                 }
             }
         }
@@ -302,8 +302,8 @@ func rayCast(
     mask: Int
 ): TileRayHit {
     return when map.geometry.kind {
-        .Square() -> raySquare(map, layer, origin, direction, maxT, mask)
-        else -> rayMarch(map, layer, origin, direction, maxT, mask)
+        .Square() then raySquare(map, layer, origin, direction, maxT, mask)
+        else rayMarch(map, layer, origin, direction, maxT, mask)
     }
 }
 
@@ -456,40 +456,40 @@ func rayMarch(
 /** True when nothing carrying a bit of [mask] stands between [from] and [to]. */
 func lineOfSight(map: Tilemap&, layer: Int, from: Vec2, to: Vec2, mask: Int): Bool {
     return when rayCast(map, layer, from, to - from, 1.0, mask) {
-        .Miss() -> true
-        else -> false
+        .Miss() then true
+        else false
     }
 }
 
 /** True when [result] met a tile. */
 func rayHitOk(result: TileRayHit&): Bool {
     return when result {
-        .Hit(pos, index, normal, t, point) -> true
-        else -> false
+        .Hit(pos, index, normal, t, point) then true
+        else false
     }
 }
 
 /** The tile [result] met, or `(0, 0)` when it met nothing. */
 func rayHitPos(result: TileRayHit&): TilePos {
     return when result {
-        .Hit(pos, index, normal, t, point) -> pos
-        else -> TilePos(0, 0)
+        .Hit(pos, index, normal, t, point) then pos
+        else TilePos(0, 0)
     }
 }
 
 /** The `t` [result] hit at, or `-1` when it met nothing. */
 func rayHitT(result: TileRayHit&): Double {
     return when result {
-        .Hit(pos, index, normal, t, point) -> t
-        else -> -1.0
+        .Hit(pos, index, normal, t, point) then t
+        else -1.0
     }
 }
 
 /** The surface normal [result] struck, or zero. */
 func rayHitNormal(result: TileRayHit&): Vec2 {
     return when result {
-        .Hit(pos, index, normal, t, point) -> normal
-        else -> Vec2(0.0, 0.0)
+        .Hit(pos, index, normal, t, point) then normal
+        else Vec2(0.0, 0.0)
     }
 }
 
@@ -536,13 +536,13 @@ test "a square ray reports the tile, the normal and where it landed" {
     layerFillRect(map.layers[0], tileRect(5, 0, 5, 7), 1)
 
     when rayCast(map, tileAnyLayer, .(8.0, 24.0), .(1.0, 0.0), 200.0, traitSolid) {
-        .Hit(pos, index, normal, t, point) -> {
+        .Hit(pos, index, normal, t, point) {
             assert pos.x == 5 panic "the ray must stop in the wall column"
             assert normal.x < -0.99 panic "the normal must face back along the ray"
             assert index == 1 panic "the hit must report the tile it met, across every layer"
             assert realAbs(point.x - 80.0) < 0.01 panic "the hit point must be on the wall's near face"
         }
-        .Miss() -> { assert false panic "a ray straight into a wall must hit" }
+        .Miss() { assert false panic "a ray straight into a wall must hit" }
     }
 
     assert !rayHitOk(rayCast(map, tileAnyLayer, .(8.0, 24.0), .(0.0, 1.0), 100.0, traitSolid)) panic "a ray down an empty column must miss"

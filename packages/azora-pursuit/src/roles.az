@@ -220,10 +220,10 @@ func share(hands: Array<Hand>!, level: ChaseLevel&, right: Double, left: Double,
 
 /** Whether [hand] may take [role]. */
 func canTake(hand: Hand&, role: ChaseRole): Bool = hand.role == .None && when role {
-    .Block -> hand.blocks
-    .Box -> hand.boxes
-    .Ram -> hand.rams && hand.before < 8.0
-    else -> hand.tails
+    .Block then hand.blocks
+    .Box then hand.boxes
+    .Ram then hand.rams && hand.before < 8.0
+    else hand.tails
 }
 
 /** The number of the free hand that is farthest on, within [reach] of the quarry, and can take [role]; or -1. */
@@ -290,10 +290,10 @@ func bestFor(hands: Array<Hand>&, slot: Int): Int {
         let hand = hands[i].&
         if !canTake(hand, .Box) || absValue(hand.before) >= boxReach then continue
         fin near: Double = when slot {
-            boxFront -> hand.before
-            boxRear -> -absValue(hand.before + 5.0)
-            boxLeft -> -absValue(hand.before) - hand.aside
-            else -> hand.aside - absValue(hand.before)
+            boxFront then hand.before
+            boxRear then -absValue(hand.before + 5.0)
+            boxLeft then -absValue(hand.before) - hand.aside
+            else hand.aside - absValue(hand.before)
         }
         fin worth = near + (if hand.was == .Box && hand.wasSlot == slot then rolesKept else 0.0)
         if worth > most {

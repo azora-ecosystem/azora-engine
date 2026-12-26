@@ -43,9 +43,9 @@ func crossExtent(asked: Double, fills: Bool, available: Double): Double = if ask
 /** Where a child of [extent] sits within [available], for [alignment]. */
 func alignOffset(alignment: Alignment, available: Double, extent: Double): Double {
     return when alignment {
-        .Center -> (available - extent) * 0.5
-        .End -> available - extent
-        .Start, else -> 0.0
+        .Center then (available - extent) * 0.5
+        .End then available - extent
+        .Start, else 0.0
     }
 }
 
@@ -192,18 +192,18 @@ impl Composition {
         var between = layout.spacing
         fin holes = (count - 1) as Double
         when layout.arrangement {
-            .Start -> { }
-            .Center -> { lead = leftover * 0.5 }
-            .End -> { lead = leftover }
-            .SpaceBetween -> {
+            .Start { }
+            .Center { lead = leftover * 0.5 }
+            .End { lead = leftover }
+            .SpaceBetween {
                 if count > 1 then between += leftover / holes
             }
-            .SpaceAround -> {
+            .SpaceAround {
                 fin unit = leftover / (count as Double)
                 lead = unit * 0.5
                 between += unit
             }
-            .SpaceEvenly -> {
+            .SpaceEvenly {
                 fin unit = leftover / ((count + 1) as Double)
                 lead = unit
                 between += unit

@@ -83,9 +83,9 @@ inline fin cityLimit: Double = 11990.0
 inline fin streamRadius = 5
 
 func clampReal(x: Double, lo: Double, hi: Double): Double = when {
-    x < lo -> lo
-    x > hi -> hi
-    else -> x
+    x < lo then lo
+    x > hi then hi
+    else x
 }
 
 /** Half extents of every car's collision box. */
@@ -112,9 +112,9 @@ impl Car {
         // Rolling friction always pulls the speed toward zero.
         fin drag = friction * dt
         self.speed = when {
-            self.speed > drag -> self.speed - drag
-            self.speed < -drag -> self.speed + drag
-            else -> 0.0
+            self.speed > drag then self.speed - drag
+            self.speed < -drag then self.speed + drag
+            else 0.0
         }
         self.speed = clampReal(self.speed, -reverseSpeed, maxSpeed)
 
@@ -393,17 +393,17 @@ func buildObservationTower(world: World!, props: Storage<Prop>!) {
 
 func isLandmarkBlock(gx: Int, gz: Int): Bool {
     return when {
-        gz == -2 -> true
-        gx == 0 && gz == 0 -> true
-        (gx == -2 || gx == -1) && gz == -1 -> true
-        (gx == 2 || gx == 3) && gz == 0 -> true
-        (gx == -2 || gx == -1) && (gz == 1 || gz == 2) -> true
-        gx >= 3 && gx <= 5 && gz >= 3 && gz <= 5 -> true
-        gx >= -5 && gx <= -3 && gz >= 2 && gz <= 4 -> true
-        gx >= -6 && gx <= -4 && gz == -3 -> true
-        gx >= -1 && gx <= 1 && gz == 3 -> true
-        gx == 6 && gz == 0 -> true
-        else -> false
+        gz == -2 then true
+        gx == 0 && gz == 0 then true
+        (gx == -2 || gx == -1) && gz == -1 then true
+        (gx == 2 || gx == 3) && gz == 0 then true
+        (gx == -2 || gx == -1) && (gz == 1 || gz == 2) then true
+        gx >= 3 && gx <= 5 && gz >= 3 && gz <= 5 then true
+        gx >= -5 && gx <= -3 && gz >= 2 && gz <= 4 then true
+        gx >= -6 && gx <= -4 && gz == -3 then true
+        gx >= -1 && gx <= 1 && gz == 3 then true
+        gx == 6 && gz == 0 then true
+        else false
     }
 }
 
@@ -590,9 +590,9 @@ func driveTrafficCar(car: Car!, route: TrafficRoute&, blocked: Bool, elapsed: Do
     fin alignment = car.forward().dot(desired)
     fin steering = clampReal(-carRight(car).dot(desired) * 2.4, -1.0, 1.0)
     var throttle: Double = when {
-        alignment < 0.45 -> 0.12
-        car.speed >= car.targetSpeed -> 0.0
-        else -> 0.62
+        alignment < 0.45 then 0.12
+        car.speed >= car.targetSpeed then 0.0
+        else 0.62
     }
     if blocked || signalIsRed(car, route, elapsed) {
         car.speed = clampReal(car.speed - brake * dt, 0.0, car.targetSpeed)
@@ -630,25 +630,25 @@ func buildingContact(car: Car&, props: Storage<Prop>&): Overlap3D {
 /** Pushes car [selfIndex] out of what it ran into; true when it hit something. */
 func resolveCarContacts(cars: Storage<Car>!, props: Storage<Prop>&, selfIndex: Int): Bool {
     when buildingContact(cars.values[selfIndex], props) {
-        .Touching(contact) -> {
+        .Touching(contact) {
             let car = cars.values[selfIndex].!
             car.pos += contact.normal.scale(contact.penetration + 0.02)
             car.speed *= -0.16
             return true
         }
-        .Separate -> {}
+        .Separate {}
     }
     for i in 1..<storageLength(cars) {
         if i == selfIndex then continue
         when boxContact3d(cars.values[selfIndex].pos, carHalf(), cars.values[i].pos, carHalf()) {
-            .Touching(contact) -> {
+            .Touching(contact) {
                 cars.values[selfIndex].pos += contact.normal.scale(contact.penetration * 0.58 + 0.01)
                 cars.values[i].pos -= contact.normal.scale(contact.penetration * 0.42 + 0.01)
                 cars.values[selfIndex].speed *= 0.28
                 cars.values[i].speed *= 0.45
                 return true
             }
-            .Separate -> continue
+            .Separate then continue
         }
     }
     return false
@@ -686,16 +686,16 @@ func simulateCars(cars: Storage<Car>!, props: Storage<Prop>&, routes: Array<Traf
 }
 
 func districtName(pos: Vec3): String = when {
-    pos.x > 66.0 && pos.x < 126.0 && pos.z > 78.0 && pos.z < 124.0 -> "Grand Central Station"
-    pos.x < -64.0 && pos.x > -128.0 && pos.z > 46.0 && pos.z < 96.0 -> "Metropolitan Mall"
-    pos.x < -88.0 && pos.x > -136.0 && pos.z < -54.0 && pos.z > -90.0 -> "Riverside Aquarium"
-    pos.x > 132.0 && pos.x < 156.0 && pos.z > -14.0 && pos.z < 14.0 -> "Skyline Observation Tower"
-    pos.x > -24.0 && pos.x < 24.0 && pos.z > 56.0 && pos.z < 88.0 -> "Civic Quarter"
-    pos.x < -27.0 && pos.x > -69.0 && pos.z > 31.0 && pos.z < 65.0 -> "City Football Ground"
-    pos.x < -27.0 && pos.x > -69.0 && pos.z < -15.0 && pos.z > -33.0 -> "Riverside Park"
-    pos.x > 40.0 && pos.z > -10.0 && pos.z < 10.0 -> "Museum Quarter"
-    absReal(pos.x) < 18.0 && absReal(pos.z) < 18.0 -> "Central Pedestrian Plaza"
-    else -> "Downtown"
+    pos.x > 66.0 && pos.x < 126.0 && pos.z > 78.0 && pos.z < 124.0 then "Grand Central Station"
+    pos.x < -64.0 && pos.x > -128.0 && pos.z > 46.0 && pos.z < 96.0 then "Metropolitan Mall"
+    pos.x < -88.0 && pos.x > -136.0 && pos.z < -54.0 && pos.z > -90.0 then "Riverside Aquarium"
+    pos.x > 132.0 && pos.x < 156.0 && pos.z > -14.0 && pos.z < 14.0 then "Skyline Observation Tower"
+    pos.x > -24.0 && pos.x < 24.0 && pos.z > 56.0 && pos.z < 88.0 then "Civic Quarter"
+    pos.x < -27.0 && pos.x > -69.0 && pos.z > 31.0 && pos.z < 65.0 then "City Football Ground"
+    pos.x < -27.0 && pos.x > -69.0 && pos.z < -15.0 && pos.z > -33.0 then "Riverside Park"
+    pos.x > 40.0 && pos.z > -10.0 && pos.z < 10.0 then "Museum Quarter"
+    absReal(pos.x) < 18.0 && absReal(pos.z) < 18.0 then "Central Pedestrian Plaza"
+    else "Downtown"
 }
 
 // Third-person chase camera: sit behind and above the player, looking forward.

@@ -190,9 +190,9 @@ func audioLeaseCurrent(pool: AudioBufferPool&, lease: AudioBufferLease&): Bool {
 /** Restricts a mix sample to the normal PCM interval. */
 func audioClampSample(sample: Double): Double {
     return when {
-        sample < -1.0 -> -1.0
-        sample > 1.0 -> 1.0
-        else -> sample
+        sample < -1.0 then -1.0
+        sample > 1.0 then 1.0
+        else sample
     }
 }
 
@@ -241,10 +241,10 @@ impl AudioBufferPool {
         channel: Int
     ): Double ?! AudioError {
         return when {
-            !audioLeaseCurrent(self, lease) -> .InvalidLease
-            frame < 0 || frame >= self.blockFrames -> .InvalidFrame
-            channel < 0 || channel >= self.format.channels -> .InvalidChannel
-            else -> self.samples[lease.firstSample + frame * self.format.channels + channel]
+            !audioLeaseCurrent(self, lease) then .InvalidLease
+            frame < 0 || frame >= self.blockFrames then .InvalidFrame
+            channel < 0 || channel >= self.format.channels then .InvalidChannel
+            else self.samples[lease.firstSample + frame * self.format.channels + channel]
         }
     }
 

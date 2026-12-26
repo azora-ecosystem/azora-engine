@@ -43,11 +43,11 @@ enum BrushTool {
 func brushTool(name: String): BrushTool {
     assert ["raise", "dig", "smooth", "flatten", "cave"].contains(name) panic "No brush is called ${name}"
     return when name {
-        "raise" -> .Raise
-        "dig" -> .Dig
-        "smooth" -> .Smooth
-        "flatten" -> .Flatten
-        else -> .Cave
+        "raise" then .Raise
+        "dig" then .Dig
+        "smooth" then .Smooth
+        "flatten" then .Flatten
+        else .Cave
     }
 }
 
@@ -247,12 +247,12 @@ func pressBlock(field: Field&, stamp: Stamp&, a: Int, b: Int, c: Int, into: Shor
                 fin edge = lower((stamp.reach - distance) / stamp.fade, 1.0)
                 fin weight = edge * edge * (3.0 - 2.0 * edge)
                 fin now = when stamp.tool {
-                    .Raise -> here - weight * stamp.amount * perCell
-                    .Dig -> here + weight * stamp.amount * perCell
-                    .Smooth -> lerp(here, smoothed(around, from), 1.0 - exp(-weight * stamp.amount * 5.0))
-                    .Flatten -> here + clampReal(stamp.above(px, py, pz) * perCell *
+                    .Raise then here - weight * stamp.amount * perCell
+                    .Dig then here + weight * stamp.amount * perCell
+                    .Smooth then lerp(here, smoothed(around, from), 1.0 - exp(-weight * stamp.amount * 5.0))
+                    .Flatten then here + clampReal(stamp.above(px, py, pz) * perCell *
                         (1.0 - exp(-weight * stamp.amount * 3.0)), -longestMove, longestMove)
-                    .Cave -> lerp(here, blendCut(here, lower(stamp.radius - distance, band * field.cell) * perCell,
+                    .Cave then lerp(here, blendCut(here, lower(stamp.radius - distance, band * field.cell) * perCell,
                         stamp.edgeBlend * perCell), 1.0 - exp(-weight * stamp.amount * 5.0))
                 }
                 fin units = bandedUnits(now)
@@ -464,10 +464,10 @@ func slopeAlong(around: Short^, at: Int, step: Int): Double {
     fin knowsLow = low > -landBand && low < landBand
     fin knowsHigh = high > -landBand && high < landBand
     fin grows = when {
-        knowsLow && knowsHigh -> (high - low) / 2
-        knowsHigh -> high - here
-        knowsLow -> here - low
-        else -> 0
+        knowsLow && knowsHigh then (high - low) / 2
+        knowsHigh then high - here
+        knowsLow then here - low
+        else 0
     }
     return (grows as Double) / (landUnits as Double)
 }

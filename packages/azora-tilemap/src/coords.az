@@ -70,8 +70,8 @@ variant enum TilePick {
 /** The position [pick] found, whether or not it is on the map. */
 func tilePickPos(pick: TilePick&): TilePos {
     when pick {
-        .At(pos) -> { return pos }
-        .Outside(pos) -> { return pos }
+        .At(pos) { return pos }
+        .Outside(pos) { return pos }
     }
     return .(0, 0)
 }
@@ -79,8 +79,8 @@ func tilePickPos(pick: TilePick&): TilePos {
 /** True when [pick] landed on a cell of the map. */
 func tilePickOnMap(pick: TilePick&): Bool {
     when pick {
-        .At(pos) -> { return true }
-        else -> { return false }
+        .At(pos) { return true }
+        else { return false }
     }
     return false
 }
@@ -115,26 +115,26 @@ func tilemapGeometry(
 /** Rebuild the tagged values so a map can outlive its source geometry. */
 func geometryKindCopy(kind: TilemapKind&): TilemapKind {
     return when kind {
-        .Isometric(system) -> TilemapKind.Isometric(system)
-        .Hexagon(system) -> TilemapKind.Hexagon(system)
-        else -> TilemapKind.Square
+        .Isometric(system) then TilemapKind.Isometric(system)
+        .Hexagon(system) then TilemapKind.Hexagon(system)
+        else TilemapKind.Square
     }
 }
 
 /** Preserve the named anchor as well as arbitrary anchor fractions. */
 func geometryAnchorCopy(anchor: TilemapAnchor&): TilemapAnchor {
     return when anchor {
-        .TopLeft() -> TilemapAnchor.TopLeft
-        .TopCenter() -> TilemapAnchor.TopCenter
-        .TopRight() -> TilemapAnchor.TopRight
-        .CenterLeft() -> TilemapAnchor.CenterLeft
-        .Center() -> TilemapAnchor.Center
-        .CenterRight() -> TilemapAnchor.CenterRight
-        .BottomLeft() -> TilemapAnchor.BottomLeft
-        .BottomCenter() -> TilemapAnchor.BottomCenter
-        .BottomRight() -> TilemapAnchor.BottomRight
-        .Custom(x, y) -> TilemapAnchor.Custom(x, y)
-        else -> TilemapAnchor.Origin
+        .TopLeft() then TilemapAnchor.TopLeft
+        .TopCenter() then TilemapAnchor.TopCenter
+        .TopRight() then TilemapAnchor.TopRight
+        .CenterLeft() then TilemapAnchor.CenterLeft
+        .Center() then TilemapAnchor.Center
+        .CenterRight() then TilemapAnchor.CenterRight
+        .BottomLeft() then TilemapAnchor.BottomLeft
+        .BottomCenter() then TilemapAnchor.BottomCenter
+        .BottomRight() then TilemapAnchor.BottomRight
+        .Custom(x, y) then TilemapAnchor.Custom(x, y)
+        else TilemapAnchor.Origin
     }
 }
 
@@ -204,17 +204,17 @@ func hexGeometry(
  */
 func geometryStep(geo: TilemapGeometry&): WorldPos {
     when geo.kind {
-        .Square() -> {
+        .Square() {
             return .(geo.grid.x, geo.grid.y)
         }
-        .Isometric(system) -> {
+        .Isometric(system) {
             when system {
-                IsoCoordSystem.Diamond -> { return WorldPos(geo.grid.x * 0.5, geo.grid.y * 0.5) }
-                IsoCoordSystem.Staggered -> { return WorldPos(geo.grid.x, geo.grid.y * 0.5) }
+                IsoCoordSystem.Diamond { return WorldPos(geo.grid.x * 0.5, geo.grid.y * 0.5) }
+                IsoCoordSystem.Staggered { return WorldPos(geo.grid.x, geo.grid.y * 0.5) }
             }
             return .(geo.grid.x, geo.grid.y)
         }
-        .Hexagon(system) -> {
+        .Hexagon(system) {
             return if hexIsPointyTop(system) then .(geo.grid.x, geo.grid.y * 0.75) else .(geo.grid.x * 0.75, geo.grid.y)
         }
     }
@@ -224,8 +224,8 @@ func geometryStep(geo: TilemapGeometry&): WorldPos {
 /** True when the lattice draws overlapping tiles that must be painted in depth order. */
 func geometryDepthSorted(geo: TilemapGeometry&): Bool {
     when geo.kind {
-        .Isometric(system) -> { return true }
-        else -> { return false }
+        .Isometric(system) { return true }
+        else { return false }
     }
     return false
 }
@@ -240,18 +240,18 @@ func geometryDepthSorted(geo: TilemapGeometry&): Bool {
  */
 func latticeCenter(geo: TilemapGeometry&, pos: TilePos): WorldPos {
     when geo.kind {
-        .Square() -> {
+        .Square() {
             return .((pos.x as Double) * geo.grid.x, (pos.y as Double) * geo.grid.y)
         }
-        .Isometric(system) -> {
+        .Isometric(system) {
             when system {
-                IsoCoordSystem.Diamond -> {
+                IsoCoordSystem.Diamond {
                     return WorldPos(
                         ((pos.x - pos.y) as Double) * geo.grid.x * 0.5
                         ((pos.x + pos.y) as Double) * geo.grid.y * 0.5
                     )
                 }
-                IsoCoordSystem.Staggered -> {
+                IsoCoordSystem.Staggered {
                     var indent: Double = 0.0
                     if intIsOdd(pos.y) then indent = geo.grid.x * 0.5
                     return WorldPos(
@@ -262,7 +262,7 @@ func latticeCenter(geo: TilemapGeometry&, pos: TilePos): WorldPos {
             }
             return .(0.0, 0.0)
         }
-        .Hexagon(system) -> {
+        .Hexagon(system) {
             fin axial = hexToAxial(pos, system)
             if hexIsPointyTop(system) {
                 // Pointy-top: rows are straight, and the skewed axis leans the
@@ -318,15 +318,15 @@ func tileCorner(geo: TilemapGeometry&, pos: TilePos): WorldPos {
  */
 func latticeCellAt(geo: TilemapGeometry&, x: Double, y: Double): TilePos {
     when geo.kind {
-        .Square() -> {
+        .Square() {
             return TilePos(
                 realFloorToInt(x / geo.grid.x + 0.5)
                 realFloorToInt(y / geo.grid.y + 0.5)
             )
         }
-        .Isometric(system) -> {
+        .Isometric(system) {
             when system {
-                IsoCoordSystem.Diamond -> {
+                IsoCoordSystem.Diamond {
                     fin a = x / (geo.grid.x * 0.5)
                     fin b = y / (geo.grid.y * 0.5)
                     return TilePos(
@@ -334,13 +334,13 @@ func latticeCellAt(geo: TilemapGeometry&, x: Double, y: Double): TilePos {
                         realFloorToInt((b - a) * 0.5 + 0.5)
                     )
                 }
-                IsoCoordSystem.Staggered -> {
+                IsoCoordSystem.Staggered {
                     return staggeredCellAt(geo, x, y)
                 }
             }
             return .(0, 0)
         }
-        .Hexagon(system) -> {
+        .Hexagon(system) {
             var axial: HexAxial = .(0, 0)
             if hexIsPointyTop(system) {
                 fin r = y / (geo.grid.y * 0.75)

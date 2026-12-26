@@ -51,65 +51,65 @@ pack FusionGraph derives Clone {
 }
 
 func fusionNodeLabel(kind: String): String = when kind {
-    "slab" -> "Surface Slab"
-    "texture" -> "Texture Bombing"
-    "scatter" -> "Scatter Overlay"
-    "altitude" -> "Altitude Mask"
-    "slope" -> "Slope Mask"
-    "scalar" -> "Scalar"
-    "checker" -> "Checker Mask"
-    "noise" -> "Noise Mask"
-    "mix" -> "Mix Surfaces"
-    "layer" -> "Stack Layers"
-    "output" -> "Material Output"
-    else -> "Unknown"
+    "slab" then "Surface Slab"
+    "texture" then "Texture Bombing"
+    "scatter" then "Scatter Overlay"
+    "altitude" then "Altitude Mask"
+    "slope" then "Slope Mask"
+    "scalar" then "Scalar"
+    "checker" then "Checker Mask"
+    "noise" then "Noise Mask"
+    "mix" then "Mix Surfaces"
+    "layer" then "Stack Layers"
+    "output" then "Material Output"
+    else "Unknown"
 }
 
 /** 1 is a surface, 2 is a scalar mask. Output has no output pin. */
 func fusionNodeTitle(node: FusionNode&): String = if node.label == "" then fusionNodeLabel(node.kind) else node.label
 
 func fusionType(kind: String): Int = when kind {
-    "slab", "texture", "scatter", "mix", "layer" -> 1
-    "scalar", "checker", "noise", "altitude", "slope" -> 2
-    else -> 0
+    "slab", "texture", "scatter", "mix", "layer" then 1
+    "scalar", "checker", "noise", "altitude", "slope" then 2
+    else 0
 }
 
 func fusionPinCount(kind: String): Int = when kind {
-    "mix", "layer" -> 3
-    "output", "scatter" -> 1
-    else -> 0
+    "mix", "layer" then 3
+    "output", "scatter" then 1
+    else 0
 }
 
 func fusionPinLabel(kind: String, pin: Int): String = when {
-    kind == "output" -> "Surface"
-    kind == "scatter" -> "Base Surface"
-    kind == "layer" && pin == 0 -> "Bottom"
-    kind == "layer" && pin == 1 -> "Top"
-    kind == "layer" -> "Coverage"
-    pin == 0 -> "A"
-    pin == 1 -> "B"
-    else -> "Mask"
+    kind == "output" then "Surface"
+    kind == "scatter" then "Base Surface"
+    kind == "layer" && pin == 0 then "Bottom"
+    kind == "layer" && pin == 1 then "Top"
+    kind == "layer" then "Coverage"
+    pin == 0 then "A"
+    pin == 1 then "B"
+    else "Mask"
 }
 
 func fusionInput(node: FusionNode&, pin: Int): Int = when pin {
-    0 -> node.a
-    1 -> node.b
-    else -> node.mask
+    0 then node.a
+    1 then node.b
+    else node.mask
 }
 
 func fusionSetInput(node: FusionNode!, pin: Int, id: Int) {
     when pin {
-        0 -> { node.a = id }
-        1 -> { node.b = id }
-        else -> { node.mask = id }
+        0 { node.a = id }
+        1 { node.b = id }
+        else { node.mask = id }
     }
 }
 
 func fusionClamp(value: Double, low: Double, high: Double): Double = when {
-    value < low -> low
-    value > high -> high
-    value >= low -> value
-    else -> low
+    value < low then low
+    value > high then high
+    value >= low then value
+    else low
 }
 
 impl FusionGraph {
@@ -244,7 +244,7 @@ func readFusionGraph(text: String): FusionGraph {
     document.diagnostic = "Expected a Material Fusion document"
     fin root = decodeSerialValue(text, serializerOptions()) catch SerialValue.Null
     when root {
-        .Object(fields) -> {
+        .Object(fields) {
             if fusionText(fields, "format") != "azora-material-fusion" then return take document
             if fusionInt(fields, "version") != 1 {
                 document.diagnostic = "Unsupported Material Fusion file version"
@@ -253,7 +253,7 @@ func readFusionGraph(text: String): FusionGraph {
             fin list = fusionMember(fields, "nodes")
             if list < 0 then return take document
             when fields[list].value {
-                .Array(nodes) -> {
+                .Array(nodes) {
                     if nodes.size == 0 || nodes.size > fusionNodeLimit {
                         document.diagnostic = "A document must have 1–${fusionNodeLimit} nodes"
                         return take document
@@ -261,7 +261,7 @@ func readFusionGraph(text: String): FusionGraph {
                     var index = 0
                     while index < nodes.size {
                         when nodes[index] {
-                            .Object(members) -> {
+                            .Object(members) {
                                 var node = readFusionNode(members)
                                 if node.id <= 0 || document.indexOfNode(node.id) >= 0 || fusionNodeLabel(node.kind) == "Unknown" {
                                     document.diagnostic = "Invalid or duplicate node ID at entry ${index + 1}"
@@ -276,16 +276,16 @@ func readFusionGraph(text: String): FusionGraph {
                                 }
                                 document.nodes.add(take node)
                             }
-                            else -> return take document
+                            else return take document
                         }
                         index++
                     }
                     document.diagnostic = if document.output == 0 then "The document has no Material Output" else ""
                 }
-                else -> { }
+                else { }
             }
         }
-        else -> { }
+        else { }
     }
     return take document
 }
@@ -368,10 +368,10 @@ func fusionMaskAt(document: FusionGraph&, id: Int, point: Vec3&, normal: Vec3&):
     if at < 0 then return 0.5
     fin node = document.nodes[at].&
     return when node.kind {
-        "altitude" -> fusionSmooth(node.low, node.high, point.y) * (1.0 + (fusionSmooth(0.48, 0.79, normal.y) - 1.0) * node.value)
-        "slope" -> fusionSmooth(node.low, node.high, 1.0 - fusionClamp(normal.y, 0.0, 1.0))
-        "scalar" -> node.value
-        else -> 0.5
+        "altitude" then fusionSmooth(node.low, node.high, point.y) * (1.0 + (fusionSmooth(0.48, 0.79, normal.y) - 1.0) * node.value)
+        "slope" then fusionSmooth(node.low, node.high, 1.0 - fusionClamp(normal.y, 0.0, 1.0))
+        "scalar" then node.value
+        else 0.5
     }
 }
 

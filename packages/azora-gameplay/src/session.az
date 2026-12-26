@@ -82,11 +82,11 @@ impl Session {
 
     /** Whether [next] may follow what the session does now. Starting over always may. */
     func &.allows(next: SessionState): Bool = if next == .Ready then true else when self.state {
-        .Ready -> next == .Playing || next == .Cinematic
-        .Playing -> next != .Playing
-        .Paused -> next == self.held
-        .Cinematic -> next == .Playing || next == .Paused || next == .Completed
-        else -> false
+        .Ready then next == .Playing || next == .Cinematic
+        .Playing then next != .Playing
+        .Paused then next == self.held
+        .Cinematic then next == .Playing || next == .Paused || next == .Completed
+        else false
     }
 
     /** Goes to [next] where [allows] lets it, answering whether it did. */

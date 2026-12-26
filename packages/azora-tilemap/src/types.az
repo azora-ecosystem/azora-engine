@@ -229,8 +229,8 @@ variant enum TileLookup {
 /** The tile index of [lookup], or [tileEmpty] when it holds no tile. */
 func tileLookupIndex(lookup: TileLookup): Int {
     when lookup {
-        .Tile(index, flags, tint) -> { return index }
-        else -> { return tileEmpty }
+        .Tile(index, flags, tint) { return index }
+        else { return tileEmpty }
     }
     return tileEmpty
 }
@@ -238,8 +238,8 @@ func tileLookupIndex(lookup: TileLookup): Int {
 /** The cell flags of [lookup], or `0` when it holds no tile. */
 func tileLookupFlags(lookup: TileLookup): Int {
     when lookup {
-        .Tile(index, flags, tint) -> { return flags }
-        else -> { return 0 }
+        .Tile(index, flags, tint) { return flags }
+        else { return 0 }
     }
     return 0
 }
@@ -247,8 +247,8 @@ func tileLookupFlags(lookup: TileLookup): Int {
 /** The packed tint of [lookup], or [tileTintNone] when it holds no tile. */
 func tileLookupTint(lookup: TileLookup): Int {
     when lookup {
-        .Tile(index, flags, tint) -> { return tint }
-        else -> { return tileTintNone }
+        .Tile(index, flags, tint) { return tint }
+        else { return tileTintNone }
     }
     return tileTintNone
 }
@@ -256,8 +256,8 @@ func tileLookupTint(lookup: TileLookup): Int {
 /** True when [lookup] found a tile. */
 func tileLookupPresent(lookup: TileLookup): Bool {
     when lookup {
-        .Tile(index, flags, tint) -> { return true }
-        else -> { return false }
+        .Tile(index, flags, tint) { return true }
+        else { return false }
     }
     return false
 }
@@ -265,8 +265,8 @@ func tileLookupPresent(lookup: TileLookup): Bool {
 /** True when [lookup] addressed a cell outside the map. */
 func tileLookupOffMap(lookup: TileLookup): Bool {
     when lookup {
-        .OutOfBounds() -> { return true }
-        else -> { return false }
+        .OutOfBounds() { return true }
+        else { return false }
     }
     return false
 }
@@ -407,9 +407,9 @@ func intMax(a: Int, b: Int): Int = if a > b then a else b
 
 func intClamp(value: Int, low: Int, high: Int): Int {
     return when {
-        value < low -> low
-        value > high -> high
-        else -> value
+        value < low then low
+        value > high then high
+        else value
     }
 }
 
@@ -424,9 +424,9 @@ func realMax(a: Double, b: Double): Double = if a > b then a else b
 
 func realClamp(value: Double, low: Double, high: Double): Double {
     return when {
-        value < low -> low
-        value > high -> high
-        else -> value
+        value < low then low
+        value > high then high
+        else value
     }
 }
 
@@ -663,17 +663,17 @@ impl WorldRect {
  */
 func anchorFraction(anchor: TilemapAnchor): WorldPos {
     when anchor {
-        .Origin() -> { return WorldPos(0.0, 0.0) }
-        .TopLeft() -> { return WorldPos(0.0, 0.0) }
-        .TopCenter() -> { return WorldPos(0.5, 0.0) }
-        .TopRight() -> { return WorldPos(1.0, 0.0) }
-        .CenterLeft() -> { return WorldPos(0.0, 0.5) }
-        .Center() -> { return WorldPos(0.5, 0.5) }
-        .CenterRight() -> { return WorldPos(1.0, 0.5) }
-        .BottomLeft() -> { return WorldPos(0.0, 1.0) }
-        .BottomCenter() -> { return WorldPos(0.5, 1.0) }
-        .BottomRight() -> { return WorldPos(1.0, 1.0) }
-        .Custom(x, y) -> { return WorldPos(x, y) }
+        .Origin() { return WorldPos(0.0, 0.0) }
+        .TopLeft() { return WorldPos(0.0, 0.0) }
+        .TopCenter() { return WorldPos(0.5, 0.0) }
+        .TopRight() { return WorldPos(1.0, 0.0) }
+        .CenterLeft() { return WorldPos(0.0, 0.5) }
+        .Center() { return WorldPos(0.5, 0.5) }
+        .CenterRight() { return WorldPos(1.0, 0.5) }
+        .BottomLeft() { return WorldPos(0.0, 1.0) }
+        .BottomCenter() { return WorldPos(0.5, 1.0) }
+        .BottomRight() { return WorldPos(1.0, 1.0) }
+        .Custom(x, y) { return WorldPos(x, y) }
     }
     return .(0.0, 0.0)
 }
@@ -681,8 +681,8 @@ func anchorFraction(anchor: TilemapAnchor): WorldPos {
 /** False only for [TilemapAnchor.Origin], which leaves the lattice unshifted. */
 func anchorShifts(anchor: TilemapAnchor): Bool {
     when anchor {
-        .Origin() -> { return false }
-        else -> { return true }
+        .Origin() { return false }
+        else { return true }
     }
     return true
 }

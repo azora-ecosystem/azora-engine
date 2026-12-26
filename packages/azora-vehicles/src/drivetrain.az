@@ -77,9 +77,9 @@ func engineTorque(train: DrivetrainSpec&, rpm: Double, throttle: Double): Double
 /** Gearbox and final drive together for [gear]: negative in reverse, 0 in neutral. */
 func overallRatio(train: DrivetrainSpec&, gear: Int): Double {
     return when {
-        gear == -1 -> -train.reverse * train.finalDrive
-        gear < 1 || gear > train.ratios.size -> 0.0
-        else -> train.ratios[gear - 1] * train.finalDrive
+        gear == -1 then -train.reverse * train.finalDrive
+        gear < 1 || gear > train.ratios.size then 0.0
+        else train.ratios[gear - 1] * train.finalDrive
     }
 }
 
@@ -103,9 +103,9 @@ func nextGear(train: DrivetrainSpec&, gear: Int, rpm: Double, throttle: Double, 
     if gearAge < train.holdTime then return gear
     fin up = upShiftRpm(train, throttle)
     return when {
-        gear < train.ratios.size && rpm > up -> gear + 1
-        gear > 1 && rpm < up * train.downShare -> gear - 1
-        else -> gear
+        gear < train.ratios.size && rpm > up then gear + 1
+        gear > 1 && rpm < up * train.downShare then gear - 1
+        else gear
     }
 }
 

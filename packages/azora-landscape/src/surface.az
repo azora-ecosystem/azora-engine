@@ -201,9 +201,9 @@ func meshNode(field: Field&, a: Int, b: Int, c: Int, room: NodeRoom&): SurfaceMe
         min(nodeCells, field.cellsZ - k0)])
     for axis: Int in 0..<3 {
         fin cells = when axis {
-            0 -> field.cellsX
-            1 -> field.cellsY
-            else -> field.cellsZ
+            0 then field.cellsX
+            1 then field.cellsY
+            else field.cellsZ
         }
         node.last.add(node.end[axis] + (if node.first[axis] + node.end[axis] < cells then 1 else 0))
     }
@@ -336,9 +336,9 @@ func placeVertex(mesh: SurfaceMesh!, field: Field&, samples: Short^, at: Int, i:
 
 /** How far it is from [at], in cell [cell] of a row of [cells], to the end of the row; 0 in all but the outermost. */
 func toEnd(cell: Int, cells: Int, at: Double): Double = when {
-    cell == 0 -> -at
-    cell == cells - 1 -> 1.0 - at
-    else -> 0.0
+    cell == 0 then -at
+    cell == cells - 1 then 1.0 - at
+    else 0.0
 }
 
 /** Where along the edge from sample [at] the surface crosses it, 0 to 1; -1 if it does not. */
@@ -409,9 +409,9 @@ func addHems(mesh: SurfaceMesh!, samples: Short^, slots: Int^, axis: Int, node: 
 }
 
 func strideOf(axis: Int, side: Int): Int = when axis {
-    0 -> 1
-    1 -> side
-    else -> side * side
+    0 then 1
+    1 then side
+    else side * side
 }
 
 /** A strip from the edge between the vertices of two cells, [depth] into the ground, seen from both sides. */

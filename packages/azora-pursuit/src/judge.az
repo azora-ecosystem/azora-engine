@@ -113,11 +113,11 @@ func judge(world: World!, quarry: Entity, rules: Chase, watchers: Array<Entity>)
         else max(now.heat - rules.cooling * step, 0.0)
     world.insert(quarry, now.clone())
     when now.stage {
-        .Free -> if rules.begins && now.seenBy.isValid then startChase(world, quarry)
-        .Chased -> if known then hold(world, quarry, rules, watchers, place, step) else lose(world, quarry)
-        .Hidden -> if known then find(world, quarry) else if now.unseen >= rules.escapeTime then letAway(world, quarry)
-        .Caught -> {}
-        .Away -> if now.since >= rules.truce then world.edit<Quarry>(quarry).become(.Free)
+        .Free then if rules.begins && now.seenBy.isValid then startChase(world, quarry)
+        .Chased then if known then hold(world, quarry, rules, watchers, place, step) else lose(world, quarry)
+        .Hidden then if known then find(world, quarry) else if now.unseen >= rules.escapeTime then letAway(world, quarry)
+        .Caught {}
+        .Away then if now.since >= rules.truce then world.edit<Quarry>(quarry).become(.Free)
     }
     reachLevel(world, quarry)
 }

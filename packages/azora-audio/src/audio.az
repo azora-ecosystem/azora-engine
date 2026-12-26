@@ -39,9 +39,9 @@ enum SceneWave {
 }
 
 func clamp(value: Double, lo: Double, hi: Double): Double = when {
-    value < lo -> lo
-    value > hi -> hi
-    else -> value
+    value < lo then lo
+    value > hi then hi
+    else value
 }
 
 /** The 44-byte header of a mono 16-bit PCM WAVE file whose samples take [dataSize] bytes. */
@@ -79,10 +79,10 @@ func pokeSample(bytes: Long, frame: Int, value: Double) {
 func soundtrackSample(frame: Int): Double {
     fin t = (frame as Double) / (sampleRate as Double)
     fin root: Double = when (frame / (sampleRate * 2)) % 4 {
-        1 -> 65.41
-        2 -> 73.42
-        3 -> 49.0
-        else -> 55.0
+        1 then 65.41
+        2 then 73.42
+        3 then 49.0
+        else 55.0
     }
     fin chord = sin(t * PI * 2.0 * root) * 0.34 + sin(t * PI * 2.0 * root * 1.5) * 0.18 + sin(t * PI * 2.0 * root * 2.0) * 0.11
     fin beatFrame = frame % (sampleRate / 2)
@@ -109,9 +109,9 @@ func crashSample(frame: Int, frameCount: Int): Double {
 /** An AVAudioPlayer holding [wave] rendered to PCM, or 0. */
 func wavePlayer(wave: SceneWave): Long {
     fin frameCount = when wave {
-        .Soundtrack -> sampleRate * 8
-        .Crash -> (sampleRate * 45) / 100
-        .Engine -> sampleRate
+        .Soundtrack then sampleRate * 8
+        .Crash then (sampleRate * 45) / 100
+        .Engine then sampleRate
     }
     fin dataSize = frameCount * 2
     fin totalSize = dataSize + 44
@@ -119,9 +119,9 @@ func wavePlayer(wave: SceneWave): Long {
     pokeWaveHeader(bytes, dataSize)
     for frame in 0..<frameCount {
         fin sample = when wave {
-            .Soundtrack -> soundtrackSample(frame)
-            .Engine -> engineSample(frame)
-            .Crash -> crashSample(frame, frameCount)
+            .Soundtrack then soundtrackSample(frame)
+            .Engine then engineSample(frame)
+            .Crash then crashSample(frame, frameCount)
         }
         pokeSample(bytes, frame, sample)
     }

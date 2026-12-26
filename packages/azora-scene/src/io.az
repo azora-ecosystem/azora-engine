@@ -69,8 +69,8 @@ func setExternalComponent(world: World!, entity: Entity, name: String, text: Str
     if text != "" {
         fin decoded = decodeSerialValue(text, serializerOptions()) catch SerialValue.Null
         when decoded {
-            .Object(fields) -> {}
-            else -> return false
+            .Object(fields) {}
+            else return false
         }
     }
     let components = ensureStorage<ExternalSceneComponents>(world)
@@ -96,11 +96,11 @@ func azonText(text: String): String {
     while index < length {
         fin ch = charAt(text, index)
         when ch {
-            '"' -> { escaped = "${escaped}\\\"" }
-            '\\' -> { escaped = "${escaped}\\\\" }
-            '\n' -> { escaped = "${escaped}\\n" }
-            '\t' -> { escaped = "${escaped}\\t" }
-            else -> { escaped = "${escaped}${ch}" }
+            '"' { escaped = "${escaped}\\\"" }
+            '\\' { escaped = "${escaped}\\\\" }
+            '\n' { escaped = "${escaped}\\n" }
+            '\t' { escaped = "${escaped}\\t" }
+            else { escaped = "${escaped}${ch}" }
         }
         index++
     }
@@ -207,10 +207,10 @@ func serialNumberOr(value: SerialValue&, fallback: Double): Double = serialAsRea
 /** Element [index] of the array [value] as a number, or [fallback]. */
 func serialElementOr(value: SerialValue&, index: Int, fallback: Double): Double {
     when value {
-        .Array(elements) -> {
+        .Array(elements) {
             return if index < elements.size then serialAsReal(elements[index]) catch fallback else fallback
         }
-        else -> return fallback
+        else return fallback
     }
 }
 
@@ -231,7 +231,7 @@ func readComponents(world: World!, entity: Entity, components: List<SerialField>
             recognized.add(components[at].name)
             var value = C()
             when components[at].value {
-                .Object(fields) -> {
+                .Object(fields) {
                     // The expanded inline branches share this scope.
                     var slot = -1
                     inline for f in reflect<C>.fields {
@@ -281,7 +281,7 @@ func readComponents(world: World!, entity: Entity, components: List<SerialField>
                         }
                     }
                 }
-                else -> { }
+                else { }
             }
             storageInsert<C>(ensureStorage(world), entity, take value)
         }
@@ -300,11 +300,11 @@ func cellGroundRecord(components: List<SerialField>&): Bool {
     fin at = memberIndex(components, "PluginObject")
     if at >= 0 {
         when components[at].value {
-            .Object(fields) -> {
+            .Object(fields) {
                 fin plugin = memberIndex(fields, "plugin")
                 if plugin >= 0 then return (serialAsText(fields[plugin].value) catch "") == "azora.flex-landscape"
             }
-            else -> { }
+            else { }
         }
     }
     return false
@@ -338,17 +338,17 @@ func readSceneInto(world: World!, text: String, spawned: Array<Entity>!, content
     fin first = spawned.size
     var parents: Array<Int> = []
     when root {
-        .Object(members) -> {
+        .Object(members) {
             fin format = memberIndex(members, "format")
             fin list = memberIndex(members, "entities")
             if format < 0 || list < 0 then return -1
             if (serialAsText(members[format].value) catch "") != "azora-scene" then return -1
             when members[list].value {
-                .Array(records) -> {
+                .Array(records) {
                     var index = 0
                     while index < records.size {
                         when records[index] {
-                            .Object(fields) -> {
+                            .Object(fields) {
                                 fin entity = world.spawn()
                                 spawned.add(entity)
                                 fin parentAt = memberIndex(fields, "parent")
@@ -356,20 +356,20 @@ func readSceneInto(world: World!, text: String, spawned: Array<Entity>!, content
                                 fin componentsAt = memberIndex(fields, "components")
                                 if componentsAt >= 0 {
                                     when fields[componentsAt].value {
-                                        .Object(components) -> readComponents(world, entity, components, contentOnly)
-                                        else -> { }
+                                        .Object(components) then readComponents(world, entity, components, contentOnly)
+                                        else { }
                                     }
                                 }
                             }
-                            else -> { }
+                            else { }
                         }
                         index++
                     }
                 }
-                else -> return -1
+                else return -1
             }
         }
-        else -> return -1
+        else return -1
     }
     for index: Int in 0..<parents.size {
         fin parent = parents[index]

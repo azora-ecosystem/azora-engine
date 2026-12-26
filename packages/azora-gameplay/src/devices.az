@@ -47,18 +47,18 @@ pack WindowHands {
 
 impl ActionSource for WindowHands {
     func &.strength(binding: Binding&): Double = when binding.control {
-        .Key -> fully(self.window.keyDown(binding.code as? KeyCode ?? .Escape))
-        .Mouse -> fully(self.window.mouseDown(binding.code as? MouseButton ?? .Left))
-        .Wheel -> if binding.code == 0 then self.window.scrollX() else self.window.scrollY()
-        .Pointer -> if binding.code == 0 then self.movedX else self.movedY
-        .Touch -> fully(self.window.touchIn(
+        .Key then fully(self.window.keyDown(binding.code as? KeyCode ?? .Escape))
+        .Mouse then fully(self.window.mouseDown(binding.code as? MouseButton ?? .Left))
+        .Wheel then if binding.code == 0 then self.window.scrollX() else self.window.scrollY()
+        .Pointer then if binding.code == 0 then self.movedX else self.movedY
+        .Touch then fully(self.window.touchIn(
             binding.x * self.window.width()
             binding.y * self.window.height()
             binding.width * self.window.width()
             binding.height * self.window.height()
         ))
         // The window reads no gamepads yet.
-        .Button, .Stick -> 0.0
+        .Button, .Stick then 0.0
     }
 }
 

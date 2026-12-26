@@ -42,15 +42,15 @@ pack Point derives Clone {
 }
 
 func clampReal(value: Double, low: Double, high: Double): Double = when {
-    value < low -> low
-    value > high -> high
-    else -> value
+    value < low then low
+    value > high then high
+    else value
 }
 
 func clampInt(value: Int, low: Int, high: Int): Int = when {
-    value < low -> low
-    value > high -> high
-    else -> value
+    value < low then low
+    value > high then high
+    else value
 }
 
 func length(x: Double, y: Double, z: Double): Double = sqrt(x * x + y * y + z * z)
@@ -119,9 +119,9 @@ impl Field {
     func &.units(i: Int, j: Int, k: Int): Int {
         fin block = self.blockAt(i >> 4, j >> 4, k >> 4)
         return when block {
-            airBlock -> landBand
-            earthBlock -> -landBand
-            else -> blockData(block)[(i & 15) + 16 * ((j & 15) + 16 * (k & 15))] as Int
+            airBlock then landBand
+            earthBlock then -landBand
+            else blockData(block)[(i & 15) + 16 * ((j & 15) + 16 * (k & 15))] as Int
         }
     }
 

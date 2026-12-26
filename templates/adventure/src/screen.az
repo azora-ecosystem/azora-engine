@@ -44,11 +44,11 @@ func runMenu(frame: Game!, message: ResMut<Message>) {
     fin state = borrowResource<Session>(world).state
     if state == .Paused || state == .Completed {
         when frame.action {
-            MenuAction.Resume.value -> togglePause(world)
-            MenuAction.Save.value -> message.edit().say(if saveGame(world, savePath) then "Saved" else "Could not save")
-            MenuAction.Load.value -> message.edit().say(loadRun(world))
-            MenuAction.StartOver.value -> startOver(world)
-            MenuAction.Quit.value -> frame.window.quit()
+            MenuAction.Resume.value then togglePause(world)
+            MenuAction.Save.value then message.edit().say(if saveGame(world, savePath) then "Saved" else "Could not save")
+            MenuAction.Load.value then message.edit().say(loadRun(world))
+            MenuAction.StartOver.value then startOver(world)
+            MenuAction.Quit.value then frame.window.quit()
         }
         editResource<Actions>(world).closeLayer(.Menu)
         if borrowResource<Session>(world).state == .Paused then editResource<Actions>(world).openLayer(.Menu)
@@ -130,13 +130,13 @@ react func drawScreen(frame: Game!, ui: Anchor, message: Res<Message>) {
     fin session = borrowResource<Session>(world).clone()
     using ui {
         when session.state {
-            .Paused -> Menu(
+            .Paused then Menu(
                 "Paused"
                 if message.value.left > 0.0 then message.value.text else "WASD move · Shift run · Space jump"
                 true
             )
-            .Completed -> Menu("Well driven!", "In ${formatDecimal(session.played, 1)} seconds", false)
-            else -> Status(world, promptFor(world, message.value))
+            .Completed then Menu("Well driven!", "In ${formatDecimal(session.played, 1)} seconds", false)
+            else Status(world, promptFor(world, message.value))
         }
     }
 }

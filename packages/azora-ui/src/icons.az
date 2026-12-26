@@ -54,7 +54,7 @@ func loadIconAtlas(app: App&, world: World!, imagePath: String, index: String): 
     fin root = decodeSerialValue(index, serializerOptions()) catch SerialValue.Null
     var atlas: IconAtlas = .()
     when root {
-        .Object(fields) -> {
+        .Object(fields) {
             atlas.cell = iconNumber(fields, "cell", 64)
             atlas.columns = iconNumber(fields, "columns", 16)
             atlas.width = iconNumber(fields, "width", 0)
@@ -62,18 +62,18 @@ func loadIconAtlas(app: App&, world: World!, imagePath: String, index: String): 
             fin listAt = iconMember(fields, "icons")
             if listAt >= 0 {
                 when fields[listAt].value {
-                    .Array(items) -> {
+                    .Array(items) {
                         var item = 0
                         while item < items.size {
                             atlas.names.add(serialAsText(items[item]) catch "")
                             item++
                         }
                     }
-                    else -> { }
+                    else { }
                 }
             }
         }
-        else -> { return false }
+        else { return false }
     }
     fin image = app.loadImage(imagePath)
     if image.texture == 0 then return false

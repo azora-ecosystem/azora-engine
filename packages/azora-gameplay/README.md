@@ -68,10 +68,10 @@ Whoever steers writes a `CharacterIntent` before `MoveCharacters`: a player's ke
 ```azora
 saveGame(world, "Saves/slot-1.azon")
 when loadGame(world, "Saves/slot-1.azon") {
-    .Loaded, .Waiting -> message.edit().say("Loaded")
-    .Missing -> message.edit().say("Nothing is saved yet")
-    .Damaged -> message.edit().say("The save is damaged")
-    else -> message.edit().say("The save is from another version")
+    .Loaded, .Waiting then message.edit().say("Loaded")
+    .Missing then message.edit().say("Nothing is saved yet")
+    .Damaged then message.edit().say("The save is damaged")
+    else message.edit().say("The save is from another version")
 }
 ```
 

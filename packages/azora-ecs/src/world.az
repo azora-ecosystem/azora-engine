@@ -458,13 +458,13 @@ impl World {
                 continue
             }
             when log.kinds[i] {
-                .Insert -> storageGive<Any>(self.storageNow(place), entity, alive)
-                .Remove -> if alive && self.storages[place].present.has(entity.id) {
+                .Insert then storageGive<Any>(self.storageNow(place), entity, alive)
+                .Remove then if alive && self.storages[place].present.has(entity.id) {
                     if self.storages[place].leaving.count == 0 then closing.add(place)
                     self.storages[place].leaving.add(entity.id)
                 }
-                .Attach -> if alive then self.attach(entity, log.parents[place])
-                else -> {}
+                .Attach then if alive then self.attach(entity, log.parents[place])
+                else {}
             }
         }
         self.close(closing)

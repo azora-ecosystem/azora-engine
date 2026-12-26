@@ -234,24 +234,24 @@ func physicsSettings(): PhysicsSettings {
  */
 func inverseMassFor(kind: RigidBodyKind, mass: Double): Double {
     return when kind {
-        .Dynamic -> if mass > 0.0 then 1.0 / mass else 0.0
-        else -> 0.0
+        .Dynamic then if mass > 0.0 then 1.0 / mass else 0.0
+        else 0.0
     }
 }
 
 /** True when [kind] is moved by the solver rather than by the game. */
 func kindIsSimulated(kind: RigidBodyKind): Bool {
     return when kind {
-        .Dynamic -> true
-        else -> false
+        .Dynamic then true
+        else false
     }
 }
 
 /** True when [kind] pushes other bodies but is never pushed itself. */
 func kindIsImmovable(kind: RigidBodyKind): Bool {
     return when kind {
-        .Dynamic -> false
-        else -> true
+        .Dynamic then false
+        else true
     }
 }
 
@@ -263,10 +263,10 @@ func kindIsImmovable(kind: RigidBodyKind): Bool {
  */
 func forceScale(mode: ForceMode, inverseMass: Double, dt: Double): Double {
     return when mode {
-        .Force -> inverseMass * dt
-        .Acceleration -> dt
-        .Impulse -> inverseMass
-        .VelocityChange -> 1.0
+        .Force then inverseMass * dt
+        .Acceleration then dt
+        .Impulse then inverseMass
+        .VelocityChange then 1.0
     }
 }
 
@@ -300,9 +300,9 @@ func wake(sleep: Sleeping) {
 
 func realClamp01(value: Double): Double {
     return when true {
-        value < 0.0 -> 0.0
-        value > 1.0 -> 1.0
-        else -> value
+        value < 0.0 then 0.0
+        value > 1.0 then 1.0
+        else value
     }
 }
 
@@ -316,9 +316,9 @@ func absReal(value: Double): Double = if value < 0.0 then -value else value
 
 func realSign(value: Double): Double {
     return when true {
-        value > 0.0 -> 1.0
-        value < 0.0 -> -1.0
-        else -> 0.0
+        value > 0.0 then 1.0
+        value < 0.0 then -1.0
+        else 0.0
     }
 }
 
@@ -328,9 +328,9 @@ func clampTimestep(dt: Double, settings: PhysicsSettings): Double = realClampTo(
 /** The number of substeps [settings] asks for, held to a sane range. */
 func substepCount(settings: PhysicsSettings): Int {
     return when true {
-        settings.substeps < 1 -> 1
-        settings.substeps > 16 -> 16
-        else -> settings.substeps
+        settings.substeps < 1 then 1
+        settings.substeps > 16 then 16
+        else settings.substeps
     }
 }
 

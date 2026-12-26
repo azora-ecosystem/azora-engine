@@ -353,10 +353,10 @@ enum Route { Menu, Playing, Paused, GameOver }
 func App(nav: mut res NavBackStack<Route>): View {
     return NavHost(nav) { route ->                 // NavContent<Route>
         when route {
-            .Menu     -> MenuScreen(onPlay: { nav.replace(.Playing) })
-            .Playing  -> GameScreen()               // hosts the ECS viewport + HUD
-            .Paused   -> PauseOverlay(onResume: { nav.pop() })
-            .GameOver -> GameOverScreen(onRetry: { nav.replace(.Playing) })
+            .Menu     then MenuScreen(onPlay: { nav.replace(.Playing) })
+            .Playing  then GameScreen()               // hosts the ECS viewport + HUD
+            .Paused   then PauseOverlay(onResume: { nav.pop() })
+            .GameOver then GameOverScreen(onRetry: { nav.replace(.Playing) })
         }
     }
 }
@@ -651,10 +651,10 @@ func ScorePopup(scored: res EventQueue<Scored>): View {
 func App(nav: mut res NavBackStack<Route>): View {
     return NavHost(nav) { route ->
         when route {
-            .Menu     -> MenuScreen(onPlay: { nav.replace(.Playing) })
-            .Playing  -> GameScreen()
-            .Paused   -> PauseOverlay(onResume: { nav.pop() })
-            .GameOver -> GameOverScreen(onRetry: { nav.replace(.Playing) })
+            .Menu     then MenuScreen(onPlay: { nav.replace(.Playing) })
+            .Playing  then GameScreen()
+            .Paused   then PauseOverlay(onResume: { nav.pop() })
+            .GameOver then GameOverScreen(onRetry: { nav.replace(.Playing) })
         }
     }
 }

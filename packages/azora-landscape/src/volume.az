@@ -36,7 +36,7 @@ func landHeader(text: String, mark: String): LandFile {
     if at < 0 then return take land
     fin root = decodeSerialValue("${substring(text, 0, at)}${mark}]}", serializerOptions()) catch SerialValue.Null
     when root {
-        .Object(fields) -> {
+        .Object(fields) {
             fin cells = intsAt(fields, "cells")
             fin origin = realsAt(fields, "origin")
             fin cell = realAt(fields, "cell", 1.0)
@@ -49,7 +49,7 @@ func landHeader(text: String, mark: String): LandFile {
             land.name = textAt(fields, "name", "Flex Landscape")
             land.id = intAt(fields, "id", 0)
         }
-        else -> { }
+        else { }
     }
     return take land
 }
@@ -172,14 +172,14 @@ func intsAt(fields: List<SerialField>&, name: String): Array<Int> {
     fin at = memberAt(fields, name)
     if at < 0 then return numbers
     when fields[at].value {
-        .Array(items) -> {
+        .Array(items) {
             var index = 0
             while index < items.size {
                 numbers.add(serialAsInt(items[index]) catch 0)
                 index++
             }
         }
-        else -> { }
+        else { }
     }
     return numbers
 }
@@ -189,14 +189,14 @@ func realsAt(fields: List<SerialField>&, name: String): Array<Double> {
     fin at = memberAt(fields, name)
     if at < 0 then return numbers
     when fields[at].value {
-        .Array(items) -> {
+        .Array(items) {
             var index = 0
             while index < items.size {
                 numbers.add(serialAsReal(items[index]) catch 0.0)
                 index++
             }
         }
-        else -> { }
+        else { }
     }
     return numbers
 }
@@ -206,8 +206,8 @@ func pointAt(fields: List<SerialField>&, name: String): Point {
     fin at = memberAt(fields, name)
     if at < 0 then return .()
     return when fields[at].value {
-        .Object(xyz) -> Point(realAt(xyz, "x", 0.0), realAt(xyz, "y", 0.0), realAt(xyz, "z", 0.0))
-        else -> Point()
+        .Object(xyz) then Point(realAt(xyz, "x", 0.0), realAt(xyz, "y", 0.0), realAt(xyz, "z", 0.0))
+        else Point()
     }
 }
 
@@ -216,8 +216,8 @@ func settingAt(fields: List<SerialField>&, object: String, name: String, fallbac
     fin at = memberAt(fields, object)
     if at < 0 then return fallback
     return when fields[at].value {
-        .Object(inner) -> realAt(inner, name, fallback)
-        else -> fallback
+        .Object(inner) then realAt(inner, name, fallback)
+        else fallback
     }
 }
 
@@ -297,11 +297,11 @@ test "samples of every kind come back to the last bit" {
             fin z = i / 256
             fin noise = (mixed(i as Long, kind as Long) & 65535) as Int
             data[i] = (when kind {
-                0 -> y * 4096 - 30000 + x * 700 - z * 311
-                1 -> clampInt((y - 7) * 4000 + (noise & 255), -landBand, landBand)
-                2 -> noise - 32768
-                3 -> if (noise & 1) == 0 then 32767 else -32768
-                else -> landBand
+                0 then y * 4096 - 30000 + x * 700 - z * 311
+                1 then clampInt((y - 7) * 4000 + (noise & 255), -landBand, landBand)
+                2 then noise - 32768
+                3 then if (noise & 1) == 0 then 32767 else -32768
+                else landBand
             }) as Short
         }
         fin used = packBlock(data, bytes)

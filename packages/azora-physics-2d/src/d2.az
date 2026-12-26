@@ -289,9 +289,9 @@ func colliderAsSensor(collider: Collider2D): Collider2D {
 func colliderBounds(collider: Collider2D, position: Vec2): Aabb2D {
     fin center = position + collider.offset
     fin half = when collider.shape {
-        .Box -> collider.halfExtents
-        .Circle -> Vec2(collider.radius, collider.radius)
-        else -> Vec2(collider.radius, collider.halfExtents.y + collider.radius)
+        .Box then collider.halfExtents
+        .Circle then Vec2(collider.radius, collider.radius)
+        else Vec2(collider.radius, collider.halfExtents.y + collider.radius)
     }
     return .(center.x - half.x, center.y - half.y, center.x + half.x, center.y + half.y)
 }
@@ -319,8 +319,8 @@ func rigidBody2d(kind: RigidBodyKind, collider: Collider2D, mass: Double = 1.0, 
  */
 func inertiaOf(collider: Collider2D, mass: Double): Double {
     return when collider.shape {
-        .Circle -> realMaxOf(0.5 * mass * collider.radius * collider.radius, 0.000001)
-        else -> {
+        .Circle then realMaxOf(0.5 * mass * collider.radius * collider.radius, 0.000001)
+        else {
             fin w = collider.halfExtents.x * 2.0
             fin h = collider.halfExtents.y * 2.0
             realMaxOf(mass * (w * w + h * h) / 12.0, 0.000001)
@@ -405,15 +405,15 @@ func colliderContact(
     fin sensor = colliderA.sensor || colliderB.sensor
 
     fin found = when colliderA.shape {
-        .Circle -> when colliderB.shape {
-            .Circle -> circleContact(centerA, colliderA.radius, centerB, colliderB.radius)
-            else -> circleBoxContact(centerA, colliderA.radius, centerB, boxHalfOf(colliderB))
+        .Circle then when colliderB.shape {
+            .Circle then circleContact(centerA, colliderA.radius, centerB, colliderB.radius)
+            else circleBoxContact(centerA, colliderA.radius, centerB, boxHalfOf(colliderB))
         }
-        else -> when colliderB.shape {
-            .Circle -> flipOverlap(
+        else when colliderB.shape {
+            .Circle then flipOverlap(
                 circleBoxContact(centerB, colliderB.radius, centerA, boxHalfOf(colliderA))
             )
-            else -> boxContact(centerA, boxHalfOf(colliderA), centerB, boxHalfOf(colliderB))
+            else boxContact(centerA, boxHalfOf(colliderA), centerB, boxHalfOf(colliderB))
         }
     }
     return markSensor(found, sensor)
@@ -422,44 +422,44 @@ func colliderContact(
 /** The box half-extents a collider is treated as for a box-vs-box test. */
 func boxHalfOf(collider: Collider2D&): Vec2 {
     return when collider.shape {
-        .Capsule -> Vec2(collider.radius, collider.halfExtents.y + collider.radius)
-        else -> collider.halfExtents
+        .Capsule then Vec2(collider.radius, collider.halfExtents.y + collider.radius)
+        else collider.halfExtents
     }
 }
 
 /** [overlap] with its normal reversed, for a test performed the other way round. */
 func flipOverlap(overlap: Overlap2D&): Overlap2D {
     return when overlap {
-        .Touching(contact) -> Overlap2D.Touching(
+        .Touching(contact) then Overlap2D.Touching(
             Contact2D(contact.normal.scale(-1.0), contact.point, contact.penetration, contact.sensor)
         )
-        else -> Overlap2D.Separate
+        else Overlap2D.Separate
     }
 }
 
 /** [overlap] tagged as a sensor contact. */
 func markSensor(overlap: Overlap2D&, sensor: Bool): Overlap2D {
     return when overlap {
-        .Touching(contact) -> Overlap2D.Touching(
+        .Touching(contact) then Overlap2D.Touching(
             Contact2D(contact.normal, contact.point, contact.penetration, sensor)
         )
-        else -> Overlap2D.Separate
+        else Overlap2D.Separate
     }
 }
 
 /** True when [overlap] found a contact. */
 func overlapTouching(overlap: Overlap2D&): Bool {
     return when overlap {
-        .Touching(contact) -> true
-        else -> false
+        .Touching(contact) then true
+        else false
     }
 }
 
 /** The contact of [overlap], or a zero contact when the shapes were apart. */
 func overlapContact(overlap: Overlap2D): Contact2D {
     return when overlap {
-        .Touching(contact) -> contact
-        else -> Contact2D(Vec2(0.0, 0.0), Vec2(0.0, 0.0), 0.0, false)
+        .Touching(contact) then contact
+        else Contact2D(Vec2(0.0, 0.0), Vec2(0.0, 0.0), 0.0, false)
     }
 }
 
@@ -524,24 +524,24 @@ func sweepBox(moving: Aabb2D, motion: Vec2, target: Aabb2D): Sweep2D {
 /** True when [sweep] was interrupted. */
 func sweepBlocked(sweep: Sweep2D&): Bool {
     return when sweep {
-        .Blocked(t, normal, point) -> true
-        else -> false
+        .Blocked(t, normal, point) then true
+        else false
     }
 }
 
 /** The safe fraction of the motion [sweep] permits. */
 func sweepFraction(sweep: Sweep2D&): Double {
     return when sweep {
-        .Blocked(t, normal, point) -> t
-        else -> 1.0
+        .Blocked(t, normal, point) then t
+        else 1.0
     }
 }
 
 /** The surface normal [sweep] struck, or zero. */
 func sweepNormal(sweep: Sweep2D&): Vec2 {
     return when sweep {
-        .Blocked(t, normal, point) -> normal
-        else -> Vec2(0.0, 0.0)
+        .Blocked(t, normal, point) then normal
+        else Vec2(0.0, 0.0)
     }
 }
 
@@ -553,24 +553,24 @@ func sweepNormal(sweep: Sweep2D&): Vec2 {
  */
 func rayBox(origin: Vec2, direction: Vec2, target: Aabb2D): RayHit2D {
     return when sweepBox(.(origin.x, origin.y, origin.x, origin.y), direction, target) {
-        .Blocked(t, normal, point) -> RayHit2D.Hit(t, normal, origin + direction.scale(t))
-        else -> RayHit2D.Miss
+        .Blocked(t, normal, point) then RayHit2D.Hit(t, normal, origin + direction.scale(t))
+        else RayHit2D.Miss
     }
 }
 
 /** True when [hit] met something. */
 func rayHit(hit: RayHit2D): Bool {
     return when hit {
-        .Hit(t, normal, point) -> true
-        else -> false
+        .Hit(t, normal, point) then true
+        else false
     }
 }
 
 /** The fraction of the ray travelled before the hit, or `-1`. */
 func rayFraction(hit: RayHit2D): Double {
     return when hit {
-        .Hit(t, normal, point) -> t
-        else -> -1.0
+        .Hit(t, normal, point) then t
+        else -1.0
     }
 }
 
@@ -640,11 +640,11 @@ func resolvePenetration(
 test "box contacts resolve along the shallowest axis" {
     // Overlapping by 2 horizontally and 8 vertically: the horizontal axis wins.
     when boxContact(.(0.0, 0.0), .(5.0, 5.0), .(8.0, 2.0), .(5.0, 5.0)) {
-        .Touching(contact) -> {
+        .Touching(contact) {
             assert contact.normal.x < 0.0 && contact.normal.y == 0.0 panic "the shallowest axis must be the one resolved along"
             assert contact.penetration > 1.99 && contact.penetration < 2.01 panic "the penetration must be the overlap on that axis"
         }
-        .Separate() -> { assert false panic "overlapping boxes must report a contact" }
+        .Separate() { assert false panic "overlapping boxes must report a contact" }
     }
 
     assert !overlapTouching(boxContact(.(0.0, 0.0), .(1.0, 1.0), .(50.0, 0.0), .(1.0, 1.0))) panic "boxes far apart must not report a contact"
@@ -652,11 +652,11 @@ test "box contacts resolve along the shallowest axis" {
 
 test "circle contacts measure from the surfaces" {
     when circleContact(.(0.0, 0.0), 5.0, .(8.0, 0.0), 5.0) {
-        .Touching(contact) -> {
+        .Touching(contact) {
             assert contact.penetration > 1.99 && contact.penetration < 2.01 panic "two 5-radius circles 8 apart overlap by 2"
             assert contact.normal.x < -0.99 panic "the normal must separate A from B"
         }
-        .Separate() -> { assert false panic "overlapping circles must report a contact" }
+        .Separate() { assert false panic "overlapping circles must report a contact" }
     }
     assert !overlapTouching(circleContact(.(0.0, 0.0), 1.0, .(9.0, 0.0), 1.0)) panic "circles further apart than their radii must be separate"
     assert overlapTouching(circleContact(.(0.0, 0.0), 1.0, .(0.0, 0.0), 1.0)) panic "coincident circles must still produce a contact rather than dividing by zero"
@@ -668,11 +668,11 @@ test "a sweep stops a fast box at the first thing it meets" {
 
     // A single step of 1000 units — a hundred times the body's own width.
     when sweepBox(body, .(1000.0, 0.0), wall) {
-        .Blocked(t, normal, point) -> {
+        .Blocked(t, normal, point) {
             assert t > 0.089 && t < 0.091 panic "the box must stop where the wall is, not where it aimed"
             assert normal.x < -0.99 panic "the normal must face back along the motion"
         }
-        .Clear() -> { assert false panic "a fast box must not tunnel through a wall" }
+        .Clear() { assert false panic "a fast box must not tunnel through a wall" }
     }
 
     assert !sweepBlocked(sweepBox(body, .(0.0, 1000.0), wall)) panic "a sweep that misses the wall must be clear"
@@ -693,12 +693,12 @@ test "a sweep permits motion away from a touching surface" {
 test "rays report the face they struck" {
     fin wall = aabbAt(50.0, 0.0, 10.0, 100.0)
     when rayBox(.(0.0, 50.0), .(100.0, 0.0), wall) {
-        .Hit(t, normal, point) -> {
+        .Hit(t, normal, point) {
             assert t > 0.49 && t < 0.51 panic "the ray must hit halfway along its direction"
             assert normal.x < -0.99 panic "the normal must face the ray"
             assert point.x > 49.9 && point.x < 50.1 panic "the hit point must be on the near face"
         }
-        .Miss() -> { assert false panic "a ray into a wall must hit" }
+        .Miss() { assert false panic "a ray into a wall must hit" }
     }
     assert !rayHit(rayBox(.(0.0, 200.0), .(100.0, 0.0), wall)) panic "a ray passing above the wall must miss"
 }

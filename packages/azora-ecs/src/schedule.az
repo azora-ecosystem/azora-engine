@@ -231,22 +231,22 @@ impl SystemPlan {
         fin waited = world.totalTime - world.runs[slot].countedTime
         fin frames = world.tick - world.runs[slot].countedTick
         return when self.systems[slot].interval {
-            .EveryFrame -> 1
-            .Every(period) -> {
+            .EveryFrame then 1
+            .Every(period) {
                 // A frame longer than the interval runs the system once, not once for each it missed.
                 if waited < secondsOf(period) then return 0
                 world.runs[slot].countedTime = world.totalTime
                 1
             }
-            .EveryFrames(count) -> {
+            .EveryFrames(count) {
                 if frames < count then return 0
                 world.runs[slot].countedTick = world.tick
                 1
             }
-            .Once -> if fresh then 1 else 0
-            .After(pause) -> if fresh && waited >= secondsOf(pause) then 1 else 0
-            .AfterFrames(count) -> if fresh && frames >= count then 1 else 0
-            .Fixed(period) -> {
+            .Once then if fresh then 1 else 0
+            .After(pause) then if fresh && waited >= secondsOf(pause) then 1 else 0
+            .AfterFrames(count) then if fresh && frames >= count then 1 else 0
+            .Fixed(period) {
                 // As many as fit the time that has passed: nothing is dropped, and the rest is kept.
                 fin seconds = secondsOf(period)
                 fin steps = if seconds <= 0 then 1 else (waited / seconds) as Int
@@ -350,19 +350,19 @@ func namesListed(list: String): Array<String> {
 /** Where [phase] stands in the frame. What systems ask of each other moves none to another phase. */
 func phaseRank(phase: SystemPhase): Int
 scope return when phase {
-    .Startup -> 0
-    .PreUpdate -> 1
-    .FixedUpdate -> 2
-    .Update -> 3
-    .PostUpdate -> 4
-    .RenderSky -> 5
-    .RenderShadow -> 6
-    .RenderOpaque -> 7
-    .RenderVolumes -> 8
-    .RenderTransparent -> 9
-    .Render -> 10
-    .Audio -> 11
-    .Last -> 12
+    .Startup then 0
+    .PreUpdate then 1
+    .FixedUpdate then 2
+    .Update then 3
+    .PostUpdate then 4
+    .RenderSky then 5
+    .RenderShadow then 6
+    .RenderOpaque then 7
+    .RenderVolumes then 8
+    .RenderTransparent then 9
+    .Render then 10
+    .Audio then 11
+    .Last then 12
 }
 
 /** Whether any system of [plan] runs in [phase]. */

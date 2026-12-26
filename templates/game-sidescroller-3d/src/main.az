@@ -88,9 +88,9 @@ func playerHalf(): Vec3 = .(0.42, 0.72, 0.38)
 func freshPlayer(): Player = .(vec3Zero(), false, 0.0, 0.0, 3, 0, 0.0, 1.0)
 
 func clampReal(value: Double, lo: Double, hi: Double): Double = when {
-    value < lo -> lo
-    value > hi -> hi
-    else -> value
+    value < lo then lo
+    value > hi then hi
+    else value
 }
 
 func approach(current: Double, target: Double, amount: Double): Double =
@@ -196,7 +196,7 @@ func solvePlatforms(position: Vec3!, velocity: Vec3!, platforms: Storage<Platfor
     for i in 1..<storageLength(platforms) {
         fin platform = platforms.values[i].&
         when boxContact3d(position, playerHalf(), platform.center, platform.halfSize) {
-            .Touching(contact) -> {
+            .Touching(contact) {
                 if contact.normal.y > 0.5 && velocity.y <= 0.0 {
                     position.y += contact.penetration
                     velocity.y = 0.0
@@ -209,7 +209,7 @@ func solvePlatforms(position: Vec3!, velocity: Vec3!, platforms: Storage<Platfor
                     velocity.x = 0.0
                 }
             }
-            .Separate -> continue
+            .Separate then continue
         }
     }
     return grounded
@@ -341,9 +341,9 @@ func drawMenu(app: App!, bestScore: Int): Int {
     if bestScore > 0 then app.uiTitle("Best score  ${bestScore}", panelY + 122.0, 15.0)
     app.uiTitle("Keyboard and gamepad supported", panelY + 302.0, 12.0)
     return when {
-        app.button("PLAY", panelX + 70.0, panelY + 166.0, 280.0, 52.0) -> 1
-        app.buttonColored("QUIT", panelX + 70.0, panelY + 236.0, 280.0, 48.0, 0.38, 0.42, 0.50) -> 2
-        else -> 0
+        app.button("PLAY", panelX + 70.0, panelY + 166.0, 280.0, 52.0) then 1
+        app.buttonColored("QUIT", panelX + 70.0, panelY + 236.0, 280.0, 48.0, 0.38, 0.42, 0.50) then 2
+        else 0
     }
 }
 
@@ -357,9 +357,9 @@ func drawPause(app: App!): Int {
     app.uiRect(x, y, 360.0, 270.0, 0.035, 0.055, 0.095, 0.96)
     app.uiTitle("PAUSED", y + 34.0, 30.0)
     return when {
-        app.button("RESUME", x + 55.0, y + 104.0, 250.0, 48.0) -> 1
-        app.buttonColored("MAIN MENU", x + 55.0, y + 172.0, 250.0, 48.0, 0.38, 0.42, 0.50) -> 2
-        else -> 0
+        app.button("RESUME", x + 55.0, y + 104.0, 250.0, 48.0) then 1
+        app.buttonColored("MAIN MENU", x + 55.0, y + 172.0, 250.0, 48.0, 0.38, 0.42, 0.50) then 2
+        else 0
     }
 }
 
@@ -374,9 +374,9 @@ func drawGameOver(app: App!, score: Int, bestScore: Int): Int {
     app.uiTitle("RUN OVER", y + 34.0, 31.0)
     app.uiTitle("Score ${score}   Best ${bestScore}", y + 91.0, 17.0)
     return when {
-        app.button("RUN AGAIN", x + 65.0, y + 151.0, 280.0, 50.0) -> 1
-        app.buttonColored("MAIN MENU", x + 65.0, y + 220.0, 280.0, 48.0, 0.38, 0.42, 0.50) -> 2
-        else -> 0
+        app.button("RUN AGAIN", x + 65.0, y + 151.0, 280.0, 50.0) then 1
+        app.buttonColored("MAIN MENU", x + 65.0, y + 220.0, 280.0, 48.0, 0.38, 0.42, 0.50) then 2
+        else 0
     }
 }
 
@@ -425,7 +425,7 @@ async func main() {
                 app.applyCamera(camera)
             }
             when route {
-                .Menu -> {
+                .Menu {
                     updateEngine(audio, 0.0, 0.0, moveSpeed)
                     drawMenuScene(app, cube, session.elapsed)
                     fin action = drawMenu(app, session.bestScore)
@@ -435,7 +435,7 @@ async func main() {
                     }
                     if action == 2 || app.keyPressed(.Escape) then app.quit()
                 }
-                .Playing -> {
+                .Playing {
                     updateWalkers(walkers, dt)
                     fin alive = updatePlayer(app, player, transform, platforms, coins, walkers, score, audio, dt)
                     renderWorld(app, cube, cylinder, player, transform, platforms, coins, walkers, session)
@@ -448,7 +448,7 @@ async func main() {
                         route = .GameOver
                     }
                 }
-                .Paused -> {
+                .Paused {
                     renderWorld(app, cube, cylinder, player, transform, platforms, coins, walkers, session)
                     drawHud(app, player, score)
                     updateEngine(audio, 0.0, 0.0, moveSpeed)
@@ -457,7 +457,7 @@ async func main() {
                         route = .Playing
                     } else if action == 2 then route = .Menu
                 }
-                .GameOver -> {
+                .GameOver {
                     renderWorld(app, cube, cylinder, player, transform, platforms, coins, walkers, session)
                     updateEngine(audio, 0.0, 0.0, moveSpeed)
                     fin action = drawGameOver(app, player.score, session.bestScore)

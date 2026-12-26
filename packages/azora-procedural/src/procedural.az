@@ -163,9 +163,9 @@ func placeTowns(recipe: WorldRecipe&, plan: WorldPlan!) {
     for i: Int in 0..<total {
         fin kind = if i < recipe.cities then 2 else if i < recipe.cities + recipe.towns then 1 else 0
         fin radius = when kind {
-            2 -> random.between(1100.0, 1500.0)
-            1 -> random.between(520.0, 800.0)
-            else -> random.between(170.0, 280.0)
+            2 then random.between(1100.0, 1500.0)
+            1 then random.between(520.0, 800.0)
+            else random.between(170.0, 280.0)
         }
         for attempt: Int in 0..<60 {
             fin u = random.between(-0.62, 0.62)
@@ -332,9 +332,9 @@ func layOutTown(recipe: WorldRecipe&, plan: WorldPlan!, index: Int) {
     fin town = plan.towns[index].clone()
     var random = rng(recipe.seed, 1000 + index)
     fin spacing = when town.kind {
-        2 -> recipe.blockSize
-        1 -> recipe.blockSize * 1.25
-        else -> town.radius
+        2 then recipe.blockSize
+        1 then recipe.blockSize * 1.25
+        else town.radius
     }
     fin lines = (town.radius / spacing) as Int
     fin ax = cos(town.angle)
@@ -500,9 +500,9 @@ func worldOverviewPath(folder: String, recipe: WorldRecipe&): String =
 
 /** The road knots as a scene: a Spline Road entity at the first point, its points as children. */
 func roadKind(kind: Int): String = when kind {
-    0 -> "\"forwardLanes\": 2, \"reverseLanes\": 2, \"laneWidth\": 3.6, \"shoulder\": 1.6, \"gradingWidth\": 44"
-    1 -> "\"forwardLanes\": 1, \"reverseLanes\": 1, \"laneWidth\": 3.4, \"shoulder\": 0.9, \"gradingWidth\": 30"
-    else -> "\"forwardLanes\": 1, \"reverseLanes\": 1, \"laneWidth\": 3.2, \"shoulder\": 1.4, \"gradingWidth\": 12"
+    0 then "\"forwardLanes\": 2, \"reverseLanes\": 2, \"laneWidth\": 3.6, \"shoulder\": 1.6, \"gradingWidth\": 44"
+    1 then "\"forwardLanes\": 1, \"reverseLanes\": 1, \"laneWidth\": 3.4, \"shoulder\": 0.9, \"gradingWidth\": 30"
+    else "\"forwardLanes\": 1, \"reverseLanes\": 1, \"laneWidth\": 3.2, \"shoulder\": 1.4, \"gradingWidth\": 12"
 }
 
 func vecText(x: Double, y: Double, z: Double): String = "[${formatDecimal(x, 3)}, ${formatDecimal(y, 3)}, ${formatDecimal(z, 3)}]"
@@ -521,9 +521,9 @@ func generateWorldCell(recipe: WorldRecipe&, plan: WorldPlan&, root: String, fol
     writeTextFile("${root}/${cellScenePath(folder, recipe, column, row)}", cellScene(recipe, plan, column, row))
 
 func roadStyle(kind: Int): SplineRoad = when kind {
-    0 -> SplineRoad(forwardLanes: 2, reverseLanes: 2, laneWidth: 3.6, shoulder: 1.6, gradingWidth: 44.0)
-    1 -> SplineRoad(forwardLanes: 1, reverseLanes: 1, laneWidth: 3.4, shoulder: 0.9, gradingWidth: 30.0)
-    else -> SplineRoad(forwardLanes: 1, reverseLanes: 1, laneWidth: 3.2, shoulder: 1.4, gradingWidth: 12.0)
+    0 then SplineRoad(forwardLanes: 2, reverseLanes: 2, laneWidth: 3.6, shoulder: 1.6, gradingWidth: 44.0)
+    1 then SplineRoad(forwardLanes: 1, reverseLanes: 1, laneWidth: 3.4, shoulder: 0.9, gradingWidth: 30.0)
+    else SplineRoad(forwardLanes: 1, reverseLanes: 1, laneWidth: 3.2, shoulder: 1.4, gradingWidth: 12.0)
 }
 
 /** Writes [image] as a binary 16-bit PGM (P5, big-endian). */
@@ -607,10 +607,10 @@ func buildingRecords(scene: StringBuilder!, count: Int!, building: WorldBuilding
     fin root = sceneRecord(scene, count, -1, "\"Name\": {\"value\": \"${if building.kind == 1 then "Apartment Block" else "House"}\"}, " +
         "\"Transform\": {\"translation\": ${vecText(building.x, building.y - 0.6, building.z)}, \"rotation\": [0, ${formatDecimal(building.yaw, 2)}, 0], \"scale\": [1, 1, 1]}")
     fin wall = when {
-        building.kind == 1 -> "[${formatDecimal(0.62 + building.shade * 0.25, 3)}, ${formatDecimal(0.6 + building.shade * 0.2, 3)}, ${formatDecimal(0.56 + building.shade * 0.15, 3)}, 1]"
-        building.shade < 0.35 -> "[0.86, 0.82, 0.72, 1]"
-        building.shade < 0.7 -> "[0.9, 0.86, 0.8, 1]"
-        else -> "[0.78, 0.7, 0.58, 1]"
+        building.kind == 1 then "[${formatDecimal(0.62 + building.shade * 0.25, 3)}, ${formatDecimal(0.6 + building.shade * 0.2, 3)}, ${formatDecimal(0.56 + building.shade * 0.15, 3)}, 1]"
+        building.shade < 0.35 then "[0.86, 0.82, 0.72, 1]"
+        building.shade < 0.7 then "[0.9, 0.86, 0.8, 1]"
+        else "[0.78, 0.7, 0.58, 1]"
     }
     sceneRecord(scene, count, root, "\"Transform\": {\"translation\": ${vecText(0.0, building.height * 0.5, 0.0)}, \"rotation\": [0, 0, 0], \"scale\": ${vecText(building.width, building.height, building.depth)}}, " +
         "\"Mesh3d\": {\"shape\": \"Cube\", \"size\": 1}, \"StandardMaterial\": {\"color\": ${wall}, \"roughness\": 0.85, \"metallic\": 0, \"emission\": 0}")

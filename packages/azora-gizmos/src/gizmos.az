@@ -318,12 +318,12 @@ impl EditorCamera {
     /** Looks along [axis] (0 X, 1 Y, 2 Z), from its positive side when [positive]. */
     func !.lookAlong(axis: Int, positive: Bool) {
         when axis {
-            0 -> {
+            0 {
                 self.yaw = if positive then 90.0 else -90.0
                 self.pitch = 0.0
             }
-            1 -> { self.pitch = if positive then -89.0 else 89.0 }
-            else -> {
+            1 { self.pitch = if positive then -89.0 else 89.0 }
+            else {
                 self.yaw = if positive then 0.0 else 180.0
                 self.pitch = 0.0
             }
@@ -333,9 +333,9 @@ impl EditorCamera {
 
 func clampValue(value: Double, low: Double, high: Double): Double {
     return when {
-        value < low -> low
-        value > high -> high
-        else -> value
+        value < low then low
+        value > high then high
+        else value
     }
 }
 
@@ -525,13 +525,13 @@ inline fin handleCentre = 7
 /** The unit axis of handle [handle] (the plane's normal for a plane handle). */
 func handleAxis(handle: Int): Vec3 {
     return when handle {
-        1 -> Vec3(1.0, 0.0, 0.0)
-        2 -> Vec3(0.0, 1.0, 0.0)
-        3 -> Vec3(0.0, 0.0, 1.0)
-        4 -> Vec3(0.0, 0.0, 1.0)
-        5 -> Vec3(1.0, 0.0, 0.0)
-        6 -> Vec3(0.0, 1.0, 0.0)
-        else -> Vec3(0.0, 0.0, 0.0)
+        1 then Vec3(1.0, 0.0, 0.0)
+        2 then Vec3(0.0, 1.0, 0.0)
+        3 then Vec3(0.0, 0.0, 1.0)
+        4 then Vec3(0.0, 0.0, 1.0)
+        5 then Vec3(1.0, 0.0, 0.0)
+        6 then Vec3(0.0, 1.0, 0.0)
+        else Vec3(0.0, 0.0, 0.0)
     }
 }
 
@@ -574,9 +574,9 @@ impl TransformGizmo {
     /** The two axes spanning plane handle [handle]. */
     func &.planeAxes(handle: Int): Array<Vec3> {
         return when handle {
-            4 -> [Vec3(1.0, 0.0, 0.0), Vec3(0.0, 1.0, 0.0)]
-            5 -> [Vec3(0.0, 1.0, 0.0), Vec3(0.0, 0.0, 1.0)]
-            else -> [Vec3(1.0, 0.0, 0.0), Vec3(0.0, 0.0, 1.0)]
+            4 then [Vec3(1.0, 0.0, 0.0), Vec3(0.0, 1.0, 0.0)]
+            5 then [Vec3(0.0, 1.0, 0.0), Vec3(0.0, 0.0, 1.0)]
+            else [Vec3(1.0, 0.0, 0.0), Vec3(0.0, 0.0, 1.0)]
         }
     }
 
@@ -643,19 +643,19 @@ impl TransformGizmo {
         self.startY = y
         fin ray = camera.ray(rect, x, y)
         when {
-            handle >= 1 && handle <= 3 && self.mode != 1 -> {
+            handle >= 1 && handle <= 3 && self.mode != 1 {
                 self.startParameter = axisParameter(ray, self.origin, handleAxis(handle))
             }
-            handle >= 4 && handle <= 6 -> {
+            handle >= 4 && handle <= 6 {
                 fin t = rayPlane(ray, self.origin, handleAxis(handle))
                 self.startPoint = if t >= 0.0 then rayAt(ray, t) else Vec3(self.origin.x, self.origin.y, self.origin.z)
             }
-            self.mode == 1 -> {
+            self.mode == 1 {
                 fin t = rayPlane(ray, self.origin, handleAxis(handle))
                 fin point = if t >= 0.0 then rayAt(ray, t) else v3add(self.origin, .(1.0, 0.0, 0.0))
                 self.startVector = v3unit(v3sub(point, self.origin))
             }
-            else -> { }
+            else { }
         }
     }
 
@@ -708,13 +708,13 @@ impl TransformGizmo {
 func axisColor(colors: GizmoColors&, handle: Int, hovered: Int, active: Int): Rgba {
     if handle == active || (active == handleNone && handle == hovered) then return colors.highlight
     return when handle {
-        1 -> colors.x
-        2 -> colors.y
-        3 -> colors.z
-        4 -> colors.z
-        5 -> colors.x
-        6 -> colors.y
-        else -> colors.neutral
+        1 then colors.x
+        2 then colors.y
+        3 then colors.z
+        4 then colors.z
+        5 then colors.x
+        6 then colors.y
+        else colors.neutral
     }
 }
 
@@ -804,9 +804,9 @@ func App!.drawOrientation(camera: EditorCamera&, rect: ViewRect&, colors: GizmoC
             fin depth = v3dot(direction, camera.forward())
             if (pass == 0 && depth > 0.0) || (pass == 1 && depth <= 0.0) {
                 fin color = when axis {
-                    0 -> colors.x
-                    1 -> colors.y
-                    else -> colors.z
+                    0 then colors.x
+                    1 then colors.y
+                    else colors.z
                 }
                 fin ex = cx + v3dot(direction, right) * 26.0
                 fin ey = cy - v3dot(direction, up) * 26.0
@@ -814,9 +814,9 @@ func App!.drawOrientation(camera: EditorCamera&, rect: ViewRect&, colors: GizmoC
                 fin lit = hovered == axis + 1
                 self.uiRoundRect(ex - 8.0, ey - 8.0, 16.0, 16.0, 8.0, color.r, color.g, color.b, if lit then 1.0 else 0.92)
                 fin letter = when axis {
-                    0 -> "X"
-                    1 -> "Y"
-                    else -> "Z"
+                    0 then "X"
+                    1 then "Y"
+                    else "Z"
                 }
                 fin width = self.uiTextWidth(letter, 10.0)
                 self.uiTextColored(letter, ex - width * 0.5, ey - self.uiTextHeight(10.0) * 0.5, 10.0, colors.label.r, colors.label.g, colors.label.b)
