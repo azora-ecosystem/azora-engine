@@ -33,14 +33,14 @@ import std.container.tuple
 // one of the C library's). Only macOS's can say how many: the test runs there.
 
 bridge .C {
-    /** What the C library has handed out in [zone], 0 for every zone, written to [statistics]: the blocks first. */
-    func @foreignName("malloc_zone_statistics")(zone: Long, statistics: Long)
+    func @foreignName("az_live_heap")(bytes: Long): Long
 }
 
 /** The blocks in use now. */
 func blocksInUse(statistics: Long): Int {
-    mallocZoneStatistics(0, statistics)
-    return azPeek32(statistics, 0)
+    fin blocks = azLiveHeap(statistics)
+    assert blocks > 0 panic "could not enumerate live heap blocks"
+    return blocks as Int
 }
 
 fin settling: Int = 300
@@ -172,7 +172,7 @@ func inputTrace(statistics: Long) {
 }
 
 react func main() {
-    fin statistics = azAlloc(32)
+    fin statistics = azAlloc(8)
     weather(statistics)
     driving(statistics)
     interface(statistics)

@@ -7,11 +7,15 @@ import engine.math
 import engine.scene
 import engine.scene.io
 
-// Native macOS, with the system allocator selected in harness.env. On the
-// 64-bit Darwin ABI malloc_statistics_t starts with unsigned blocks_in_use
-// and size_t size_in_use, followed by two more size_t fields.
+// Native macOS, with the system allocator selected in harness.env.
 bridge .C {
-    func @foreignName("malloc_zone_statistics")(zone: Long, statistics: Long)
+    func @foreignName("az_live_heap")(bytes: Long): Long
+}
+
+func liveBlocks(stats: Long): Long {
+    fin blocks = azLiveHeap(stats)
+    assert blocks > 0 && azPeek64(stats, 0) > 0 panic "could not enumerate live heap blocks"
+    return blocks
 }
 
 func makeScene(): String {
@@ -55,20 +59,23 @@ func playScene(source: String&) {
 }
 
 func main() {
-    fin stats = azAlloc(32)
+    fin stats = azAlloc(8)
     assert stats != 0 panic "could not allocate the statistics buffer"
     defer { azFree(stats) }
     fin source = makeScene()
     playScene(source)
-    mallocZoneStatistics(0, stats)
-    fin blocks = azPeek32(stats, 0)
-    fin bytes = azPeek64(stats, 8)
-    assert blocks > 0 && bytes > 0 panic "no allocator statistics"
+    fin blocks = liveBlocks(stats)
+    fin bytes = azPeek64(stats, 0)
+    // Prove both counters respond to a real live allocation before testing teardown.
+    fin control = azAlloc(4096)
+    assert control != 0 panic "could not allocate the control block"
+    fin withControl = liveBlocks(stats)
+    azFree(control)
+    assert withControl > blocks && azPeek64(stats, 0) >= bytes + 4096 panic "control block was not measured"
     for cycle: Int in 1..10 {
         playScene(source)
-        mallocZoneStatistics(0, stats)
-        fin retained = azPeek32(stats, 0) - blocks
-        fin growth = azPeek64(stats, 8) - bytes
+        fin retained = liveBlocks(stats) - blocks
+        fin growth = azPeek64(stats, 0) - bytes
         assert retained <= 0 && growth <= 0 panic "cycle ${cycle} retained ${retained} blocks, ${growth} bytes"
     }
     println("scene lifetimes passed")

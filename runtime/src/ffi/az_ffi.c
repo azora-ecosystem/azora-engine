@@ -48,6 +48,8 @@
 #include <string.h>
 
 #ifdef __APPLE__
+#include <mach/mach.h>
+#include <malloc/malloc.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
 #endif
@@ -77,6 +79,36 @@ double __std_math_exp2(double x)              { return exp2(x); }
 double __std_math_hypot(double x, double y)    { return hypot(x, y); }
 
 #ifdef __APPLE__
+
+/* Darwin's aggregate zone statistics can include cached nano slots. The
+ * introspection ABI supplies in-use ranges through a C callback instead.
+ * The caller must keep other threads quiescent throughout this snapshot. */
+typedef struct { int64_t blocks, bytes; } AzLiveHeap;
+
+static void az_count_live(task_t task, void *context, unsigned type,
+                          vm_range_t *ranges, unsigned count) {
+    (void)task;
+    if (!(type & MALLOC_PTR_IN_USE_RANGE_TYPE)) return;
+    AzLiveHeap *live = context;
+    live->blocks += count;
+    for (unsigned i = 0; i < count; ++i) live->bytes += ranges[i].size;
+}
+
+int64_t az_live_heap(int64_t bytes_out) {
+    vm_address_t *zones = NULL;
+    unsigned count = 0;
+    task_t task = mach_task_self();
+    if (!bytes_out || malloc_get_all_zones(task, NULL, &zones, &count) != KERN_SUCCESS || !count) return -1;
+    AzLiveHeap live = {0};
+    for (unsigned i = 0; i < count; ++i) {
+        malloc_zone_t *zone = (malloc_zone_t *)zones[i];
+        if (!zone->introspect || !zone->introspect->enumerator) return -1;
+        if (zone->introspect->enumerator(task, &live, MALLOC_PTR_IN_USE_RANGE_TYPE,
+                                         zones[i], NULL, az_count_live) != KERN_SUCCESS) return -1;
+    }
+    *(int64_t *)bytes_out = live.bytes;
+    return live.blocks;
+}
 
 /* ── objc_msgSend trampolines (double / struct shapes) ─────────────────── */
 
