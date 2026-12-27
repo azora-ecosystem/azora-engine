@@ -1,0 +1,75 @@
+import std.io
+import engine.core
+import engine.ecs
+import engine.gameplay
+import engine.io
+import engine.math
+import engine.scene
+import engine.scene.io
+
+// Native macOS, with the system allocator selected in harness.env. On the
+// 64-bit Darwin ABI malloc_statistics_t starts with unsigned blocks_in_use
+// and size_t size_in_use, followed by two more size_t fields.
+bridge .C {
+    func @foreignName("malloc_zone_statistics")(zone: Long, statistics: Long)
+}
+
+func makeScene(): String {
+    var world: World = .()
+    fin root = world.spawn()
+    storageInsert<Transform>(ensureStorage(world), root, .())
+    for i: Int in 0..<4 {
+        fin child = world.spawn()
+        storageInsert<Name>(ensureStorage(world), child, .("wheel ${i}"))
+        storageInsert<Transform>(ensureStorage(world), child, .())
+        world.setParent(child, root)
+    }
+    return writeScene(world)
+}
+
+// The caller samples only after the world, events, resources and text are gone.
+func playScene(source: String&) {
+    var world: World = .()
+    assert readScene(world, source) == 5 panic "scene did not load"
+    fin root = world.entityAt(0)
+    fin children = world.childrenOf(root)
+    assert children.size == 4 panic "lost scene hierarchy"
+    insertResource(world, Session("drive"))
+    assert goTo(world, .Playing) panic "could not start"
+    fin step = world.fixedTimestep
+    world.progress(step)
+    assert world.consumeFixedStep() panic "no fixed update"
+    countPlayed(world)
+    for child in children {
+        assert world.isAlive(child) panic "lost child"
+        world.edit<Transform>(child).translation.x += step
+        assert world.get<Transform>(child).translation.x == step panic "transform did not advance"
+    }
+    assert borrowResource<Session>(world).played == step panic "play time did not advance"
+    assert goTo(world, .Completed) panic "could not stop"
+    countPlayed(world)
+    assert borrowResource<Session>(world).played == step panic "time advanced after stop"
+    world.despawnTree(root)
+    assert !world.isAlive(root) panic "root survived unload"
+    for child in children then assert !world.isAlive(child) panic "child survived unload"
+}
+
+func main() {
+    fin stats = azAlloc(32)
+    assert stats != 0 panic "could not allocate the statistics buffer"
+    defer { azFree(stats) }
+    fin source = makeScene()
+    playScene(source)
+    mallocZoneStatistics(0, stats)
+    fin blocks = azPeek32(stats, 0)
+    fin bytes = azPeek64(stats, 8)
+    assert blocks > 0 && bytes > 0 panic "no allocator statistics"
+    for cycle: Int in 1..10 {
+        playScene(source)
+        mallocZoneStatistics(0, stats)
+        fin retained = azPeek32(stats, 0) - blocks
+        fin growth = azPeek64(stats, 8) - bytes
+        assert retained <= 0 && growth <= 0 panic "cycle ${cycle} retained ${retained} blocks, ${growth} bytes"
+    }
+    println("scene lifetimes passed")
+}
