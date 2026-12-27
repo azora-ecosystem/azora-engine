@@ -1,0 +1,144 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0.
+ */
+
+/** Dense, chunk-local storage. All edits require exclusive access to the chunk. */
+module engine.voxel.chunk
+
+import std.container.array
+
+/** Number of cells along each axis. */
+inline fin voxelEdge: Int = 16
+
+/** Material zero is empty. Positive IDs are opaque and belong to the project. */
+inline fin voxelAir: Int = 0
+
+/** Integer coordinates in cell units. The first cell starts at the origin. */
+pack VoxelPos {
+    /** Column along X. */
+    fin x: Int
+    /** Height along +Y. */
+    fin y: Int
+    /** Depth along Z. */
+    fin z: Int
+}
+
+impl VoxelPos {
+    /** True for cells inside the half-open cube [0, voxelEdge) on all axes. */
+    func &.inside(): Bool =
+        self.x >= 0 && self.x < voxelEdge && self.y >= 0 && self.y < voxelEdge &&
+        self.z >= 0 && self.z < voxelEdge
+}
+
+/** Use voxelChunkNew to allocate a chunk and the edit functions to maintain its counters. */
+pack VoxelChunk {
+    /** Owned X-fastest material storage. */
+    var _cells: Array<Int>
+    var _solids: Int
+    var _revision: Long
+}
+
+impl VoxelChunk {
+    /** Current count of non-air cells. */
+    prop &.solids: Int = self._solids
+    /** Increments once per edit that changes at least one cell. */
+    prop &.revision: Long = self._revision
+}
+
+/** An edit rejected before the first write. */
+error VoxelFault {
+    /** At least one endpoint lies outside this chunk. */
+    OutOfBounds,
+    /** A lower bound exceeds its upper bound. */
+    InvertedBox,
+    /** Material IDs must be non-negative. */
+    InvalidMaterial,
+    /** A spherical brush accepts radii from zero through voxelEdge. */
+    InvalidRadius
+}
+
+/** Allocate one empty chunk at revision zero. */
+func voxelChunkNew(): VoxelChunk {
+    var cells: Array<Int> = .() * (voxelEdge * voxelEdge * voxelEdge)
+    for i: Int in 0..<cells.size then cells[i] = voxelAir
+    return .(take cells, 0, 0)
+}
+
+impl VoxelChunk {
+    /** O(1) material lookup. Outside this standalone chunk the surrounding space is air. */
+    func &.materialAt(pos: VoxelPos): Int {
+        if !pos.inside() then return voxelAir
+        return self._cells[pos.x + voxelEdge * (pos.y + voxelEdge * pos.z)]
+    }
+
+    /** Set or clear one cell. Returns 1 for a change and 0 for an unchanged material. */
+    func !.set(pos: VoxelPos, material: Int): Int ?! VoxelFault {
+        return try self.fillBox(pos, pos, material)
+    }
+
+    /**
+     * Paint an inclusive box in O(volume). Pass voxelAir to excavate.
+     * Both corners must be in bounds and ordered on every axis. Returns the number
+     * of changed cells. Invalid requests and repeated writes preserve the revision.
+     */
+    func !.fillBox(low: VoxelPos, high: VoxelPos, material: Int): Int ?! VoxelFault {
+        if material < 0 then return .InvalidMaterial
+        if !low.inside() || !high.inside() then return .OutOfBounds
+        if low.x > high.x || low.y > high.y || low.z > high.z then return .InvertedBox
+
+        var changed = 0
+        for z in low.z..high.z {
+            for y in low.y..high.y {
+                fin row = voxelEdge * (y + voxelEdge * z)
+                for x in low.x..high.x {
+                    changed += self._put(row + x, material)
+                }
+            }
+        }
+        if changed > 0 then self._revision++
+        return changed
+    }
+
+    /**
+     * Remove cells whose centres are within radius cells of the centre cell.
+     * The centre must be inside. The sphere clips at chunk boundaries. Radius
+     * zero clears one cell. A radius above voxelEdge is rejected before doing
+     * arithmetic. Returns the number removed in O((2 * radius + 1)^3) time.
+     */
+    func !.carveSphere(centre: VoxelPos, radius: Int): Int ?! VoxelFault {
+        if !centre.inside() then return .OutOfBounds
+        if radius < 0 || radius > voxelEdge then return .InvalidRadius
+        var changed = 0
+        fin limit = radius * radius
+        for z in (centre.z - radius)..(centre.z + radius) {
+            if z < 0 || z >= voxelEdge then continue
+            fin dz = z - centre.z
+            for y in (centre.y - radius)..(centre.y + radius) {
+                if y < 0 || y >= voxelEdge then continue
+                fin dy = y - centre.y
+                fin remaining = limit - dz * dz - dy * dy
+                if remaining < 0 then continue
+                fin row = voxelEdge * (y + voxelEdge * z)
+                for x in (centre.x - radius)..(centre.x + radius) {
+                    if x < 0 || x >= voxelEdge then continue
+                    fin dx = x - centre.x
+                    if dx * dx <= remaining then changed += self._put(row + x, voxelAir)
+                }
+            }
+        }
+        if changed > 0 then self._revision++
+        return changed
+    }
+
+    // Callers validate the region first and publish one revision for the whole edit.
+    func !._put(index: Int, material: Int): Int {
+        fin previous = self._cells[index]
+        if previous == material then return 0
+        if previous == voxelAir then self._solids++
+        if material == voxelAir then self._solids--
+        self._cells[index] = material
+        return 1
+    }
+}

@@ -24,7 +24,7 @@
 # of them proves very little.
 #
 # Only the modules a headless test can use are staged: engine.core, engine.ecs,
-# and the composition machinery, which needs no window. Anything that opens one
+# engine.voxel and the composition machinery, which need no window. Anything that opens one
 # belongs in a template, not here.
 #
 #     tests/run.sh            # every test
@@ -74,7 +74,7 @@ for source in "$TESTS_DIR"/*.az; do
         module="$(grep -m1 '^module ' "$f" | awk '{print $2}')"
         [ -z "$module" ] && continue
         case "$module" in
-            engine.core|engine.ecs|engine.ecs.*|engine.ui.node|engine.ui.compose)
+            engine.core|engine.voxel|engine.voxel.*|engine.ecs|engine.ecs.*|engine.ui.node|engine.ui.compose)
                 path="$(echo "$module" | tr '.' '/')"
                 mkdir -p "$stage/$(dirname "$path")"
                 cp "$f" "$stage/$path.az"

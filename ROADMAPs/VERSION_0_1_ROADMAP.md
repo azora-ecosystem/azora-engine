@@ -1,6 +1,6 @@
 # Azora Engine + Studio 0.1 roadmap
 
-**Release window — May 2027** · Planning baseline 14 December 2026 · **3 Beta systems · 18 Experimental systems · 6 deployment platforms**
+**Release window — May 2027** · Planning baseline 14 December 2026 · **3 Beta systems · 19 Experimental systems · 6 deployment platforms**
 
 A creator should be able to sculpt a mountain, route a road through it, paint a forest over the entire valley, drive through the result, and turn the drive into a short film. The same project should produce a playable build with a reactive HUD on desktop, mobile and the web. Editing the mountain a second time is the critical test. The road, collision, plants, water, shadows and saved project must still agree.
 
@@ -8,13 +8,13 @@ This is the release plan for Engine and native Studio. **Baseline** describes so
 
 ## Current implementation
 
-The [14 December 2026 audit](0.1/AUDIT.md) records separate Engine and native Studio status for all 21 systems, the primary gaps and the tests run. **Beta and Experimental are May targets.** No system has evidence for every release criterion yet.
+The [14 December 2026 audit](0.1/AUDIT.md) records separate Engine and native Studio status for the original 21 systems. The [voxel checklist](0.1/voxel/README.md) tracks the later addition separately. **Beta and Experimental are May targets.** No system has evidence for every release criterion yet.
 
 **Checklist key** — Checked items are implemented at the scope stated. **Partial** marks existing work with remaining requirements. An unmarked empty box means missing implementation or outstanding verification. A checked capability inside a larger task does not close that task.
 
 ## Engineering rules
 
-**Engine owns reusable behavior. Studio owns editing.** No Studio-specific logic belongs in Engine. No general-purpose Engine implementation belongs in Studio. The dependency points from Studio to public Engine interfaces. The same rules apply to all 21 systems, shared tools and every platform.
+**Engine owns reusable behavior. Studio owns editing.** No Studio-specific logic belongs in Engine. No general-purpose Engine implementation belongs in Studio. The dependency points from Studio to public Engine interfaces. The same rules apply to all 22 systems, shared tools and every platform.
 
 Before implementing a checklist, read the [engineering requirements](0.1/engineering/README.md). Split source by responsibility, document public APIs and invariants in code, use the appropriate Azora language features and cover normal, boundary, failure and recovery paths with unit tests. Each feature README assigns ownership, proposes file boundaries and lists specific tests.
 
@@ -43,6 +43,7 @@ Before implementing a checklist, read the [engineering requirements](0.1/enginee
 | 19 | [Reactive UI Builder](0.1/reactive-ui-builder/README.md) | Experimental | Design responsive interfaces, bind ECS state and ship the same UI across input modes. |
 | 20 | [Procedural Audio](0.1/procedural-audio/README.md) | Experimental | Design procedural audio graphs, drive sound from gameplay and render sample-accurate film mixes. |
 | 21 | [2D Game Development](0.1/2d/README.md) | Experimental | Build top-down, side-scrolling, isometric and hex games with ECS animation, TileSet and TileMap editors, parallax and 2D lighting. |
+| 22 | [Voxel Worlds](0.1/voxel/README.md) | Experimental · **Required for 0.1** | Build with blocks, cut through structures at runtime and reload the edited world with matching geometry and collision. |
 
 **Delivery plan** · [Platform matrix](0.1/platforms/README.md) · [Shared contracts](#shared-contracts) · [Milestones](#milestones) · [Release qualification](#release-qualification) · [Prior plans](#prior-plans)
 
@@ -69,8 +70,8 @@ These are proposed integration checkpoints. The dates assume parallel work on En
 |---|---|---|
 | December 2026 | Establish reference builds, architecture checks, hardware inventory and test baselines. Specify asset IDs, relation semantics, time domains, shader bindings and platform capabilities. | Open and save a current project, run existing harnesses, classify failures and capture a reproducible baseline. |
 | January 2027 | Prioritize ECS relations, graph persistence, shared preview APIs, asset migrations and changeset publication. Start iOS, Windows graphics, desktop Studio host and web export work immediately. | A headless app and Studio load the same graph. A minimal 2D/3D scene, text, input and sound run through each target's first working path. |
-| February | Integrate terrain, road grading, structures, vegetation masks, water, weather, procedural generation, partition and vehicle contact. Validate basic Strata, animation graphs, TileSet and TileMap editing, UI widgets and DSP nodes. | Drive the edited mountain route and play a tiled level. Compare local edits with clean rebuilds, including collision, foliage and audio. |
-| March | Connect Life Forge, Gameplay, fracture, particles, Movie Maker, dynamic lighting, AutoLOD and the three AI adapters. Complete all feature authoring paths and portable reductions. | Run the three acceptance projects below. Verify a standalone build, an offline film and the complete 2D fixture set. Collect first comparative profiles. |
+| February | Integrate terrain, road grading, structures, vegetation masks, water, weather, procedural generation, partition and vehicle contact. Connect voxel chunks to rendering and collision. Validate basic Strata, animation graphs, TileSet and TileMap editing, UI widgets and DSP nodes. | Drive the edited mountain route and play a tiled level. Compare local edits with clean rebuilds, including collision, foliage and audio. |
+| March | Connect Life Forge, Gameplay, fracture, particles, Movie Maker, dynamic lighting, AutoLOD and the three AI adapters. Complete all feature authoring paths and portable reductions. | Run the four acceptance projects below, including a playable voxel workshop. Verify a standalone build, an offline film and the complete 2D fixture set. Collect first comparative profiles. |
 | April | Freeze Beta interfaces and writable schemas. Run migration, failure, stress, packaging, backend parity and installed Studio tests. Close gaps before cutting an RC. | Every release-map row links to passing evidence or a named blocker. Rehearse installation on clean hosts, updating and recovery. |
 | May | Rebuild candidates from pinned inputs, rerun the device matrix, publish examples, API documentation, supported profiles, known limitations and migration instructions. | Sign off the same candidate artifacts that passed qualification. Record build IDs, checksums and test reports. |
 
@@ -89,6 +90,7 @@ These are proposed integration checkpoints. The dates assume parallel work on En
 - [ ] **Partial** — **Mountain route.** Extend [Dolomites Drive](../templates/dolomites-drive/) with a river, bridge, tunnel, signalized junction, dense painted vegetation and a streamed village. Drive from clear daylight into rain at night. Edit the slope while the road is selected. Verify updated contacts, grass exclusion, shadows, reflections, wind and engine sound after undo and reload.
 - [ ] **Short film and playable sequence.** Author a Life Forge creature, a vehicle arrival, a fractured arch, particles and a procedural soundtrack. Render a three-shot film and reuse a shot during gameplay. Verify frame count, audio alignment, interruption, checkpoint restore and project migration.
 - [ ] **Partial** — **2D collection.** Build the four [2D fixtures](0.1/2d/README.md#acceptance) with an interactive menu, settings, HUD, accessible inputs, sound graphs and reusable animation assets. Run the same content on the six deployment targets using their declared profiles.
+- [ ] **Voxel workshop (required for 0.1).** Build a wall across a chunk boundary, cut a doorway, walk through it and repair it. Verify [voxel acceptance](0.1/voxel/README.md#acceptance) in Studio and a standalone build, including collision, undo and reload.
 - [ ] **Cross-project checks.** Exercise the [widget catalog](0.1/reactive-ui-builder/widgets.md), repair a deliberate shader diagnostic using each approved provider workflow and repeat the normal edit/build cycle offline. Include a clean Engine-only build with Studio absent.
 
 ### Measurement plan

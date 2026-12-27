@@ -1,0 +1,49 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0.
+ */
+
+/** Extract the unit faces that separate opaque material from air. */
+module engine.voxel.surface
+
+import std.container.array
+import engine.voxel.chunk
+
+/** A unit square on the boundary of one solid cell. */
+pack VoxelFace {
+    /** Minimum corner of the owning cell, in chunk-local units. */
+    fin cell: VoxelPos
+    /** Outward unit vector pointing at the adjacent empty cell. */
+    fin normal: VoxelPos
+    /** Positive project material ID at extraction time. */
+    fin material: Int
+}
+
+/**
+ * Return an owned snapshot, ordered by Z, Y, X and then -X, +X, -Y, +Y, -Z, +Z.
+ * An isolated chunk exposes its outer boundary and enclosed cavities. Two
+ * solids hide their common face even when their material IDs differ.
+ * Cost is one scan of the cells plus storage proportional to the output.
+ */
+func voxelFaces(chunk: VoxelChunk&): Array<VoxelFace> {
+    var faces: Array<VoxelFace> = []
+    if chunk.solids == 0 then return faces
+    fin normals: Array<VoxelPos> = [
+        .(-1, 0, 0), .(1, 0, 0), .(0, -1, 0), .(0, 1, 0), .(0, 0, -1), .(0, 0, 1)
+    ]
+    for z: Int in 0..<voxelEdge {
+        for y: Int in 0..<voxelEdge {
+            for x: Int in 0..<voxelEdge {
+                fin material = chunk.materialAt(.(x, y, z))
+                if material == voxelAir then continue
+                for n in normals {
+                    if chunk.materialAt(.(x + n.x, y + n.y, z + n.z)) == voxelAir {
+                        faces.add(.(.(x, y, z), .(n.x, n.y, n.z), material))
+                    }
+                }
+            }
+        }
+    }
+    return faces
+}

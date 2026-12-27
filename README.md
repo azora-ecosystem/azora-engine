@@ -208,6 +208,7 @@ bash tools/build.sh templates/third-person run
 | Area | Where to start |
 | --- | --- |
 | Application and scheduling | [Host](packages/azora-app/src/app.az), [ECS](packages/azora-ecs/README.md), [jobs](packages/azora-jobs/src/), [scene runtime](packages/azora-game/src/) |
+| Voxel worlds | [Voxel](packages/azora-voxel/README.md) supports block edits, box fills, spherical cuts and exposed faces in a single chunk. |
 | Playing | [Gameplay](packages/azora-gameplay/README.md): actions, character, seats, camera, interaction, objectives, saves |
 | Driving and racing | [Driving](packages/azora-driving/README.md): drivers, traffic, races, gates, starting grids |
 | Chases | [Pursuit](packages/azora-pursuit/README.md): who is after whom, heat levels, tactics, roadblocks, spike strips |
@@ -374,8 +375,9 @@ in Engine. See the [native Studio architecture](../azora-studio/NATIVE_ARCHITECT
 in the sibling checkout.
 
 The [0.1 roadmap](ROADMAPs/VERSION_0_1_ROADMAP.md) targets May 2027 across
-3 Beta and 18 Experimental systems. The [implementation audit](ROADMAPs/0.1/AUDIT.md)
-records Engine and Studio evidence separately. Follow the
+3 Beta and 19 Experimental systems. [Voxel Worlds](ROADMAPs/0.1/voxel/README.md)
+is required for 0.1 and tracks its progress separately from the original
+[implementation audit](ROADMAPs/0.1/AUDIT.md). Follow the
 [engineering requirements](ROADMAPs/0.1/engineering/README.md) for focused
 source files, API documentation, ownership contracts, unit tests, boundary
 cases and failure recovery.

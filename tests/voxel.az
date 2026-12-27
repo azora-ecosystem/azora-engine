@@ -1,0 +1,90 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0.
+ */
+
+module app
+
+import std.io
+import engine.voxel
+
+func cellsAndFaces() {
+    var chunk = voxelChunkNew()
+    assert chunk.solids == 0 && chunk.revision == 0 && voxelFaces(chunk).size == 0 panic "new chunk"
+    fin placed = chunk.set(.(1, 2, 3), 7) catch -1
+    assert placed == 1 && chunk.solids == 1 && chunk.revision == 1 panic "place"
+    assert chunk.materialAt(.(1, 2, 3)) == 7 && chunk.materialAt(.(3, 2, 1)) == voxelAir panic "axes"
+    fin faces = voxelFaces(chunk)
+    assert faces.size == 6 panic "one cube"
+    for i: Int in 0..<6 {
+        fin face = faces[i].&
+        assert face.cell.x == 1 && face.cell.y == 2 && face.cell.z == 3 && face.material == 7 panic "owner"
+        fin sign = if i % 2 == 0 then -1 else 1
+        assert face.normal.x == (if i < 2 then sign else 0) panic "X normal"
+        assert face.normal.y == (if i >= 2 && i < 4 then sign else 0) panic "Y normal"
+        assert face.normal.z == (if i >= 4 then sign else 0) panic "Z normal"
+    }
+    fin again = chunk.set(.(1, 2, 3), 7) catch -1
+    assert again == 0 && chunk.revision == 1 panic "repeat"
+    fin painted = chunk.set(.(1, 2, 3), 8) catch -1
+    assert painted == 1 && chunk.solids == 1 && chunk.revision == 2 panic "repaint"
+    assert faces[0].material == 7 && chunk.materialAt(.(1, 2, 3)) == 8 panic "snapshot"
+    fin adjacent = chunk.set(.(2, 2, 3), 9) catch -1
+    fin pair = voxelFaces(chunk)
+    assert adjacent == 1 && pair.size == 10 panic "shared face is hidden across materials"
+    for face in pair {
+        assert face.cell.x != 1 || face.normal.x != 1 panic "hidden right"
+        assert face.cell.x != 2 || face.normal.x != -1 panic "hidden left"
+    }
+    fin removed = chunk.set(.(1, 2, 3), voxelAir) catch -1
+    assert removed == 1 && chunk.solids == 1 && voxelFaces(chunk).size == 6 panic "expose neighbour"
+}
+
+func volumes() {
+    var chunk = voxelChunkNew()
+    fin built = chunk.fillBox(.(0, 0, 0), .(2, 2, 2), 3) catch -1
+    assert built == 27 && chunk.revision == 1 && voxelFaces(chunk).size == 54 panic "solid cube"
+    fin hollow = chunk.carveSphere(.(1, 1, 1), 0) catch -1
+    assert hollow == 1 && chunk.solids == 26 && voxelFaces(chunk).size == 60 panic "inner faces"
+    fin tunnel = chunk.fillBox(.(1, 1, 0), .(1, 1, 2), voxelAir) catch -1
+    assert tunnel == 2 && chunk.solids == 24 && chunk.revision == 3 panic "count changes only"
+    assert voxelFaces(chunk).size == 64 panic "tunnel opens both ends"
+    fin repeat = chunk.fillBox(.(1, 1, 0), .(1, 1, 2), voxelAir) catch -1
+    assert repeat == 0 && chunk.revision == 3 panic "empty tunnel"
+    fin filled = chunk.fillBox(.(0, 0, 0), .(15, 15, 15), 3) catch -1
+    assert filled == 4072 && chunk.solids == 4096 && voxelFaces(chunk).size == 1536 panic "full chunk"
+    fin crater = chunk.carveSphere(.(7, 8, 9), 1) catch -1
+    assert crater == 7 && chunk.materialAt(.(8, 8, 9)) == 0 && chunk.materialAt(.(8, 9, 9)) == 3 panic "sphere"
+    fin corner = chunk.carveSphere(.(15, 15, 15), 1) catch -1
+    assert corner == 4 && chunk.solids == 4085 && chunk.revision == 6 panic "clip at three edges"
+    fin empty = chunk.carveSphere(.(8, 8, 8), voxelEdge) catch -1
+    assert empty == 4085 && chunk.solids == 0 && chunk.revision == 7 panic "maximum radius"
+    fin noChange = chunk.carveSphere(.(0, 0, 0), 2) catch -1
+    assert noChange == 0 && chunk.revision == 7 panic "carve air"
+}
+
+func rejectedEdits() {
+    var chunk = voxelChunkNew()
+    fin placed = chunk.set(.(0, 0, 0), 5) catch -1
+    fin left = chunk.set(.(-1, 0, 0), 2) catch -1
+    fin beyond = chunk.fillBox(.(0, 0, 0), .(0, 16, 0), 2) catch -1
+    fin backward = chunk.fillBox(.(0, 0, 1), .(0, 0, 0), 2) catch -1
+    fin invalid = chunk.set(.(0, 0, 0), -1) catch -1
+    fin outside = chunk.carveSphere(.(0, 0, -1), 2) catch -1
+    fin small = chunk.carveSphere(.(0, 0, 0), -1) catch -1
+    fin big = chunk.carveSphere(.(0, 0, 0), 2147483647) catch -1
+    assert placed == 1 && left == -1 && beyond == -1 && backward == -1 && invalid == -1 panic "reject writes"
+    assert outside == -1 && small == -1 && big == -1 panic "reject brushes"
+    assert chunk.solids == 1 && chunk.revision == 1 && chunk.materialAt(.(0, 0, 0)) == 5 panic "atomic"
+    assert chunk.materialAt(.(-1, 0, 0)) == voxelAir && chunk.materialAt(.(0, 0, 16)) == voxelAir panic "outside"
+    fin cleared = chunk.set(.(0, 0, 0), voxelAir) catch -1
+    assert cleared == 1 && chunk.revision == 2 && chunk.solids == 0 panic "recover"
+}
+
+func main() {
+    cellsAndFaces()
+    volumes()
+    rejectedEdits()
+    println("voxel passed")
+}
