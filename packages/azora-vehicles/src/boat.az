@@ -362,10 +362,13 @@ func stepHull(world: World!, hull: Hull&, control: HullControl&, motion: HullMot
 
 /** Every hull on the water moved one fixed physics step (in play only). */
 @System(phase: .FixedUpdate)
-func floatHulls(world: World!, time: Time&, hulls: @query [Hull&]) {
+func floatHulls(world: World!, hulls: @query [Hull&]) {
     var bodies: Array<Entity> = []
     while hulls.hasNext() then bodies.add(hulls.nextEntity())
-    fin dt = if time.fixedDeltaSecs > 0.0 then time.fixedDeltaSecs else world.fixedTimestep
+    // Sample the fixed clock before touching storage. In headless worlds
+    // Time itself lives in that storage, which may move as components grow.
+    fin dt = world.fixedTimestep
+    fin stepEnd = world.totalTime - world.fixedAccumulator
     for entity in bodies {
         fin hull = storageGet<Hull>(ensureStorage(world), entity).clone()
         if !hull.enabled then continue
@@ -374,7 +377,7 @@ func floatHulls(world: World!, time: Time&, hulls: @query [Hull&]) {
         fin control = storageGetOrDefault<HullControl>(ensureStorage(world), entity, .())
         let motion: HullMotion! = motions.values[storageIndexOf<HullMotion>(motions, entity)]
         // The sea as it is at this step's end: several steps of one frame each see it move on.
-        stepHull(world, hull, control, motion, time.fixedElapsedSecs, dt)
+        stepHull(world, hull, control, motion, stepEnd, dt)
     }
 }
 

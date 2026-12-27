@@ -135,8 +135,10 @@ func alwaysAsAnew() {
     // And so where the land is sculpted under a road.
     var memory: LandMemory = .()
     refreshGround(world)
-    theLand(world).stamp(memory, groundOf(world), "raise", .(40.0, 0.0, 40.0), 30.0, 6.0, 1.0, 0.0, .(),
+    var ground = takeResource<Ground>(world)
+    theLand(world).stamp(memory, ground, "raise", .(40.0, 0.0, 40.0), 30.0, 6.0, 1.0, 0.0, .(),
         .(0.0, 1.0, 0.0))
+    insertResource(world, take ground)
     fin raised = cutPrint(world)
     assert raised != moved panic "the stroke shows"
     var changed = theLand(world).levels[0].sculpted.clone()
@@ -153,7 +155,9 @@ func alwaysAsAnew() {
     spots.values[storageIndexOf<Transform>(spots, last)].translation = .(15.0, -3.0, 35.0)
     way(fresh, 9.0, -100.0, 100.0, isBridge: true)
     assert cutPrint(fresh) == raised panic "sculpting under a road leaves another land than sculpting before it"
-    memory.swap(theLand(world), groundOf(world))
+    var current = takeResource<Ground>(world)
+    memory.swap(theLand(world), current)
+    insertResource(world, take current)
     assert cutPrint(world) == moved panic "taken back it is not as before"
     println("a sculpted land is always what it would be anew")
 }
