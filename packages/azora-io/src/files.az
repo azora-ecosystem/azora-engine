@@ -1,0 +1,31 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0.
+ */
+
+module engine.io.files
+
+bridge .C {
+    func remove(path: String): Int
+    func rename(oldPath: String, newPath: String): Int
+}
+
+/** Ends an atomic write: [temporary] becomes [path] if it is [whole], and is gone either way. */
+func putInPlace(temporary: String, path: String, whole: Bool): Bool {
+    if !whole {
+        remove(temporary)
+        return false
+    }
+    // C rename replaces atomically on POSIX when both paths share a directory.
+    // Removing first is a compatibility fallback for platforms that reject an
+    // existing destination.
+    if rename(temporary, path) == 0 then return true
+    remove(path)
+    if rename(temporary, path) == 0 then return true
+    remove(temporary)
+    return false
+}
+
+/** Removes a file; false if there was none, or it could not be. */
+func removeFile(path: String): Bool = remove(path) == 0

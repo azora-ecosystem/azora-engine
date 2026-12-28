@@ -1,4 +1,5 @@
 import { Graphics } from './gpu.mjs'
+import { Storage } from './storage.mjs'
 
 const keys = new Map(
   Object.entries({
@@ -36,6 +37,14 @@ const utf8 = new TextEncoder()
 const pointIn = (p, x, y, w, h) => p.x >= x && p.y >= y && p.x < x + w && p.y < y + h
 
 export class Platform extends Graphics {
+  storage = new Storage()
+  webCommitFile(temporary, path) {
+    return this.storage.commit(temporary, path)
+  }
+  webRemoveFile(path) {
+    return this.storage.remove(path)
+  }
+
   events = new AbortController()
   input = new Uint8Array(4656)
   touches = new Map()
@@ -211,6 +220,7 @@ export class Platform extends Graphics {
   }
   async dispose() {
     this.stop()
+    this.storage.close()
     if (this.clipboard) this.module._free(this.clipboard)
     if (this.audio && this.audio.state !== 'closed') await this.audio.close()
     await this.device.queue.onSubmittedWorkDone()

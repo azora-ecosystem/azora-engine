@@ -3,6 +3,7 @@
 const { chromium } = require('playwright-core')
 const assert = require('node:assert/strict')
 const http = require('node:http')
+const persistence = require('./persistence.cjs')
 const fs = require('node:fs')
 const path = require('node:path')
 const root = path.resolve(__dirname, '../..')
@@ -71,13 +72,14 @@ async function advance(page, n = 4) {
   )
   assert.equal(await page.evaluate(() => window.azora.current.closed), false, 'unexpected exit')
 }
+async function pressKey(page, key, frames = 4) {
+  await page.keyboard.down(key)
+  await advance(page, frames)
+  await page.keyboard.up(key)
+  await advance(page, 2)
+}
 async function input(page, name) {
-  const press = async (key, frames = 4) => {
-    await page.keyboard.down(key)
-    await advance(page, frames)
-    await page.keyboard.up(key)
-    await advance(page, 2)
-  }
+  const press = (key, frames) => pressKey(page, key, frames)
   const read = () => page.evaluate(() => window.observed)
   const text = async (pattern) => assert.match((await read()).texts.join(' | '), pattern)
   const click = async (x, y) => {
@@ -224,6 +226,8 @@ async function verify(page, name) {
       await window.azora.reload()
       return (
         old.closed &&
+        !old.storage.db &&
+        !old.storage.fs &&
         !old.module &&
         !old.resources.size &&
         !old.pages.length &&
@@ -244,11 +248,12 @@ async function verify(page, name) {
 
 ;(async () => {
   fs.mkdirSync(output, { recursive: true })
-  const browser = await chromium.launch({
+  const options = {
     executablePath: process.env.CHROME,
     channel: process.env.CHROME ? undefined : 'chrome',
     headless: true,
-  })
+  }
+  const browser = await chromium.launch(options)
   const results = []
   try {
     await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
@@ -272,9 +277,15 @@ async function verify(page, name) {
         await page.close()
       }
     }
+    let saves
+    if (results.some((r) => r.name === 'adventure')) {
+      const origin = 'http://127.0.0.1:' + server.address().port
+      saves = await persistence(origin, options, observe, pressKey, results.some((r) => r.name === 'app'))
+      console.log('PASS persistence', JSON.stringify(saves))
+    }
     fs.writeFileSync(
       path.join(output, 'results.json'),
-      JSON.stringify({ browser: browser.version(), results }, null, 2),
+      JSON.stringify({ browser: browser.version(), results, saves }, null, 2),
     )
   } finally {
     server.close()

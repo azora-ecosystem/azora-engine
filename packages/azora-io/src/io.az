@@ -21,6 +21,7 @@ module engine.io
 import std.char
 import std.string
 import std.math
+exposed import engine.io.files
 
 bridge .C {
     func fopen(path: String, mode: String): Long
@@ -30,8 +31,6 @@ bridge .C {
     func fread(ptr: Long, size: Long, count: Long, stream: Long): Long
     func fputs(text: String, stream: Long): Int
     func fwrite(ptr: Long, size: Long, count: Long, stream: Long): Long
-    func remove(path: String): Int
-    func rename(oldPath: String, newPath: String): Int
     func mkdir(path: String, mode: Int): Int
 
     // Raw memory (az_ffi.c). Declared once here, for the whole engine: this is
@@ -218,25 +217,6 @@ func writeTextFile(path: String, content: String): Bool {
     fin closed = fclose(stream) == 0
     return putInPlace(temporary, path, written && closed)
 }
-
-/** Ends an atomic write: [temporary] becomes [path] if it is [whole], and is gone either way. */
-func putInPlace(temporary: String, path: String, whole: Bool): Bool {
-    if !whole {
-        remove(temporary)
-        return false
-    }
-    // C rename replaces atomically on POSIX when both paths share a directory.
-    // Removing first is a compatibility fallback for platforms that reject an
-    // existing destination.
-    if rename(temporary, path) == 0 then return true
-    remove(path)
-    if rename(temporary, path) == 0 then return true
-    remove(temporary)
-    return false
-}
-
-/** Removes a file; false if there was none, or it could not be. */
-func removeFile(path: String): Bool = remove(path) == 0
 
 /** Whether there is a file to read at [path]. */
 func fileExists(path: String): Bool {

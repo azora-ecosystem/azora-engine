@@ -10,6 +10,8 @@ import subprocess
 import sys
 import tempfile
 
+from azpm import load_manifest
+
 root = Path(os.environ["LIB_DIR"])
 project = Path(os.environ["PROJECT_DIR"]).resolve()
 build = Path(os.environ["BUILD_DIR"])
@@ -80,7 +82,8 @@ def bindings():
     for path in sorted(contracts.values()):
         for block in re.findall(r'bridge \.C\s*\{([^}]*)\}', path.read_text()):
             for name, args, result in re.findall(r'func (\w+)\(([^)]*)\)(?:: (\w+))?', block):
-                if name in ("imageBitmap", "bitmapBytes", "dropBitmap"):
+                # Linked C implementations from images.c and libc.
+                if name in ("imageBitmap", "bitmapBytes", "dropBitmap", "remove", "rename"):
                     continue
                 types = [arg.split(":")[1].strip() for arg in args.split(",") if arg.strip()]
                 params = [f"v{i}" for i in range(len(types))]
@@ -91,7 +94,8 @@ def bindings():
                     call = f"BigInt({call} ?? 0)"
                 if "String" in types:
                     out.append(f"{name}__deps: ['$UTF8ToString'],")
-                if name in ("vkPoll", "gfxWaitUntilCompleted", "vkClipboard", "clipLoad"):
+                if name in ("vkPoll", "gfxWaitUntilCompleted", "vkClipboard", "clipLoad",
+                            "webCommitFile", "webRemoveFile"):
                     out.append(f"{name}__async: true,")
                     if result == "Long":
                         call = call.replace('BigInt(', 'BigInt(await ')
@@ -151,6 +155,11 @@ run(emcc, "-m64", "-Wno-override-module", "-O2" if os.environ["ACTION"] == "rele
     "-sINITIAL_MEMORY=128MB", "-sSTACK_SIZE=16MB", "-sINVOKE_RUN=0", "-sFORCE_FILESYSTEM=1",
     "-sEXPORTED_FUNCTIONS=_main,_malloc,_free", "-sEXPORTED_RUNTIME_METHODS=callMain,HEAPU8,FS",
     *assets(), "-o", site / "application.mjs")
+# Keep storage stable across releases, including projects served at the same URL.
+manifest = project / "azora.azon"
+settings = load_manifest(manifest).get("project", {}) if manifest.is_file() else {}
+name = settings.get("name") or project.name
+(site / "project.mjs").write_text(f"export default {json.dumps(name)}\n")
 for file in [web / "index.html", *web.glob("*.mjs")]:
     shutil.copyfile(file, site / file.name)
 if destination.exists():

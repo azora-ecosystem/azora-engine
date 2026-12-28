@@ -47,6 +47,8 @@ async function load() {
   const done = (async () => {
     try {
       platform.module = await createApplication({ platform, printErr: console.error, onAbort: error })
+      await platform.storage.restore(platform.module.FS)
+      if (platform.closed) return
       status.textContent = ''
       await platform.module.callMain()
       if (!platform.frames && !platform.closed) throw Error('Application exited before presenting a frame')

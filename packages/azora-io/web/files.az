@@ -1,0 +1,17 @@
+module engine.io.files
+
+bridge .C {
+    func remove(path: String): Int
+    func rename(oldPath: String, newPath: String): Int
+    func webCommitFile(temporary: String, path: String): Int
+    func webRemoveFile(path: String): Int
+}
+
+/** Suspend until the browser has committed the replacement to persistent storage. */
+func putInPlace(temporary: String, path: String, whole: Bool): Bool {
+    if whole && webCommitFile(temporary, path) == 1 then return true
+    remove(temporary)
+    return false
+}
+
+func removeFile(path: String): Bool = webRemoveFile(path) == 1

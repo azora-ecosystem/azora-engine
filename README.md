@@ -257,13 +257,28 @@ AZORA_TARGET=web bash tools/build.sh templates/dolomites-drive run
 Open `http://127.0.0.1:8080`. Set `PORT` to choose another port. For deployment,
 replace `run` with `release` and serve the entire project folder
 `.azora-build/web/site/` over HTTPS. Serve `.mjs` as JavaScript and `.wasm`
-as `application/wasm`. The app uses a private in-memory filesystem. In-game
-saves last until the app reloads. Audio starts after a user gesture. Call
-`await window.azora.reload()` to close the session and rerun the entry point.
+as `application/wasm`. Audio starts after a user gesture.
+Call `await window.azora.reload()` to close the session and rerun the entry point.
+
+#### Persistent browser saves
+
+`saveGame`, `writeTextFile`, `writeBinaryFile` and `removeFile` use IndexedDB on
+Web. The runtime restores files before the entry point runs. A write reports
+success after its transaction commits. If storage is blocked or full, a save
+can return false. The last committed file remains intact. Direct libc writes
+and empty directories live only in the current Wasm instance.
+
+Use the same browser profile, origin (including port), deployment directory
+and project name to reopen a save. The name comes from `project.name` in
+`azora.azon`, falling back to the project folder. Updating the project version
+keeps the saves. Clearing site data or closing a private browsing session
+can erase them. In Adventure, press F5 to save and F9 to load.
 
 The tests use installed Chrome and Node.js 20 or newer. Set `CHROME` to select
 a browser executable. They inspect rendered pixels, exercise game controls,
-compile every bundled shader and restart each project twice.
+compile every bundled shader and restart each project twice. The Adventure
+test also closes and relaunches Chrome with a temporary profile, compares
+saved bytes and checks recovery from a damaged save and a quota failure.
 
 ```sh
 for project in templates/*; do
