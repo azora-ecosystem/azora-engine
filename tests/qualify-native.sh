@@ -12,6 +12,7 @@ command -v clang >/dev/null
 [ -x "$AZORA_COMPILER_BIN" ]
 "$ENGINE_DIR/runtime/build.sh"
 if [ "$MODE" = all ] || [ "$MODE" = headless ]; then
+    python3 "$ENGINE_DIR/tests/abi/verify.py" --native-only
     "$ENGINE_DIR/tools/build.sh" "$ENGINE_DIR/tests/headless-ecs" build
     actual="$("$ENGINE_DIR/tests/headless-ecs/.azora-build/headless-ecs")"
     [ "$actual" = "headless ecs passed" ]

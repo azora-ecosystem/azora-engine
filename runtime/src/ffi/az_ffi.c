@@ -41,6 +41,7 @@
 #else
 #include <dlfcn.h>
 #endif
+#include "../../include/azora_runtime.h"
 #include <math.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -223,19 +224,63 @@ void az_get_region(int64_t obj, int64_t sel,
 
 /* ── Raw memory ────────────────────────────────────────────────────────── */
 
-int64_t az_alloc(int64_t n)              { return (int64_t)calloc(1, (size_t)n); }
-void    az_free(int64_t p)               { free((void*)p); }
-void    az_copy(int64_t dst, int64_t src, int64_t n) { memcpy((void*)dst, (void*)src, (size_t)n); }
+_Static_assert(sizeof(uintptr_t) <= sizeof(int64_t), "Engine address handle too narrow");
+_Static_assert(sizeof(float) == 4 && sizeof(double) == 8, "Engine scalar sizes");
 
-int64_t az_peek64(int64_t p, int64_t off) { return *(int64_t*)((char*)p + off); }
-int32_t az_peek32(int64_t p, int64_t off) { return *(int32_t*)((char*)p + off); }
-int32_t az_peek8(int64_t p, int64_t off)  { return *(uint8_t*)((char*)p + off); }
-double  az_peek_f32(int64_t p, int64_t off) {
-    float value;
-    memcpy(&value, (const char*)p + off, sizeof(value));
-    return (double)value;
+int64_t az_alloc(int64_t n) {
+    if (n < 0 || (uint64_t)n > SIZE_MAX) return 0;
+    return (int64_t)(uintptr_t)calloc(1, (size_t)n);
 }
-double  az_peek_f64(int64_t p, int64_t off) { return *(double*)((char*)p + off); }
+
+void az_free(int64_t p) { free((void *)(uintptr_t)p); }
+
+void az_copy(int64_t dst, int64_t src, int64_t n) {
+    if (n <= 0 || (uint64_t)n > SIZE_MAX) return;
+    memmove((void *)(uintptr_t)dst, (const void *)(uintptr_t)src, (size_t)n);
+}
+
+/* Offsets are bytes, including in packed assets. A typed dereference would
+ * require alignment and a compatible effective type even on tolerant CPUs. */
+static unsigned char *az_bytes(int64_t p, int64_t off) {
+    return (unsigned char *)(uintptr_t)p + off;
+}
+
+int64_t az_peek64(int64_t p, int64_t off) {
+    int64_t value;
+    memcpy(&value, az_bytes(p, off), sizeof value);
+    return value;
+}
+int32_t az_peek32(int64_t p, int64_t off) {
+    int32_t value;
+    memcpy(&value, az_bytes(p, off), sizeof value);
+    return value;
+}
+int32_t az_peek8(int64_t p, int64_t off) { return *az_bytes(p, off); }
+double az_peek_f32(int64_t p, int64_t off) {
+    float value;
+    memcpy(&value, az_bytes(p, off), sizeof value);
+    return value;
+}
+double az_peek_f64(int64_t p, int64_t off) {
+    double value;
+    memcpy(&value, az_bytes(p, off), sizeof value);
+    return value;
+}
+
+void az_poke64(int64_t p, int64_t off, int64_t v) {
+    memcpy(az_bytes(p, off), &v, sizeof v);
+}
+void az_poke32(int64_t p, int64_t off, int32_t v) {
+    memcpy(az_bytes(p, off), &v, sizeof v);
+}
+void az_poke8(int64_t p, int64_t off, int32_t v) { *az_bytes(p, off) = (uint8_t)v; }
+void az_poke_f32(int64_t p, int64_t off, double v) {
+    float value = (float)v;
+    memcpy(az_bytes(p, off), &value, sizeof value);
+}
+void az_poke_f64(int64_t p, int64_t off, double v) {
+    memcpy(az_bytes(p, off), &v, sizeof v);
+}
 
 /* Convert the validated PGM payload in one pass without crossing the ABI per sample. */
 int32_t az_unpack_height_samples(int64_t output, int64_t input, int32_t count, int32_t peak) {
@@ -257,14 +302,9 @@ int32_t az_unpack_height_samples(int64_t output, int64_t input, int32_t count, i
     return 1;
 }
 
-void az_poke64(int64_t p, int64_t off, int64_t v)  { *(int64_t*)((char*)p + off) = v; }
-void az_poke32(int64_t p, int64_t off, int32_t v)  { *(int32_t*)((char*)p + off) = v; }
-void az_poke8(int64_t p, int64_t off, int32_t v)   { *(uint8_t*)((char*)p + off) = (uint8_t)v; }
-void az_poke_f32(int64_t p, int64_t off, double v) { *(float*)((char*)p + off) = (float)v; }
-void az_poke_f64(int64_t p, int64_t off, double v) { *(double*)((char*)p + off) = v; }
 /* A NUL-terminated byte run inside a raw block, read as an Azora String. The
  * String aliases the block: it is valid until the block is rewritten. */
-const char* az_cstring(int64_t p, int64_t off) { return (const char*)p + off; }
+const char* az_cstring(int64_t p, int64_t off) { return (const char *)az_bytes(p, off); }
 
 /* ── Process-wide close request ────────────────────────────────────────── */
 /*

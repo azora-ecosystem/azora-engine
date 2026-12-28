@@ -1,0 +1,70 @@
+import std.io
+import engine.audio
+import engine.audio.device
+import engine.io
+
+bridge .C {
+    func closeAudio()
+    func @foreignName("SDL_Delay")(ms: Int)
+}
+
+/** The device callback must consume the queue without retaining either input buffer. */
+func drain(player: Long, rate: Long) {
+    fin frames = 1024
+    fin mix = azAlloc((frames as Long) * 16)
+    assert mix != 0 panic "PCM allocation"
+    queueStream(player, rate, mix, frames)
+    azFree(mix)
+    for i: Int in 0..<500 {
+        if streamPosition(player, frames as Long) >= (frames as Long) then return
+        sdlDelay(10)
+    }
+    panic "audio callback did not drain the queue"
+}
+
+func silentClip(): Sound {
+    fin bytes = azAlloc(44 + 1024)
+    assert bytes != 0 panic "WAVE allocation"
+    defer { azFree(bytes) }
+    pokeWaveHeader(bytes, 1024)
+    return soundFromBytes(bytes, 44 + 1024)
+}
+
+func main() {
+    fin handles = azAlloc(16)
+    defer { azFree(handles) }
+    fin engine = openStream(48000, handles)
+    assert engine != 0 panic "no audio output device"
+    fin player = azPeek64(handles, 0)
+    fin rate = azPeek64(handles, 8)
+    var old = silentClip()
+    assert old.ready panic "could not load first clip"
+    old.playLooping()
+    drain(player, rate)
+    closeAudio()
+
+    fin reopened = openStream(48000, handles)
+    assert reopened != 0 panic "could not reopen output"
+    fin next = azPeek64(handles, 0)
+    var live = silentClip()
+    assert live.ready panic "could not load second clip"
+    live.playLooping()
+    old.release()
+    closeStream(engine, player, rate)
+    assert streamReady(engine, player) == 0 panic "old stream became live again"
+    assert streamReady(reopened, next) == 1 && live.isPlaying() panic "stale close reached the new device"
+    drain(next, rate)
+    closeStream(reopened, next, rate)
+    assert streamReady(reopened, next) == 0 panic "closed output survived"
+    assert live.isPlaying() panic "the clip should keep the device open"
+
+    fin third = openStream(48000, handles)
+    fin current = azPeek64(handles, 0)
+    assert third != 0 && current != next panic "new stream needs its own handle"
+    assert streamPosition(current, 0) == 0 panic "stream inherited old playhead"
+    closeStream(reopened, next, rate)
+    drain(current, rate)
+    live.release()
+    closeStream(third, current, rate)
+    println("audio callback passed")
+}

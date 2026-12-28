@@ -57,19 +57,26 @@ int64_t az_send_region(int64_t obj, int64_t sel,
 int64_t az_live_heap(int64_t bytes_out);
 #endif /* __APPLE__ */
 
-/* Raw memory (native buffers, out-parameters). */
+/* Raw memory (engine.io). Handles carry a uintptr_t in an Azora Long.
+ * An allocation is zero-filled, owned by its caller and freed once with
+ * az_free. A borrowed handle or string must not outlive its backing storage.
+ * Offsets and lengths are bytes. Callers must supply valid live ranges.
+ * Scalars use native byte order at any alignment. az_copy allows overlap. */
 int64_t az_alloc(int64_t n);
 void    az_free(int64_t p);
 void    az_copy(int64_t dst, int64_t src, int64_t n);
 int64_t az_peek64(int64_t p, int64_t off);
 int32_t az_peek32(int64_t p, int64_t off);
 int32_t az_peek8(int64_t p, int64_t off);
+double  az_peek_f32(int64_t p, int64_t off);
 double  az_peek_f64(int64_t p, int64_t off);
 void    az_poke64(int64_t p, int64_t off, int64_t v);
 void    az_poke32(int64_t p, int64_t off, int32_t v);
 void    az_poke8(int64_t p, int64_t off, int32_t v);
 void    az_poke_f32(int64_t p, int64_t off, double v);
 void    az_poke_f64(int64_t p, int64_t off, double v);
+
+const char *az_cstring(int64_t p, int64_t off);
 
 /* Exported symbols/constants (dlsym). */
 int64_t az_sym(const char* name);

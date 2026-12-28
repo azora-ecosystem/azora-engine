@@ -371,12 +371,25 @@ scripts accept `AZORA_COMPILER_BIN`.
 | --- | --- |
 | `bash tests/run.sh` | Interpreted and native language integration tests |
 | `bash tests/qualify-tilemap-animation.sh` | TileMap, Animation Core and Physics 2D source checks, unit tests and a headless ECS and sprite playback project |
-| `bash tests/qualify-native.sh headless` | Native ECS project |
+| `bash tests/qualify-native.sh headless` | Native ECS project and native ABI checks with AddressSanitizer and UndefinedBehaviorSanitizer |
+| `python3 tests/abi/verify.py` | C buffers, ECS keys, integer boundaries, PCM leases and fixed-step physics across native LLVM, wasm32 and Wasm64 |
 | `bash tools/build.sh tests/gameplay run` | A whole run played without a window, at three frame rates; compare with its `expected.txt` |
 | `bash tools/build.sh tests/ecs-benchmark release` | What the ECS costs; run the executable it builds |
 | `bash tests/qualify-native.sh foundation` | Ownership, scheduling, UI, scene I/O, materials and lighting |
 | `bash tools/harness.sh tests/lamps` | Lamps, and what stops their light, read from pictures; the same for `tests/decals`, `tests/instances` and `tests/night-cells` |
 | `bash tests/qualify-vulkan.sh` | Vulkan render stages, particles, game loop and frame readback |
+
+The [ABI checks](tests/abi/verify.py) use Clang, Emscripten and Node with
+memory64 support. Use `--native-only` for the interpreter and host compiler.
+Add `--audio` to exercise device shutdown and reopening with the SDL callback,
+silent PCM, SDL2 and Vulkan headers. The test needs a working output device.
+
+Each C build supplies its own record size, alignment and field offsets.
+On wasm32, C owns the buffers and Azora passes opaque handles through its
+generated host. On native and Wasm64 the linker combines both languages.
+The interpreter provides the portable reference trace. Each of 600 physics
+steps at 120 Hz must match within absolute or relative tolerance `1e-12`.
+The traces live in `tests/abi/.azora-build/`.
 
 To capture a frame without opening a desktop window, run the game with an
 available Vulkan device. This example saves frame three and stops after six

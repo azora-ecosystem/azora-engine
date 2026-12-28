@@ -1,0 +1,64 @@
+import std.io
+import engine.io
+import engine.ecs.key
+import parity
+
+bridge .C {
+    func abiSize(): Long
+    func abiAlignment(): Long
+    func abiPointerBytes(): Long
+    func abiOffset(index: Int): Long
+    func abiFill(address: Long, key: Long)
+    func abiCheck(address: Long, key: Long, owner: Long): Int
+}
+
+func checkRecord(base: Long, start: Long, size: Long, pointerBytes: Long) {
+    fin p = base + start
+    fin key = keyOf("Position")
+    azPoke8(base, start - 1, 0xA5)
+    azPoke8(base, start + size, 0x5A)
+    abiFill(p, key)
+    assert azPeek8(p, abiOffset(0)) == 255 panic "unsigned byte"
+    assert azPeek32(p, abiOffset(1)) == -2147483647 - 1 panic "signed word"
+    assert azPeek64(p, abiOffset(2)) == key panic "64-bit key"
+    assert azPeekF32(p, abiOffset(3)) == -0.375 panic "float"
+    fin time: Double = 1.0000000000000002
+    assert azPeekF64(p, abiOffset(4)) == time panic "double"
+    fin owner = abiOffset(5)
+    if pointerBytes == 8 {
+        assert azPeek64(p, owner) == p panic "64-bit pointer"
+        azPoke64(p, owner, base)
+    } else {
+        assert azPeek32(p, owner) == (p as Int) panic "32-bit pointer"
+        azPoke32(p, owner, base as Int)
+    }
+    azPoke8(p, abiOffset(0), 128)
+    azPoke32(p, abiOffset(1), 2147483647)
+    azPoke64(p, abiOffset(2), -key)
+    azPokeF32(p, abiOffset(3), 1.0 / 3.0)
+    azPokeF64(p, abiOffset(4), -time)
+    assert abiCheck(p, -key, base) == 1 panic "C rejected record at byte ${start}"
+    assert azPeek8(base, start - 1) == 0xA5 && azPeek8(base, start + size) == 0x5A panic "guard changed"
+    azCopy(p + 1, p, size)
+    assert abiCheck(p + 1, -key, base) == 1 panic "overlapping byte copy"
+}
+
+func main() {
+    fin size = abiSize()
+    fin alignment = abiAlignment()
+    fin width = abiPointerBytes()
+    assert width == 4 || width == 8 panic "unsupported address width"
+    assert alignment > 0 && size >= abiOffset(5) + width && size % alignment == 0 panic "record layout"
+    fin bytes = size + alignment + 1
+    fin p = azAlloc(bytes)
+    assert p != 0 && p % alignment == 0 panic "allocation alignment"
+    defer { azFree(p) }
+    assert azAlloc(-1) == 0 panic "negative allocation"
+    if width == 4 then assert azAlloc(4294967297) == 0 panic "allocation truncated to 32 bits"
+    fin blob = Blob(p, bytes as Int)
+    assert blob.has(0, bytes as Int) && !blob.has(2147483647, 2) panic "overflowing range"
+    assert !blob.has(1, 2147483647) && !blob.has(-1, 1) panic "invalid byte range"
+    for start: Int in 1..(alignment as Int) then checkRecord(p, start as Long, size, width)
+    println("abi ${size} ${alignment} ${width}")
+    parity()
+}

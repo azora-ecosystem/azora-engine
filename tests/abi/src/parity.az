@@ -1,0 +1,75 @@
+module parity
+
+import std.io
+import engine.ecs.key
+import engine.math.vec
+import engine.physics.core
+import engine.physics.d2
+import engine.audio.runtime
+import engine.media
+
+pack Position { var x: Double }
+pack AngularVelocity { var value: Double }
+
+func compareKey(name: String, folded: Long, slot: Int, table: KeyTable&) {
+    fin runtime = keyOf(name)
+    assert runtime == folded panic "runtime and folded key differ for ${name}"
+    assert table.find(runtime) == slot panic "ECS key mismatch for ${name}"
+    println("key ${name} ${runtime}")
+}
+
+func numbers(value: Long) {
+    println("bits ${value} ${value >>> 32} ${value >> 63} ${value << 33} ${value as Int} ${value / 3} ${value % 3}")
+}
+
+/** A decoder cannot publish samples to the next owner of a recycled slot. */
+func checkLeases() {
+    var pool = audioBufferPool(audioFormatStereo(48000), 4, 1) catch audioBufferPoolEmpty()
+    fin first = pool.acquire() catch audioBufferLeaseInvalid()
+    pool.write(first, 0, 0, 0.75) catch { panic "write" }
+    pool.commit(first, 1, mediaTimeZero()) catch { panic "commit" }
+    pool.beginRead(first) catch { panic "read" }
+    fin sample = pool.read(first, 0, 0) catch 0.0
+    assert sample == 0.75 panic "wrong PCM data"
+    pool.release(first) catch { panic "release" }
+    fin next = pool.acquire() catch audioBufferLeaseInvalid()
+    assert first.slot == next.slot && first.generation != next.generation panic "slot was not recycled"
+    pool.write(next, 0, 0, -0.5) catch { panic "second write" }
+    var rejected = false
+    try {
+        pool.write(first, 0, 0, 1.0)
+    } catch {
+        rejected = true
+    }
+    fin current = pool.read(next, 0, 0) catch 0.0
+    assert rejected && current == -0.5 panic "late decoder wrote into a recycled slot"
+    pool.release(next) catch { panic "second release" }
+    audioDestroyBufferPool(pool)
+    assert !audioLeaseCurrent(pool, next) panic "lease survived pool destruction"
+    println("leases ${sample} ${current}")
+}
+
+func parity() {
+    var keys: KeyTable = .()
+    keys.put(typeKey<Position>(), 0)
+    keys.put(typeKey<AngularVelocity>(), 1)
+    var name = "Posi"
+    name += "tion"
+    compareKey(name, typeKey<Position>(), 0, keys)
+    name = "Angular"
+    name += "Velocity"
+    compareKey(name, typeKey<AngularVelocity>(), 1, keys)
+    numbers(9223372036854775807)
+    numbers(-9223372036854775807 - 1)
+    numbers(keyOf(name))
+    checkLeases()
+
+    fin dt: Double = 1.0 / 120.0
+    var v = Velocity2D(.(1.0, 0.0), 0.5)
+    for i: Int in 0..<600 {
+        if i % 120 == 0 then applyToVelocity(v, .(-0.25, 16.0), .Impulse, 0.5, dt)
+        applyGravity(v, Gravity2D(.(0.0, -9.81)), GravityScale(1.0), dt)
+        applyDamping(v, Damping(0.1, 0.2), dt)
+        println("step ${i} ${v.linear.x} ${v.linear.y} ${v.angular}")
+    }
+}

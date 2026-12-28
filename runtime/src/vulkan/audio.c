@@ -14,11 +14,25 @@ static SDL_AudioDeviceID device;
 typedef int64_t H;
 typedef struct Clip {
     struct Clip *next;
+    H handle;
     double gain, rate, cursor;
     int loops, playing, channels, hz, frames;
     int16_t pcm[];
 } Clip;
+// Only the main thread issues handles. A late Sound.release or AudioOutput.close
+// must not target an allocation or device that reused the same address.
+static H lastHandle, stream;
+static H newHandle(void) {
+    return lastHandle == INT64_MAX ? 0 : ++lastHandle;
+}
+
 static Clip *clips;
+static Clip *findClip(H handle) {
+    for (Clip *p = clips; p; p = p->next)
+        if (p->handle == handle)
+            return p;
+    return NULL;
+}
 static atomic_flag guard = ATOMIC_FLAG_INIT;
 static void lock(void) {
     while (atomic_flag_test_and_set(&guard)) {
@@ -27,10 +41,13 @@ static void lock(void) {
 static void unlock(void) { atomic_flag_clear(&guard); }
 enum { CAPACITY = 32768 };
 static float ring[CAPACITY][2];
-static atomic_uint_fast64_t written, played;
+static atomic_uint_fast64_t written, played, firstFrame;
 static int frequency;
 static void render(float *out, int frames) {
-    uint64_t start = atomic_load(&played), end = atomic_load(&written);
+    uint64_t start = atomic_load(&played), first = atomic_load(&firstFrame);
+    if (start < first)
+        start = first;
+    uint64_t end = atomic_load(&written);
     memset(out, 0, (size_t)frames * 8);
     int n = 0;
     for (; n < frames && start < end; n++, start++)
@@ -70,7 +87,7 @@ static bool start(int hz) {
     if (device)
         return hz == frequency;
     frequency = hz;
-    written = played = 0;
+    written = played = firstFrame = 0;
 #ifdef __ANDROID__
     AAudioStreamBuilder *builder;
     if (AAudio_createStreamBuilder(&builder) != AAUDIO_OK)
@@ -113,6 +130,7 @@ void closeAudio(void) {
     SDL_CloseAudioDevice(device);
 #endif
     device = 0;
+    stream = 0;
     while (clips) {
         Clip *p = clips;
         clips = p->next;
@@ -120,15 +138,27 @@ void closeAudio(void) {
     }
 }
 H openStream(int rate, H handles) {
-    if (!start(rate))
+    // One producer owns the queue. Clip playback can keep the device
+    // running between streams, so start a fresh timeline in that case too.
+    if (stream || !handles || !start(rate))
         return 0;
-    ((H *)handles)[0] = 1;
-    ((H *)handles)[1] = rate;
-    return 1;
+    stream = newHandle();
+    H result[] = {stream, rate};
+    memcpy((void *)(uintptr_t)handles, result, sizeof result);
+    return stream;
 }
-H streamPosition(H player, H scheduled) { return atomic_load(&played); }
-int streamReady(H engine, H player) { return device != 0; }
+H streamPosition(H player, H scheduled) {
+    if (!stream || player != stream)
+        return -1;
+    uint64_t pos = atomic_load(&played), first = atomic_load(&firstFrame);
+    return pos > first ? (H)(pos - first) : 0;
+}
+int streamReady(H engine, H player) {
+    return stream && engine == stream && player == stream;
+}
 void queueStream(H player, H format, H mix, int frames) {
+    if (!stream || player != stream || format != frequency)
+        return;
     uint64_t pos = atomic_load(&written), limit = atomic_load(&played) + CAPACITY;
     for (int i = 0; i < frames && pos < limit; i++, pos++) {
         ring[pos % CAPACITY][0] = ((double *)mix)[2 * i];
@@ -137,6 +167,10 @@ void queueStream(H player, H format, H mix, int frames) {
     atomic_store(&written, pos);
 }
 void closeStream(H engine, H player, H format) {
+    if (!streamReady(engine, player))
+        return;
+    stream = 0;
+    atomic_store(&firstFrame, atomic_load(&written));
     if (!clips)
         closeAudio();
 }
@@ -167,6 +201,11 @@ H clipLoad(H address, int length) {
             Clip *p = calloc(1, sizeof(*p) + size);
             if (!p)
                 return 0;
+            p->handle = newHandle();
+            if (!p->handle) {
+                free(p);
+                return 0;
+            }
             p->gain = p->rate = 1;
             p->channels = channels;
             p->hz = hz;
@@ -176,58 +215,64 @@ H clipLoad(H address, int length) {
             p->next = clips;
             clips = p;
             unlock();
-            return (H)p;
+            return p->handle;
         }
         offset += 8 + size + (size & 1);
     }
     return 0;
 }
-void clipLoop(H p, H count) {
+void clipLoop(H handle, H count) {
     lock();
-    ((Clip *)p)->loops = count;
+    Clip *p = findClip(handle);
+    if (p) p->loops = count;
     unlock();
 }
-void clipPlay(H p) {
+void clipPlay(H handle) {
     lock();
-    ((Clip *)p)->playing = 1;
+    Clip *p = findClip(handle);
+    if (p) p->playing = 1;
     unlock();
 }
-void clipStop(H p) {
-    // Sound.release can run after App.shutdown has already freed the clips.
-    if (!device)
-        return;
+void clipStop(H handle) {
     lock();
-    ((Clip *)p)->playing = 0;
+    Clip *p = findClip(handle);
+    if (p) p->playing = 0;
     unlock();
 }
-void clipVolume(H p, double volume) {
+void clipVolume(H handle, double volume) {
     lock();
-    ((Clip *)p)->gain = volume;
+    Clip *p = findClip(handle);
+    if (p) p->gain = volume;
     unlock();
 }
-void clipRate(H p, double rate) {
+void clipRate(H handle, double rate) {
     lock();
-    ((Clip *)p)->rate = rate > 0 ? rate : 1;
+    Clip *p = findClip(handle);
+    if (p) p->rate = rate > 0 ? rate : 1;
     unlock();
 }
-void clipRewind(H p) {
+void clipRewind(H handle) {
     lock();
-    ((Clip *)p)->cursor = 0;
+    Clip *p = findClip(handle);
+    if (p) p->cursor = 0;
     unlock();
 }
-H clipPlaying(H p) {
+H clipPlaying(H handle) {
     lock();
-    int on = ((Clip *)p)->playing;
+    Clip *p = findClip(handle);
+    int on = p && p->playing;
     unlock();
     return on;
 }
-void clipRelease(H p) {
+void clipRelease(H handle) {
+    Clip *removed = NULL;
     lock();
     for (Clip **link = &clips; *link; link = &(*link)->next)
-        if (*link == (Clip *)p) {
-            *link = (*link)->next;
-            free((void *)p);
+        if ((*link)->handle == handle) {
+            removed = *link;
+            *link = removed->next;
             break;
         }
     unlock();
+    free(removed);
 }

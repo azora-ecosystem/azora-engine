@@ -232,16 +232,10 @@ impl Blob {
     func &.ok(): Bool = self.data != 0 && self.size > 0
 
     /** Whether [count] bytes can be read starting at [offset]. */
-    func &.has(offset: Int, count: Int): Bool = if offset < 0 || count < 0 then false else offset + count <= self.size
+    func &.has(offset: Int, count: Int): Bool = offset >= 0 && count >= 0 && offset <= self.size && count <= self.size - offset
 
-    /**
-     * The unsigned byte at [offset], or zero when out of range.
-     *
-     * `azPeek8` returns a sign-extended byte, so a value above 0x7F arrives
-     * negative; masking folds it back into 0..255. The cast is parenthesized
-     * because `x as Long & m` would parse `Long &` as a borrowed type.
-     */
-    func &.u8(offset: Int): Int = if !self.has(offset, 1) then 0 else azPeek8(self.data, (offset as Long)) & 0xFF
+    /** The unsigned byte at [offset], or zero when out of range. */
+    func &.u8(offset: Int): Int = if !self.has(offset, 1) then 0 else azPeek8(self.data, (offset as Long))
 
     /** The signed byte at [offset]. */
     func &.i8(offset: Int): Int {
