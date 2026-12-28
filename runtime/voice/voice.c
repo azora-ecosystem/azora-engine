@@ -25,9 +25,13 @@ typedef struct SpeechJob {
 
 // The Flite registry is process-global. One worker serializes its use. A
 // replacement line drops its predecessor's consumer reference without waiting.
+#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
+#define AZ_VOICE_SYNC
+#else
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static SpeechJob *first, *last;
 static int started;
+#endif
 static cst_voice *voices[3];
 
 void az_speech_release(SpeechJob *job) {
@@ -83,6 +87,7 @@ static int render(SpeechJob *job) {
     return status;
 }
 
+#ifndef AZ_VOICE_SYNC
 static void *run(void *unused) {
     (void)unused;
     for (;;) {
@@ -101,6 +106,8 @@ static void *run(void *unused) {
     }
 }
 
+#endif
+
 SpeechJob *az_speech_start(const char *text, int voice, int speed, double pitch) {
     if (!text || !text[0] || strlen(text) > 6400 || voice < 0 || voice > 2 ||
         speed < 80 || speed > 320 || !(pitch >= 0.6 && pitch <= 1.6)) return NULL;
@@ -111,6 +118,11 @@ SpeechJob *az_speech_start(const char *text, int voice, int speed, double pitch)
     job->voice = voice;
     job->speed = speed;
     job->pitch = pitch;
+#ifdef AZ_VOICE_SYNC
+    // Without a pthread pool there is just one caller of the Flite registry.
+    atomic_init(&job->refs, 1);
+    atomic_init(&job->status, render(job));
+#else
     atomic_init(&job->refs, 2);
     atomic_init(&job->status, 0);
     pthread_mutex_lock(&lock);
@@ -129,6 +141,7 @@ SpeechJob *az_speech_start(const char *text, int voice, int speed, double pitch)
     else first = job;
     last = job;
     pthread_mutex_unlock(&lock);
+#endif
     return job;
 }
 

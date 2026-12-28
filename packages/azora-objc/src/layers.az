@@ -1,0 +1,21 @@
+module engine.objc.layers
+
+import engine.objc
+import engine.objc.device
+
+/** An RGBA8 texture array with all its mip levels. */
+func layerTexture(device: Long, texels: Int, layers: Int): Long {
+    fin form = gfxTexture2D(70, texels as Long, texels as Long, 1)
+    // MTLTextureType2DArray
+    gfxSetTextureType(form, 3)
+    send1(form, sel("setArrayLength:"), layers as Long)
+    return gfxCreateTexture(device, form)
+}
+
+/** Copies [count] layers with [levels] mip levels each. */
+func copyLayers(blit: Long, source: Long, from: Int, target: Long, to: Int, count: Int, levels: Int) {
+    fin copy = "copyFromTexture:sourceSlice:sourceLevel:toTexture:" +
+        "destinationSlice:destinationLevel:sliceCount:levelCount:"
+    objcMsgSend(blit, sel(copy),
+        source, from as Long, 0, target, to as Long, 0, count as Long, levels as Long)
+}

@@ -241,7 +241,37 @@ tracks the remaining work and acceptance checks for each platform.
 | Windows x64 | Desktop Vulkan | Use a MinGW-compatible Clang environment with Bash, pkg-config, SDL2, Vulkan and `glslangValidator`. Make `SDL2.dll` available at launch. DirectX 12 runtime support remains on the roadmap. |
 | Android arm64 | Vulkan and NativeActivity | The [APK packager](tools/android-apk.py) targets devices with API 29 or later. |
 | iOS | Planned Metal host | Device packaging, signing and lifecycle validation remain open. |
-| Web | WebAssembly and [WebGL bindings](packages/azora-render/src/webgl.az) | Browser hosting and export are separate from the native build script. |
+| Web | Wasm64 and WebGPU | Use Emscripten, Cargo and a browser with WebGPU, Wasm memory64 and JSPI. |
+
+### Browser builds
+
+The Web target stages the portable window, renderer and audio interfaces before
+the Azora compiler generates LLVM IR. Emscripten links that IR with the browser
+runtime. Cargo builds the SPIR-V to WGSL translator. Install the shader tools
+including `glslangValidator`, put `emcc` on PATH and use a current Azora SDK.
+
+```sh
+AZORA_TARGET=web bash tools/build.sh templates/dolomites-drive run
+```
+
+Open `http://127.0.0.1:8080`. Set `PORT` to choose another port. For deployment,
+replace `run` with `release` and serve the entire project folder
+`.azora-build/web/site/` over HTTPS. Serve `.mjs` as JavaScript and `.wasm`
+as `application/wasm`. The app uses a private in-memory filesystem. In-game
+saves last until the app reloads. Audio starts after a user gesture. Call
+`await window.azora.reload()` to close the session and rerun the entry point.
+
+The tests use installed Chrome and Node.js 20 or newer. Set `CHROME` to select
+a browser executable. They inspect rendered pixels, exercise game controls,
+compile every bundled shader and restart each project twice.
+
+```sh
+for project in templates/*; do
+    AZORA_TARGET=web bash tools/build.sh "$project" release || exit 1
+done
+npm ci --prefix tools/web-test
+npm test --prefix tools/web-test
+```
 
 ### Desktop builds
 

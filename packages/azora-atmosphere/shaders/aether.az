@@ -540,7 +540,10 @@ func pcgHash(vValue: UInt3): UInt3 {
 }
 
 func cellPoint(cell: Int3, period: Int, salt: UInt): Float3 {
-    fin wrapped: UInt3 = UInt3((cell % period + period) % period)
+    // Integer division truncates towards zero. Bring the remainder into
+    // [0, period) without depending on signed modulo in the shader target.
+    fin positive: Int3 = cell - (cell / period) * period + period
+    fin wrapped: UInt3 = UInt3(positive - (positive / period) * period)
     return Float3(pcgHash(wrapped + UInt3(salt, salt * 7, salt * 13))) / 4294967295.0
 }
 
@@ -820,10 +823,11 @@ func cloudMarch(
         // A history pixel that ever went bad (not a number, infinite) would stay in the sky for good:
         // such a one, and anything this frame made bad, starts again from this frame alone.
         fin sum: Float = kept.r + kept.g + kept.b + kept.a
-        if !isNan(sum) && !isInf(sum) && sum >= 0.0 && sum < 1.0e4 then result = mix(result, kept, 0.85)
+        if sum >= 0.0 && sum < 1.0e4 then result = mix(result, kept, 0.85)
     }
     fin made: Float = result.r + result.g + result.b + result.a
-    if isNan(made) || isInf(made) then result = Float4(0.0, 0.0, 0.0, 1.0)
+    // An all-ones IEEE exponent covers both infinity and NaN.
+    if (asUInt(made) & 2139095040) == 2139095040 then result = Float4(0.0, 0.0, 0.0, 1.0)
     return result
 }
 

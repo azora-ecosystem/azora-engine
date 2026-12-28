@@ -179,7 +179,6 @@ func oceanFragment(input: SeaPoint, front: @FrontFacing Bool, u: @Uniform(1) U3,
                    opaqueColor: @Texture(10) Texture2D, opaqueDepth: @Texture(11) DepthTexture2D,
                    cuts: @Constant(10) Float4,
                    detail: @Texture(30) DepthTexture2D, clouds: @Texture(31) Texture2D): Float4 {
-    if excluded(input.world, u.eye.xyz, cuts) then discardFragment()
     fin p = input.plane
     fin here = shoreAt(p, o, shore)
     fin depth = if here.found then here.depth else 1.0e4
@@ -191,7 +190,13 @@ func oceanFragment(input: SeaPoint, front: @FrontFacing Bool, u: @Uniform(1) U3,
     fin a = laidSlopes(s0, l0) * (1.0 - 0.8 * surf.presence)
     fin b = laidSlopes(s1, l1)
     fin c = laidSlopes(s2, l2)
+    // Evaluate mipmapped samples before any lanes discard or return.
+    fin noiseSample = laidFoam(f2, laidAt(2, p * 0.37, o.tiles.z))
+    fin noise = if surf.presence > 0.0 then noiseSample else 0.0
+    var foam = max(max(laidFoam(f0, l0), laidFoam(f1, l1)), laidFoam(f2, l2)) * calm
     fin slope = (a.xy + b.xy + c.xy) * calm + surf.slope
+    fin slopeWidth = length(fwidth(slope))
+    if excluded(input.world, u.eye.xyz, cuts) then discardFragment()
     fin stretch = 1.0 + (a.z + b.z + c.z) * calm
     var n = normalize(Float3(-slope.x / max(stretch, 0.2), 1.0, -slope.y / max(stretch, 0.2)))
     fin v = normalize(u.eye.xyz - input.world)
@@ -269,11 +274,9 @@ func oceanFragment(input: SeaPoint, front: @FrontFacing Bool, u: @Uniform(1) U3,
     var color = mix(body, sky, fresnel)
     // The sun's glitter.
     fin h = normalize(l + v)
-    fin rough = clamp(o.look.z + length(fwidth(slope)) * 0.2, 0.02, 0.7)
+    fin rough = clamp(o.look.z + slopeWidth * 0.2, 0.02, 0.7)
     color += sunColor * ggx(saturate(dot(n, h)), rough) * fresnel * 0.25 * step(0.0, l.y)
     // Foam: breaking crests at sea, the surf's white water, and the swash's edge on the sand.
-    fin noise = if surf.presence > 0.0 then laidFoam(f2, laidAt(2, p * 0.37, o.tiles.z)) else 0.0
-    var foam = max(max(laidFoam(f0, l0), laidFoam(f1, l1)), laidFoam(f2, l2)) * calm
     fin breakup = smoothstep(0.1, 0.65, 0.35 + noise + abs(c.x + c.y) * 0.4)
     // The surf's white water as lace: as much of it white as the breaking says.
     fin time = o.extra.z

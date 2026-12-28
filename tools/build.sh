@@ -75,10 +75,15 @@ case "$(uname -s)" in
     *) echo "Unsupported build host" >&2; exit 1 ;;
 esac
 TARGET="${AZORA_TARGET:-$HOST}"
-if [ "$TARGET" = macos ]; then DEFAULT_RENDERER=metal; else DEFAULT_RENDERER=vulkan; fi
+case "$TARGET" in
+    macos) DEFAULT_RENDERER=metal ;;
+    web) DEFAULT_RENDERER=webgpu ;;
+    *) DEFAULT_RENDERER=vulkan ;;
+esac
 RENDERER="${AZORA_RENDERER:-$DEFAULT_RENDERER}"
 case "$RENDERER:$TARGET" in
     metal:macos) ;;
+    webgpu:web) BUILD_DIR="$BUILD_DIR/web" ;;
     vulkan:linux|vulkan:windows|vulkan:android|vulkan:macos) BUILD_DIR="$BUILD_DIR/vulkan-$TARGET" ;;
     *) echo "Unsupported renderer/target: $RENDERER/$TARGET" >&2; exit 2 ;;
 esac
@@ -102,8 +107,8 @@ find_clang() {
 }
 
 CLANG_BIN=""
-if [ "$TARGET" != android ]; then CLANG_BIN="$(find_clang)"; fi
-if [ -z "$CLANG_BIN" ] && [ "$TARGET" != android ]; then
+if [ "$TARGET" != android ] && [ "$TARGET" != web ]; then CLANG_BIN="$(find_clang)"; fi
+if [ -z "$CLANG_BIN" ] && [ "$TARGET" != android ] && [ "$TARGET" != web ]; then
     echo "error: install clang or set AZORA_CLANG." >&2
     exit 1
 fi
@@ -140,8 +145,13 @@ while IFS=$'\t' read -r kind a b; do
         STAGE)
             mkdir -p "$SRC_DIR/$b"
             cp "$a/"*.az "$SRC_DIR/$b/" 2>/dev/null || true
-            if [ "$RENDERER" = vulkan ] && [ -d "$a/../vulkan" ]; then
+            # The portable App, device and audio declarations share an ABI.
+            # Web links them to browser services instead of the native driver.
+            if [ "$RENDERER" != metal ] && [ -d "$a/../vulkan" ]; then
                 cp "$a/../vulkan/"*.az "$SRC_DIR/$b/"
+            fi
+            if [ "$TARGET" = web ] && [ -d "$a/../web" ]; then
+                cp "$a/../web/"*.az "$SRC_DIR/$b/"
             fi
             PACKAGE_DIRS="${PACKAGE_DIRS:+$PACKAGE_DIRS,}$b"
             ;;
@@ -178,6 +188,10 @@ fi
 APP_NAME="$(basename "$PROJECT_DIR" | LC_ALL=C tr -cd '[:alnum:]_-')"
 [ -n "$APP_NAME" ] || APP_NAME="app"
 
+if [ "$TARGET" = web ] && [ "$ACTION" != check ]; then
+    export LIB_DIR PROJECT_DIR BUILD_DIR ENTRY_SOURCE ACTION
+    exec "$PYTHON_BIN" "$LIB_DIR/tools/build-web.py"
+fi
 if [ "$RENDERER" = vulkan ] && [ "$ACTION" != check ]; then
     export LIB_DIR PROJECT_DIR BUILD_DIR APP_NAME ENTRY_SOURCE ACTION CLANG_BIN TARGET HOST
     exec bash "$LIB_DIR/tools/build-vulkan.sh"
