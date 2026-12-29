@@ -1,0 +1,178 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/** Streets of every kind of the neutral library on sculpted hills, and ways to change them. */
+module town
+
+import std.io
+import std.math
+import engine.core
+import engine.ecs
+import engine.landscape
+import engine.landscape.brushes
+import engine.landscape.field
+import engine.math
+import engine.roads.network
+import engine.roads.solve
+import engine.roads.types
+import engine.scene
+import engine.scene.ground
+import engine.scene.transforms
+
+/** Where the program keeps the land it makes, and where the road types are. */
+fin landRoot: String = ".azora-build/lands"
+fin library: String = "../../materials/roads"
+
+/** How far apart the nodes are, and how many there are each way. */
+fin block: Double = 90.0
+fin side: Int = 5
+
+fin kinds: Array<String> = ["street", "avenue", "street-parking", "rural", "street-bikes", "gravel", "highway"]
+
+/** Numbers that look random and are the same in every run. */
+pack Dice { var seed: Long = 5 }
+
+impl Dice {
+    func !.roll(sides: Int): Int {
+        self.seed = (self.seed * 1103515245 + 12345) % 2147483648
+        return ((self.seed / 65536) % (sides as Long)) as Int
+    }
+
+    /** Between -[most] and [most]. */
+    func !.off(most: Double): Double = ((self.roll(2001) - 1000) as Double) * 0.001 * most
+}
+
+/** 640 m of land with four hills and a hollow. */
+func makeLand() {
+    var field = startingField(640, 96, 640, 1.0, bottom: false)
+    fin hills: Array<Double> = [-120.0, -90.0, 12.0, 130.0, -60.0, 8.0, -40.0, 140.0, 10.0, 150.0, 150.0, 6.0]
+    for i: Int in 0..<4 then for k: Int in 0..<(hills[i * 3 + 2] as Int)
+        then brushField(field, "raise", .(hills[i * 3], k as Double, hills[i * 3 + 1]), 95.0, 1.0, 1.0, 0.0, .(),
+            .(0.0, 1.0, 0.0))
+    for i: Int in 0..<6
+        then brushField(field, "dig", .(20.0, 0.0, 20.0), 60.0, 1.0, 1.0, 0.0, .(), .(0.0, 1.0, 0.0))
+    var land = landFrom(1, "Hills", landRoot, take field)
+    assert land.save() panic "the land cannot be written"
+}
+
+/** A world with that land and nothing on it, which reads its road types from the library. */
+func hills(): World {
+    var world: World = .()
+    fin land = world.spawn()
+    storageInsert<Transform>(ensureStorage<Transform>(world), land, .())
+    storageInsert<PluginObject>(ensureStorage<PluginObject>(world), land, .(landPlugin, 1, ""))
+    storageInsert<LandscapeCollision>(ensureStorage<LandscapeCollision>(world), land, .())
+    openRoadTypes(world, library)
+    return take world
+}
+
+/** Places a node on the land, or [above] it. */
+func node(world: World!, key: String, x: Double, z: Double, above: Double = 0.0): Entity {
+    fin one = world.spawn()
+    fin land = naturalLand(world, x, z)
+    storageInsert<Transform>(ensureStorage<Transform>(world), one, .(translation: .(x, land.height + above, z)))
+    storageInsert<RoadNode>(ensureStorage<RoadNode>(world), one, .(key))
+    return one
+}
+
+func street(world: World!, key: String, from: String, to: String, kind: String): Entity {
+    fin one = world.spawn()
+    storageInsert<RoadSegment>(ensureStorage<RoadSegment>(world), one, .(key, from, to, "Roads/${kind}.azon"))
+    return one
+}
+
+/** A town of [side] by [side] nodes, not quite in rows, with a bend here and there. */
+func town(world: World!, dice: Dice!) {
+    standOnLands(world, landRoot, .(0.0, 0.0, 0.0), -1.0)
+    fin half: Double = ((side - 1) as Double) * 0.5
+    for i: Int in 0..<side then for k: Int in 0..<side {
+        node(world, "${i}-${k}", ((i as Double) - half) * block + dice.off(14.0),
+            ((k as Double) - half) * block + dice.off(14.0))
+        if i > 0 then street(world, "x${i}-${k}", "${i - 1}-${k}", "${i}-${k}", kinds[(i * 2 + k) % kinds.size])
+        if k > 0 then street(world, "z${i}-${k}", "${i}-${k - 1}", "${i}-${k}", kinds[(i + k * 3) % kinds.size])
+    }
+    let streets = ensureStorage<RoadSegment>(world)
+    for i: Int in 0..<storageLength<RoadSegment>(streets) then if i % 3 == 2 {
+        // It leaves aside of where it goes, by up to 20 degrees.
+        var one = streets.values[i].clone()
+        fin aside = dice.off(10.0)
+        one.startHandle = if startsWith(one.key, "x") then Vec3(30.0, 0.0, aside) else Vec3(aside, 0.0, 30.0)
+        storageInsert<RoadSegment>(streets, storageEntityAt<RoadSegment>(streets, i), take one)
+    }
+}
+
+/** Changes something of the streets: moves, adds, removes, retypes or bends. */
+func change(world: World!, dice: Dice!, made: Int) {
+    let nodes = ensureStorage<RoadNode>(world)
+    let streets = ensureStorage<RoadSegment>(world)
+    fin node = storageEntityAt<RoadNode>(nodes, dice.roll(storageLength<RoadNode>(nodes)))
+    fin row = dice.roll(max(storageLength<RoadSegment>(streets), 1))
+    fin what = dice.roll(6)
+    if what <= 1 || storageLength<RoadSegment>(streets) < 6 {
+        fin at = storageGet<Transform>(ensureStorage<Transform>(world), node).translation.clone()
+        storageInsert<Transform>(ensureStorage<Transform>(world), node,
+            .(translation: .(at.x + dice.off(20.0), at.y + dice.off(1.5), at.z + dice.off(20.0))))
+    } else if what == 2 {
+        fin other = storageEntityAt<RoadNode>(nodes, dice.roll(storageLength<RoadNode>(nodes)))
+        if other != node then street(world, "new${made}", nodes.values[storageIndexOf<RoadNode>(nodes, node)].key,
+            nodes.values[storageIndexOf<RoadNode>(nodes, other)].key, kinds[dice.roll(kinds.size)])
+    } else if what == 3 {
+        world.despawn(storageEntityAt<RoadSegment>(streets, row))
+    } else {
+        var one = streets.values[row].clone()
+        if what == 4 then one.type = "Roads/${kinds[dice.roll(kinds.size)]}.azon"
+        else one.endHandle = .(dice.off(35.0), 0.0, dice.off(35.0))
+        storageInsert<RoadSegment>(streets, storageEntityAt<RoadSegment>(streets, row), take one)
+    }
+}
+
+/** A world of its own with the same streets, laid from nothing, with what was [solved] for them or without. */
+func again(world: World!, solved: Bool): World {
+    var other = hills()
+    let nodes = ensureStorage<RoadNode>(world)
+    let streets = ensureStorage<RoadSegment>(world)
+    // In another order.
+    for back: Int in 1..storageLength<RoadSegment>(streets) {
+        fin i = storageLength<RoadSegment>(streets) - back
+        fin one = other.spawn()
+        storageInsert<RoadSegment>(ensureStorage<RoadSegment>(other), one, streets.values[i].clone())
+        if solved then storageInsert<RoadProfile>(ensureStorage<RoadProfile>(other), one,
+            profileOf(world, storageEntityAt<RoadSegment>(streets, i)))
+    }
+    for i: Int in 0..<storageLength<RoadNode>(nodes) {
+        fin one = other.spawn()
+        fin at = storageGet<Transform>(ensureStorage<Transform>(world), storageEntityAt<RoadNode>(nodes, i)).clone()
+        storageInsert<Transform>(ensureStorage<Transform>(other), one, take at)
+        storageInsert<RoadNode>(ensureStorage<RoadNode>(other), one, nodes.values[i].clone())
+    }
+    return take other
+}
+
+/** The prints of all that is on the land, in order. */
+func laid(world: World!): Array<Long> {
+    var prints: Array<Long> = []
+    for sheet in groundSheets(groundOf(world)) {
+        var at = prints.size
+        while at > 0 && prints[at - 1] > sheet.get.print then at--
+        prints.insert(at, sheet.get.print)
+    }
+    return take prints
+}
+
+/** Brings the ground up to date, as frame [at] of a game does. */
+func lay(world: World!, at: Int = -1) {
+    refreshGround(world, .(frame: at))
+}

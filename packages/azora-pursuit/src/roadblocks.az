@@ -165,9 +165,14 @@ func setRoadblock(world: World!, quarry: Entity, cars: Int = 3, opening: Double 
     fin owner = lineOf(world, quarry)
     fin waiting = outOfSight(world, waitingFor(world, rules))
     if !owner.isValid || waiting.size == 0 || !hasResource<Routes>(world) then return ::invalid
-    fin lanes = world.get<ChaseLine>(owner).lanes.clone()
-    if lanes.size == 0 then return ::invalid
+    var line = world.get<ChaseLine>(owner).clone()
     fin routes = takeRoutes(world)
+    line.recall(routes.lanes)
+    fin lanes = line.lanes.clone()
+    if lanes.size == 0 {
+        insertResource(world, take routes)
+        return ::invalid
+    }
     fin on = lanes[lanes.size - 1]
     fin start = routes.lanes.lanes[on].line.nearest(placeOf(world, quarry)).along
     fin row = straightOn(routes.lanes, on, start + blockMost)

@@ -1,0 +1,230 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0.
+ */
+
+/**
+ * What cannot be built.
+ *
+ * [checkStreets] looks at the streets of a [RoadSketch] that somebody has just drawn or changed, and answers with what
+ * is wrong with them: where, how much it is, and how much it would have to be. Nothing here belongs to a country. These
+ * are the limits past which a street has no shape any more, or no car gets along it; what a street should be like is up
+ * to whoever draws it.
+ */
+module engine.roads.checks
+
+import std.math
+import std.string
+import std.traits::{Copy, Clone}
+import engine.core
+import engine.ecs
+import engine.math
+import engine.scene
+import engine.roads.curve
+import engine.roads.network
+import engine.roads.sketch
+import engine.roads.solve
+import engine.roads.types
+
+/** Why a street cannot be. */
+enum StreetFault: Int {
+    /** There is less of it than of the nodes at its ends. */
+    Short(0)
+    /** Its inner edge would fold over itself. */
+    Tight(1)
+    /** No car would get up there. */
+    Steep(2)
+    /** It leaves a node almost as another street does. */
+    Sharp(3)
+    /** Its pavement is on that of another street. */
+    Beside(4)
+}
+
+pack StreetCheck derives (Copy, Clone) {
+    /** The street, in [RoadSketch.streets]. */
+    var street: Int = 0
+    var fault: StreetFault = .Short
+    var at: PlanPoint = .()
+    /** What it is there, and what it has to be at least or, for a [StreetFault.Steep] one, at most. */
+    var value: Double = 0.0
+    var limit: Double = 0.0
+}
+
+/** The steepest a street can be, in metres of height for each metre: more than of any street there is. */
+inline fin steepestStreet: Double = 0.45
+
+/** What is left of a street between its nodes at least, and the room inside its tightest bend, in metres. */
+inline fin shortestStreet: Double = 2.0
+inline fin insideBend: Double = 0.5
+
+/** Two streets leave a node at least so far apart, in degrees. */
+inline fin sharpestTurn: Double = 20.0
+
+impl StreetCheck {
+    /** What is wrong, for whoever draws it. */
+    prop &.reason: String = when self.fault {
+        .Short then "Too short: ${metres(self.value)}, at least ${metres(self.limit)}"
+        .Tight then "Too tight: a radius of ${metres(self.value)}, at least ${metres(self.limit)}"
+        .Steep then "Too steep: ${percent(self.value)}, at most ${percent(self.limit)}"
+        .Sharp then "Too sharp: ${formatDecimal(self.value, 0)}° between two streets, at least ${
+            formatDecimal(self.limit, 0)}°"
+        .Beside then "On another street: ${metres(self.value)} apart, at least ${metres(self.limit)}"
+    }
+}
+
+func metres(value: Double): String = "${formatDecimal(value, 1)} m"
+func percent(value: Double): String = "${formatDecimal(value * 100.0, 0)}%"
+
+/** What is wrong with the streets of [sketch] that changed since [RoadSketch.begin]. */
+func checkStreets(world: World!, sketch: RoadSketch&): Array<StreetCheck> {
+    var checks: Array<StreetCheck> = []
+    for i: Int in 0..<sketch.streets.size {
+        if sketch.streets[i].gone || !sketch.streetChanged(i) then continue
+        checkShape(sketch, i, checks)
+        checkEnds(sketch, i, checks)
+        checkOthers(sketch, i, checks)
+    }
+    return take checks
+}
+
+func checkShape(sketch: RoadSketch&, i: Int, checks: Array<StreetCheck>!) {
+    fin street = sketch.streets[i].&
+    var tight: StreetCheck = .(i, .Tight, value: 1.0e30, limit: street.half + insideBend)
+    for k: Int in 0..64 {
+        fin part: Double = (k as Double) / 64.0
+        fin bend = absValue(street.curve.bendAt(part))
+        if bend * tight.value <= 1.0 then continue
+        tight.value = 1.0 / bend
+        tight.at = street.curve.pointAt(part)
+    }
+    if tight.value < tight.limit then checks.add(tight)
+    fin steep = street.heights.steepest
+    if steep <= steepestStreet then return
+    var at = 0
+    for k: Int in 1..<street.heights.heights.size {
+        fin rise = absValue(street.heights.heights[k] - street.heights.heights[k - 1]) / max(street.heights.step, 0.001)
+        if rise >= steep * 0.999 then at = k
+    }
+    fin along = ((at as Double) - 0.5) * street.heights.step
+    checks.add(.(i, .Steep, street.curve.pointAt(street.curve.partAt(street.measure, along)), steep, steepestStreet))
+}
+
+/** How much of street [i] its node [node] needs, so that its edges are clear of those of the others there. */
+func neededAt(sketch: RoadSketch&, i: Int, node: Int, checks: Array<StreetCheck>!): Double {
+    fin way = sketch.wayFrom(i, node)
+    fin half = sketch.streets[i].half
+    fin place = sketch.nodes[node].place.&
+    var needed: Double = 0.0
+    for other in sketch.arms(node) {
+        if other == i then continue
+        fin there = sketch.wayFrom(other, node)
+        fin turn = absValue(atan2(way.cross(there), way.dot(there)))
+        if turn * 180.0 / PI < sharpestTurn {
+            checks.add(.(i, .Sharp, .(place.x, place.z), turn * 180.0 / PI, sharpestTurn))
+            return 0.0
+        }
+        // Where the edge of the one meets the edge of the other, if both were straight.
+        if turn < PI * 0.5 then needed = max(needed, (sketch.streets[other].half + half * cos(turn)) / sin(turn))
+        else if turn < PI * 0.95 then needed = max(needed, sketch.streets[other].half)
+    }
+    return needed
+}
+
+func checkEnds(sketch: RoadSketch&, i: Int, checks: Array<StreetCheck>!) {
+    fin street = sketch.streets[i].&
+    fin known = checks.size
+    fin needed = neededAt(sketch, i, street.start, checks) + neededAt(sketch, i, street.end, checks) + shortestStreet
+    if checks.size > known || street.measure.length >= needed then return
+    checks.add(.(i, .Short, street.curve.pointAt(0.5), street.measure.length, needed))
+}
+
+/** Street [i] against those it shares no node with, and beyond the node against those it does. */
+func checkOthers(sketch: RoadSketch&, i: Int, checks: Array<StreetCheck>!) {
+    fin street = sketch.streets[i].&
+    fin steps = clamp(ceil(street.measure.length / 3.0) as Int, 2, 2000)
+    var none: Array<StreetCheck> = []
+    fin fromStart = neededAt(sketch, i, street.start, none)
+    fin fromEnd = neededAt(sketch, i, street.end, none)
+    for k: Int in 0..<sketch.streets.size {
+        fin other = sketch.streets[k].&
+        fin apart = street.half + other.half
+        if k == i || other.gone || !nearEachOther(street.curve, other.curve, apart) then continue
+        fin atStart = street.start == other.start || street.start == other.end
+        fin atEnd = street.end == other.start || street.end == other.end
+        var worst: StreetCheck = .(i, value: 1.0e30)
+        for step: Int in 0..(steps) {
+            fin along = street.measure.length * (step as Double) / (steps as Double)
+            if (atStart && along < fromStart + shortestStreet) ||
+                (atEnd && street.measure.length - along < fromEnd + shortestStreet) then continue
+            fin part = street.curve.partAt(street.measure, along)
+            fin at = street.curve.pointAt(part)
+            if !withinReach(other.curve, at, apart) then continue
+            // Not only its middle: the edges reach further, as where it leaves a node beside the other.
+            fin there = other.curve.nearest(at)
+            fin aside = street.curve.wayAt(part).right.scaled(street.half)
+            fin nearest = min(awayFrom(other, at, street), min(awayFrom(other, at.plus(aside), street),
+                awayFrom(other, at.minus(aside), street)))
+            // A little of one verge on another is nothing anybody sees.
+            if nearest > other.half - 0.25 then continue
+            fin between = absValue(street.heights.heightAt(along) - sketch.placeOn(k, there.part).y)
+            // One that crosses with less than that between them meets it in a node; well above it, it passes over it.
+            if between >= headroom * 0.9 then continue
+            if there.away < worst.value then worst = .(i, .Beside, at, there.away, apart)
+        }
+        if worst.value < 1.0e29 then checks.add(worst)
+    }
+}
+
+/** How far [at], a place on [street], is from the middle of [other]; beyond the node they share it is not beside it. */
+func awayFrom(other: SketchStreet&, at: PlanPoint, street: SketchStreet&): Double {
+    fin nearest = other.curve.nearest(at)
+    fin node = if nearest.part <= 0.001 then other.start else if nearest.part >= 0.999 then other.end else -1
+    return if node >= 0 && (node == street.start || node == street.end) then 1.0e30 else nearest.away
+}
+
+test scope {
+    import engine.scene.ground
+
+    /** What is wrong with a street from ([ax], [az]) to ([bx], [bz]) that leaves along ([wx], [wz]). */
+    func testChecks(world: World!, sketch: RoadSketch!, places: Array<Double>, way: PlanPoint): String {
+        sketch.rollBack()
+        fin start: PlanPoint = .(places[0], places[2])
+        fin end: PlanPoint = .(places[3], places[5])
+        fin curve = if way.length > 0.0 then arcCurve(start, way, end) else straightCurve(start, end)
+        fin there = sketch.nodeAt(start, 0.5)
+        fin from = if there >= 0 then there else sketch.addNode(.(places[0], places[1], places[2]))
+        fin street = sketch.addStreet(world, from,
+            sketch.addNode(.(places[3], places[4], places[5])),
+            if way.length > 0.0 then curve.first.minus(start) else .(),
+            if way.length > 0.0 then curve.second.minus(end) else .(), "street", .Automatic)
+        sketch.meet(world, street)
+        var faults = ""
+        for one in checkStreets(world, sketch) then faults += "${one.fault}: ${one.reason}\n"
+        return faults
+    }
+}
+
+test "what cannot be built says why, and what can be says nothing" {
+    var world: World = .()
+    var sketch = testSketch(world, [-200.0, 0.0, 200.0, 0.0], [0, 1])
+    fin straight: PlanPoint = .()
+    fin fine = testChecks(world, sketch, [0.0, 5.0, 60.0, 100.0, 9.0, 160.0], straight)
+    assert fine == "" panic "a street in the open: ${fine}"
+    fin across = testChecks(world, sketch, [0.0, 5.0, -80.0, 10.0, 5.0, 80.0], straight)
+    assert across == "" panic "one that crosses another: ${across}"
+    fin on = testChecks(world, sketch, [200.0, 5.0, 0.0, 300.0, 5.0, 4.0], straight)
+    assert on == "" panic "one that goes on from another: ${on}"
+    fin over = testChecks(world, sketch, [0.0, 13.0, -80.0, 10.0, 13.0, 80.0], straight)
+    assert over == "" && sketch.streets.size == 2 panic "one that passes well above it: ${over}"
+    fin tight = testChecks(world, sketch, [0.0, 5.0, 60.0, 9.0, 5.0, 60.0], .(0.0, 1.0))
+    assert contains(tight, "Tight") panic "a bend of 4.5 m: ${tight}"
+    fin steep = testChecks(world, sketch, [0.0, 5.0, 60.0, 30.0, 30.0, 60.0], straight)
+    assert contains(steep, "Steep") panic "25 m up in 30: ${steep}"
+    fin beside = testChecks(world, sketch, [-100.0, 5.0, 6.0, 100.0, 5.0, 6.0], straight)
+    assert contains(beside, "Beside") panic "6 m beside another: ${beside}"
+    fin sharp = testChecks(world, sketch, [0.0, 5.0, -0.5, 150.0, 5.0, 22.0], straight)
+    assert contains(sharp, "Sharp") panic "8 degrees off another: ${sharp}"
+    fin short = testChecks(world, sketch, [0.0, 5.0, -4.0, 0.0, 5.0, 9.0], straight)
+    assert contains(short, "Short") panic "nothing of it beside the node: ${short}"
+}

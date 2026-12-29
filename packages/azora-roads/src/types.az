@@ -1,0 +1,518 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * What a kind of road is made of: strips from left to right, as somebody sees them who goes along it.
+ *
+ * A type is an AZON file that any number of streets name, so changing it changes them all. Its `format` says that it is
+ * one, whatever it is called and wherever it lies; those of a project are in its `Roads` folder:
+ *
+ * ```
+ * {
+ *   "format": "azora-road", "version": 1,
+ *   "name": "Street", "family": "Streets", "notes": "A lane each way.", "speed": 13.9, "fall": 0.02,
+ *   "strips": [
+ *     { "use": "Sidewalk", "width": 2, "height": 0.15, "surface": "Paving" },
+ *     { "use": "Lane", "width": 3.25, "way": "Backward", "line": "Dashed" },
+ *     …
+ *   ]
+ * }
+ * ```
+ *
+ * What a strip leaves out is as [RoadStrip] says. No size here belongs to a country: a type brings its own.
+ */
+module engine.roads.types
+
+import std.container.list
+import std.container.map
+import std.io
+import std.math
+import std.serializer
+import std.string
+import std.traits::Clone
+import engine.core
+import engine.ecs
+import engine.io
+import engine.math
+import engine.scene
+import engine.scene.io
+
+/** What a strip of a road is for. */
+enum StripUse: Int { Lane(0) Parking(1) Bike(2) Shoulder(3) Gutter(4) Curb(5) Sidewalk(6) Median(7) Verge(8) }
+
+/** Which way a strip is used, seen along the road; `.Both` and `.None` are not lanes to drive along. */
+enum StripWay: Int { Forward(0) Backward(1) Both(2) None(3) }
+
+/** What a strip is covered with. */
+enum RoadSurface: Int { Asphalt(0) Concrete(1) Paving(2) Curbstone(3) Gravel(4) Dirt(5) Grass(6) }
+
+/** A line painted along a border between two strips. */
+enum RoadLine: Int { None(0) Solid(1) Dashed(2) Double(3) SolidDashed(4) DashedSolid(5) }
+
+/** The two colours of paint there are for lines. */
+enum LinePaint: Int { White(0) Yellow(1) }
+
+/** One strip of a road. */
+pack RoadStrip derives Clone {
+    var use: StripUse = .Lane
+    /** From side to side, in metres. */
+    var width: Double = 3.5
+    var way: StripWay = .None
+    /** How high it lies above the carriageway, in metres. */
+    var height: Double = 0.0
+    var surface: RoadSurface = .Asphalt
+    /** The line on its right border, how wide it is, and its colour. */
+    var line: RoadLine = .None
+    var lineWidth: Double = 0.12
+    var paint: LinePaint = .White
+    /** The painted part of a dashed line and the gap after it, in metres. */
+    var dash: Double = 3.0
+    var gap: Double = 6.0
+}
+
+/** A kind of road. */
+pack RoadType derives Clone {
+    var name: String = "Road"
+    /** What it is listed under. */
+    var family: String = "Roads"
+    /** How fast it is meant to be driven, in metres a second. */
+    var speed: Double = 13.9
+    /** How much lower the road is for each metre from its middle, so that rain runs off. */
+    var fall: Double = 0.02
+    var strips: Array<RoadStrip> = []
+    /** What there is to know about it, for whoever chooses or changes it. */
+    var notes: String = ""
+}
+
+/** The narrowest and the widest a strip can be. */
+inline fin narrowestStrip: Double = 0.05
+inline fin widestStrip: Double = 40.0
+
+impl RoadType {
+    /** From its left edge to its right one. */
+    prop &.width: Double {
+        var sum: Double = 0.0
+        for strip in self.strips then sum += strip.width
+        return sum
+    }
+
+    /** How many lanes go [way]. */
+    func &.lanes(way: StripWay): Int {
+        var count = 0
+        for strip in self.strips then if strip.use == .Lane && strip.way == way then count++
+        return count
+    }
+
+    /** Whether it is the same seen from its other end. */
+    prop &.symmetric: Bool = sameStrips(self.strips, turnedStrips(self.strips))
+}
+
+/** Another value for every type that would be built in another way. */
+func typePrint(type: RoadType&): Long {
+    var print: Fingerprint = .()
+    print.add(round(type.speed * 1000.0) as Long)
+    print.add(round(type.fall * 1000.0) as Long)
+    for strip in type.strips then addStrip(print, strip)
+    return print.value
+}
+
+func addStrip(print: Fingerprint!, strip: RoadStrip&) {
+    print.addInt(strip.use.value)
+    print.addInt(strip.way.value)
+    print.addInt(strip.surface.value)
+    print.addInt(strip.line.value)
+    print.addInt(strip.paint.value)
+    // As a file has them: a number that was written and read again is the same one.
+    for value in [strip.width, strip.height, strip.lineWidth, strip.dash, strip.gap]
+        then print.add(round(value * 1000.0) as Long)
+}
+
+func sameStrip(a: RoadStrip&, b: RoadStrip&): Bool {
+    var one: Fingerprint = .()
+    var other: Fingerprint = .()
+    addStrip(one, a)
+    addStrip(other, b)
+    return one.value == other.value
+}
+
+func sameStrips(a: Array<RoadStrip>&, b: Array<RoadStrip>&): Bool {
+    if a.size != b.size then return false
+    for i: Int in 0..<a.size then if !sameStrip(a[i], b[i]) then return false
+    return true
+}
+
+func turnedWay(way: StripWay): StripWay = when way {
+    .Forward then .Backward
+    .Backward then .Forward
+    else way
+}
+
+func turnedLine(line: RoadLine): RoadLine = when line {
+    .SolidDashed then .DashedSolid
+    .DashedSolid then .SolidDashed
+    else line
+}
+
+/** [strips] seen by somebody who comes the other way. */
+func turnedStrips(strips: Array<RoadStrip>&): Array<RoadStrip> {
+    var turned: Array<RoadStrip> = []
+    for i: Int in 0..<strips.size {
+        var strip = strips[strips.size - 1 - i].clone()
+        strip.way = turnedWay(strip.way)
+        // The line on its right border was on that of its neighbour.
+        fin before = strips.size - 2 - i
+        fin lined = if before >= 0 then strips[before].clone() else RoadStrip()
+        strip.line = turnedLine(lined.line)
+        strip.lineWidth = lined.lineWidth
+        strip.paint = lined.paint
+        strip.dash = lined.dash
+        strip.gap = lined.gap
+        turned.add(take strip)
+    }
+    return take turned
+}
+
+/** The road of a street whose type cannot be read: a lane each way. */
+func plainRoad(): RoadType = .("Plain road", "Roads", strips: [
+    RoadStrip(.Lane, 3.25, .Backward, line: .Dashed)
+    RoadStrip(.Lane, 3.25, .Forward)
+])
+
+/** How well tyres hold on a surface, for `PavedTriangle.friction`. */
+func surfaceGrip(surface: RoadSurface): Double = when surface {
+    .Asphalt then 1.2
+    .Concrete then 1.15
+    .Paving then 1.1
+    .Curbstone then 1.05
+    .Gravel then 0.75
+    .Dirt then 0.7
+    .Grass then 0.65
+}
+
+// ── Files ───────────────────────────────────────────────────────────────
+
+/** What a file says it is, as every AZON document of a project does, if it is a road type. */
+inline fin roadFormat: String = "azora-road"
+
+/** The newest way of writing them that is read here. */
+inline fin roadVersion: Int = 1
+
+/** More than any of the enums of a strip has cases. */
+inline fin mostCases: Int = 16
+
+/** [value] for the standard serializer. It says only what is not as a [RoadStrip] is without it. */
+func stripToSerial(value: RoadStrip&): SerialValue ?! SerializationError {
+    fin plain: RoadStrip = .()
+    var fields: ArrayList<SerialField> = .()
+    fields.add(textField("use", sceneCaseName("${value.use}")))
+    fields.add(try realField("width", value.width))
+    if value.way != plain.way then fields.add(textField("way", sceneCaseName("${value.way}")))
+    if value.height != plain.height then fields.add(try realField("height", value.height))
+    if value.surface != plain.surface then fields.add(textField("surface", sceneCaseName("${value.surface}")))
+    if value.line == .None then return SerialValue.Object(take fields)
+    fields.add(textField("line", sceneCaseName("${value.line}")))
+    if value.lineWidth != plain.lineWidth then fields.add(try realField("lineWidth", value.lineWidth))
+    if value.paint != plain.paint then fields.add(textField("paint", sceneCaseName("${value.paint}")))
+    if value.dash != plain.dash then fields.add(try realField("dash", value.dash))
+    if value.gap != plain.gap then fields.add(try realField("gap", value.gap))
+    return SerialValue.Object(take fields)
+}
+
+/**
+ * The strip that the standard serializer read as [value]. A name that means nothing here is an error, so that a strip
+ * nobody knows does not become a lane that cars drive on.
+ */
+func stripFromSerial(value: SerialValue&): RoadStrip ?! SerializationError {
+    var strip: RoadStrip = .()
+    strip.use = try useNamed(try serialAsText(try serialField(value, "use")))
+    strip.way = try wayNamed(try textIn(value, "way", "None"))
+    strip.surface = try surfaceNamed(try textIn(value, "surface", "Asphalt"))
+    strip.line = try lineNamed(try textIn(value, "line", "None"))
+    strip.paint = try paintNamed(try textIn(value, "paint", "White"))
+    strip.width = clamp(try realIn(value, "width", strip.width), narrowestStrip, widestStrip)
+    strip.height = clamp(try realIn(value, "height", strip.height), 0.0, 1.0)
+    strip.lineWidth = clamp(try realIn(value, "lineWidth", strip.lineWidth), 0.02, 1.0)
+    strip.dash = clamp(try realIn(value, "dash", strip.dash), 0.1, 100.0)
+    strip.gap = clamp(try realIn(value, "gap", strip.gap), 0.0, 100.0)
+    return take strip
+}
+
+/** [value] for the standard serializer. */
+func roadTypeToSerial(value: RoadType&): SerialValue ?! SerializationError {
+    var strips: ArrayList<SerialValue> = .()
+    for i: Int in 0..<value.strips.size then strips.add(try stripToSerial(value.strips[i]))
+    var fields: ArrayList<SerialField> = .()
+    fields.add(textField("format", roadFormat))
+    fields.add(try realField("version", roadVersion as Double))
+    fields.add(textField("name", value.name))
+    fields.add(textField("family", value.family))
+    if value.notes != "" then fields.add(textField("notes", value.notes))
+    fields.add(try realField("speed", value.speed))
+    fields.add(try realField("fall", value.fall))
+    fields.add(SerialField("strips", SerialValue.Array(take strips)))
+    return SerialValue.Object(take fields)
+}
+
+/** The road type that the standard serializer read as [value]. */
+func roadTypeFromSerial(value: SerialValue&): RoadType ?! SerializationError {
+    if try serialAsText(try serialField(value, "format")) != roadFormat then return .UnexpectedType
+    if try serialAsInt(try serialField(value, "version")) > roadVersion then return .UnexpectedType
+    var type: RoadType = .(try textIn(value, "name", "Road"), try textIn(value, "family", "Roads"))
+    type.notes = try textIn(value, "notes", "")
+    type.speed = clamp(try realIn(value, "speed", type.speed), 0.0, 200.0)
+    type.fall = clamp(try realIn(value, "fall", type.fall), 0.0, 0.1)
+    when try serialField(value, "strips") {
+        .Array(items) { for i: Int in 0..<items.size then type.strips.add(try stripFromSerial(items[i])) }
+        else return .UnexpectedType
+    }
+    return take type
+}
+
+/** A type from the text of its file; without strips where it is not one. */
+func readRoadType(text: String): RoadType {
+    fin value = decodeSerialValue(text, serializerOptions()) catch SerialValue.Null
+    return roadTypeFromSerial(value) catch RoadType("", "")
+}
+
+/** The text of the file of [type]; empty if it cannot be written, as with a width that is no number. */
+func writeRoadType(type: RoadType&): String {
+    var options = serializerOptions()
+    options.pretty = true
+    fin value = roadTypeToSerial(type) catch SerialValue.Null
+    if value == .Null then return ""
+    fin text = encodeSerialValue(value, options) catch ""
+    return if text == "" then "" else "${text}\n"
+}
+
+func textField(name: String, text: String): SerialField = SerialField(name, SerialValue.Text(text))
+
+func realField(name: String, value: Double): SerialField ?! SerializationError {
+    return SerialField(name, try serialNumber(shortReal(value)))
+}
+
+/** The text called [name] in [value], and [fallback] where there is none; one of another kind is an error. */
+func textIn(value: SerialValue&, name: String, fallback: String): String ?! SerializationError {
+    if !hasField(value, name) then return fallback
+    return try serialAsText(try serialField(value, name))
+}
+
+func realIn(value: SerialValue&, name: String, fallback: Double): Double ?! SerializationError {
+    if !hasField(value, name) then return fallback
+    return try serialAsReal(try serialField(value, name))
+}
+
+func hasField(value: SerialValue&, name: String): Bool = when value {
+    .Object(fields) then memberIndex(fields, name) >= 0
+    else false
+}
+
+func useNamed(text: String): StripUse ?! SerializationError {
+    for at: Int in 0..<mostCases {
+        fin one = (at as? StripUse) ?? .Lane
+        if sceneCaseName("${one}") == text then return one
+    }
+    return .UnexpectedType
+}
+
+func wayNamed(text: String): StripWay ?! SerializationError {
+    for at: Int in 0..<mostCases {
+        fin one = (at as? StripWay) ?? .None
+        if sceneCaseName("${one}") == text then return one
+    }
+    return .UnexpectedType
+}
+
+func surfaceNamed(text: String): RoadSurface ?! SerializationError {
+    for at: Int in 0..<mostCases {
+        fin one = (at as? RoadSurface) ?? .Asphalt
+        if sceneCaseName("${one}") == text then return one
+    }
+    return .UnexpectedType
+}
+
+func lineNamed(text: String): RoadLine ?! SerializationError {
+    for at: Int in 0..<mostCases {
+        fin one = (at as? RoadLine) ?? .None
+        if sceneCaseName("${one}") == text then return one
+    }
+    return .UnexpectedType
+}
+
+func paintNamed(text: String): LinePaint ?! SerializationError {
+    for at: Int in 0..<mostCases {
+        fin one = (at as? LinePaint) ?? .White
+        if sceneCaseName("${one}") == text then return one
+    }
+    return .UnexpectedType
+}
+
+/** [value] to the millimetre, without the zeros nobody needs. */
+func shortReal(value: Double): String {
+    var text = formatDecimal(value, 3)
+    if !contains(text, ".") then return text
+    while endsWith(text, "0") then text = substring(text, 0, stringLength(text) - 1)
+    return if endsWith(text, ".") then substring(text, 0, stringLength(text) - 1) else text
+}
+
+// ── The types a world has in use ────────────────────────────────────────
+
+/** A type by the path of its file. */
+pack KnownType derives Clone {
+    var path: String = ""
+    var type: RoadType = .()
+    /** [typePrint] of it. */
+    var print: Long = 0
+    /** Whether its file could be read. */
+    var found: Bool = false
+}
+
+/** The road types of a world, each read once. Whoever changes one calls [keepRoadType]. */
+@Resource
+pack RoadTypes {
+    /** The folder of the project; the paths are below it. */
+    var root: String = "."
+    var known: Array<KnownType> = []
+    var rows: HashMap<String, Int> = .()
+    /** Another number whenever a type is. */
+    var revision: Long = 0
+}
+
+func roadTypes(world: World!): RoadTypes! {
+    if !hasResource<RoadTypes>(world) then insertResource(world, RoadTypes())
+    return editResource<RoadTypes>(world)
+}
+
+/** Has the types be read below [root] from now on; those from elsewhere are forgotten. */
+func openRoadTypes(world: World!, root: String) {
+    let types = roadTypes(world)
+    if types.root == root then return
+    types.root = root
+    types.known.clear()
+    types.rows.clear()
+    types.revision++
+}
+
+/** What is in the file at [path]; nothing where there is none. */
+func typeText(path: String): String {
+    var data = readFile(path)
+    defer { data.release() }
+    return if data.ok() then data.text(0, data.size) else ""
+}
+
+/** The row of the type at [path] in [RoadTypes.known]; reads its file the first time. */
+func roadTypeRow(world: World!, path: String): Int {
+    let types = roadTypes(world)
+    fin row = types.rows.getOrDefault(path, -1)
+    if row >= 0 then return row
+    var type = readRoadType(typeText("${types.root}/${path}"))
+    fin found = type.strips.size > 0
+    if !found {
+        println("azora-engine: no road type in ${path}; its streets are drawn as a plain road")
+        type = plainRoad()
+    }
+    fin print = typePrint(type)
+    types.known.add(KnownType(path, take type, print, found))
+    types.rows.put(path, types.known.size - 1)
+    return types.known.size - 1
+}
+
+/** The type at [path]. */
+func roadTypeAt(world: World!, path: String): RoadType {
+    fin row = roadTypeRow(world, path)
+    return roadTypes(world).known[row].type.clone()
+}
+
+/** Has [type] take the place of the one at [path], in every street that has it. The file is the caller's to write. */
+func keepRoadType(world: World!, path: String, type: RoadType) {
+    let types = roadTypes(world)
+    fin print = typePrint(type)
+    fin row = types.rows.getOrDefault(path, -1)
+    if row < 0 {
+        types.rows.put(path, types.known.size)
+        types.known.add(KnownType(path, take type, print, true))
+        return
+    }
+    if types.known[row].print != print then types.revision++
+    types.known[row] = .(path, take type, print, true)
+}
+
+// ── Tests ───────────────────────────────────────────────────────────────
+
+exposed test scope {
+    /** A lane each way with a line between, curbs and sidewalks: 11.5 m. */
+    func testStreet(): RoadType = .("Street", "Streets", strips: [
+        RoadStrip(.Sidewalk, 2.0, height: 0.15, surface: .Paving)
+        RoadStrip(.Curb, 0.25, height: 0.15, surface: .Curbstone)
+        RoadStrip(.Lane, 3.5, .Backward, line: .Dashed)
+        RoadStrip(.Lane, 3.5, .Forward)
+        RoadStrip(.Curb, 0.25, height: 0.15, surface: .Curbstone)
+        RoadStrip(.Sidewalk, 2.0, height: 0.15, surface: .Paving)
+    ])
+
+    /** A file of [format] with one strip. */
+    func oneStrip(format: String, version: Int, strip: String): String =
+        "{\"format\": \"${format}\", \"version\": ${version}, \"strips\": [${strip}]}"
+
+    func isType(format: String, version: Int, strip: String): Bool =
+        readRoadType(oneStrip(format, version, strip)).strips.size > 0
+}
+
+test "a type is written and read as it is, with its notes" {
+    var type = testStreet()
+    type.notes = "A neutral example.\nNo country's."
+    type.strips[2].paint = .Yellow
+    type.strips[2].line = .SolidDashed
+    fin text = writeRoadType(type)
+    fin back = readRoadType(text)
+    assert back.name == "Street" && back.family == "Streets" && back.notes == type.notes panic "${back.notes}"
+    assert back.strips.size == 6 && typePrint(back) == typePrint(type) panic "${text}"
+    assert writeRoadType(back) == text panic "and once more the same"
+    assert readRoadType("nothing at all").strips.size == 0 panic "what is no type has no strips"
+}
+
+test "a type says only what it has to, and what it says has to mean something" {
+    fin type = readRoadType(oneStrip("azora-road", 1, "{\"use\": \"Lane\", \"colour\": 4}"))
+    assert type.strips.size == 1 && type.strips[0].width == 3.5 && type.speed == 13.9 panic "the rest is as it is"
+    assert !isType("flex-landscape", 1, "{\"use\": \"Lane\"}") panic "another document of a project is no type"
+    assert !isType("azora-road", 99, "{\"use\": \"Lane\"}") panic "one of a later Engine was read as one of today"
+    assert !isType("azora-road", 1, "{\"use\": \"Canal\"}") panic "a canal became a lane"
+    assert !isType("azora-road", 1, "{\"use\": \"Lane\", \"width\": \"wide\"}") panic "wide is no width"
+    assert !isType("azora-road", 1, "{\"use\": \"Lane\"") panic "half a file was read"
+}
+
+test "a street is the same from both ends, and one that is not is turned" {
+    var type = testStreet()
+    assert type.symmetric && absValue(type.width - 11.5) < 0.0001 panic "a lane each way: ${type.width}"
+    type.strips[2].line = .SolidDashed
+    type.strips[3].width = 4.0
+    fin turned = turnedStrips(type.strips)
+    assert !type.symmetric && turned[2].width == 4.0 && turned[2].way == .Backward panic "the wide lane is on the left"
+    assert turned[2].line == .DashedSolid && turned[3].line == .None panic "and the line is between the same two"
+    assert sameStrips(turnedStrips(turned), type.strips) panic "turned twice it is as before"
+}
+
+test "a type that changes says so, and one that is not there is a plain road" {
+    var world: World = .()
+    fin row = roadTypeRow(world, "Roads/none.azon")
+    assert roadTypes(world).known[row].type.strips.size == 2 && !roadTypes(world).known[row].found panic
+        "a lane each way"
+    fin before = roadTypes(world).revision
+    keepRoadType(world, "Roads/none.azon", testStreet())
+    assert roadTypes(world).revision == before + 1 panic "noticed"
+    keepRoadType(world, "Roads/none.azon", testStreet())
+    assert roadTypes(world).revision == before + 1 panic "but not where nothing is another"
+    assert roadTypeAt(world, "Roads/none.azon").name == "Street" panic "the one kept"
+}

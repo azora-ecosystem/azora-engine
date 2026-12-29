@@ -42,10 +42,12 @@ import engine.ecs
 import engine.math
 import engine.math.quat
 import engine.math.vec
+import engine.physics.core::sceneGravity
 import engine.physics.d3
 import engine.roads
 import engine.roads.lanebuild
 import engine.roads.lanes
+import engine.roads.networklanes
 import engine.roads.trackline
 import engine.scene
 
@@ -120,6 +122,8 @@ pack Route derives Clone {
     /** At each sample, how far to the right the best line is, and how much that line turns. */
     var best: Array<Double> = []
     var bend: Array<Double> = []
+    /** How fast it is meant to be driven at each sample, in metres a second; empty where nothing says so. */
+    var limits: Array<Double> = []
 }
 
 /** Every route somebody follows; a resource of the world. */
@@ -169,6 +173,14 @@ impl Route {
         fin there = middle / max(1.0 - middle * aside, 0.2)
         fin off = clamp(absValue(aside - self.between(self.best, along)) * 0.5, 0.0, 1.0)
         return self.between(self.bend, along) * (1.0 - off) + there * off
+    }
+}
+
+impl Route {
+    /** The fastest it is meant to be driven at [along], in metres a second, where [most] is what a driver would. */
+    func &.limitAt(along: Double, most: Double): Double {
+        if self.limits.size == 0 then return most
+        return min(most, self.limits[self.line.sampleBefore(self.line.wrapped(along) / self.line.spacing)])
     }
 }
 
@@ -294,6 +306,48 @@ func forgetRoutes(world: World!) {
     for driver in QueryOf<RouteFollower&>::provide(world).entities() then world.edit<RouteFollower>(driver).along = -1.0
 }
 
+/**
+ * Makes the lanes of the roads, or changes those whose streets changed. Whoever drives along lanes that are others now
+ * finds his way anew, from where he is, by those of his lanes that are left.
+ */
+func keepLanes(world: World!, routes: Routes!) {
+    if !routes.lanesMade {
+        routes.lanes = buildLaneGraph(world)
+        routes.lanesMade = true
+        return
+    }
+    if !updateLaneGraph(world, routes.lanes) then return
+    fin changed = lanesChanged(routes.lanes)
+    for driver in QueryOf<LaneFollower&>::provide(world).entities() {
+        var ahead = world.get<LaneFollower>(driver).clone()
+        fin left = lanesLeft(ahead.lanes, routes.lanes, changed)
+        if left < 0 then continue
+        while ahead.lanes.size > left then ahead.lanes.remove(ahead.lanes.size - 1)
+        world.insert(driver, take ahead)
+        if world.has<RouteFollower>(driver) then world.edit<RouteFollower>(driver).along = -1.0
+    }
+}
+
+/** For each lane whether the last change of [lanes] did something to it. */
+func lanesChanged(lanes: LaneGraph&): Array<Bool> {
+    var changed: Array<Bool> = .() * lanes.lanes.size
+    for number in lanes.network.redone then changed[number] = true
+    for number in lanes.network.ended then changed[number] = true
+    return take changed
+}
+
+/** How many of the lanes [ahead] are still there before the first that is gone; -1 where none of them [changed]. */
+func lanesLeft(ahead: Array<Int>&, lanes: LaneGraph&, changed: Array<Bool>&): Int {
+    var touched = false
+    for i: Int in 0..<ahead.size {
+        fin number = ahead[i]
+        if number < 0 || !changed[number] then continue
+        touched = true
+        for gone in lanes.network.ended then if gone == number then return i
+    }
+    return if touched then ahead.size else -1
+}
+
 /** Makes the routes that somebody follows and nobody made yet, and drops those whose road is gone. */
 @System(phase: .PreUpdate, inSet: "GatherRoutes")
 func gatherRoutes(world: World!, followers: @query [RouteFollower&]) {
@@ -306,9 +360,14 @@ func gatherRoutes(world: World!, followers: @query [RouteFollower&]) {
         fin last = count - i
         if !world.isAlive(routes.list[last].owner) then routes.list.remove(last)
     }
+    var kept = false
     for driver in drivers {
         fin follower = world.get<RouteFollower>(driver).clone()
         if follower.line == "" {
+            if !kept && world.has<LaneFollower>(driver) {
+                keepLanes(world, routes)
+                kept = true
+            }
             followLanes(world, routes, driver)
             continue
         }
@@ -326,10 +385,6 @@ func gatherRoutes(world: World!, followers: @query [RouteFollower&]) {
 /** Keeps enough lanes before [driver], and its own route along them. */
 func followLanes(world: World!, routes: Routes!, driver: Entity) {
     if !world.has<LaneFollower>(driver) || !world.has<Transform3D>(driver) then return
-    if !routes.lanesMade {
-        routes.lanes = buildLaneGraph(world)
-        routes.lanesMade = true
-    }
     fin follower = world.get<RouteFollower>(driver).clone()
     var ahead = world.get<LaneFollower>(driver).clone()
     fin number = routes.numberOf(driver)
@@ -356,7 +411,8 @@ func followLanes(world: World!, routes: Routes!, driver: Entity) {
     fin side = max(first.width * 0.5 - edgeRoom, 0.0)
     fin line = if around then first.line.clone() else routes.lanes.lineAlong(ahead.lanes, spacing: laneSpacing)
     fin grip = laneGrip(world, routes.lanes, ahead.lanes)
-    fin made = laneRoute(driver, take line, side, grip, follower.cutsCorners)
+    var made = laneRoute(driver, take line, side, grip, follower.cutsCorners)
+    made.limits = laneLimits(routes.lanes, ahead.lanes, made.line, absValue(sceneGravity(world).y))
     if number >= 0 then routes.list[number] = take made else routes.list.add(take made)
     world.insert(driver, take ahead)
     let edited = world.edit<RouteFollower>(driver)
@@ -369,9 +425,48 @@ func laneGrip(world: World!, net: LaneGraph&, lanes: Array<Int>&): Double {
     var worst: Double = 2.0
     for lane in lanes {
         fin owner = net.lanes[lane].owner
-        if world.has<SplineRoad>(owner) then worst = min(worst, world.get<SplineRoad>(owner).friction)
+        if net.lanes[lane].grip > 0.0 then worst = min(worst, net.lanes[lane].grip)
+        else if world.has<SplineRoad>(owner) then worst = min(worst, world.get<SplineRoad>(owner).friction)
     }
     return worst
+}
+
+/**
+ * How fast each sample of [line], which was laid along [lanes], is meant to be driven, where things fall with
+ * [gravity]; none where no lane says so.
+ */
+func laneLimits(net: LaneGraph&, lanes: Array<Int>&, line: TrackLine&, gravity: Double): Array<Double> {
+    var known = false
+    for lane in lanes then if net.lanes[lane].speed > 0.0 then known = true
+    var limits: Array<Double> = []
+    if !known then return take limits
+    var on = 0
+    var end = net.lanes[lanes[0]].line.length
+    for i: Int in 0..<line.x.size {
+        // Where it changes over between two side by side it is a little shorter, which matters to nobody.
+        while on + 1 < lanes.size && (i as Double) * line.spacing > end {
+            on++
+            if !net.beside(lanes[on - 1], lanes[on]) then end += net.lanes[lanes[on]].line.length
+        }
+        fin speed = net.lanes[lanes[on]].speed
+        limits.add(min(if speed > 0.0 then speed else 200.0, crestSpeed(line, i, gravity)))
+    }
+    return take limits
+}
+
+/** Over a crest a car stays so heavy that at most this part of its weight is lost. */
+inline fin crestLift: Double = 0.4
+
+/** So many metres before and behind a place say how much the road bends over there: about as long as a car. */
+inline fin crestReach: Double = 4.0
+
+/** How fast one can go over sample [i] of [line] without taking off, where things fall with [gravity]. */
+func crestSpeed(line: TrackLine&, i: Int, gravity: Double): Double {
+    fin reach = max(round(crestReach / line.spacing) as Int, 1)
+    if i < reach || i + reach >= line.y.size then return 200.0
+    fin long = (reach as Double) * line.spacing
+    fin bend = (2.0 * line.y[i] - line.y[i - reach] - line.y[i + reach]) / (long * long)
+    return if bend * 40000.0 <= crestLift * gravity then 200.0 else sqrt(crestLift * gravity / bend)
 }
 
 /** Chooses ways on until the lanes of [ahead] are long enough or lead nowhere. */
@@ -408,6 +503,9 @@ func placeFollowers(world: World!, followers: @query [RouteFollower!, Transform3
 }
 
 test scope {
+    import engine.roads.network
+    import engine.roads.tiles
+
     /** Road Points under [owner], each an X and a Z. */
     func testKnots(world: World!, owner: Entity, points: Array<Double>) {
         for i: Int in 0..<(points.size / 2) {
@@ -478,4 +576,53 @@ test "whoever goes along lanes always has some before them" {
     assert last >= 0 && borrowResource<Routes>(world).list[last].line.length < 151.0 panic "as far as the road goes"
     for i: Int in 0..<3 then testRouteStep(world)
     assert borrowResource<Routes>(world).list.size == 2 panic "each has one route"
+}
+
+test "who drives in a network of streets keeps to their speed, and finds a way on when one is changed" {
+    var world = testGrid(4)
+    // East along the first row; the streets are 70 m long.
+    fin driver = world.spawn()
+    world.insert(driver, transform3d(.(20.0, 5.0, 1.6)))
+    world.edit<Transform3D>(driver).rotation = .(0.0, -90.0, 0.0)
+    world.insert(driver, RouteFollower(cutsCorners: false))
+    world.insert(driver, LaneFollower(seed: 3))
+    testRouteStep(world)
+    fin lanes = world.get<LaneFollower>(driver).lanes.clone()
+    fin first = borrowResource<Routes>(world).list[0].clone()
+    assert lanes.size > 6 && world.get<RouteFollower>(driver).distance < 0.6 panic "${lanes.size} lanes before it"
+    assert first.limits.size == first.line.x.size && first.limitAt(30.0, 90.0) == 13.9 panic "as fast as the street"
+    assert first.limitAt(30.0, 9.0) == 9.0 panic "or as slow as the driver"
+    // Something is built where it does not go: a street all by itself.
+    testNode(world, "far", 900.0, 5.0, 900.0)
+    testNode(world, "farther", 990.0, 5.0, 900.0)
+    testRoad(world, "lonely", "far", "farther", "street")
+    testRouteStep(world)
+    assert world.get<LaneFollower>(driver).lanes == lanes panic "its way is another"
+    // The third street of its way is torn up.
+    fin gone = borrowResource<Routes>(world).lanes.lanes[lanes[4]].owner
+    world.despawn(gone)
+    testRouteStep(world)
+    fin now = world.get<LaneFollower>(driver).lanes.clone()
+    let routes = borrowResource<Routes>(world)
+    assert now.size > 2 && now[0] == lanes[0] panic "it starts over from another street"
+    for lane in now then assert !routes.lanes.lanes[lane].line.empty && routes.lanes.lanes[lane].owner != gone panic
+        "it means to drive where there is no street"
+    for i: Int in 1..<now.size then assert routes.lanes.lanes[now[i - 1]].next.contains(now[i]) panic "a jump at ${i}"
+}
+
+test "over a crest it goes as fast as leaves the car on the road" {
+    // A road that rises and falls by one in ten, over a crest with a radius of 160 m.
+    fin over = trackLine([.(0.0, 0.0, -100.0), .(0.0, 0.0, 0.0), .(0.0, 0.0, 100.0)], spacing: 2.0)
+    var line = over.clone()
+    for i: Int in 0..<line.y.size {
+        fin away = absValue((i as Double) * line.spacing - line.length * 0.5)
+        line.y[i] = if away < 16.0 then 10.0 - away * away / 320.0 else 10.0 - 0.8 - (away - 16.0) * 0.1
+    }
+    fin middle = line.y.size / 2
+    fin fastest = crestSpeed(line, middle, 10.0)
+    // v * v / 160 is four tenths of 10.
+    assert absValue(fastest - sqrt(640.0)) < 0.3 panic "${fastest} m/s"
+    assert crestSpeed(line, 4, 10.0) == 200.0 panic "nothing holds it on a slope"
+    for i: Int in 0..<line.y.size then line.y[i] = -line.y[i]
+    assert crestSpeed(line, middle, 10.0) == 200.0 panic "nor in a dip"
 }

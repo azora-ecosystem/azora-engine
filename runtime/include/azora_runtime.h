@@ -78,6 +78,12 @@ void    az_poke_f64(int64_t p, int64_t off, double v);
 
 const char *az_cstring(int64_t p, int64_t off);
 
+/* Runs work(given) at once beside whoever asks, in a thread that takes other work
+ * after it; nobody waits for it. 0 when the system gives no thread. Not on the web.
+ * The name has no underscore because Azora makes a C function of a lambda only for
+ * functions it calls by their own name. */
+int32_t azThread(int64_t (*work)(int64_t), int64_t given);
+
 /* Exported symbols/constants (dlsym). */
 int64_t az_sym(const char* name);
 

@@ -22,6 +22,10 @@ Studio `worldtools.az` provides placement commands, `junctionSnap` and terrain p
 
 `buildLaneGraph` makes a `LaneGraph` of a scene's roads and junctions: directed lanes, what follows each, what runs beside it, and the movements across T-junctions, crossroads and roundabouts. It finds the nearest lane, with a direction if asked, and the shortest route with changes of lane. `TrackLine` measures a road along itself, with its bends and the place nearest to a point. Traffic in `azora-driving` drives by it. The graph is built whole, holds no speeds, turn restrictions or priorities, and does not follow the signals.
 
+### Addition · 29 December 2026
+
+`azora-roads` has a [street network](../../../packages/azora-roads/README.md): `RoadNode`s and `RoadSegment`s under saved keys, road types as files of strips, curbs with contact, sidewalks, medians, lane lines, tapers, closed patches at crossings, and lanes with lasting identities. An edit rebuilds only the squares it touches, on workers. Streets are kept in the squares of a streamed world. `SplineRoad` and `RoadJunction` go on beside it and can be converted. Studio draws, bends, splits, raises, retypes and removes streets, and edits cross-sections. Evidence, measurements and limits: [stage 3](../../ROADS_STAGE_3_NETWORK_2026_12_28.md). Corners with radii, turn lanes, signals, real bridges and tunnels, and a national standard are later stages of the [plan](../../ROADS_PLAN_2026_12_23.md).
+
 **Main gap** — Lane graph that is edited and rebuilt locally, tunnel excavation and reversible local updates.
 
 **Checklist key** — Checked items are implemented at the scope stated. **Partial** marks existing work with remaining requirements. An unmarked empty box means missing implementation or outstanding verification.

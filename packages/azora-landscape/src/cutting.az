@@ -1,0 +1,60 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0.
+ */
+
+/**
+ * Cutting a land beside the game: columns of it that the ground changed are worked out on threads of their own, and
+ * put in place when they are done. Until then the land stays as it was.
+ */
+module engine.landscape.cutting
+
+import std.parallelism.sync
+import engine.landscape.block
+import engine.landscape.field
+import engine.landscape.grading
+
+/** Columns of blocks to cut. A thread has its address, so it stays where it is until it is [ready]. */
+pack CutJob {
+    var level: Int = 0
+    var columns: Array<Int> = []
+    /** The land to cut them from. Its regions are held, so whoever changes the land meanwhile changes copies. */
+    var source: Field = .()
+    var frame: LandFrame = .()
+    /** Everything that can reach one of them. */
+    var ground: Array<GroundPart> = []
+    /** What came out: see [gradedBlocks]; one column after the other. */
+    var blocks: Array<Long> = []
+    /** Becomes 1 once whoever cuts them has let go of this. */
+    var done: Int^
+}
+
+impl CutJob {
+    dtor .() {
+        for at in self.blocks then if at != asSculpted then dropBlock(at)
+        purge self.done
+    }
+
+    prop &.ready: Bool = atomicLoadWord(self.done) != 0
+
+    func !.run() {
+        fin wide = self.source.blocksX()
+        for column in self.columns {
+            fin a = column % wide
+            fin c = column / wide
+            fin here = partsHere(self.ground, columnArea(self.source, self.frame, a, c))
+            for at in gradedBlocks(self.source, here, self.frame, a, c, self.level > 0) then self.blocks.add(at)
+        }
+        atomicAddWord(self.done, 1)
+    }
+
+    /** Puts column [i] of what came out into [region], which is one's own. */
+    func !.place(i: Int, region: Region!) {
+        fin layers = self.source.blocksY()
+        fin column = self.columns[i]
+        placeBlocks(self.source, region, column % self.source.blocksX(), column / self.source.blocksX(), self.blocks,
+            i * layers)
+        for b: Int in i * layers..<(i + 1) * layers then self.blocks[b] = asSculpted
+    }
+}

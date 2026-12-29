@@ -209,6 +209,7 @@ bash tools/build.sh templates/third-person run
 | --- | --- |
 | Application and scheduling | [Host](packages/azora-app/src/app.az), [ECS](packages/azora-ecs/README.md), [jobs](packages/azora-jobs/src/), [scene runtime](packages/azora-game/src/) |
 | Voxel worlds | [Voxel](packages/azora-voxel/README.md) supports block edits, box fills, spherical cuts and exposed faces in a single chunk. |
+| Roads | [Roads](packages/azora-roads/README.md): streets between nodes, road types, crossings, lane lines, bridges, lanes for traffic |
 | Playing | [Gameplay](packages/azora-gameplay/README.md): actions, character, seats, camera, interaction, objectives, saves |
 | Driving and racing | [Driving](packages/azora-driving/README.md): drivers, traffic, races, gates, starting grids |
 | Chases | [Pursuit](packages/azora-pursuit/README.md): who is after whom, heat levels, tactics, roadblocks, spike strips |
@@ -221,7 +222,9 @@ bash tools/build.sh templates/third-person run
 For a world assembled from several packages, follow the
 [Dolomites Drive dependencies](templates/dolomites-drive/azora.azon) into
 the [driving scene](templates/dolomites-drive/dolomites.azscene).
-Road control points are child entities ordered by `RoadPoint.order`.
+Streets are `RoadSegment`s between `RoadNode`s, with a road type each: see
+[Roads](packages/azora-roads/README.md). The older kind stays as it was:
+road control points are child entities ordered by `RoadPoint.order`.
 `SplineRoad` controls the cross section and terrain grading. Rendering and
 vehicle contact use the paved triangles. Foliage roots follow the terrain
 triangles, including stitched edges between levels of detail. The

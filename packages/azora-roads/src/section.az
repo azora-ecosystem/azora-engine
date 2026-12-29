@@ -1,0 +1,345 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * A road cut through: points from its left edge to its right one, and what lies between each and the next.
+ *
+ * Where two strips differ in height there is a face, a little rounded, that leans within the higher one. Seen from
+ * above nothing of a section lies over another part of it, so a surface made of sections has one height at a place.
+ *
+ * A section can go over into another along the road, where a street with parking meets one without: strips are paired
+ * in their order by what they are for, and one without a partner narrows to nothing.
+ */
+module engine.roads.section
+
+import std.math
+import std.traits::Clone
+import engine.math
+import engine.roads.types
+
+/** Heights that differ by less are the same, in metres. */
+inline fin sameHeight: Double = 0.004
+
+/** How far the face of a step leans: so much, and so much more for each metre of it. */
+inline fin faceLean: Double = 0.02
+inline fin faceLeanRise: Double = 0.15
+
+/** The rounded edge of a step: so far aside, and so much lower. */
+inline fin faceEdge: Double = 0.02
+inline fin faceEdgeDrop: Double = 0.012
+
+/** A line painted along a point of a section: as [first] is lined where the section begins, as [last] where it ends. */
+pack SectionLine derives Clone {
+    /** Which point of the section it runs along. */
+    var at: Int
+    var first: RoadStrip
+    var last: RoadStrip
+}
+
+/** The points of a section where it begins and where it ends; the same ones for a road of one type. */
+pack CrossSection derives Clone {
+    /** Metres to the right of the middle. */
+    var asideFirst: Array<Double> = []
+    var asideLast: Array<Double> = []
+    /** How high above the carriageway. */
+    var raiseFirst: Array<Double> = []
+    var raiseLast: Array<Double> = []
+    /** What is between a point and the next, and whether that is the face of a step. */
+    var surfaces: Array<RoadSurface> = []
+    var faces: Array<Bool> = []
+    var lines: Array<SectionLine> = []
+    /** How much lower it is for each metre from the middle. */
+    var fallFirst: Double = 0.0
+    var fallLast: Double = 0.0
+}
+
+impl CrossSection {
+    prop &.points: Int = self.asideFirst.size
+
+    /** Where point [i] is, [part] of the way from the beginning to the end. */
+    func &.aside(i: Int, part: Double): Double =
+        self.asideFirst[i] + (self.asideLast[i] - self.asideFirst[i]) * part
+
+    /** How much higher than the middle of the road point [i] is; with [sunk] 1 all its steps are gone. */
+    func &.height(i: Int, part: Double, sunk: Double): Double {
+        fin raise = self.raiseFirst[i] + (self.raiseLast[i] - self.raiseFirst[i]) * part
+        fin fall = self.fallFirst + (self.fallLast - self.fallFirst) * part
+        return raise * (1.0 - sunk) - fall * absValue(self.aside(i, part))
+    }
+}
+
+/** A strip on its way from one section to another. */
+pack StripPair derives Clone {
+    var first: RoadStrip
+    var last: RoadStrip
+    /** Whether there is such a strip where it begins and where it ends; without one its width there is 0. */
+    var begins: Bool = true
+    var ends: Bool = true
+}
+
+/** The section of a road all along which it is of one type. */
+func crossSection(strips: Array<RoadStrip>&, fall: Double): CrossSection {
+    var pairs: Array<StripPair> = []
+    for strip in strips then pairs.add(StripPair(strip.clone(), strip.clone()))
+    return sectionOf(pairs, fall, fall)
+}
+
+/** The section that begins as [first] and ends as [last]. */
+func goingOver(first: Array<RoadStrip>&, last: Array<RoadStrip>&, fallFirst: Double, fallLast: Double): CrossSection =
+    sectionOf(pairedStrips(first, last), fallFirst, fallLast)
+
+/** Whether one strip can become the other. */
+func alike(a: RoadStrip&, b: RoadStrip&): Bool = a.use == b.use && a.way == b.way
+
+/** The strips of both, each once and in order, as many as can be paired. */
+func pairedStrips(first: Array<RoadStrip>&, last: Array<RoadStrip>&): Array<StripPair> {
+    // How many pairs there can be from strip i of the one and k of the other on.
+    fin wide = last.size + 1
+    var most: Array<Int> = .() * ((first.size + 1) * wide)
+    for back: Int in 1..first.size {
+        fin i = first.size - back
+        for behind: Int in 1..last.size {
+            fin k = last.size - behind
+            most[i * wide + k] = if alike(first[i], last[k]) then most[(i + 1) * wide + k + 1] + 1
+                else max(most[(i + 1) * wide + k], most[i * wide + k + 1])
+        }
+    }
+    var pairs: Array<StripPair> = []
+    var i = 0
+    var k = 0
+    while i < first.size || k < last.size {
+        fin both = i < first.size && k < last.size
+        if both && alike(first[i], last[k]) {
+            pairs.add(.(first[i].clone(), last[k].clone()))
+            i++
+            k++
+        } else if k == last.size || (both && most[(i + 1) * wide + k] >= most[i * wide + k + 1]) {
+            pairs.add(.(first[i].clone(), first[i].clone(), ends: false))
+            i++
+        } else {
+            pairs.add(.(last[k].clone(), last[k].clone(), begins: false))
+            k++
+        }
+    }
+    levelMissing(pairs)
+    return take pairs
+}
+
+/**
+ * A strip that is not there has no width, and lies as high as the lower one of the two beside it: so the step between
+ * those two is where it would be without it.
+ */
+func levelMissing(pairs: Array<StripPair>!) {
+    for i: Int in 0..<pairs.size {
+        if !pairs[i].begins {
+            pairs[i].first.width = 0.0
+            pairs[i].first.height = heightBeside(pairs, i, true)
+        }
+        if !pairs[i].ends {
+            pairs[i].last.width = 0.0
+            pairs[i].last.height = heightBeside(pairs, i, false)
+        }
+    }
+}
+
+func heightBeside(pairs: Array<StripPair>&, at: Int, first: Bool): Double {
+    var lowest: Double = 1.0e9
+    for side: Int in 0..1 {
+        var i = if side == 0 then at - 1 else at + 1
+        while i >= 0 && i < pairs.size {
+            fin pair = pairs[i].&
+            if if first then pair.begins else pair.ends {
+                lowest = min(lowest, if first then pair.first.height else pair.last.height)
+                break
+            }
+            i += if side == 0 then -1 else 1
+        }
+    }
+    return if lowest > 1.0e8 then 0.0 else lowest
+}
+
+func sectionOf(pairs: Array<StripPair>&, fallFirst: Double, fallLast: Double): CrossSection {
+    var section: CrossSection = .(fallFirst: fallFirst, fallLast: fallLast)
+    if pairs.size == 0 then return take section
+    var wideFirst: Double = 0.0
+    var wideLast: Double = 0.0
+    for pair in pairs {
+        wideFirst += pair.first.width
+        wideLast += pair.last.width
+    }
+    var x = -wideFirst * 0.5
+    var y = -wideLast * 0.5
+    section.point(x, y, pairs[0].first.height, pairs[0].last.height)
+    for i: Int in 0..<pairs.size {
+        fin pair = pairs[i].&
+        x += pair.first.width
+        y += pair.last.width
+        section.cover(pair.first.surface, false)
+        if i + 1 == pairs.size {
+            section.point(x, y, pair.first.height, pair.last.height)
+            continue
+        }
+        fin next = pairs[i + 1].&
+        fin border = section.step(x, y, pair, next)
+        if pair.first.line != .None || pair.last.line != .None {
+            section.lines.add(SectionLine(border, linedAs(pair.first, pair.begins), linedAs(pair.last, pair.ends)))
+        }
+    }
+    return take section
+}
+
+/** [strip] with its line, or with none where the strip is not there. */
+func linedAs(strip: RoadStrip&, there: Bool): RoadStrip {
+    var lined = strip.clone()
+    if !there then lined.line = .None
+    return take lined
+}
+
+impl CrossSection {
+    /** Adds a point, to the micrometre: added up from the left or from the right it is the same one. */
+    func !.point(asideFirst: Double, asideLast: Double, raiseFirst: Double, raiseLast: Double) {
+        self.asideFirst.add(toMicrometre(asideFirst))
+        self.asideLast.add(toMicrometre(asideLast))
+        self.raiseFirst.add(toMicrometre(raiseFirst))
+        self.raiseLast.add(toMicrometre(raiseLast))
+    }
+
+    func !.cover(surface: RoadSurface, face: Bool) {
+        self.surfaces.add(surface)
+        self.faces.add(face)
+    }
+
+    /** The border between [left] and [right], at [x] where the section begins and at [y] where it ends; its point. */
+    func !.step(x: Double, y: Double, left: StripPair&, right: StripPair&): Int {
+        fin first = stepAt(x, left.first, right.first)
+        fin last = stepAt(y, left.last, right.last)
+        fin start = self.asideFirst.size
+        if !first.steps && !last.steps {
+            self.point(x, y, right.first.height, right.last.height)
+            return start
+        }
+        fin risen = if last.steps then right.last.height > left.last.height else right.first.height > left.first.height
+        fin higher = if risen then right.first.surface else left.first.surface
+        fin face: RoadSurface = if higher == .Grass || higher == .Dirt || higher == .Gravel then higher else .Curbstone
+        for i: Int in 0..2 {
+            self.point(first.aside[i], last.aside[i], first.raise[i], last.raise[i])
+            if i < 2 then self.cover(face, true)
+        }
+        // The foot of the face is right on the border.
+        return if risen then start else start + 2
+    }
+}
+
+func toMicrometre(value: Double): Double {
+    fin whole = floor(absValue(value) * 1000000.0 + 0.5) as Double / 1000000.0
+    return if value < 0.0 then -whole else whole
+}
+
+/** The three points of a border; all at one place where there is no step. */
+pack StepPoints {
+    var steps: Bool = false
+    var aside: Array<Double> = []
+    var raise: Array<Double> = []
+}
+
+func stepAt(x: Double, left: RoadStrip&, right: RoadStrip&): StepPoints {
+    fin rise = right.height - left.height
+    if absValue(rise) < sameHeight then return .(false, [x, x, x], [right.height, right.height, right.height])
+    fin room = (if rise > 0.0 then right.width else left.width) * 0.4
+    fin lean = min(faceLean + faceLeanRise * absValue(rise), room)
+    fin edge = min(faceEdge, room)
+    fin drop = min(faceEdgeDrop, absValue(rise) * 0.5)
+    return if rise > 0.0
+        then .(true, [x, x + lean, x + lean + edge], [left.height, right.height - drop, right.height])
+        else .(true, [x - lean - edge, x - lean, x], [left.height, left.height - drop, right.height])
+}
+
+exposed test scope {
+    /** That [section] goes from left to right without a step back, at both of its ends. */
+    func testInOrder(section: CrossSection&) {
+        for i: Int in 1..<section.points {
+            assert section.asideFirst[i] >= section.asideFirst[i - 1] - 0.0000001 panic
+                "point ${i} is back at ${section.asideFirst[i]} where it begins"
+            assert section.asideLast[i] >= section.asideLast[i - 1] - 0.0000001 panic
+                "point ${i} is back at ${section.asideLast[i]} where it ends"
+        }
+        assert section.surfaces.size == section.points - 1 && section.faces.size == section.points - 1 panic
+            "${section.surfaces.size} surfaces between ${section.points} points"
+    }
+
+    /** That where [section] begins, or ends, it is [alone] but for points that lie in one place. */
+    func testSameEnd(section: CrossSection&, alone: CrossSection&, last: Bool) {
+        var k = 0
+        for i: Int in 0..<section.points {
+            fin aside = if last then section.asideLast[i] else section.asideFirst[i]
+            fin raise = if last then section.raiseLast[i] else section.raiseFirst[i]
+            fin here = testAway(alone, k, aside, raise) < 0.000001
+            if !here && k + 1 < alone.points && testAway(alone, k + 1, aside, raise) < 0.000001 then k++
+            else assert here panic "point ${i} at ${aside}, ${raise} is not on the section it meets"
+        }
+        assert k == alone.points - 1 panic "it meets only ${k + 1} of ${alone.points} points"
+    }
+
+    func testAway(section: CrossSection&, i: Int, aside: Double, raise: Double): Double =
+        absValue(section.asideFirst[i] - aside) + absValue(section.raiseFirst[i] - raise)
+}
+
+test "a street has a face at each curb, within the curb" {
+    fin type = testStreet()
+    fin section = crossSection(type.strips, type.fall)
+    testInOrder(section)
+    // Two edges, two level borders at the backs of the curbs, the middle, and three points at each face.
+    assert section.points == 11 panic "${section.points} points"
+    assert absValue(section.aside(0, 0.0) + 5.75) < 0.0001 panic "its left edge"
+    assert absValue(section.aside(10, 0.5) - 5.75) < 0.0001 panic "its right edge"
+    assert absValue(section.aside(4, 0.0) + 3.5) < 0.0001 && section.faces[2] && section.faces[3] panic "the left face"
+    fin foot = section.height(4, 0.0, 0.0)
+    fin top = section.height(2, 0.0, 0.0)
+    assert absValue(top - foot - 0.15) < 0.003 panic "15 cm high: ${top - foot}"
+    assert absValue(section.height(2, 0.0, 1.0) + 3.5 * 0.02) < 0.002 panic "sunk, only the fall is left"
+    assert section.lines.size == 1 && absValue(section.aside(section.lines[0].at, 0.0)) < 0.0001 panic "a line between"
+}
+
+test "a street goes over into another strip by strip" {
+    fin street = testStreet()
+    var parked = street.clone()
+    parked.strips.insert(4, RoadStrip(.Parking, 2.2, .Forward))
+    parked.strips.insert(2, RoadStrip(.Parking, 2.2, .Backward, line: .Solid))
+    fin pairs = pairedStrips(street.strips, parked.strips)
+    assert pairs.size == 8 && !pairs[2].begins && !pairs[5].begins && pairs[2].ends panic "${pairs.size} pairs"
+    fin section = goingOver(street.strips, parked.strips, 0.02, 0.02)
+    testInOrder(section)
+    testSameEnd(section, crossSection(street.strips, 0.02), false)
+    testSameEnd(section, crossSection(parked.strips, 0.02), true)
+}
+
+test "curbs come and go cleanly between a street and a country road" {
+    fin street = testStreet()
+    fin country: Array<RoadStrip> = [
+        RoadStrip(.Shoulder, 1.0, surface: .Gravel)
+        RoadStrip(.Lane, 3.0, .Backward, line: .Dashed)
+        RoadStrip(.Lane, 3.0, .Forward)
+        RoadStrip(.Shoulder, 1.0, surface: .Gravel)
+    ]
+    for back: Int in 0..1 {
+        fin first = if back == 0 then street.strips.clone() else country.clone()
+        fin last = if back == 0 then country.clone() else street.strips.clone()
+        fin section = goingOver(first, last, 0.02, 0.03)
+        testInOrder(section)
+        testSameEnd(section, crossSection(first, 0.02), false)
+        testSameEnd(section, crossSection(last, 0.03), true)
+    }
+}

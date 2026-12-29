@@ -1,0 +1,333 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * A town of streets on sculpted hills, without a window: that there is pavement along every lane and land under none
+ * of it, that cars drive through it by their lanes, across nodes, and go on when a street before them is built again;
+ * and that after any edits everything is what it would be if it were laid anew.
+ */
+
+import std.io
+import std.math
+import std.string
+import engine.core
+import engine.driving
+import engine.ecs
+import engine.gameplay.ground::Ground
+import engine.io
+import engine.landscape
+import engine.landscape.block
+import engine.landscape.collision
+import engine.math
+import engine.math.vec
+import engine.physics.core::Gravity
+import engine.physics.d3
+import engine.roads
+import engine.roads.lanebuild
+import engine.roads.lanes
+import engine.roads.network
+import engine.roads.networklanes
+import engine.roads.tiles
+import engine.roads.types
+import engine.scene
+import engine.scene.transforms
+import engine.vehicles
+import town
+
+/** Every type of the library can be read, says that it is an example, and is the same once it was written again. */
+func theLibrary() {
+    var world = hills()
+    fin all: Array<String> = ["street", "street-one-way", "street-parking", "street-bikes", "avenue", "rural", "gravel",
+        "path", "highway"]
+    var drivable = 0
+    for name in all {
+        fin row = roadTypeRow(world, "Roads/${name}.azon")
+        fin known = roadTypes(world).known[row].&
+        assert known.found && known.type.strips.size > 0 panic "${name} cannot be read"
+        assert strContains(known.type.notes, "neutral example") panic "${name} does not say what it is"
+        assert typePrint(readRoadType(writeRoadType(known.type))) == known.print panic
+            "${name} is not written as it is read"
+        if known.type.lanes(.Forward) > 0 then drivable++
+    }
+    println("the library: ${all.size} types, ${drivable} to drive on")
+}
+
+/** What a look at all of the pavement came to. */
+pack Look {
+    var places: Int = 0
+    var missing: Int = 0
+    var buried: Int = 0
+    /** How far the pavement is from the lanes on it, at most, and how far the land is under it, at least. */
+    var off: Double = 0.0
+    var clear: Double = 1000.0
+}
+
+/** Looks at the pavement every 3 m of every lane, and across it. */
+func look(world: World!, lanes: LaneGraph&): Look {
+    lay(world)
+    var surfaces = loadLandscapeColliders(world, landRoot)
+    var land: Array<CollisionSurface> = []
+    var paved: Array<CollisionSurface> = []
+    while surfaces.size > 0 {
+        var one = surfaces.removeAt(surfaces.size - 1)
+        if one.pavement then paved.add(take one) else land.add(take one)
+    }
+    assert paved.size == 1 && land.size == 1 panic "${paved.size} pavements on ${land.size} lands"
+    var seen: Look = .()
+    for lane in lanes.lanes then for i: Int in 0..<lane.line.x.size then for across: Int in -1..1 {
+        fin way = lane.line.directionFrom(i)
+        // Across a node a turn is as wide as a car: its corners have no radius yet.
+        fin aside = (across as Double) * (if lane.kind == .Road then lane.width * 0.5 - 0.1 else 0.95)
+        fin x = lane.line.x[i] - way.z * aside
+        fin z = lane.line.z[i] + way.x * aside
+        fin on = roadSurfaceAt(paved[0].roads, x, z)
+        seen.places++
+        if !on.found {
+            seen.missing++
+            continue
+        }
+        if across == 0 then seen.off = max(seen.off, absValue(on.height - lane.line.y[i]))
+        fin under = castLandscape(land, .(x, on.height + 3.0, z), .(0.0, -1.0, 0.0), 10.0)
+        if !under.hit then continue
+        seen.clear = min(seen.clear, on.height - under.py)
+        if under.py > on.height - 0.005 then seen.buried++
+    }
+    releaseLandscapeColliders(land)
+    releaseLandscapeColliders(paved)
+    return take seen
+}
+
+func theTown() {
+    var world = hills()
+    var dice: Dice = .()
+    town(world, dice)
+    settleRoads(world)
+    fin lanes = buildLaneGraph(world)
+    fin seen = look(world, lanes)
+    println("the town: ${lanes.lanes.size > 200} lanes, looked at ${seen.places > 5000}, no pavement at " +
+        "${seen.missing}, land over it at ${seen.buried}")
+    assert seen.missing == 0 && seen.buried == 0 panic
+        "${seen.missing} of ${seen.places} have no pavement, over ${seen.buried} is land"
+    assert seen.off < 0.35 panic "a lane is ${seen.off} m off its pavement, of ${seen.places} places"
+}
+
+/** Runs [world] for one frame of a sixtieth of a second. */
+func frame(plan: SystemPlan&, world: World!) {
+    world.progress(1.0 / 60.0)
+    runSystems(plan, world)
+}
+
+/** What a while of traffic came to. */
+pack Traffic {
+    var widest: Double = 0.0
+    var driven: Double = 0.0
+    var fastest: Double = 0.0
+    var airborne: Int = 0
+    var crossed: Int = 0
+    var stopped: Int = 0
+}
+
+/** Eight cars drive on through the town for a minute; twice, a street before one of them is changed. */
+func theCars(plan: SystemPlan&) {
+    var world = hills()
+    world.setFixedTimestep(1.0 / 60.0)
+    fin down = world.spawn()
+    world.insert(down, Gravity())
+    insertResource(world, Ground(root: landRoot))
+    var dice: Dice = .()
+    town(world, dice)
+    settleRoads(world)
+    fin lanes = buildLaneGraph(world)
+    var cars: Array<Entity> = []
+    var i = 0
+    while cars.size < 8 {
+        i += 17
+        fin lane = lanes.lanes[i % lanes.lanes.size].&
+        if lane.kind != .Road || lane.line.length < 40.0 then continue
+        fin at = lane.line.pointAt(12.0)
+        fin way = lane.line.directionAt(12.0)
+        fin car = world.spawn()
+        world.insert(car, Transform(.(at.x, at.y + 0.8, at.z), .(0.0, atan2(-way.x, -way.z) * 57.29577951308232, 0.0)))
+        world.insert(car, VehicleSetup(sport: true))
+        world.insert(car, DrivenVehicle())
+        world.insert(car, RouteFollower(cutsCorners: false))
+        world.insert(car, LaneFollower(seed: cars.size + 1))
+        world.insert(car, DriverSkill(pace: 0.4, reaction: 1.0, aggressiveness: 0.2))
+        world.insert(car, KeepDistance())
+        cars.add(car)
+    }
+    var seen: Traffic = .()
+    var on: Array<Int> = .() * cars.size
+    for step: Int in 0..<(60 * 60) {
+        frame(plan, world)
+        if step == 1000 || step == 2000 {
+            // The next street but one of the first car becomes another, and it goes on.
+            fin ahead = world.get<LaneFollower>(cars[0]).lanes.clone()
+            fin owner = borrowResource<Routes>(world).lanes.lanes[ahead[min(4, ahead.size - 1)]].owner
+            if world.isAlive(owner) && world.has<RoadSegment>(owner) {
+                var one = world.get<RoadSegment>(owner).clone()
+                one.type = if step == 1000 then "Roads/avenue.azon" else "Roads/street.azon"
+                world.insert(owner, take one)
+            }
+        }
+        if step < 90 then continue
+        for k: Int in 0..<cars.size {
+            fin follower = world.get<RouteFollower>(cars[k]).clone()
+            fin car = world.get<Vehicle>(cars[k]).clone()
+            // The lane it is on now, of those it means to drive.
+            let net = borrowResource<Routes>(world).lanes.&
+            var left = follower.along
+            fin lane = for one in world.get<LaneFollower>(cars[k]).lanes {
+                left -= net.lanes[one].line.length
+                if left < 0.0 then break one
+            } else -1
+            if lane >= 0 && lane != on[k] {
+                on[k] = lane
+                seen.crossed++
+            }
+            if follower.along >= 0.0 then seen.widest = max(seen.widest, follower.distance)
+            seen.driven += car.speed / 60.0
+            seen.fastest = max(seen.fastest, car.speed)
+            if car.grounded == 0 then seen.airborne++
+        }
+    }
+    for car in cars then if world.get<Vehicle>(car).speed < 0.5 then seen.stopped++
+    println("traffic: in lane ${seen.widest < 1.5}, moving ${seen.driven > 1500.0}, across nodes ${seen.crossed > 30}")
+    assert seen.widest < 1.5 && seen.driven > 1500.0 panic "${seen.widest} m off its lane, ${seen.driven} m driven"
+    assert seen.airborne < 60 panic "${seen.airborne} steps in the air"
+    assert seen.fastest < 34.0 panic "${seen.fastest} m/s is more than any of the streets allows"
+    assert seen.crossed > 30 panic "only ${seen.crossed} new lanes"
+}
+
+/** A print of all of the land as it is cut now. */
+func cut(world: World!): Long {
+    standOnLands(world, landRoot, .(0.0, 0.0, 0.0), -1.0)
+    var print: Long = 1
+    for level in ensureStorage<Land>(world).values[0].levels then for region in level.cut.regions
+        then print = (print ^ regionPrint(region.at)) * 1099511628211
+    return print
+}
+
+/** The length of all lanes, and how many there are. */
+func laneSum(lanes: LaneGraph&): (Int, Double) {
+    var count = 0
+    var length: Double = 0.0
+    for lane in lanes.lanes then if !lane.line.empty {
+        count++
+        length += lane.line.length
+    }
+    return (count, length)
+}
+
+func theEdits() {
+    var world = hills()
+    var dice: Dice = .()
+    town(world, dice)
+    settleRoads(world)
+    lay(world)
+    var lanes = buildLaneGraph(world)
+    var at = 1
+    fin rounds = 60
+    for i: Int in 0..<rounds {
+        change(world, dice, i)
+        // Sometimes nobody waits for what is on its way.
+        for k: Int in 0..<dice.roll(4) {
+            lay(world, at)
+            standOnLands(world, landRoot, .(0.0, 0.0, 0.0), 60.0, patient: true)
+            at++
+        }
+        updateLaneGraph(world, lanes)
+        if i % 15 != 14 then continue
+        lay(world, at)
+        at++
+        settleRoads(world)
+        lay(world)
+        updateLaneGraph(world, lanes)
+        for solved: Int in 0..1 {
+            var other = again(world, solved == 1)
+            standOnLands(other, landRoot, .(0.0, 0.0, 0.0), -1.0)
+            settleRoads(other)
+            lay(other)
+            fin how = if solved == 1 then "as it was solved" else "solved again"
+            assert laid(world) == laid(other) panic "after ${i + 1} edits the streets are others, ${how}"
+            assert cut(world) == cut(other) panic "after ${i + 1} edits the land is another, ${how}"
+            fin (count, length) = laneSum(lanes)
+            fin (clean, long) = laneSum(buildLaneGraph(other))
+            assert count == clean && absValue(length - long) < 0.0001 panic "after ${i + 1} edits the lanes are others"
+        }
+    }
+    // Streets that leave a node almost the same way are not joined well before nodes are really solved; few are so.
+    fin seen = look(world, lanes)
+    fin wrong = seen.missing + seen.buried
+    println("${rounds} edits: all of it as if laid anew, pavement along the lanes ${wrong * 200 < seen.places}")
+    assert wrong * 200 < seen.places panic "${seen.missing} without pavement, ${seen.buried} buried of ${seen.places}"
+}
+
+inline fin endlessBytes: Long = 9223372036854775807
+
+bridge .C {
+    /** The blocks the C library has handed out; their bytes go to [bytes]. */
+    func @foreignName("az_live_heap")(bytes: Long): Long
+}
+
+/**
+ * The threads that build beside the game take nothing along when they are done. What is in use goes up and down by
+ * itself, by some 17 MB within 130 edits; so the least there is in one long stretch is held against the least in the
+ * next. Threads that each keep a share of the memory for themselves take 300 KB an edit, and never give it back.
+ */
+func theThreads() {
+    var world = hills()
+    var dice: Dice = .()
+    town(world, dice)
+    settleRoads(world)
+    lay(world)
+    let nodes = ensureStorage<RoadNode>(world)
+    fin node = storageEntityAt<RoadNode>(nodes, 0)
+    fin start = world.get<Transform>(node).translation.clone()
+    fin bytes = azAlloc(8)
+    defer { azFree(bytes) }
+    fin stretch = 160
+    fin started = 40
+    var least: Array<Long> = [endlessBytes, endlessBytes]
+    var at = 1
+    for i: Int in 0..<started + stretch * 2 {
+        fin aside: Double = if i % 2 == 0 then 0.0 else 6.0
+        world.edit<Transform>(node).translation = .(start.x + aside, start.y, start.z)
+        for k: Int in 0..<8 {
+            lay(world, at)
+            standOnLands(world, landRoot, .(0.0, 0.0, 0.0), 60.0, patient: true)
+            at++
+        }
+        if i < started || i % 10 != 0 then continue
+        settleRoads(world)
+        lay(world)
+        assert azLiveHeap(bytes) > 0 panic "the blocks in use cannot be counted"
+        fin part = (i - started) / stretch
+        least[part] = min(least[part], azPeek64(bytes, 0))
+    }
+    fin more = (least[1] - least[0]) / 1048576
+    println("${stretch} more edits hold no more memory ${more < 32}")
+    assert more < 32 panic "${stretch} more edits hold ${more} MB more"
+}
+
+func main() {
+    makeLand()
+    theLibrary()
+    theTown()
+    theCars(systemPlan())
+    theEdits()
+    theThreads()
+}

@@ -104,12 +104,15 @@ func loadLandscapeColliders(world: World!, root: String): Array<CollisionSurface
     return take surfaces
 }
 
-/** Everything within [radius] of [focus] can be stood on when this returns; with a radius below 0, everything. */
-func standOnLands(world: World!, root: String, focus: Vec3&, radius: Double) {
+/**
+ * Everything within [radius] of [focus] can be stood on when this returns; with a radius below 0, everything. Whoever
+ * is [patient] may still stand on it as it was before a road was laid or moved there: see [LandEye.patient].
+ */
+func standOnLands(world: World!, root: String, focus: Vec3&, radius: Double, patient: Bool = false) {
     // Where nobody is named, the finest land is around who looks, and coarser land everywhere else.
-    if radius >= 0.0 then lookAtLand(world, contactEye, focus, radius)
+    if radius >= 0.0 then lookAtLand(world, contactEye, focus, radius, patient)
     else if landEyes(world).size == 0 then lookAtLand(world, contactEye, focus, 1.0e12)
-    refreshLands(world, root, if radius >= 0.0 then landWork else 2147483647)
+    refreshLands(world, root, if radius >= 0.0 then landWork else endlessWork)
 }
 
 /** Another number when a land came, went, moved or changed. */
@@ -126,7 +129,7 @@ func landRevisions(world: World!): Long {
 
 /** One surface for what each package laid to drive on. */
 func addPaving(surfaces: Array<CollisionSurface>!, ground: Ground&) {
-    for layer in ground.layers then if layer.paving.triangles.size > 0
+    for layer in ground.layers then if !layer.paving.bare
         then surfaces.add(CollisionSurface(roads: layer.paving.clone(), pavement: true))
 }
 
@@ -213,14 +216,17 @@ func landscapeInRange(world: World!, entity: Entity, focus: Vec3&, radius: Doubl
  * world partition streams cells in and out: a landscape that went away loses
  * its collider, a new one is read, and the pavement is rebuilt when the roads
  * changed. Nothing is read again when nothing changed (storage revisions).
+ *
+ * A game that runs it in every frame says that it is [patient]: then a sculpted land that a road was laid on or taken
+ * from is cut beside the game, and changes under the wheels a few frames later.
  */
 func syncLandscapeColliders(world: World!, root: String, surfaces: Array<CollisionSurface>!, state: ColliderSync!,
-                            focus: Vec3 = Vec3(0.0,0.0,0.0), radius: Double = -1.0) {
+                            focus: Vec3 = Vec3(0.0,0.0,0.0), radius: Double = -1.0, patient: Bool = false) {
     let colliders = ensureStorage<LandscapeCollision>(world)
     let fields = ensureStorage<HeightfieldTerrain>(world)
     let cooked = ensureStorage<Collision>(world)
     refreshGround(world, .(paving: true))
-    standOnLands(world, root, focus, radius)
+    standOnLands(world, root, focus, radius, patient)
     fin groundNow = groundLayout(world)
     fin landsNow = landRevisions(world)
     fin sameRange = radius == state.radius && (radius < 0.0 ||

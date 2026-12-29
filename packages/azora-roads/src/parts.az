@@ -1,0 +1,99 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * What a scene keeps of its streets: the components that `engine.roads.network` reads. They are in a module of their
+ * own so that every game knows them when it opens a scene, whether or not it has anything to do with roads itself.
+ */
+module engine.roads.parts
+
+import std.traits::Clone
+import engine.core
+import engine.ecs
+import engine.math.vec
+import engine.scene
+
+/** What a road does between its ends. */
+@SceneEnum
+enum RoadForm: Int {
+    /** On the land, and on a bridge where it is far above it. */
+    Automatic(0)
+    /** On the land, which is filled up under it and cut away over it. */
+    OnGround(1)
+    Bridge(2)
+    Tunnel(3)
+}
+
+/** A place where streets begin, end or meet; its [Transform] says where, and how high. */
+@Component
+@Inspectable(title: "Road Node", serializedName: "RoadNode", icon: "waypoints", category: "Roads", order: 33)
+pack RoadNode derives Clone {
+    /** Its name in every file: see [roadKey]. */
+    @Hidden
+    var key: String = ""
+}
+
+/** A street between two nodes. */
+@Component
+@Inspectable(title: "Road Segment", serializedName: "RoadSegment", icon: "route", category: "Roads", order: 34)
+pack RoadSegment derives Clone {
+    /** Its name in every file: see [roadKey]. */
+    @Hidden
+    var key: String = ""
+    /** The keys of the nodes it goes from and to. */
+    @Hidden
+    var start: String = ""
+    @Hidden
+    var end: String = ""
+    /** The file of its [RoadType], below the project. */
+    var type: String = ""
+    /** From its start and from its end, in the plan, to what pulls it there: see [RoadCurve]. */
+    var startHandle: Vec3 = .(0.0, 0.0, 0.0)
+    var endHandle: Vec3 = .(0.0, 0.0, 0.0)
+}
+
+/** What a street does between its nodes, where that is not [RoadForm.Automatic]. */
+@Component
+@Inspectable(title: "Road Elevation", serializedName: "RoadElevation", icon: "mountain", category: "Roads", order: 35)
+pack RoadElevation derives Clone {
+    var form: RoadForm = .Automatic
+}
+
+/** What was solved for a street, by [planRoads]. Nobody else writes it. */
+@Component
+@Inspectable(title: "Road Profile", serializedName: "RoadProfile", icon: "activity", category: "Roads", order: 36,
+    visible: false, removable: false)
+pack RoadProfile derives Clone {
+    /** What is known of its ends: see [SegmentEnd.numbers]. */
+    var start: Array<Double> = []
+    var end: Array<Double> = []
+    /** How high it is, in even steps along it, and what holds it up there: see [heightsFrom]. */
+    var heights: Array<Double> = []
+    var holds: Array<Double> = []
+    /** What the heights were solved from: the street itself, and what is at its start and its end. */
+    var print: String = ""
+}
+
+/** The entity that the nodes and the streets of a scene stand under, so that they are together in its list. */
+@Component
+@Inspectable(title: "Roads", serializedName: "RoadGroup", icon: "waypoints", category: "Roads", order: 32)
+pack RoadGroup derives Clone
+
+/** From the entity of a street to that of the node it starts at, and of the one it ends at; [planRoads] sets them. */
+@Relation(exclusive: true)
+pack StartsAt
+@Relation(exclusive: true)
+pack EndsAt

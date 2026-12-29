@@ -34,6 +34,9 @@
  *     buffers (vertex data, out-parameters) without a C compiler.
  *
  *  3. dlsym access for exported constants (e.g. NSDefaultRunLoopMode).
+ *
+ *  4. A thread that outlives the call that starts it. An Azora task ends with
+ *     the function it was started in, and pthread_create takes a C function.
  */
 
 #ifdef _WIN32
@@ -420,6 +423,110 @@ int64_t az_text_cache_evict(int64_t age) {
     }
     return -1;
 }
+
+/* ── Threads ───────────────────────────────────────────────────────────── */
+
+#ifndef __EMSCRIPTEN__
+/* Work waits in a queue for a thread. A thread that is done waits for more: what it
+ * keeps for itself, such as the free blocks of the program's allocator, is there for
+ * the next work, where a thread that ended would take it along. */
+typedef struct AzWork {
+    struct AzWork* next;
+    int64_t (*work)(int64_t);
+    int64_t given;
+} AzWork;
+
+static AzWork* az_work_first;
+static AzWork** az_work_last = &az_work_first;
+static int az_work_waiting; /* work no thread has taken yet */
+static int az_threads_idle; /* threads that wait, those just woken among them */
+static int az_threads;      /* all there are */
+
+#ifdef _WIN32
+#include <process.h>
+#include <windows.h>
+static SRWLOCK az_work_lock = SRWLOCK_INIT;
+static CONDITION_VARIABLE az_work_came = CONDITION_VARIABLE_INIT;
+#define AZ_WORK_LOCK() AcquireSRWLockExclusive(&az_work_lock)
+#define AZ_WORK_UNLOCK() ReleaseSRWLockExclusive(&az_work_lock)
+#define AZ_WORK_WAIT() SleepConditionVariableSRW(&az_work_came, &az_work_lock, INFINITE, 0)
+#define AZ_WORK_WAKE() WakeConditionVariable(&az_work_came)
+#else
+#include <pthread.h>
+static pthread_mutex_t az_work_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t az_work_came = PTHREAD_COND_INITIALIZER;
+#define AZ_WORK_LOCK() pthread_mutex_lock(&az_work_lock)
+#define AZ_WORK_UNLOCK() pthread_mutex_unlock(&az_work_lock)
+#define AZ_WORK_WAIT() pthread_cond_wait(&az_work_came, &az_work_lock)
+#define AZ_WORK_WAKE() pthread_cond_signal(&az_work_came)
+#endif
+
+static void az_thread_work(void) {
+    AZ_WORK_LOCK();
+    for (;;) {
+        while (!az_work_first) {
+            az_threads_idle++;
+            AZ_WORK_WAIT();
+            az_threads_idle--;
+        }
+        AzWork* mine = az_work_first;
+        az_work_first = mine->next;
+        if (!az_work_first) az_work_last = &az_work_first;
+        az_work_waiting--;
+        AZ_WORK_UNLOCK();
+        mine->work(mine->given);
+        free(mine);
+        AZ_WORK_LOCK();
+    }
+}
+
+#ifdef _WIN32
+static unsigned __stdcall az_thread_run(void* nothing) {
+    (void)nothing;
+    az_thread_work();
+    return 0;
+}
+
+static int az_thread_start(void) {
+    uintptr_t handle = _beginthreadex(NULL, 0, az_thread_run, NULL, 0, NULL);
+    if (handle) CloseHandle((HANDLE)handle);
+    return handle != 0;
+}
+#else
+static void* az_thread_run(void* nothing) {
+    (void)nothing;
+    az_thread_work();
+    return NULL;
+}
+
+static int az_thread_start(void) {
+    pthread_t handle;
+    if (pthread_create(&handle, NULL, az_thread_run, NULL) != 0) return 0;
+    pthread_detach(handle);
+    return 1;
+}
+#endif
+
+int32_t azThread(int64_t (*work)(int64_t), int64_t given) {
+    AzWork* more = malloc(sizeof *more);
+    if (!more) return 0;
+    *more = (AzWork){NULL, work, given};
+    int32_t taken = 1;
+    AZ_WORK_LOCK();
+    /* A thread for every work that no waiting one can take. The new one cannot look before this is done. */
+    if (az_work_waiting < az_threads_idle) AZ_WORK_WAKE();
+    else if (az_thread_start()) az_threads++;
+    else taken = az_threads > 0;
+    if (taken) {
+        *az_work_last = more;
+        az_work_last = &more->next;
+        az_work_waiting++;
+    }
+    AZ_WORK_UNLOCK();
+    if (!taken) free(more);
+    return taken;
+}
+#endif
 
 /* ── Exported symbols / constants ──────────────────────────────────────── */
 

@@ -7,6 +7,7 @@ import engine.math
 import engine.scene
 import engine.scene.transforms
 import engine.procedural
+import engine.scene.cells
 import engine.scene.ground
 import engine.scene.terrain
 import engine.landscape
@@ -22,6 +23,7 @@ import large
 func main() {
     testAuthoredCells()
     testRoadsComeWithCells()
+    testHeldCells()
     largeLand()
     lapAfterLap()
     var world: World = .()
@@ -182,6 +184,36 @@ func testRoadsComeWithCells() {
         assert surfaces.size == 1 && groundLayout(world) == 0 panic "the road goes with its cell"
         assert absValue(castLandscape(surfaces, over, down, 60.0).py) < 0.01 panic "and the land comes back"
     }
+}
+
+/** A tool looks at one square and has another in hand while the player is far from both. */
+func testHeldCells() {
+    fin folder = ".azora-build/held-cells"
+    makeFolders(folder)
+    for column: Int in 0..<2 {
+        assert writeTextFile("${folder}/${column}-1.azscene", """{"format": "azora-scene", "version": 2, "entities": [
+            {"parent": -1, "components": {"Name": {"value": "Square ${column}"}}}]}""") panic "write the squares"
+    }
+    var world: World = .()
+    fin owner = world.spawn()
+    storageInsert<WorldRecipe>(ensureStorage(world), owner, .(width: 4000.0, length: 4000.0, cellSize: 1000.0))
+    storageInsert<WorldPartition>(ensureStorage(world), owner, .(loadRadius: 25.0, unloadRadius: 200.0, folder: folder,
+        authored: true, overview: false))
+    fin player: Vec3 = .(1500.0, 0.0, 1500.0)
+    streamWorld(world, ".", player)
+    fin nobody = world.aliveCount
+    fin held: Array<CellPlace> = [.(0, 1)]
+    holdCells(world, "tool", held)
+    lookAtCells(world, "pointer", .(-500.0, 0.0, -500.0), 10.0)
+    for frame: Int in 0..<8 then streamWorld(world, ".", player)
+    fin both = world.aliveCount
+    leaveCells(world, "tool")
+    streamWorld(world, ".", player)
+    fin one = world.aliveCount
+    leaveCells(world, "pointer")
+    streamWorld(world, ".", player)
+    assert both > one && one > nobody && world.aliveCount == nobody panic
+        "with both squares ${both}, with one ${one}, with none ${world.aliveCount} of ${nobody} entities"
 }
 
 /** A `cells.azindex` that lists one cell: its column and row as 16 bits each. */

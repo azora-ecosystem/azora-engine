@@ -1,0 +1,506 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * What a street needs beyond its curve: where it ends at its nodes, how a node is filled, and how high it lies.
+ *
+ * [solveNode] is the one place that decides what happens where streets meet. It sees the arms of a node in the plan and
+ * answers with a [NodeShape]; whoever wants better intersections replaces that one function.
+ */
+module engine.roads.solve
+
+import std.math
+import std.string
+import std.traits::{Copy, Clone}
+import engine.math
+import engine.scene
+import engine.roads.curve
+import engine.roads.parts
+import engine.roads.types
+
+// ── Nodes ───────────────────────────────────────────────────────────────
+
+/** A street as the node sees it that one of its ends is at. */
+pack RoadArm derives Clone {
+    /** Its middle, from the node on, and what is how far along that. */
+    var curve: RoadCurve
+    var measure: CurveMeasure
+    /** Its strips from left to right, seen from the node. */
+    var strips: Array<RoadStrip>
+    var fall: Double
+}
+
+impl RoadArm {
+    prop &.length: Double = self.measure.length
+
+    prop &.half: Double {
+        var sum: Double = 0.0
+        for strip in self.strips then sum += strip.width
+        return sum * 0.5
+    }
+}
+
+/** What is between the ends of the streets at a node. */
+enum NodeFill {
+    /** One street, or none: it just ends. */
+    End
+    /** Two that are one street: they share their last section. */
+    Through
+    /** Two that differ, or that meet at an angle: a short bend on which the one becomes the other. */
+    Bend
+    /** A patch between all of them. */
+    Patch
+}
+
+/** What a node does to one of its arms. */
+pack ArmShape derives Clone {
+    /** How many metres of it the node takes. */
+    var cut: Double = 0.0
+    /** Whether its curbs come down before it ends there. */
+    var sunk: Bool = false
+    /** Where the middle of what is left of it begins, and the way it goes there from the node, one metre long. */
+    var place: PlanPoint = .()
+    var way: PlanPoint = .()
+}
+
+/** [value] as a file keeps it: a multiple of a millionth, and then of [part]. */
+func settled(value: Double, part: Double = 0.001): Double {
+    // Rounded twice, a number is the same one after it was written and read.
+    fin fine = nearestWhole(value * 1000000.0) / 1000000.0
+    return nearestWhole(fine / part) / (1.0 / part)
+}
+
+func nearestWhole(value: Double): Double {
+    fin whole = floor(absValue(value) + 0.5) as Double
+    return if value < 0.0 then -whole else whole
+}
+
+/** A way one metre long, to a millionth. */
+func settledWay(way: PlanPoint): PlanPoint = .(settled(way.x, 0.000001), settled(way.z, 0.000001))
+func settledPlace(at: PlanPoint): PlanPoint = .(settled(at.x), settled(at.z))
+
+/** How a node is filled, and what it takes of its arms, in their order. */
+pack NodeShape derives Clone {
+    var fill: NodeFill = .End
+    var arms: Array<ArmShape> = []
+    /** The arms from the first on to the right, as seen from above: with the clock. */
+    var around: Array<Int> = []
+}
+
+/** Two streets that turn less than this into each other, in radians, are one. */
+inline fin straightOnTurn: Double = 0.03
+
+/** A node never takes more of an arm than this part of it, nor more than so many metres. */
+inline fin mostCutPart: Double = 0.45
+inline fin mostCut: Double = 60.0
+
+/** Beyond where the edges of two arms cross, a patch reaches so much farther, in metres. */
+inline fin patchMargin: Double = 0.5
+
+/** A bend turns with at least this much room between its inner edge and its middle, in metres. */
+inline fin bendRoom: Double = 3.0
+
+/** A road gets wider or narrower by one metre on so many, and over so many at least and at most. */
+inline fin taperPace: Double = 8.0
+inline fin shortestTaper: Double = 8.0
+inline fin longestTaper: Double = 40.0
+
+/** How the streets [arms] meet at their node. */
+func solveNode(arms: Array<RoadArm>&): NodeShape {
+    var shape: NodeShape = .()
+    for arm in arms
+        then shape.arms.add(ArmShape(place: settledPlace(arm.curve.start), way: settledWay(arm.curve.wayAt(0.0))))
+    if arms.size < 2 then return take shape
+    shape.around = clockwise(shape.arms)
+    if arms.size > 2 {
+        shape.fill = .Patch
+        for i: Int in 0..<arms.size {
+            fin here = shape.around[i]
+            fin next = shape.around[(i + 1) % arms.size]
+            fin meet = edgesMeet(arms[here], arms[next])
+            shape.arms[here].cut = max(shape.arms[here].cut, meet.x)
+            shape.arms[next].cut = max(shape.arms[next].cut, meet.z)
+        }
+        for i: Int in 0..<arms.size {
+            shape.arms[i].cut = min(shape.arms[i].cut + patchMargin, longestCut(arms[i]))
+            shape.arms[i].sunk = true
+        }
+    } else {
+        joinTwo(shape, arms)
+    }
+    for i: Int in 0..<arms.size then if shape.arms[i].cut > 0.0 {
+        shape.arms[i].cut = settled(shape.arms[i].cut)
+        fin part = arms[i].curve.partAt(arms[i].measure, shape.arms[i].cut)
+        shape.arms[i].place = settledPlace(arms[i].curve.pointAt(part))
+        shape.arms[i].way = settledWay(arms[i].curve.wayAt(part))
+    }
+    return take shape
+}
+
+func longestCut(arm: RoadArm&): Double = min(arm.length * mostCutPart, mostCut)
+
+/** The numbers of [arms] by the way they leave, with the clock, seen from above; the first one stays the first. */
+func clockwise(arms: Array<ArmShape>&): Array<Int> {
+    var order: Array<Int> = []
+    var turns: Array<Double> = []
+    for i: Int in 0..<arms.size {
+        fin turn = atan2(arms[0].way.cross(arms[i].way), arms[0].way.dot(arms[i].way))
+        fin round = if i == 0 then -1.0 else if turn < 0.0 then turn + 6.283185307179586 else turn
+        var at = order.size
+        while at > 0 && turns[at - 1] > round then at--
+        order.insert(at, i)
+        turns.insert(at, round)
+    }
+    return take order
+}
+
+/** Two arms: one street that goes on, or a bend between two. */
+func joinTwo(shape: NodeShape!, arms: Array<RoadArm>&) {
+    fin came = shape.arms[0].way.scaled(-1.0)
+    fin goes = shape.arms[1].way
+    fin turn = absValue(atan2(came.cross(goes), came.dot(goes)))
+    fin same = arms[0].fall == arms[1].fall && sameStrips(turnedStrips(arms[0].strips), arms[1].strips)
+    if same && turn < straightOnTurn {
+        shape.fill = .Through
+        // Both end in the one section between them.
+        fin on = settledWay(came.plus(goes).unit)
+        shape.arms[0].way = on.scaled(-1.0)
+        shape.arms[1].way = on
+        return
+    }
+    shape.fill = .Bend
+    fin wide = max(arms[0].half, arms[1].half)
+    fin bend = if turn < straightOnTurn then 0.0 else tan(min(turn, 2.8) * 0.5) * (wide + bendRoom)
+    fin taper = if same then 0.0
+        else clamp(absValue(arms[0].half - arms[1].half) * taperPace, shortestTaper, longestTaper) * 0.5
+    for i: Int in 0..1 then shape.arms[i].cut = min(max(max(bend, taper), 1.0), longestCut(arms[i]))
+}
+
+/** How far along [a] and along [b] the right edge of the one last crosses the left edge of the other; 0 for never. */
+func edgesMeet(a: RoadArm&, b: RoadArm&): PlanPoint {
+    fin right = armEdge(a, a.half)
+    fin left = armEdge(b, -b.half)
+    var most: PlanPoint = .()
+    for i: Int in 1..<right.size {
+        fin p = right[i - 1].&
+        fin oneX = right[i].x - p.x
+        fin oneZ = right[i].z - p.z
+        for k: Int in 1..<left.size {
+            fin r = left[k - 1].&
+            fin otherX = left[k].x - r.x
+            fin otherZ = left[k].z - r.z
+            fin det = oneX * otherZ - oneZ * otherX
+            if absValue(det) < 0.0000001 then continue
+            fin u = ((r.x - p.x) * otherZ - (r.z - p.z) * otherX) / det
+            fin v = ((r.x - p.x) * oneZ - (r.z - p.z) * oneX) / det
+            if u < 0.0 || v < 0.0 || u > 1.0 || v > 1.0 then continue
+            most.x = max(most.x, ((i - 1) as Double + u) * longestCut(a) / ((right.size - 1) as Double))
+            most.z = max(most.z, ((k - 1) as Double + v) * longestCut(b) / ((left.size - 1) as Double))
+        }
+    }
+    return most
+}
+
+/** Places [aside] of the middle of [arm], evenly spaced, as far as a node can take of it. */
+func armEdge(arm: RoadArm&, aside: Double): Array<PlanPoint> {
+    fin long = longestCut(arm)
+    fin steps = clamp(ceil(long) as Int, 4, 60)
+    var points: Array<PlanPoint> = []
+    for i: Int in 0..(steps) {
+        fin part = arm.curve.partAt(arm.measure, long * (i as Double) / (steps as Double))
+        points.add(arm.curve.pointAt(part).plus(arm.curve.wayAt(part).right, aside))
+    }
+    return take points
+}
+
+// ── Heights ─────────────────────────────────────────────────────────────
+
+/** What carries a road at a place. */
+enum RoadHold: Int { Ground(0) Bridge(1) Tunnel(2) }
+
+/** The heights of a road at places [step] metres apart, from its start to its end. */
+pack RoadHeights derives Clone {
+    var step: Double = 1.0
+    var heights: Array<Double> = []
+    var holds: Array<RoadHold> = []
+}
+
+/** A place without land under it. */
+inline fin noLand: Double = -1.0e30
+
+/** About how far apart the heights of a road are kept, in metres. */
+inline fin heightStep: Double = 8.0
+
+/** How many places beyond either end the land is looked at too, so that a street goes through a node evenly. */
+inline fin beyondEnds: Int = 4
+
+/** So far above the land, in metres, a road is a bridge, if nothing else is said. */
+inline fin bridgeFrom: Double = 5.0
+
+/** Over so many metres a road leaves the level part it begins with. */
+inline fin levelEase: Double = 20.0
+
+/** No grade is wanted. */
+inline fin anyGrade: Double = 1.0e30
+
+/** How far from an end a grade that is wanted there is made up for, in metres. */
+inline fin gradeEase: Double = 60.0
+
+/** How a road is to begin or to end. */
+pack HeightEnd derives (Copy, Clone) {
+    var height: Double = 0.0
+    /** For so many metres it is level. */
+    var level: Double = 0.0
+    /** How much it rises there for each metre along the road, from its start to its end. */
+    var grade: Double = anyGrade
+}
+
+/** How many places a road [length] metres long has heights at. */
+func heightPlaces(length: Double): Int = max(ceil(length / heightStep) as Int, 1) + 1
+
+/**
+ * The heights of a road of [length] metres from [start] to [end] with the land below it. [land] has its heights at
+ * [heightPlaces], and at [beyondEnds] more before the first and after the last, on straight on; [noLand] where there is
+ * none.
+ */
+func solveHeights(length: Double, start: HeightEnd, end: HeightEnd, land: Array<Double>&, form: RoadForm): RoadHeights {
+    fin count = heightPlaces(length)
+    fin last = count - 1
+    var solved: RoadHeights = .(length / (last as Double), looseHeights(length, start.height, end.height, land, form))
+    if start.grade != anyGrade && start.level == 0.0 && count > 2 {
+        fin off = start.grade * solved.step - (solved.heights[1] - solved.heights[0])
+        for i: Int in 1..<last then solved.heights[i] += off * gradeWeight(i, solved.step, length)
+    }
+    if end.grade != anyGrade && end.level == 0.0 && count > 2 {
+        fin off = (solved.heights[last] - solved.heights[last - 1]) - end.grade * solved.step
+        for i: Int in 1..<last then solved.heights[last - i] += off * gradeWeight(i, solved.step, length)
+    }
+    for i: Int in 0..<count {
+        fin along = solved.step * (i as Double)
+        if start.level > 0.0 then solved.heights[i] = eased(solved.heights[i], start.height, along - start.level)
+        if end.level > 0.0 then solved.heights[i] = eased(solved.heights[i], end.height, length - along - end.level)
+        fin under = if land.size == count + beyondEnds * 2 then land[beyondEnds + i] else noLand
+        solved.holds.add(when form {
+            .Automatic then if under != noLand && solved.heights[i] - under > bridgeFrom then .Bridge else .Ground
+            .OnGround then .Ground
+            .Bridge then .Bridge
+            .Tunnel then .Tunnel
+        })
+        solved.heights[i] = settled(solved.heights[i])
+    }
+    solved.heights[0] = start.height
+    solved.heights[last] = end.height
+    return take solved
+}
+
+/** How much of what the first height after an end is moved by the one [i] places after it is. */
+func gradeWeight(i: Int, step: Double, length: Double): Double {
+    fin reach = max(min(length - step, gradeEase), step * 1.5)
+    fin left = clamp(1.0 - ((i - 1) as Double) * step / (reach - step), 0.0, 1.0)
+    return (i as Double) * left * left
+}
+
+/** The heights as they would be if nobody minded how the road begins and ends. */
+func looseHeights(length: Double, start: Double, end: Double, land: Array<Double>&, form: RoadForm): Array<Double> {
+    fin count = heightPlaces(length)
+    var heights: Array<Double> = []
+    var follows = (form == .Automatic || form == .OnGround) && land.size == count + beyondEnds * 2
+    if follows then for height in land then if height == noLand then follows = false
+    fin even: Array<Double> = if follows then evened(evened(land)) else .() * (count + beyondEnds * 2)
+    fin first = start - even[beyondEnds]
+    fin last = end - even[beyondEnds + count - 1]
+    for i: Int in 0..<count {
+        fin part: Double = (i as Double) / ((count - 1) as Double)
+        heights.add(even[beyondEnds + i] + first + (last - first) * part)
+    }
+    return take heights
+}
+
+/** How much a road rises for each metre at its start, or at its [last] end, if nobody minds. */
+func looseGrade(length: Double, start: Double, end: Double, land: Array<Double>&, form: RoadForm, last: Bool): Double {
+    fin heights = looseHeights(length, start, end, land, form)
+    fin at = if last then heights.size - 1 else 1
+    return (heights[at] - heights[at - 1]) / (length / ((heights.size - 1) as Double))
+}
+
+/** From [level], which holds as far as [beyond] is below 0, to [height]. */
+func eased(height: Double, level: Double, beyond: Double): Double {
+    fin part = clamp(beyond / levelEase, 0.0, 1.0)
+    return level + (height - level) * part * part * (3.0 - 2.0 * part)
+}
+
+/** Each of [values] with something of the two on either side. */
+func evened(values: Array<Double>&): Array<Double> {
+    var even: Array<Double> = []
+    for i: Int in 0..<values.size {
+        var sum: Double = 0.0
+        var weights: Double = 0.0
+        for off: Int in -2..2 {
+            if i + off < 0 || i + off >= values.size then continue
+            fin weight = (3 - (if off < 0 then -off else off)) as Double
+            sum += values[i + off] * weight
+            weights += weight
+        }
+        even.add(sum / weights)
+    }
+    return take even
+}
+
+impl RoadHeights {
+    prop &.length: Double = self.step * ((self.heights.size - 1) as Double)
+
+    /** The height [along] metres from the start: a smooth line through all that are kept. */
+    func &.heightAt(along: Double): Double {
+        fin last = self.heights.size - 1
+        if last < 1 then return if last == 0 then self.heights[0] else 0.0
+        fin at = clamp(along / self.step, 0.0, last as Double)
+        fin i = min(at as Int, last - 1)
+        fin t = at - (i as Double)
+        fin b = self.heights[i]
+        fin c = self.heights[i + 1]
+        fin a = if i > 0 then self.heights[i - 1] else b + b - c
+        fin d = if i + 2 <= last then self.heights[i + 2] else c + c - b
+        return b + 0.5 * t * (c - a + t * (2.0 * a - 5.0 * b + 4.0 * c - d + t * (3.0 * (b - c) + d - a)))
+    }
+
+    /** What carries it there. */
+    func &.holdAt(along: Double): RoadHold {
+        if self.holds.size == 0 then return .Ground
+        return self.holds[clamp(round(along / self.step) as Int, 0, self.holds.size - 1)]
+    }
+
+    /** Its steepest part, in metres of height for each metre. */
+    prop &.steepest: Double {
+        var most: Double = 0.0
+        for i: Int in 1..<self.heights.size
+            then most = max(most, absValue(self.heights[i] - self.heights[i - 1]) / max(self.step, 0.001))
+        return most
+    }
+}
+
+/**
+ * The heights of a road of [length] metres as they were kept: [heights], and for each the number of its [RoadHold], or
+ * nothing at all where the ground holds up all of them.
+ */
+func heightsFrom(heights: Array<Double>&, holds: Array<Double>&, length: Double): RoadHeights {
+    var read: RoadHeights = .()
+    for i: Int in 0..<heights.size {
+        read.heights.add(settled(heights[i]))
+        read.holds.add(if i < holds.size then ((round(holds[i]) as Int) as? RoadHold) ?? .Ground else .Ground)
+    }
+    read.step = length / (max(read.heights.size - 1, 1) as Double)
+    return take read
+}
+
+/** The numbers of [holds]; none where all are the ground. */
+func holdNumbers(holds: Array<RoadHold>&): Array<Double> {
+    var numbers: Array<Double> = []
+    var ground = true
+    for one in holds {
+        numbers.add(one.value as Double)
+        if one != .Ground then ground = false
+    }
+    return if ground then [] else numbers
+}
+
+exposed test scope {
+    /** An arm of [type] from the middle of the plan, [length] metres long towards ([x], [z]). */
+    func testArm(type: RoadType&, x: Double, z: Double, length: Double = 100.0): RoadArm {
+        fin curve = straightCurve(.(0.0, 0.0), PlanPoint(x, z).unit.scaled(length))
+        return .(curve, measured(curve), type.strips.clone(), type.fall)
+    }
+}
+
+test "a street goes on through a node, around a corner by a bend, and into another by a taper" {
+    fin street = testStreet()
+    fin on = solveNode([testArm(street, 0.0, 1.0), testArm(street, 0.001, -1.0)])
+    assert on.fill == .Through && on.arms[0].cut == 0.0 && !on.arms[0].sunk panic "straight on nothing is cut"
+    assert on.arms[0].way.plus(on.arms[1].way).length < 0.000001 panic "and both have the same last section"
+    fin corner = solveNode([testArm(street, 0.0, 1.0), testArm(street, 1.0, 0.0)])
+    assert corner.fill == .Bend && absValue(corner.arms[0].cut - 8.75) < 0.01 panic "${corner.arms[0].cut} m cut"
+    var wide = street.clone()
+    wide.strips.insert(2, RoadStrip(.Bike, 2.0, .Backward))
+    fin taper = solveNode([testArm(street, 0.0, 1.0), testArm(wide, 0.0, -1.0)])
+    assert taper.fill == .Bend && taper.arms[0].cut == 4.0 && taper.arms[1].cut == 4.0 panic "8 m for a metre a side"
+    assert solveNode([testArm(street, 0.0, 1.0)]).fill == .End panic "alone it ends"
+}
+
+test "a patch takes of every arm what its neighbours cover" {
+    fin street = testStreet()
+    fin cross = solveNode([testArm(street, 0.0, 1.0), testArm(street, 1.0, 0.0), testArm(street, 0.0, -1.0),
+        testArm(street, -1.0, 0.0)])
+    assert cross.fill == .Patch panic "four arms"
+    for arm in cross.arms then assert arm.sunk && absValue(arm.cut - 6.25) < 0.02 panic "half a street: ${arm.cut}"
+    // With the clock from the south: west, north, east.
+    assert cross.around[0] == 0 && cross.around[1] == 3 && cross.around[2] == 2 && cross.around[3] == 1 panic "around"
+    fin side = solveNode([testArm(street, 0.0, 1.0), testArm(street, 0.0, -1.0), testArm(street, 1.0, 0.3)])
+    assert side.arms[2].cut > 6.0 && side.arms[0].cut > side.arms[1].cut panic "the sharper corner takes more"
+    fin near = solveNode([testArm(street, 0.0, 1.0, 10.0), testArm(street, 0.1, 1.0, 10.0),
+        testArm(street, 0.0, -1.0)])
+    assert near.arms[0].cut <= 4.51 && near.arms[1].cut <= 4.51 panic "never more than a part of it"
+}
+
+test "a road follows the land evenly, begins and ends where it should, and is a bridge over a valley" {
+    var land: Array<Double> = []
+    for i: Int in 0..<(heightPlaces(160.0) + 8) {
+        fin along = ((i - 4) as Double) * 8.0
+        land.add(10.0 + along * 0.02 + (if i % 2 == 0 then 0.3 else -0.3) - (if i > 12 && i < 17 then 20.0 else 0.0))
+    }
+    fin road = solveHeights(160.0, .(10.0), .(13.2), land, .OnGround)
+    assert road.heights.size == 21 && road.heights[0] == 10.0 && road.heights[20] == 13.2 panic "from end to end"
+    assert absValue(road.heights[4] - 10.64) < 0.12 panic "bumps are evened out: ${road.heights[4]}"
+    fin over = solveHeights(160.0, .(10.0), .(13.2), land, .Bridge)
+    assert absValue(over.heights[10] - 11.6) < 0.0001 && over.holds[10] == .Bridge panic "a bridge goes straight over"
+    fin flat = solveHeights(160.0, .(10.0, level: 12.0), .(13.2), land, .Automatic)
+    assert flat.heights[1] == 10.0 && flat.holds[0] == .Ground panic "level where it leaves a crossing"
+    fin high = solveHeights(160.0, .(18.0), .(21.2), land, .Automatic)
+    assert high.holds[3] == .Bridge panic "8 m above the land it is a bridge"
+    fin nowhere = solveHeights(16.0, .(1.0), .(3.0), [], .Automatic)
+    assert nowhere.heights.size == 3 && nowhere.heights[1] == 2.0 panic "without land it goes straight"
+}
+
+test "a road begins and ends with the grade that is asked for" {
+    fin road = solveHeights(160.0, .(10.0, grade: 0.05), .(10.0, grade: -0.08), [], .Bridge)
+    assert absValue(road.heights[1] - 10.4) < 0.001 panic "5 cm a metre: ${road.heights[1]}"
+    assert absValue(road.heights[19] - 10.64) < 0.001 panic "down by 8 cm a metre: ${road.heights[19]}"
+    assert absValue(road.heights[10] - 10.0) < 0.001 panic "and in its middle as it would be: ${road.heights[10]}"
+    assert absValue(looseGrade(160.0, 10.0, 18.0, [], .Bridge, true) - 0.05) < 0.0001 panic "by itself it is even"
+}
+
+test "what is written and read again is the same" {
+    for i: Int in 0..<200 {
+        fin value: Double = ((i * 7919 % 1000) as Double) * 0.37719 - 150.0
+        // As a scene writes a number.
+        fin again = strParseReal(formatDecimal(value, 6)) catch 0.0
+        assert settled(value) == settled(again) && settled(settled(value)) == settled(value) panic "${value}"
+        fin text = strParseReal(shortReal(settled(value))) catch 0.0
+        assert settled(text) == settled(value) panic "${text}, not ${settled(value)}"
+    }
+}
+
+test "heights are kept as numbers, and what holds them up where it is not the ground" {
+    fin road: RoadHeights = .(8.0, [1.0, 2.25, -3.125, 4.0], [.Ground, .Bridge, .Tunnel, .Ground])
+    fin holds: Array<Double> = [0.0, 1.0, 2.0, 0.0]
+    assert holdNumbers(road.holds) == holds panic "what holds them up"
+    fin back = heightsFrom(road.heights, holdNumbers(road.holds), 24.0)
+    assert back.step == 8.0 && back.heights == road.heights && back.holds == road.holds panic "they are others"
+    assert back.heightAt(8.0) == 2.25 && back.holdAt(9.0) == .Bridge && back.holdAt(15.0) == .Tunnel panic "along it"
+    fin between = back.heightAt(4.0)
+    assert between > 1.0 && between < 2.6 panic "and between: ${between}"
+    fin plain = heightsFrom([1.0, 2.0], [], 8.0)
+    assert plain.holdAt(0.0) == .Ground && holdNumbers(plain.holds).size == 0 panic "the ground needs no numbers"
+    assert heightsFrom([], [], 24.0).heights.size == 0 panic "nothing is nothing"
+}

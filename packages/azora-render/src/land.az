@@ -117,8 +117,13 @@ pack LandView {
     var spread: Double
 }
 
+/**
+ * The number of column ([a], [c]) of [level]. The factors are odd and far from round, since a map goes by the lowest
+ * digits of a number: with round ones the columns of a row would all want the same few places, and a land of some
+ * kilometres would be searched from end to end for each of them.
+ */
 func columnKey(level: Int, a: Int, c: Int): Long =
-    ((level as Long) * 1073741824 + (a as Long)) * 1073741824 + (c as Long)
+    ((level as Long) * 1000003 + (a as Long)) * 2654435761 + (c as Long)
 
 /** Whether column ([a], [c]) of nodes and all that its triangles look at are there. */
 func columnLoaded(field: Field&, a: Int, c: Int): Bool {
@@ -353,7 +358,7 @@ func prepareLands(app: App!, world: World!) {
         views.frame = app.framesRun
         views.count = 0
     }
-    lookAtLand(world, "view ${views.count}", eye)
+    lookAtLand(world, "view ${views.count}", eye, patient: true)
     views.count++
     refreshLands(world, app.gpu.fusion.root)
     let lands = ensureStorage<Land>(world)
@@ -485,6 +490,16 @@ test scope {
         for one in count then if one != 1 then return false
         return true
     }
+}
+
+test "the columns of a wide land are found at once" {
+    // What a map of twice as many places makes of them: no place may be wanted by many.
+    fin places = 131072
+    var wanted: Array<Int> = .() * places
+    for a: Int in 0..<256 then for c: Int in 0..<256 then wanted[(columnKey(0, a, c) % (places as Long)) as Int] += 1
+    var most = 0
+    for one in wanted then most = max(most, one)
+    assert most <= 4 panic "${most} columns want the same place"
 }
 
 test "every square of the plan is drawn once, near ones finer" {

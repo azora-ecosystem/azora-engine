@@ -23,13 +23,17 @@
  * length, its bends and the place nearest to a car are there to ask for.
  *
  * `buildLaneGraph` of `engine.roads.lanebuild` makes one of the splines and
- * junctions a scene already has. A game may as well put one together by hand.
+ * junctions a scene already has, and of its network of streets. When a street
+ * changes, `updateLaneGraph` of `engine.roads.networklanes` changes its lanes
+ * and leaves all others and their numbers as they are. A game may as well put
+ * a graph together by hand.
  *
  * @since 0.1.0
  */
 module engine.roads.lanes
 
 import std.container.array
+import std.container.map
 import std.math
 import std.traits::{Copy, Clone}
 import engine.core
@@ -74,6 +78,40 @@ pack Lane derives Clone {
     /** The lane to its left and to its right that goes the same way, or -1. */
     var left: Int = -1
     var right: Int = -1
+    /**
+     * The same number for the same lane, however often its street is built again and in whatever world: made of the
+     * keys of the network. 0 for one that has none.
+     */
+    var identity: Long = 0
+    /** How fast it is meant to be driven, in metres a second, and how well tyres hold; 0 where only [owner] knows. */
+    var speed: Double = 0.0
+    var grip: Double = 0.0
+}
+
+/** The lanes of a street that go along it and those that come back, by number, from the leftmost each. */
+pack StreetLanes derives Clone {
+    var forward: Array<Int> = []
+    var backward: Array<Int> = []
+}
+
+/** What a [LaneGraph] remembers of the network its lanes are of; kept by `engine.roads.networklanes`. */
+pack LaneSources derives Clone {
+    /** Up to which change of the network they are. */
+    var seen: Int = 0
+    /** For each street and each node its lanes. */
+    var streets: Array<StreetLanes> = []
+    var nodes: Array<Array<Int>> = []
+    /** Numbers of lanes that are no more. */
+    var free: Array<Int> = []
+    /** By the last change: lanes that go another way now, and numbers whose lane is gone. */
+    var redone: Array<Int> = []
+    var ended: Array<Int> = []
+}
+
+/** Samples of lanes in one square, each a lane and a sample of it. */
+pack LaneSquare derives Clone {
+    var lanes: Array<Int> = []
+    var samples: Array<Int> = []
 }
 
 /** A place on a lane; [lane] is -1 for none. */
@@ -101,6 +139,13 @@ pack LaneGraph derives Clone {
     var starts: Array<Int> = []
     var filedLane: Array<Int> = []
     var filedSample: Array<Int> = []
+    /** Which lanes [replace] changed since [index]; those are filed in [late], whose place a square has in [lateAt]. */
+    var loose: Array<Bool> = []
+    var late: Array<LaneSquare> = []
+    var lateAt: HashMap<Int, Int> = .()
+    /** Another number whenever `updateLaneGraph` changed something. */
+    var revision: Int = 0
+    var network: LaneSources = .()
 }
 
 /** The square of ([x], [z]) counted in squares. */
@@ -115,6 +160,9 @@ func squareAt(x: Double, z: Double): Int = laneSquare(floor(x / laneCell) as Int
 impl LaneGraph {
     /** Files the samples of all lanes, for [nearest]. Whoever changes the lanes calls it again. */
     func !.index() {
+        self.loose = .() * self.lanes.size
+        self.late.clear()
+        self.lateAt = .()
         self.starts = .() * (laneCells + 1)
         var squares: Array<Int> = []
         for lane in self.lanes {
@@ -142,6 +190,54 @@ impl LaneGraph {
     }
 
     /**
+     * Puts [lane] in the place of lane [number], which may be the first free one, and files it: all others stay filed.
+     */
+    func !.replace(number: Int, lane: Lane) {
+        if number == self.lanes.size {
+            self.lanes.add(take lane)
+            if self.starts.size > 0 then self.loose.add(true)
+        } else {
+            if self.starts.size > 0 {
+                if self.loose[number] then self.unfile(number)
+                self.loose[number] = true
+            }
+            self.lanes[number] = take lane
+        }
+        if self.starts.size == 0 then return
+        for i: Int in 0..<self.lanes[number].line.x.size {
+            fin square = squareAt(self.lanes[number].line.x[i], self.lanes[number].line.z[i])
+            var at = self.lateAt.getOrDefault(square, -1)
+            if at < 0 {
+                at = self.late.size
+                self.late.add(LaneSquare())
+                self.lateAt.put(square, at)
+            }
+            let filed: LaneSquare! = self.late[at]
+            filed.lanes.add(number)
+            filed.samples.add(i)
+        }
+    }
+
+    /** Forgets where the samples of lane [number] are. */
+    func !.unfile(number: Int) {
+        for i: Int in 0..<self.lanes[number].line.x.size {
+            fin at = self.lateAt.getOrDefault(squareAt(self.lanes[number].line.x[i], self.lanes[number].line.z[i]), -1)
+            if at < 0 then continue
+            let filed: LaneSquare! = self.late[at]
+            var kept = 0
+            for k: Int in 0..<filed.lanes.size then if filed.lanes[k] != number {
+                filed.lanes[kept] = filed.lanes[k]
+                filed.samples[kept] = filed.samples[k]
+                kept++
+            }
+            while filed.lanes.size > kept {
+                filed.lanes.removeAt(filed.lanes.size - 1)
+                filed.samples.removeAt(filed.samples.size - 1)
+            }
+        }
+    }
+
+    /**
      * The lane nearest to [point], and where on it; lane -1 where there is none
      * within some thirty metres. With a [way], only lanes that go about that
      * way are looked at: the side of the road a car is meant to be on.
@@ -155,15 +251,24 @@ impl LaneGraph {
             fin filed = laneSquare(x + square % 3 - 1, z + square / 3 - 1)
             for i: Int in self.starts[filed]..<self.starts[filed + 1] {
                 fin number = self.filedLane[i]
-                let line = self.lanes[number].line.&
-                fin sample = self.filedSample[i]
-                if line.directionFrom(sample).dot(way) < 0.0 then continue
-                fin before = best.place.distance
-                line.consider(sample, point, best.place)
-                if best.place.distance < before then best.lane = number
+                if !self.loose[number] then self.considerLane(number, self.filedSample[i], point, way, best)
             }
+            fin at = if self.late.size == 0 then -1 else self.lateAt.getOrDefault(filed, -1)
+            if at < 0 then continue
+            fin since = self.late[at].&
+            for i: Int in 0..<since.lanes.size
+                then self.considerLane(since.lanes[i], since.samples[i], point, way, best)
         }
         return best
+    }
+
+    /** Has [best] be the place nearest to [point] after [sample] of lane [number], if it goes [way] and is nearer. */
+    func &.considerLane(number: Int, sample: Int, point: Vec3&, way: Vec3&, best: LanePlace!) {
+        let line = self.lanes[number].line.&
+        if line.directionFrom(sample).dot(way) < 0.0 then return
+        fin before = best.place.distance
+        line.consider(sample, point, best.place)
+        if best.place.distance < before then best.lane = number
     }
 
     /**
@@ -238,6 +343,21 @@ impl LaneGraph {
             then points.add(lane.line.pointAt(first + (last - first) * (k as Double) / (steps as Double)))
         }
         return trackLine(points, closed, spacing)
+    }
+
+    /** Who the lanes [numbers] are, by [Lane.identity]: for [still]. */
+    func &.names(numbers: Array<Int>&): Array<Long> {
+        var names: Array<Long> = []
+        for number in numbers then names.add(self.lanes[number].identity)
+        return take names
+    }
+
+    /** Whether the lanes [numbers] are still who they were when [names] told. */
+    func &.still(numbers: Array<Int>&, names: Array<Long>&): Bool {
+        if numbers.size != names.size then return false
+        for i: Int in 0..<numbers.size
+            then if numbers[i] >= self.lanes.size || self.lanes[numbers[i]].identity != names[i] then return false
+        return true
     }
 
     /** Whether the two run side by side the same way. */

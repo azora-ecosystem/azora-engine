@@ -9,6 +9,7 @@ import engine.ecs
 import engine.io
 import engine.math
 import engine.scene
+import engine.scene.celldrafts
 import engine.scene.cells
 import engine.scene.ground
 import engine.scene.io
@@ -91,6 +92,9 @@ pack PartitionState {
     var lastZ: Double = 0.0
     var lastLoad: Double = 0.0
     var lastUnload: Double = 0.0
+    /** The revisions of the [CellEyes] and [CellDrafts] that were looked at. */
+    var eyesSeen: Int = 0
+    var draftsSeen: Int = 0
 }
 
 /** The first enabled World Partition with a World Recipe, or an invalid entity. */
@@ -171,12 +175,12 @@ func streamWorld(world: World!, root: String, center: Vec3&, limit: Int = -1, ru
                 }
             }
             fin folders = if settings.layers != "" then settings.layers else cellManifest(root, settings.folder, "cells.azlayers")
-            for folder in split(folders, ",") {
-                if folder == "" || folder == settings.folder then continue
-                fin occupied = readCellIndex(root, folder, columns, rows)
-                if occupied.size > 0 then state.layers.add(CellLayer(folder, take occupied))
-            }
-        }
+            for folder in split(folders, ",") then readLayer(state, folder, columns, rows)
+            for folder in layersAdded(root, settings.folder) then readLayer(state, folder, columns, rows)
+            insertResource(world, CellGrid(root, settings.folder, cellFrame(world, owner, recipe), recipe.cellSize,
+                columns, rows))
+        } else if hasResource<CellGrid>(world) then takeResource<CellGrid>(world)
+        state.draftsSeen = 0
         state.recipe = if state.authored then settings.folder else worldCacheName(recipe)
         if !state.authored then state.plan = planWorld(recipe)
         state.planned = true
@@ -194,19 +198,31 @@ func streamWorld(world: World!, root: String, center: Vec3&, limit: Int = -1, ru
 
     fin loadRadius = if settings.loadRadius > 0.0 then settings.loadRadius else 0.0
     fin unloadRadius = if settings.unloadRadius > loadRadius then settings.unloadRadius else loadRadius
-    if state.settled && state.lastX == here.x && state.lastZ == here.z &&
+    var eyes: Array<CellEye> = if hasResource<CellEyes>(world) then borrowResource<CellEyes>(world).all.clone() else []
+    for i: Int in 0..<eyes.size then eyes[i].at = partitionPoint(world, owner, eyes[i].at)
+    fin eyesNow = if hasResource<CellEyes>(world) then borrowResource<CellEyes>(world).revision else 0
+    if state.authored {
+        let grid = editResource<CellGrid>(world)
+        grid.into = cellFrame(world, owner, recipe)
+        fin made = mat4Identity()
+        grid.inPlace = grid.into.m00 == made.m00 && grid.into.m11 == made.m11 && grid.into.m22 == made.m22 &&
+            grid.into.m03 == -cellLeft(recipe, 0) && grid.into.m13 == 0.0 && grid.into.m23 == -cellTop(recipe, 0)
+        takeDrafts(world, state, owner, columns)
+    }
+    if state.settled && state.lastX == here.x && state.lastZ == here.z && state.eyesSeen == eyesNow &&
         state.lastLoad == loadRadius && state.lastUnload == unloadRadius then return 0
+    state.eyesSeen = eyesNow
     state.lastX = here.x
     state.lastZ = here.z
     state.lastLoad = loadRadius
     state.lastUnload = unloadRadius
-    fin loadSquared = loadRadius * loadRadius
     fin unloadSquared = unloadRadius * unloadRadius
     var unloaded = 0
     var i = 0
     while i < state.cells.size {
         fin cell = state.cells[i].&
-        if cellDistanceSquared(recipe, cell.column, cell.row, here) > unloadSquared {
+        if cellDistanceSquared(recipe, cell.column, cell.row, here) > unloadSquared &&
+            !seenByEyes(recipe, cell.column, cell.row, eyes, unloadRadius - loadRadius) {
             tellCell(world, state.root, cellArea(world, owner, recipe, cell.column, cell.row), .Leaving)
             for entity in cell.entities then if world.isAlive(entity) then world.despawn(entity)
             state.cells.removeAt(i)
@@ -217,22 +233,9 @@ func streamWorld(world: World!, root: String, center: Vec3&, limit: Int = -1, ru
     }
     // Calculate the candidate set once, even when filling it in one update at
     // startup. Include the cell containing the player at any load radius.
-    fin c0 = floor(worldClamp((here.x + recipe.width * 0.5 - loadRadius) / recipe.cellSize, 0.0, columns as Double)) as Int
-    fin r0 = floor(worldClamp((here.z + recipe.length * 0.5 - loadRadius) / recipe.cellSize, 0.0, rows as Double)) as Int
-    fin c1 = floor(worldClamp((here.x + recipe.width * 0.5 + loadRadius) / recipe.cellSize, -1.0, (columns - 1) as Double)) as Int
-    fin r1 = floor(worldClamp((here.z + recipe.length * 0.5 + loadRadius) / recipe.cellSize, -1.0, (rows - 1) as Double)) as Int
     var candidates: Array<CellCandidate> = []
-    if c0 <= c1 && r0 <= r1 {
-        for row: Int in r0..r1 {
-            for column: Int in c0..c1 {
-                if !cellMayContainContent(state, row * columns + column) then continue
-                fin distance = cellDistanceSquared(recipe, column, row, here)
-                if distance <= loadSquared && !cellLoaded(state.cells, column, row) {
-                    candidates.add(CellCandidate(column, row, distance))
-                }
-            }
-        }
-    }
+    addCandidates(candidates, state, recipe, here, loadRadius)
+    for eye in eyes then if eye.held.size == 0 then addCandidates(candidates, state, recipe, eye.at, eye.reach)
     var loaded = 0
     var attempts = 0
     var failed = false
@@ -260,6 +263,120 @@ func streamWorld(world: World!, root: String, center: Vec3&, limit: Int = -1, ru
     }
     state.settled = candidates.size == 0 && !failed && !waiting
     return loaded + unloaded
+}
+
+/** Adds what [folder] has over the same cells to what [state] reads. */
+func readLayer(state: PartitionState!, folder: String, columns: Int, rows: Int) {
+    if folder == "" || folder == state.sourceFolder then return
+    for layer in state.layers then if layer.folder == folder then return
+    fin occupied = readCellIndex(state.root, folder, columns, rows)
+    if occupied.size > 0 then state.layers.add(CellLayer(folder, take occupied))
+}
+
+/** From the world to the metres of the cells, the first of which begins at 0. */
+func cellFrame(world: World!, owner: Entity, recipe: WorldRecipe&): Mat4 {
+    var into = mat4Inverse(worldMatrix(world, owner))
+    into.m03 = into.m03 - cellLeft(recipe, 0)
+    into.m23 = into.m23 - cellTop(recipe, 0)
+    return into
+}
+
+/** Whether cell ([column], [row]) is held by one of [eyes], or within its reach and [margin] beyond it. */
+func seenByEyes(recipe: WorldRecipe&, column: Int, row: Int, eyes: Array<CellEye>&, margin: Double): Bool {
+    for eye in eyes {
+        for one in eye.held then if one.column == column && one.row == row then return true
+        if eye.held.size > 0 then continue
+        fin reach = eye.reach + margin
+        if cellDistanceSquared(recipe, column, row, eye.at) <= reach * reach then return true
+    }
+    return false
+}
+
+/** Adds the cells within [radius] of [center] that have something in them and are not there yet. */
+func addCandidates(candidates: Array<CellCandidate>!, state: PartitionState&, recipe: WorldRecipe&, center: Vec3&,
+    radius: Double) {
+    fin columns = worldColumns(recipe)
+    fin rows = worldRows(recipe)
+    fin c0 = floor(worldClamp((center.x + recipe.width * 0.5 - radius) / recipe.cellSize, 0.0,
+        columns as Double)) as Int
+    fin r0 = floor(worldClamp((center.z + recipe.length * 0.5 - radius) / recipe.cellSize, 0.0, rows as Double)) as Int
+    fin c1 = floor(worldClamp((center.x + recipe.width * 0.5 + radius) / recipe.cellSize, -1.0,
+        (columns - 1) as Double)) as Int
+    fin r1 = floor(worldClamp((center.z + recipe.length * 0.5 + radius) / recipe.cellSize, -1.0,
+        (rows - 1) as Double)) as Int
+    if c0 > c1 || r0 > r1 then return
+    fin first = candidates.size
+    for row: Int in r0..r1 {
+        for column: Int in c0..c1 {
+            if !cellMayContainContent(state, row * columns + column) then continue
+            fin distance = cellDistanceSquared(recipe, column, row, center)
+            if distance > radius * radius || cellLoaded(state.cells, column, row) then continue
+            var known = false
+            for i: Int in 0..<first then if candidates[i].column == column && candidates[i].row == row then known = true
+            if !known then candidates.add(CellCandidate(column, row, distance))
+        }
+    }
+}
+
+/** Has what was drafted since the last time in the cells that are there. */
+func takeDrafts(world: World!, state: PartitionState!, owner: Entity, columns: Int) {
+    if !hasResource<CellDrafts>(world) then return
+    fin now = borrowResource<CellDrafts>(world).revision
+    if now == state.draftsSeen then return
+    fin drafts = borrowResource<CellDrafts>(world).all.clone()
+    for draft in drafts {
+        if draft.revision <= state.draftsSeen then continue
+        var at = -1
+        for i: Int in 0..<state.layers.size then if state.layers[i].folder == draft.layer then at = i
+        if at < 0 {
+            at = state.layers.size
+            state.layers.add(CellLayer(draft.layer, .() * (columns * borrowResource<CellGrid>(world).rows)))
+        }
+        fin index = draft.place.row * columns + draft.place.column
+        if index < 0 || index >= state.layers[at].occupied.size then continue
+        state.layers[at].occupied[index] = draft.text != ""
+        for i: Int in 0..<state.cells.size {
+            let cell: LoadedCell! = state.cells[i]
+            if cell.column == draft.place.column && cell.row == draft.place.row
+                then swapLayer(world, cell, owner, draft)
+        }
+    }
+    state.draftsSeen = now
+    state.settled = false
+}
+
+/** Puts what [draft] has in the place of what [cell] had of the same layer. */
+func swapLayer(world: World!, cell: LoadedCell!, owner: Entity, draft: CellDraft&) {
+    var came: Array<Entity> = []
+    if draft.text != "" then readSceneInto(world, draft.text, came, contentOnly: true)
+    var kept: Array<Entity> = []
+    for entity in cell.entities {
+        if storageGetOrDefault<Streamed>(ensureStorage(world), entity, .()).layer != draft.layer then kept.add(entity)
+        else if world.isAlive(entity) then world.despawn(entity)
+    }
+    cell.entities = take kept
+    cell.ready = false
+    adopt(world, cell, owner, came, draft.layer)
+}
+
+/** Has the cells [places] there on return, and in all that are what was drafted for them. */
+@CellStore
+func bringCells(world: World!, places: Array<CellPlace>&) {
+    fin owner = worldPartitionEntity(world)
+    let states = ensureStorage<PartitionState>(world)
+    fin at = storageIndexOf<PartitionState>(states, owner)
+    if at < 0 || !states.values[at].planned || !states.values[at].authored then return
+    fin recipe = storageGet<WorldRecipe>(ensureStorage(world), owner).clone()
+    fin columns = worldColumns(recipe)
+    let state = states.values[at].!
+    takeDrafts(world, state, owner, columns)
+    for place in places {
+        if !borrowResource<CellGrid>(world).has(place) || cellLoaded(state.cells, place.column, place.row) ||
+            !cellMayContainContent(state, place.row * columns + place.column) then continue
+        var cell: LoadedCell = .(place.column, place.row)
+        if loadCell(world, recipe, state, cell, owner) then state.cells.add(take cell)
+        state.settled = false
+    }
 }
 
 /** The rectangle of the world that a cell takes up. */
@@ -376,51 +493,72 @@ func cellLoaded(cells: Array<LoadedCell>&, column: Int, row: Int): Bool {
 /** Reads one content cell and attaches its entities beneath the partition owner. */
 func loadCell(world: World!, recipe: WorldRecipe&, state: PartitionState&, cell: LoadedCell!, owner: Entity): Bool {
     if state.authored {
-        if !readAuthoredCell(world, state, cell, worldColumns(recipe)) {
+        if !readAuthoredCell(world, state, cell, owner, worldColumns(recipe)) {
             for entity in cell.entities then if world.isAlive(entity) then world.despawn(entity)
             cell.entities.clear()
             return false
         }
-    } else if !readGeneratedCell(world, recipe, state, cell) then return false
-    if cell.entities.size == 0 then return true
-    fin group = world.spawn()
-    storageInsert<Name>(ensureStorage(world), group, .("Cell ${cell.column}, ${cell.row}"))
-    if world.isAlive(owner) then world.setParent(group, owner)
-    for entity in cell.entities then if !world.isAlive(world.getParent(entity)) then world.setParent(entity, group)
-    cell.group = group
-    cell.entities.add(group)
-    fin key = (cell.column as Long) * 65536 + (cell.row as Long)
-    for entity in cell.entities then storageInsert<Streamed>(ensureStorage(world), entity, .(cell: key))
+    } else {
+        var came: Array<Entity> = []
+        if !readGeneratedCell(world, recipe, state, cell, came) then return false
+        adopt(world, cell, owner, came, "")
+    }
     return true
 }
 
-func readAuthoredCell(world: World!, state: PartitionState&, cell: LoadedCell!, columns: Int): Bool {
+/** Makes [came], which [layer] brought ("" for the cell itself), a part of [cell]. */
+func adopt(world: World!, cell: LoadedCell!, owner: Entity, came: Array<Entity>&, layer: String) {
+    if came.size == 0 then return
+    fin key = (cell.column as Long) * 65536 + (cell.row as Long)
+    if !world.isAlive(cell.group) {
+        cell.group = world.spawn()
+        storageInsert<Name>(ensureStorage(world), cell.group, .("Cell ${cell.column}, ${cell.row}"))
+        storageInsert<Streamed>(ensureStorage(world), cell.group, .(cell: key))
+        if world.isAlive(owner) then world.setParent(cell.group, owner)
+    } else cell.entities.removeLast()
+    for entity in came {
+        if !world.isAlive(world.getParent(entity)) then world.setParent(entity, cell.group)
+        storageInsert<Streamed>(ensureStorage(world), entity, .(key, layer))
+        cell.entities.add(entity)
+    }
+    cell.entities.add(cell.group)
+}
+
+func readAuthoredCell(world: World!, state: PartitionState&, cell: LoadedCell!, owner: Entity, columns: Int): Bool {
     fin index = cell.row * columns + cell.column
-    fin filename = "${cell.column}-${cell.row}"
+    fin place: CellPlace = .(cell.column, cell.row)
     if state.occupied.size == 0 || state.occupied[index] {
-        if !readCellScene(world, "${state.root}/${state.folder}/${filename}", cell.entities,
-            state.occupied.size > 0, state.runtime) then return false
+        var came: Array<Entity> = []
+        fin read = readCellScene(world, state, state.folder, place, state.occupied.size > 0, came)
+        adopt(world, cell, owner, came, "")
+        if !read then return false
     }
     for layer in state.layers {
-        if layer.occupied[index] && !readCellScene(world, "${state.root}/${layer.folder}/${filename}", cell.entities,
-            true, state.runtime) then return false
+        if !layer.occupied[index] then continue
+        var came: Array<Entity> = []
+        fin read = readCellScene(world, state, layer.folder, place, true, came)
+        adopt(world, cell, owner, came, layer.folder)
+        if !read then return false
     }
     return true
 }
 
-func readCellScene(world: World!, path: String, entities: Array<Entity>!, required: Bool, runtime: Bool): Bool {
-    if runtime {
+/** Adds one cell of [folder] to [came], as it is drafted or as its file has it; whether it could be read. */
+func readCellScene(world: World!, state: PartitionState&, folder: String, place: CellPlace,
+    required: Bool, came: Array<Entity>!): Bool {
+    fin path = "${state.root}/${folder}/${place.column}-${place.row}"
+    if state.runtime {
         var cooked = readFile("${path}.azcell")
         defer { cooked.release() }
-        if cooked.ok() then return readCookedCell(world, cooked, entities)
+        if cooked.ok() then return readCookedCell(world, cooked, came)
     }
-    var file = readFile("${path}.azscene")
-    defer { file.release() }
-    if !file.ok() then return !required
-    return readSceneInto(world, file.text(0, file.size), entities, contentOnly: true) >= 0
+    fin text = cellText(world, state.root, folder, place)
+    if text == "" then return !required
+    return readSceneInto(world, text, came, contentOnly: true) >= 0
 }
 
-func readGeneratedCell(world: World!, recipe: WorldRecipe&, state: PartitionState&, cell: LoadedCell!): Bool {
+func readGeneratedCell(world: World!, recipe: WorldRecipe&, state: PartitionState&, cell: LoadedCell&,
+    came: Array<Entity>!): Bool {
     fin scenePath = "${state.root}/${state.folder}/${state.recipe}_cell_${cell.column}_${cell.row}.azscene"
     var file = readFile(scenePath)
     if !file.ok() {
@@ -431,7 +569,7 @@ func readGeneratedCell(world: World!, recipe: WorldRecipe&, state: PartitionStat
     }
     defer { file.release() }
     if !file.ok() then return false
-    return readSceneInto(world, file.text(0, file.size), cell.entities, contentOnly: true) >= 0
+    return readSceneInto(world, file.text(0, file.size), came, contentOnly: true) >= 0
 }
 
 /** Creates the independent heightfield for an otherwise empty procedural scene. */

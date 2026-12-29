@@ -1,0 +1,262 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0.
+ */
+
+/**
+ * A [SplineRoad] as streets of the network.
+ *
+ * The two forms of road stand beside each other in a world, and neither knows of the other. [convertRoad] draws in a
+ * [RoadSketch] what a [SplineRoad] is: streets of a type with its lanes, shoulders and lines ([typeOf]), as few as stay
+ * near its line and its heights. What the network has no form for yet is named and not left out in silence.
+ */
+module engine.roads.convert
+
+import std.math
+import std.string
+import std.traits::Clone
+import engine.core
+import engine.ecs
+import engine.math
+import engine.scene
+import engine.scene.ground
+import engine.roads
+import engine.roads.curve
+import engine.roads.fitting
+import engine.roads.network
+import engine.roads.sketch
+import engine.roads.solve
+import engine.roads.types
+
+/** How far a street may be from the road it is made of, beside it and in height, in metres. */
+inline fin convertedBeside: Double = 0.2
+inline fin convertedRise: Double = 0.3
+
+/** A street is not cut into pieces shorter than this to be as high as the road was, in metres. */
+inline fin shortestPiece: Double = 16.0
+
+/** A line at the edge of a road needs so much of a shoulder beside it, in metres. */
+inline fin leastShoulder: Double = 0.1
+
+pack RoadConversion derives Clone {
+    /** The streets in the sketch. */
+    var streets: Array<Int> = []
+    /** What they do not have of the road, each as a text for whoever converted it. */
+    var lost: Array<String> = []
+}
+
+/** A type with the pavement and the lines of [road]. */
+func typeOf(road: SplineRoad&): RoadType {
+    fin reverse = roadLaneCount(road.reverseLanes)
+    fin forward = roadLaneCount(road.forwardLanes)
+    fin width = roadLimit(road.laneWidth, 2.5, 5.0)
+    fin edge: RoadLine = if road.markings then .Solid else .None
+    fin between: RoadLine = if road.markings then .Dashed else .None
+    fin shoulder = max(roadLimit(road.shoulder, 0.0, 5.0), if road.markings then leastShoulder else 0.0)
+    var strips: Array<RoadStrip> = []
+    if shoulder > 0.0 then strips.add(RoadStrip(.Shoulder, shoulder, line: edge, lineWidth: 0.13))
+    for i: Int in 0..<reverse {
+        fin middle = i + 1 == reverse
+        strips.add(RoadStrip(.Lane, width, .Backward, line: if middle && forward == 0 then edge else between,
+            lineWidth: 0.13, paint: if middle && forward > 0 && road.yellowCenterline then .Yellow else .White))
+    }
+    for i: Int in 0..<forward
+        then strips.add(RoadStrip(.Lane, width, .Forward, line: if i + 1 == forward then edge else between,
+        lineWidth: 0.13))
+    if shoulder > 0.0 then strips.add(RoadStrip(.Shoulder, shoulder))
+    fin sides = if reverse == 0 || forward == 0 then "One way, ${reverse + forward}" else "${reverse} + ${forward}"
+    // Nobody said how fast it is to be driven, and so nobody is held to anything.
+    return .("${sides} lanes of ${formatDecimal(width, 2)} m", "Converted", 0.0,
+        roadLimit(road.crossfall, 0.0, 6.0) * 0.01, take strips, "Made of a Spline Road.")
+}
+
+/** The file for [type] in a project: the same for all roads that are alike. */
+func convertedPath(type: RoadType&): String {
+    var rest = typePrint(type)
+    var name = ""
+    for i: Int in 0..<6 {
+        fin letter = ((rest % 31 + 31) % 31) as Int
+        name += substring(keyLetters, letter, letter + 1)
+        rest /= 31
+    }
+    return "Roads/converted-${name}.azon"
+}
+
+/** What is lost of [junction] when it becomes a node; a roundabout does not become one. */
+func junctionLoss(junction: RoadJunction&): Array<String> {
+    var lost: Array<String> = []
+    if junction.crosswalks then lost.add("crosswalks")
+    if junction.trafficLights then lost.add("traffic lights")
+    return take lost
+}
+
+/**
+ * Draws [road] as streets of [type], a path of the project, and has them meet whatever they cross. Nothing is done with
+ * the road itself.
+ */
+func convertRoad(world: World!, sketch: RoadSketch!, road: Entity, type: String): RoadConversion {
+    let roads = ensureStorage<SplineRoad>(world)
+    fin row = storageIndexOf<SplineRoad>(roads, road)
+    if row < 0 then return .()
+    fin style = roads.values[row].clone()
+    var made: RoadConversion = .()
+    if absValue(style.friction - surfaceGrip(.Asphalt)) > 0.01
+        then made.lost.add("a grip of ${formatDecimal(style.friction, 2)}")
+    if style.isBridge && (style.pierSpacing != SplineRoad().pierSpacing || style.pierDepth != SplineRoad().pierDepth)
+        then made.lost.add("piers of its own")
+    if style.isTunnel && style.tunnelHeight != SplineRoad().tunnelHeight
+        then made.lost.add("a tunnel height of its own")
+    fin line = middleLine(world, road, style)
+    if line.size < 2 then return take made
+    fin form: RoadForm = if style.isBridge then .Bridge else if style.isTunnel then .Tunnel else .Automatic
+    var cuts: Array<Int> = [0]
+    cutLine(world, line, 0, line.size - 1, form, cuts)
+    fin half = halfWidth(world, type)
+    fin closed = style.closed && line[0].distanceTo(line[line.size - 1]) < 0.01
+    fin first = sketch.nodeFor(world, convertedEnd(sketch, line[0], half))
+    var here = first
+    for i: Int in 1..<cuts.size {
+        fin at = line[cuts[i]].clone()
+        fin node = if i + 1 < cuts.size then sketch.addNode(at) else if closed then first
+            else sketch.nodeFor(world, convertedEnd(sketch, at, half))
+        if node == here then continue
+        fin curve = pieceOf(line, cuts[i - 1], cuts[i])
+        fin none: PlanPoint = .()
+        fin straight = straightness(curve) < 0.02
+        fin street = sketch.addStreet(world, here, node, if straight then none else curve.first.minus(curve.start),
+            if straight then none else curve.second.minus(curve.end), type, form)
+        for piece in sketch.meet(world, street) then made.streets.add(piece)
+        here = node
+    }
+    return take made
+}
+
+/** The middle of the pavement of [road], from its first point to its last. */
+func middleLine(world: World!, road: Entity, style: SplineRoad&): Array<Vec3> {
+    fin points = roadPolyline(roadKnots(world, road), style.closed, 2.0)
+    if points.size < 2 then return []
+    fin aside = (roadRight(style) - roadLeft(style)) * 0.5
+    fin fall = roadLimit(style.crossfall, 0.0, 6.0) * 0.01
+    var line: Array<Vec3> = []
+    for section in roadSections(points, style.closed && points.size > 3)
+        then line.add(roadEdge(section, aside, fall, 0.0))
+    return take line
+}
+
+/** What a road that ends at [at] ends at: a node or a street of [sketch] at its height, or a place of its own. */
+func convertedEnd(sketch: RoadSketch&, at: Vec3&, half: Double): SketchEnd {
+    fin here: PlanPoint = .(at.x, at.z)
+    fin node = sketch.nodeAt(here, half)
+    if node >= 0 && absValue(sketch.nodes[node].place.y - at.y) < headroom
+        then return .(sketch.nodes[node].place.clone(), node)
+    fin on = sketch.streetAt(here, 1.0)
+    return if on.street >= 0 && absValue(on.place.y - at.y) < headroom then on else .(at.clone())
+}
+
+func inPlan(at: Vec3&): PlanPoint = .(at.x, at.z)
+
+/** The way [line] goes at its place [at]. */
+func lineWay(line: Array<Vec3>&, at: Int): PlanPoint =
+    inPlan(line[min(at + 1, line.size - 1)]).minus(inPlan(line[max(at - 1, 0)])).unit
+
+/** The curve through [line] from its place [first] to [last]. */
+func pieceOf(line: Array<Vec3>&, first: Int, last: Int): RoadCurve {
+    var part: Array<PlanPoint> = []
+    for i: Int in first..last then part.add(inPlan(line[i]))
+    if part.size == 2 then return straightCurve(part[0], part[1])
+    return fitCurve(part, lineWay(line, first), lineWay(line, last).scaled(-1.0))
+}
+
+/** Adds the places between [first] and [last] where [line] is cut, and [last]. */
+func cutLine(world: World!, line: Array<Vec3>&, first: Int, last: Int, form: RoadForm, cuts: Array<Int>!) {
+    if last - first < 2 {
+        cuts.add(last)
+        return
+    }
+    fin curve = pieceOf(line, first, last)
+    fin measure = measured(curve)
+    var below: LandBelow = .()
+    fin land = landAlong(world, curve, measure, below)
+    fin heights = solveHeights(measure.length, .(line[first].y), .(line[last].y), land, form)
+    var worst = first + 1
+    var most: Double = 0.0
+    for i: Int in first + 1..<last {
+        fin there = curve.nearest(inPlan(line[i]))
+        fin rise = absValue(heights.heightAt(curve.distanceTo(measure, there.part)) - line[i].y)
+        // As a part of what is allowed, so that beside and above are weighed alike.
+        fin off = max(there.away / convertedBeside,
+            if measure.length < shortestPiece then 0.0 else rise / convertedRise)
+        if off <= most then continue
+        most = off
+        worst = i
+    }
+    if most <= 1.0 {
+        cuts.add(last)
+        return
+    }
+    // Not so near to an end that nothing is left there.
+    fin room = max((last - first) / 5, 1)
+    fin at = clamp(worst, first + room, last - room)
+    cutLine(world, line, first, at, form, cuts)
+    cutLine(world, line, at, last, form, cuts)
+}
+
+test scope {
+    func testSpline(world: World!, style: SplineRoad, places: Array<Double>): Entity {
+        fin road = world.spawn()
+        storageInsert<Transform>(ensureStorage<Transform>(world), road, .())
+        storageInsert<SplineRoad>(ensureStorage<SplineRoad>(world), road, take style)
+        for i: Int in 0..<places.size / 3 {
+            fin point = world.spawn()
+            storageInsert<Transform>(ensureStorage<Transform>(world), point,
+                .(Vec3(places[i * 3], places[i * 3 + 1], places[i * 3 + 2])))
+            storageInsert<RoadPoint>(ensureStorage<RoadPoint>(world), point, .(i))
+            world.setParent(point, road)
+        }
+        return road
+    }
+}
+
+test "a road becomes streets that lie where it was, as high as it was" {
+    var world: World = .()
+    fin style: SplineRoad = .(forwardLanes: 2, reverseLanes: 1)
+    fin road = testSpline(world, style.clone(), [0.0, 5.0, 0.0, 80.0, 9.0, 30.0, 160.0, 4.0, -20.0, 300.0, 4.0, 0.0])
+    fin type = typeOf(style)
+    assert type.strips.size == 5 && absValue(type.width - (roadLeft(style) + roadRight(style))) < 0.001 panic
+        "its pavement is ${type.width} m wide"
+    fin path = convertedPath(type)
+    keepRoadType(world, path, take type)
+    var sketch: RoadSketch = .()
+    fin made = convertRoad(world, sketch, road, path)
+    assert made.streets.size >= 3 && made.streets.size < 30 && made.lost.size == 0 panic "${made.streets.size} streets"
+    for at in middleLine(world, road, style) {
+        var away: Double = 1.0e30
+        var rise: Double = 0.0
+        for i in made.streets {
+            fin there = sketch.streets[i].curve.nearest(inPlan(at))
+            if there.away >= away then continue
+            away = there.away
+            rise = absValue(sketch.placeOn(i, there.part).y - at.y)
+        }
+        assert away < convertedBeside * 1.5 && rise < convertedRise * 1.5 panic "${away} m beside it, ${rise} m above"
+    }
+    for i: Int in 1..<made.streets.size
+        then assert sketch.goesOnFrom(made.streets[i], sketch.streets[made.streets[i]].start) ==
+            made.streets[i - 1] panic
+        "it has a corner before piece ${i}"
+}
+
+test "roads that met in one place meet in a node, and what cannot come along is named" {
+    var world: World = .()
+    var style: SplineRoad = .(friction: 0.9)
+    fin one = testSpline(world, style.clone(), [-100.0, 5.0, 0.0, 0.0, 5.0, 0.0, 100.0, 5.0, 0.0])
+    fin other = testSpline(world, style.clone(), [0.0, 5.0, 0.0, 0.0, 5.0, 100.0])
+    keepRoadType(world, "Roads/a.azon", typeOf(style))
+    var sketch: RoadSketch = .()
+    assert convertRoad(world, sketch, one, "Roads/a.azon").lost.size == 1 panic "its grip is lost without a word"
+    convertRoad(world, sketch, other, "Roads/a.azon")
+    fin node = sketch.nodeAt(.(0.0, 0.0), 0.1)
+    assert node >= 0 && sketch.arms(node).size == 3 panic "they do not meet"
+    assert junctionLoss(.(crosswalks: true)).size == 1 && junctionLoss(.()).size == 0 panic "the crosswalks"
+}

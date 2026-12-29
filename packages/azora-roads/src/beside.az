@@ -1,0 +1,183 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0.
+ */
+
+/**
+ * Streets along something: [RoadSketch.drawLine] along a line that somebody drew by hand, and [RoadSketch.drawBeside]
+ * along other streets, at a distance from them.
+ */
+module engine.roads.beside
+
+import std.math
+import engine.core
+import engine.ecs
+import engine.math
+import engine.scene.ground
+import engine.roads.curve
+import engine.roads.fitting
+import engine.roads.network
+import engine.roads.sketch
+import engine.roads.solve
+
+/** Places taken of a street to draw another beside it. */
+inline fin besidePlaces: Int = 32
+
+impl RoadSketch {
+    /**
+     * Draws streets along [line], from [from] to [to], as few curves as stay within [off] metres of it. Answers with
+     * their pieces.
+     */
+    func !.drawLine(world: World!, line: Array<PlanPoint>&, from: SketchEnd&, to: SketchEnd&, type: String,
+        off: Double, lift: Double = 0.0): Array<Int> {
+        var pieces: Array<Int> = []
+        fin curves = fitCurves(line, off)
+        var start = from.clone()
+        for i: Int in 0..<curves.size {
+            fin curve = curves[i]
+            fin land = naturalLand(world, curve.end.x, curve.end.z)
+            // Between its ends it lies on the land; without any it goes evenly from the one to the other.
+            fin part: Double = ((i + 1) as Double) / (curves.size as Double)
+            fin height = if land.found then land.height + lift else from.place.y + (to.place.y - from.place.y) * part
+            fin end: SketchEnd = if i + 1 == curves.size then to.clone() else .(.(curve.end.x, height, curve.end.z))
+            for piece in self.draw(world, start, end, curve, type) then pieces.add(piece)
+            // What it goes on from is there now.
+            fin node = self.nodeAt(.(end.place.x, end.place.z), 1.0)
+            start = .(end.place.clone(), node)
+        }
+        return take pieces
+    }
+
+    /**
+     * Draws a street of [type] beside each of [streets], with [away] metres between their middles: to the right of
+     * where the first of them goes, or to the left if it is below 0. Streets that go on into each other have others
+     * beside them that do.
+     */
+    func !.drawBeside(world: World!, streets: Array<Int>&, away: Double, type: String): Array<Int> {
+        var pieces: Array<Int> = []
+        fin sides = self.sidesOf(streets)
+        // The node beside each node, once for all that meet there.
+        var nodes: Array<Int> = []
+        var beside: Array<Int> = []
+        for i: Int in 0..<streets.size {
+            fin street = self.streets[streets[i]].clone()
+            fin aside = away * sides[i]
+            var ends: Array<Int> = []
+            for node in [street.start, street.end] {
+                var at = -1
+                for k: Int in 0..<nodes.size then if nodes[k] == node then at = beside[k]
+                if at < 0 {
+                    at = self.addNode(self.placeBeside(world, streets, sides, node, away))
+                    nodes.add(node)
+                    beside.add(at)
+                }
+                ends.add(at)
+            }
+            fin start = self.nodes[ends[0]].place.clone()
+            fin end = self.nodes[ends[1]].place.clone()
+            var line: Array<PlanPoint> = [.(start.x, start.z)]
+            for k: Int in 1..<besidePlaces {
+                fin part: Double = (k as Double) / (besidePlaces as Double)
+                line.add(street.curve.pointAt(part).plus(street.curve.wayAt(part).right, aside))
+            }
+            line.add(.(end.x, end.z))
+            fin straight = straightness(street.curve) < 0.001
+            fin curve = if straight then straightCurve(line[0], line[line.size - 1])
+                else fitCurve(line, street.curve.wayAt(0.0), street.curve.wayAt(1.0).scaled(-1.0))
+            fin none: PlanPoint = .()
+            fin made = self.addStreet(world, ends[0], ends[1],
+                if straight then none else curve.first.minus(curve.start),
+                if straight then none else curve.second.minus(curve.end), type, street.form)
+            for piece in self.meet(world, made) then pieces.add(piece)
+        }
+        return take pieces
+    }
+
+    /** For each of [streets], 1 where it goes the way the first of its chain does and -1 where it goes the other. */
+    func &.sidesOf(streets: Array<Int>&): Array<Double> {
+        var sides: Array<Double> = .() * streets.size
+        for first: Int in 0..<streets.size {
+            if sides[first] != 0.0 then continue
+            sides[first] = 1.0
+            var open: Array<Int> = [first]
+            while open.size > 0 {
+                fin i = open.removeLast()
+                for k: Int in 0..<streets.size {
+                    if sides[k] != 0.0 then continue
+                    fin a = self.streets[streets[i]].&
+                    fin b = self.streets[streets[k]].&
+                    fin on = a.end == b.start || a.start == b.end
+                    fin against = a.end == b.end || a.start == b.start
+                    if !on && !against then continue
+                    sides[k] = if on then sides[i] else -sides[i]
+                    open.add(k)
+                }
+            }
+        }
+        return take sides
+    }
+
+    /** The place [away] metres beside node [node], between all of [streets] that meet there. */
+    func &.placeBeside(world: World!, streets: Array<Int>&, sides: Array<Double>&, node: Int, away: Double): Vec3 {
+        fin place = self.nodes[node].place.&
+        fin at: PlanPoint = .(place.x, place.z)
+        var sum: PlanPoint = .()
+        var one: PlanPoint = .()
+        for i: Int in 0..<streets.size {
+            fin street = self.streets[streets[i]].&
+            if street.start != node && street.end != node then continue
+            one = street.curve.wayAt(if street.start == node then 0.0 else 1.0).right.scaled(sides[i])
+            sum = sum.plus(one)
+        }
+        fin aside = sum.unit
+        // In a corner it is further away, but not where the two almost turn back.
+        fin beside = at.plus(aside, away / max(aside.dot(one), 0.4))
+        fin here = naturalLand(world, at.x, at.z)
+        fin there = naturalLand(world, beside.x, beside.z)
+        // As high above its land as the other is above the land there.
+        return asPlace(.(beside.x, if here.found && there.found then place.y - here.height + there.height else place.y,
+            beside.z))
+    }
+}
+
+test "a street beside others is as far away everywhere, and goes round their corner" {
+    var world: World = .()
+    var sketch = testSketch(world, [0.0, 0.0, 100.0, 0.0, 100.0, 100.0], [0, 1, 2, 1])
+    fin first = sketch.streetOf("s0")
+    fin second = sketch.streetOf("s1")
+    fin made = sketch.drawBeside(world, [first, second], 20.0, "street")
+    assert made.size == 2 panic "two streets beside two, not ${made.size}"
+    fin corner = sketch.nodes[sketch.streets[made[0]].end].place.&
+    assert absValue(corner.x - 80.0) < 0.01 && absValue(corner.z - 20.0) < 0.01 panic
+        "the corner: ${corner.x}, ${corner.z}"
+    assert sketch.streets[made[0]].end == sketch.streets[made[1]].end panic "they do not meet"
+    sketch.rollBack()
+    fin bent = sketch.streetOf("s0")
+    sketch.bend(world, bent, 0.5, .(50.0, 25.0))
+    fin along = sketch.drawBeside(world, [bent], -15.0, "street")
+    fin curve = sketch.streets[along[0]].curve
+    for k: Int in 1..<8 {
+        fin away = sketch.streets[bent].curve.nearest(curve.pointAt((k as Double) / 8.0)).away
+        assert absValue(away - 15.0) < 0.4 panic "${away} m away"
+    }
+}
+
+test "a line drawn by hand becomes streets that go on into each other" {
+    var world: World = .()
+    var sketch = testSketch(world, [-300.0, 0.0, -300.0, 100.0], [0, 1])
+    var line: Array<PlanPoint> = []
+    for k: Int in 0..80 then line.add(.((k as Double) * 5.0, 40.0 * sin((k as Double) * 0.12)))
+    fin last = line[line.size - 1]
+    fin made = sketch.drawLine(world, line, .(.(0.0, 5.0, 0.0)), .(.(last.x, 5.0, last.z)), "street", 2.0)
+    assert made.size >= 2 && made.size < 9 panic "${made.size} streets"
+    for i: Int in 1..<made.size {
+        assert sketch.streets[made[i]].start == sketch.streets[made[i - 1]].end panic "street ${i} goes on from nowhere"
+        assert sketch.goesOnFrom(made[i], sketch.streets[made[i]].start) == made[i - 1] panic "there is a corner"
+    }
+    for at in line {
+        var away: Double = 1.0e30
+        for i in made then away = min(away, sketch.streets[i].curve.nearest(at).away)
+        assert away < 3.0 panic "the line is ${away} m away"
+    }
+}

@@ -1,0 +1,38 @@
+/**
+ * A game that has nothing to do with roads itself opens a scene with a street: it has to be there all the same, and to
+ * hold up whatever stands on it. The scene says what it is made of, not the program.
+ */
+module roadScene
+
+import std.io
+import std.reflection
+import engine.core::System
+import engine.game::{Game, GameConfig}
+import engine.scene.cells
+import engine.scene.ground
+
+fin game: GameConfig = .(title: "A street in a scene", width: 320, height: 240)
+
+/** Frames until everything has to be there. */
+inline fin enough: Int = 60
+
+@System(phase: .Last)
+func checkStreet(frame: Game!) {
+    if frame.window.framesRun < enough then return
+    let world = frame.world.!
+    fin ground = groundOf(world)
+    var lands = 0
+    inline for S in reflect<*>.withAnnot<LandSource> then lands++
+    var parts = 0
+    inline for P in reflect<*>.withAnnot<CellPart> then parts++
+    println("who knows how high sculpted land is: ${lands}; who has something to get ready in a square: ${parts}")
+    println("the street is in the ground: ${groundSheets(ground).size > 0}")
+    println("on it: ${holdsUp(ground, 0.0, 0.0)}, and beside it: ${holdsUp(ground, 0.0, 20.0)}")
+    frame.window.quit()
+}
+
+/** Whether there is something to stand on over ([x], [z]) that was laid there. */
+func holdsUp(ground: Ground&, x: Double, z: Double): Bool {
+    for layer in ground.layers then if pavedHeight(layer.paving, x, z).found then return true
+    return false
+}

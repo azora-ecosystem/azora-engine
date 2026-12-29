@@ -44,7 +44,6 @@ import engine.physics.core
 import engine.physics.d3
 import engine.pursuit.chase
 import engine.roads.corridor
-import engine.roads.lanebuild
 import engine.roads.lanes
 import engine.roads.trackline
 import engine.scene
@@ -82,6 +81,9 @@ pack ChaseLine derives Clone {
     /** The lanes that lie before it, the one it is on first, and where on that it is. */
     var before: Array<Int> = []
     var begun: Double = 0.0
+    /** Who these are: where a street is built again while it is driven on, a number may be another lane's. */
+    var laneNames: Array<Long> = []
+    var beforeNames: Array<Long> = []
     /** Where the quarry was, or was last seen, in metres from the beginning, and how far to the right of the middle. */
     var along: Double = 0.0
     var aside: Double = 0.0
@@ -185,6 +187,18 @@ func narrowest(net: LaneGraph&, lanes: Array<Int>&, length: Double): Double {
 }
 
 impl ChaseLine {
+    /** Forgets lanes that are not there any more. */
+    func !.recall(net: LaneGraph&) {
+        if !net.still(self.lanes, self.laneNames) then self.lanes.clear()
+        if !net.still(self.before, self.beforeNames) then self.before.clear()
+    }
+
+    /** Remembers who its lanes are. */
+    func !.know(net: LaneGraph&) {
+        self.laneNames = net.names(self.lanes)
+        self.beforeNames = net.names(self.before)
+    }
+
     /** Goes on to where the quarry is on the roads, [at]. */
     func !.follow(net: LaneGraph&, at: RoadPlace) {
         if at.lane < 0 || at.against {
@@ -423,10 +437,9 @@ func layChaseLines(world: World!, quarries: @query [Quarry&]) {
     for quarry in all then if world.get<Quarry>(quarry).hunted then hunted = true
     if !hunted then return
     var routes = takeRoutes(world)
-    if !routes.lanesMade {
-        routes.lanes = buildLaneGraph(world)
-        routes.lanesMade = true
-    }
+    keepLanes(world, routes)
+    for line in QueryOf<ChaseLine&>::provide(world).entities()
+        then world.edit<ChaseLine>(line).recall(routes.lanes)
     for quarry in all then if world.get<Quarry>(quarry).stage == .Chased then layFor(world, routes, quarry.clone())
     insertResource(world, take routes)
 }
@@ -453,6 +466,7 @@ func layFor(world: World!, routes: Routes!, quarry: Entity) {
     if number >= 0 then routes.list[number] = take route else routes.list.add(take route)
     line.laid = true
     line.laidAt = place
+    line.know(routes.lanes)
     fin dropped = line.dropped
     world.insert(owner, take line)
     // Everybody on it has come nearer to where it begins.

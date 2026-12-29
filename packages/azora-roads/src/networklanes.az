@@ -1,0 +1,402 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * The lanes of a world's network of streets.
+ *
+ * Every strip of a street that is for driving is a [Lane] along it, on the very pavement that is built, and at a node
+ * lanes lead from every street to every other by the rule of `engine.roads.turns`. They lie in the same [LaneGraph] as
+ * those of older roads, so whoever drives by one drives on both.
+ *
+ * [updateLaneGraph] looks only at what changed. A lane that is still there keeps its number and its [Lane.identity], so
+ * a route that somebody follows elsewhere goes on; what became of the others is in [LaneSources].
+ */
+module engine.roads.networklanes
+
+import std.math
+import engine.core
+import engine.ecs
+import engine.io::Fingerprint
+import engine.math
+import engine.roads.lanes
+import engine.roads.network
+import engine.roads.solve
+import engine.roads.surface
+import engine.roads.trackline
+import engine.roads.turns
+import engine.roads.types
+import engine.scene
+import engine.scene.ground
+
+/** A step in the road that is lower, in metres, is none for a wheel. */
+inline fin levelStep: Double = 0.05
+
+/** Brings [lanes] up to date with the streets of [world]; whether any of them are others now. */
+func updateLaneGraph(world: World!, lanes: LaneGraph!): Bool {
+    planRoads(world)
+    if !hasResource<RoadNet>(world) || !hasResource<RoadTypes>(world) then return false
+    return lanes.follow(borrowResource<RoadNet>(world), borrowResource<RoadTypes>(world))
+}
+
+/** A lane that is being made: its neighbours are places in the same list, -1 for none. */
+pack NewLane {
+    var lane: Lane
+    var left: Int = -1
+    var right: Int = -1
+}
+
+/** Whether a wheel can go on from a lane onto [strip], which lies beside it at about [height]. */
+func drivenOver(strip: RoadStrip&, height: Double): Bool = absValue(strip.height - height) < levelStep &&
+    (strip.use == .Lane || strip.use == .Parking || strip.use == .Bike || strip.use == .Shoulder ||
+        strip.use == .Gutter)
+
+/** From the middle of strip [i] to where one cannot drive any more, that many strips [step] at a time. */
+func roomBeside(strips: Array<RoadStrip>&, i: Int, step: Int): Double {
+    var room = strips[i].width * 0.5
+    var at = i + step
+    while at >= 0 && at < strips.size && drivenOver(strips[at], strips[i].height) {
+        room += strips[at].width
+        at += step
+    }
+    return room
+}
+
+/** The lanes of a street that go [back], or along it, from the leftmost as its drivers see it. */
+func lanesOf(net: RoadNet&, segment: NetSegment&, type: RoadType&, back: Bool): Array<NewLane> {
+    fin way: StripWay = if back then .Backward else .Forward
+    var made: Array<NewLane> = []
+    fin piece = streetPiece(net, segment, type)
+    fin last = piece.stations.size - 1
+    if last < 1 then return take made
+    fin strips = type.strips.&
+    var before = -2
+    for turn: Int in 0..<strips.size {
+        fin i = if back then strips.size - 1 - turn else turn
+        fin strip = strips[i].&
+        if strip.use != .Lane || strip.way != way then continue
+        var aside: Double = strip.width * 0.5 - type.width * 0.5
+        for k: Int in 0..<i then aside += strips[k].width
+        var points: Array<Vec3> = []
+        for k: Int in 0..last {
+            fin at = piece.stations[if back then last - k else k]
+            points.add(.(at.x + at.rightX * aside, at.y + strip.height * (1.0 - at.sunk) - type.fall * absValue(aside),
+                at.z + at.rightZ * aside))
+        }
+        var name: Fingerprint = .(segment.id)
+        name.addInt(way.value)
+        name.addInt(made.size)
+        // Only between lanes that lie side by side does anybody change.
+        fin beside = before == turn - 1
+        fin number = made.size
+        if beside then made[number - 1].right = number
+        made.add(NewLane(Lane(
+            owner: segment.holders[0]
+            index: number
+            width: strip.width
+            leftEdge: roomBeside(strips, i, if back then 1 else -1)
+            rightEdge: roomBeside(strips, i, if back then -1 else 1)
+            line: trackLine(points)
+            identity: name.value | 1
+            speed: type.speed
+            grip: surfaceGrip(strip.surface)
+        ), if beside then number - 1 else -1))
+        before = turn
+    }
+    return take made
+}
+
+/** Whether two lanes are driven alike, wherever they lead. */
+func sameWay(a: Lane&, b: Lane&): Bool = a.kind == b.kind && a.turning == b.turning && a.index == b.index &&
+    a.width == b.width && a.leftEdge == b.leftEdge && a.rightEdge == b.rightEdge && a.speed == b.speed &&
+    a.grip == b.grip && a.line.length == b.line.length && a.line.x == b.line.x && a.line.y == b.line.y &&
+    a.line.z == b.line.z
+
+impl LaneGraph {
+    /** [updateLaneGraph] for a network at hand. */
+    func !.follow(net: RoadNet&, types: RoadTypes&): Bool {
+        fin seen = self.network.seen
+        if net.revision == seen then return false
+        self.network.seen = net.revision
+        self.network.redone.clear()
+        self.network.ended.clear()
+        while self.network.streets.size < net.segments.size then self.network.streets.add(StreetLanes())
+        while self.network.nodes.size < net.nodes.size then self.network.nodes.add([])
+        var meets: Array<Bool> = .() * net.nodes.size
+        for i: Int in 0..<net.segments.size {
+            fin segment = net.segments[i].&
+            if segment.revision <= seen then continue
+            fin there = segment.holders.size > 0 && segment.solved
+            for side: Int in 0..1 {
+                fin back = side == 1
+                fin lanes: Array<NewLane> = if there then lanesOf(net, segment, types.known[segment.typeRow].type, back)
+                    else []
+                fin old = if back then self.network.streets[i].backward.clone()
+                    else self.network.streets[i].forward.clone()
+                fin now = self.settle(old, take lanes)
+                if back then self.network.streets[i].backward = now.clone()
+                else self.network.streets[i].forward = now.clone()
+            }
+            if segment.startNode >= 0 then meets[segment.startNode] = true
+            if segment.endNode >= 0 then meets[segment.endNode] = true
+        }
+        for i: Int in 0..<net.nodes.size then if meets[i] || net.nodes[i].revision > seen then self.meet(net, i)
+        self.revision++
+        return true
+    }
+
+    /**
+     * Puts [new] in the place of the lanes [old]: one that was there before keeps its number, others get a free one.
+     * Their numbers, in the order of [new].
+     */
+    func !.settle(old: Array<Int>&, new: Array<NewLane>): Array<Int> {
+        var lanes = take new
+        var numbers: Array<Int> = []
+        var left = old.clone()
+        for one in lanes {
+            var number = -1
+            for k: Int in 0..<left.size then if number < 0 && self.lanes[left[k]].identity == one.lane.identity {
+                number = left.removeAt(k)
+                break
+            }
+            numbers.add(number)
+        }
+        for number in left {
+            self.replace(number, Lane())
+            self.network.ended.add(number)
+        }
+        for i: Int in 0..<lanes.size {
+            if numbers[i] >= 0 && sameWay(self.lanes[numbers[i]], lanes[i].lane) {
+                // Built again, and nothing came of it.
+                self.lanes[numbers[i]].owner = lanes[i].lane.owner
+                self.lanes[numbers[i]].next = lanes[i].lane.next.clone()
+                self.lanes[numbers[i]].left = -1
+                self.lanes[numbers[i]].right = -1
+                continue
+            }
+            if numbers[i] >= 0 then self.network.redone.add(numbers[i])
+            // It may be one that ended by the same change: [LaneSources.ended] tells whoever still means the old lane.
+            else if self.network.free.size > 0 then numbers[i] = self.network.free.removeAt(self.network.free.size - 1)
+            else numbers[i] = self.lanes.size
+            self.replace(numbers[i], lanes[i].lane.clone())
+        }
+        for number in left then self.network.free.add(number)
+        for i: Int in 0..<lanes.size {
+            if lanes[i].left >= 0 then self.lanes[numbers[i]].left = numbers[lanes[i].left]
+            if lanes[i].right >= 0 then self.lanes[numbers[i]].right = numbers[lanes[i].right]
+        }
+        return take numbers
+    }
+
+    /** Leads the lanes that come to node [i] on into those that go from it. */
+    func !.meet(net: RoadNet&, i: Int) {
+        fin node = net.nodes[i].&
+        var mouths: Array<RoadMouth> = []
+        var here: Array<Int> = []
+        for arm in node.arms {
+            fin segment = net.segments[arm.segment].&
+            fin end = segment.endAt(arm.last)
+            fin lanes = self.network.streets[arm.segment].&
+            here.add(mouths.size)
+            mouths.add(RoadMouth(-1, .(end.place.x, node.place.y, end.place.z), .(end.way.x, 0.0, end.way.z),
+                if arm.last then lanes.backward.clone() else lanes.forward.clone(),
+                if arm.last then lanes.forward.clone() else lanes.backward.clone()))
+        }
+        var turns: Array<LaneTurn> = []
+        for from in here {
+            for lane in mouths[from].arriving then self.lanes[lane].next.clear()
+            for turn in turnsFrom(mouths, here, from) then turns.add(turn)
+        }
+        var across: Array<NewLane> = []
+        // Which of them a turn is; -1 where one lane ends as the other begins.
+        var ways: Array<Int> = []
+        for turn in turns {
+            fin from = self.lanes[turn.from].&
+            fin to = self.lanes[turn.to].&
+            fin start = from.line.pointAt(from.line.length)
+            fin end = to.line.pointAt(0.0)
+            if start.distanceTo(end) < 1.0 {
+                ways.add(-1)
+                continue
+            }
+            var name: Fingerprint = .(node.id)
+            name.add(from.identity)
+            name.add(to.identity)
+            fin on = node.arms.size == 2
+            ways.add(across.size)
+            across.add(NewLane(Lane(
+                owner: if node.holders.size > 0 then node.holders[0] else ::invalid
+                // From one street into the next the road only goes on.
+                kind: if on then .Road else .Crossing
+                turning: if on then .Straight else turn.turning
+                index: from.index
+                width: min(from.width, to.width)
+                leftEdge: if on then min(from.leftEdge, to.leftEdge) else -1.0
+                rightEdge: if on then min(from.rightEdge, to.rightEdge) else -1.0
+                line: trackLine(curveBetween(start, from.line.directionAt(from.line.length - 0.01), end,
+                    to.line.directionAt(0.01)), false, 1.5)
+                next: [turn.to]
+                identity: name.value | 1
+                speed: min(from.speed, to.speed)
+                grip: min(from.grip, to.grip)
+            )))
+        }
+        fin old = self.network.nodes[i].clone()
+        fin numbers = self.settle(old, take across)
+        for k: Int in 0..<turns.size
+            then self.lanes[turns[k].from].next.add(if ways[k] < 0 then turns[k].to else numbers[ways[k]])
+        self.network.nodes[i] = numbers.clone()
+    }
+}
+
+test scope {
+    import engine.roads.tiles
+
+    /** Streets from ([x], [z]) to each of [ends], an X and a Z each, all of [type]. */
+    func testStar(world: World!, ends: Array<Double>, type: String = "street") {
+        testNode(world, "middle", 0.0, 2.0, 0.0)
+        for i: Int in 0..<(ends.size / 2) {
+            testNode(world, "end${i}", ends[i * 2], 2.0, ends[i * 2 + 1])
+            testRoad(world, "road${i}", "middle", "end${i}", type)
+        }
+    }
+
+    func testLanes(world: World!): LaneGraph {
+        var lanes: LaneGraph = .()
+        updateLaneGraph(world, lanes)
+        lanes.index()
+        return take lanes
+    }
+
+    /** That each lane begins where those that lead to it end, and neighbours know each other. */
+    func testSound(lanes: LaneGraph&) {
+        for i: Int in 0..<lanes.lanes.size {
+            fin lane = lanes.lanes[i].&
+            for next in lane.next {
+                fin gap = lane.line.pointAt(lane.line.length).distanceTo(lanes.lanes[next].line.pointAt(0.0))
+                assert !lanes.lanes[next].line.empty && gap < 1.01 panic "a gap of ${gap} m from ${i} to ${next}"
+            }
+            assert lane.left < 0 || lanes.lanes[lane.left].right == i panic "its left neighbour does not know ${i}"
+            assert lane.right < 0 || lanes.lanes[lane.right].left == i panic "its right one does not know ${i}"
+        }
+    }
+
+    /** What the lanes are, by who they are and whom they lead to, in an order that does not depend on their numbers. */
+    func testPrints(lanes: LaneGraph&): Array<Long> {
+        var prints: Array<Long> = []
+        for lane in lanes.lanes {
+            if lane.line.empty then continue
+            var print: Fingerprint = .(lane.identity)
+            for value in [lane.width, lane.leftEdge, lane.rightEdge, lane.speed, lane.grip, lane.line.length]
+                then print.addReal(value)
+            // With 0 added, as -0 is the same place as 0.
+            for k: Int in 0..<lane.line.x.size
+                then for value in [lane.line.x[k], lane.line.y[k], lane.line.z[k]] then print.addReal(value + 0.0)
+            for next in lane.next then print.add(lanes.lanes[next].identity)
+            print.add(if lane.left < 0 then 0 else lanes.lanes[lane.left].identity)
+            print.add(if lane.right < 0 then 0 else lanes.lanes[lane.right].identity)
+            var at = prints.size
+            while at > 0 && prints[at - 1] > print.value then at--
+            prints.insert(at, print.value)
+        }
+        return take prints
+    }
+}
+
+test "a crossing leads every street to every other, on the pavement" {
+    var world: World = .()
+    keepRoadType(world, "street", testStreet())
+    testStar(world, [100.0, 0.0, 0.0, 100.0, -100.0, 0.0, 0.0, -100.0])
+    fin lanes = testLanes(world)
+    testSound(lanes)
+    var across = 0
+    for lane in lanes.lanes then if lane.kind == .Crossing then across++
+    assert lanes.lanes.size == 20 && across == 12 panic "${lanes.lanes.size} lanes, ${across} of them across"
+    settleRoads(world)
+    refreshGround(world)
+    for lane in lanes.lanes then for k: Int in 0..<lane.line.x.size {
+        fin on = pavedHeight(groundOf(world).layers[0].paving, lane.line.x[k], lane.line.z[k])
+        assert on.found && absValue(on.height - lane.line.y[k]) < 0.12 panic "${lane.line.x[k]}, ${lane.line.z[k]}"
+    }
+    // From the west one drives on the right: south of the middle, which is at +Z.
+    fin from = lanes.nearest(.(-50.0, 2.0, 2.0), .(1.0, 0.0, 0.0)).lane
+    fin to = lanes.nearest(.(-2.0, 2.0, 50.0), .(0.0, 0.0, 1.0)).lane
+    fin route = lanes.route(from, to)
+    assert route.size == 3 && lanes.lanes[route[1]].turning == .Right panic "to the south one turns right"
+}
+
+test "streets that go on into each other are one way to drive, and into another type too" {
+    var world: World = .()
+    keepRoadType(world, "street", testStreet())
+    keepRoadType(world, "wide", .("Wide", "Streets", speed: 20.0, strips: [
+        RoadStrip(.Lane, 3.0, .Backward), RoadStrip(.Lane, 3.5, .Forward), RoadStrip(.Lane, 3.0, .Forward)]))
+    testNode(world, "a", -100.0, 0.0, 0.0)
+    testNode(world, "b", 0.0, 0.0, 0.0)
+    testNode(world, "c", 100.0, 0.0, 20.0)
+    testNode(world, "d", 200.0, 0.0, 20.0)
+    testRoad(world, "ab", "a", "b", "street")
+    testRoad(world, "bc", "b", "c", "street")
+    // Drawn against the others.
+    testRoad(world, "dc", "d", "c", "wide")
+    fin lanes = testLanes(world)
+    testSound(lanes)
+    fin from = lanes.nearest(.(-90.0, 0.0, 2.0), .(1.0, 0.0, 0.0)).lane
+    fin to = lanes.nearest(.(190.0, 0.0, 21.5), .(1.0, 0.0, 0.0)).lane
+    assert lanes.route(from, to).size >= 3 && lanes.route(to, from).size == 0 panic "there, on the right side"
+    fin back = lanes.nearest(.(190.0, 0.0, 18.0), .(-1.0, 0.0, 0.0)).lane
+    assert lanes.lanes[back].speed == 20.0 && lanes.lanes[back].left >= 0 != (lanes.lanes[back].right >= 0) panic
+        "one of two side by side"
+    assert lanes.route(back, lanes.nearest(.(-90.0, 0.0, -2.0), .(-1.0, 0.0, 0.0)).lane).size >= 3 panic "and back"
+}
+
+test "after any edits the lanes are those of a clean start, and those far from the edit keep their numbers" {
+    var world = testGrid(5)
+    var lanes = testLanes(world)
+    var dice: TestDice = .(11)
+    for i: Int in 0..<80 {
+        fin before = lanes.lanes.clone()
+        testEdit(world, dice, i)
+        planRoads(world, i + 1)
+        if !updateLaneGraph(world, lanes) then continue
+        var changed: Array<Bool> = .() * lanes.lanes.size
+        for number in lanes.network.redone then changed[number] = true
+        for number in lanes.network.ended then changed[number] = true
+        var kept = 0
+        var were = 0
+        for number: Int in 0..<before.size {
+            // A free number is nobody's, and may be a new lane's now.
+            if before[number].identity == 0 then continue
+            were++
+            if changed[number] then continue
+            kept++
+            assert before[number].identity == lanes.lanes[number].identity panic "lane ${number} is another"
+            assert before[number].line.length == lanes.lanes[number].line.length panic "lane ${number} goes elsewhere"
+        }
+        assert kept * 2 > were panic "only ${kept} of ${were} kept their place"
+        if i % 8 != 7 then continue
+        testSound(lanes)
+        var again = testAgain(world, false)
+        fin clean = testLanes(again)
+        assert testPrints(lanes) == testPrints(clean) panic "after ${i + 1} edits"
+        // Filed one by one they are found as those that were filed together.
+        for k: Int in 0..<40 {
+            fin point: Vec3 = .(dice.roll(300) as Double, 6.0, dice.roll(300) as Double)
+            fin one = lanes.nearest(point)
+            fin other = clean.nearest(point)
+            assert absValue(one.place.distance - other.place.distance) < 0.000001 panic
+                "${one.place.distance} and ${other.place.distance} m from ${point.x}, ${point.z}"
+        }
+    }
+}

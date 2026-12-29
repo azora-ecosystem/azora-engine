@@ -1,0 +1,182 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/** A square kilometre of sculpted land in 64 squares, streets drawn over it, and what is there of them. */
+module country
+
+import std.io
+import std.math
+import std.string
+import engine.core
+import engine.ecs
+import engine.io
+import engine.landscape
+import engine.landscape.brushes
+import engine.landscape.field
+import engine.math
+import engine.procedural
+import engine.roads.curve
+import engine.roads.edit
+import engine.roads.lanebuild
+import engine.roads.network
+import engine.roads.sketch
+import engine.roads.tiles
+import engine.roads.types
+import engine.scene
+import engine.scene.cells
+import engine.scene.ground
+import engine.world.partition
+
+/** Where the program keeps the land it makes and the squares it writes, and where the road types are. */
+fin root: String = ".azora-build"
+fin library: String = "../../materials/roads"
+
+fin wide: Double = 1024.0
+fin square: Double = 128.0
+
+/** Numbers that look random and are the same in every run. */
+pack Dice { var seed: Long = 11 }
+
+impl Dice {
+    func !.roll(sides: Int): Int {
+        self.seed = (self.seed * 1103515245 + 12345) % 2147483648
+        return ((self.seed / 65536) % (sides as Long)) as Int
+    }
+
+    /** Between -[most] and [most]. */
+    func !.off(most: Double): Double = ((self.roll(2001) - 1000) as Double) * 0.001 * most
+}
+
+func makeLand() {
+    var field = startingField(512, 48, 512, 2.0, bottom: false)
+    var dice: Dice = .()
+    for i: Int in 0..<14 {
+        fin x = dice.off(wide * 0.45)
+        fin z = dice.off(wide * 0.45)
+        for k: Int in 0..<2 + dice.roll(5) then brushField(field, "raise", .(x, k as Double, z), 110.0, 1.0, 1.0, 0.0,
+            .(), .(0.0, 1.0, 0.0))
+    }
+    var land = landFrom(1, "Country", root, take field)
+    assert land.save() panic "the land cannot be written"
+}
+
+/** The land, and squares of [folder] in the reach of whoever walks; without [folder] a world that is one scene. */
+func country(folder: String = "", reach: Double = 5000.0): World {
+    var world: World = .()
+    fin land = world.spawn()
+    storageInsert<Transform>(ensureStorage<Transform>(world), land, .())
+    storageInsert<PluginObject>(ensureStorage<PluginObject>(world), land, .(landPlugin, 1, ""))
+    storageInsert<LandscapeCollision>(ensureStorage<LandscapeCollision>(world), land, .())
+    openRoadTypes(world, library)
+    if folder == "" then return take world
+    fin owner = world.spawn()
+    storageInsert<WorldRecipe>(ensureStorage<WorldRecipe>(world), owner, .(width: wide, length: wide, cellSize: square))
+    storageInsert<WorldPartition>(ensureStorage<WorldPartition>(world), owner, .(loadRadius: reach,
+        unloadRadius: reach + square, folder: folder, authored: true, overview: false))
+    return take world
+}
+
+/** One frame of streaming around ([x], [z]), as a game does it. */
+func walk(world: World!, x: Double, z: Double, frame: Int) {
+    streamWorldAround(world, root, .(x, 0.0, z))
+    refreshGround(world, .(frame: frame))
+    standOnLands(world, root, .(x, 0.0, z), 60.0, patient: true)
+}
+
+/** Draws a street with [draft] and keeps it; what an editor does when the button is let go. */
+func drawn(world: World!, from: Vec3, to: Vec3, curve: RoadCurve, type: String): RoadEdit {
+    fin low: PlanPoint = .(min(min(curve.start.x, curve.first.x), min(curve.second.x, curve.end.x)),
+        min(min(curve.start.z, curve.first.z), min(curve.second.z, curve.end.z)))
+    fin high: PlanPoint = .(max(max(curve.start.x, curve.first.x), max(curve.second.x, curve.end.x)),
+        max(max(curve.start.z, curve.first.z), max(curve.second.z, curve.end.z)))
+    openStreets(world, low, high)
+    var sketch = sketchOf(world)
+    fin start: SketchEnd = sketch.endAt(world, .(from.x, from.z), 6.0, from.y)
+    fin end: SketchEnd = sketch.endAt(world, .(to.x, to.z), 6.0, to.y)
+    sketch.draw(world, start, end, curve, "Roads/${type}.azon")
+    var draft: RoadDraft = .()
+    draft.show(world, sketch)
+    return draft.finish(world)
+}
+
+fin kinds: Array<String> = ["street", "avenue", "rural", "street-parking", "gravel", "street-bikes"]
+
+/** Streets across all of it, straight and bent, which cross where they will. */
+func drawAll(world: World!, dice: Dice!): Array<RoadEdit> {
+    var edits: Array<RoadEdit> = []
+    for i: Int in 0..<5 {
+        fin at: Double = (i as Double) * 190.0 - 380.0
+        fin first: PlanPoint = .(-460.0, at + dice.off(20.0))
+        fin last: PlanPoint = .(460.0, at + dice.off(20.0))
+        fin curve = if i % 2 == 0 then arcCurve(first, .(1.0, dice.off(0.3)), last) else straightCurve(first, last)
+        edits.add(drawn(world, .(first.x, 0.0, first.z), .(last.x, 0.0, last.z), curve, kinds[i]))
+        fin top: PlanPoint = .(at + dice.off(20.0), -460.0)
+        fin foot: PlanPoint = .(at + dice.off(20.0), 460.0)
+        fin down = if i % 2 == 1 then arcCurve(top, .(dice.off(0.3), 1.0), foot) else straightCurve(top, foot)
+        edits.add(drawn(world, .(top.x, 0.0, top.z), .(foot.x, 0.0, foot.z), down, kinds[(i + 3) % kinds.size]))
+    }
+    return take edits
+}
+
+/** The streets of [world] as entities of a world that is one scene, laid from nothing. */
+func whole(world: World!): World {
+    var other = country()
+    fin net = borrowResource<RoadNet>(world)
+    for back: Int in 1..net.segments.size {
+        fin one = net.segments[net.segments.size - back].&
+        if one.holders.size == 0 then continue
+        fin entity = other.spawn()
+        fin from = storageGet<RoadSegment>(ensureStorage<RoadSegment>(world), one.holders[0]).clone()
+        storageInsert<RoadSegment>(ensureStorage<RoadSegment>(other), entity, take from)
+        storageInsert<RoadProfile>(ensureStorage<RoadProfile>(other), entity, profileOf(world, one.holders[0]))
+    }
+    for one in net.nodes then if one.holders.size > 0 {
+        fin entity = other.spawn()
+        storageInsert<Transform>(ensureStorage<Transform>(other), entity, .(translation: one.place.clone()))
+        storageInsert<RoadNode>(ensureStorage<RoadNode>(other), entity, .(one.key))
+    }
+    standOnLands(other, root, .(0.0, 0.0, 0.0), -1.0)
+    settle(other)
+    return take other
+}
+
+func settle(world: World!) {
+    settleRoads(world)
+    refreshGround(world)
+}
+
+/** The prints of all that is on the land, in order. */
+func laid(world: World!): Array<Long> {
+    var prints: Array<Long> = []
+    for sheet in groundSheets(groundOf(world)) {
+        var at = prints.size
+        while at > 0 && prints[at - 1] > sheet.get.print then at--
+        prints.insert(at, sheet.get.print)
+    }
+    return take prints
+}
+
+/** How many lanes there are, and how long they are together. */
+func lanesOf(world: World!): (Int, Double) {
+    fin lanes = buildLaneGraph(world)
+    var count = 0
+    var length: Double = 0.0
+    for lane in lanes.lanes then if !lane.line.empty {
+        count++
+        length += lane.line.length
+    }
+    return (count, length)
+}

@@ -19,6 +19,7 @@ module engine.landscape.land
 
 import std.container.map
 import std.math
+import std.memory.syncshared
 import std.traits::Clone
 import engine.core
 import engine.ecs
@@ -31,6 +32,8 @@ import engine.scene.ground
 import engine.scene.transforms
 import engine.landscape.block
 import engine.landscape.brushes
+import engine.landscape.cutters
+import engine.landscape.cutting
 import engine.landscape.drafts
 import engine.landscape.field
 import engine.landscape.files
@@ -48,6 +51,16 @@ inline fin wholeRegions: Int = 16
 inline fin landWork: Int = 12
 inline fin unitBlocks: Int = 48
 
+/** Everything there is to do, before the call returns. */
+inline fin endlessWork: Int = 2147483647
+
+/** How many threads cut a land that changed under somebody, and how many columns each takes at a time. */
+inline fin mostCutters: Int = 6
+inline fin cutterColumns: Int = 24
+
+/** How many of them are done before the first is looked at while others are still at it. */
+inline fin mostHeld: Int = 40
+
 /** Whoever needs the lands around a place. */
 pack LandEye derives Clone {
     var name: String = ""
@@ -55,6 +68,11 @@ pack LandEye derives Clone {
     var z: Double = 0.0
     /** The finest land within this many metres is ready before [refreshLands] returns. */
     var reach: Double = 0.0
+    /**
+     * Whether what is there and changed may stay as it was for as long as it takes to cut it beside the game. It is
+     * done so where everybody who looks at the lands is patient.
+     */
+    var patient: Bool = false
 }
 
 /** Everybody the lands of a world are kept ready for. */
@@ -73,16 +91,28 @@ pack LandLevel {
     var stale: Array<Int> = []
 }
 
+/** Columns that are being cut beside the game. */
+pack CutTask {
+    var job: CutJob^
+    /** They are of the region that is on its way, see [LandTask], and not of the land as it is. */
+    var coming: Bool = false
+    /** Nobody wants them any more. */
+    var overtaken: Bool = false
+}
+
 /** A region on its way to being ready. */
 pack LandTask {
     /** Below 0 for none. */
     var level: Int = -1
     var at: Int = 0
     var reader: RegionReader = .()
-    /** Once it is read: what will be cut, the columns the ground reaches, and how many of them are done. */
+    /**
+     * Once it is read: what will be cut, the columns the ground reaches, how many are done, and how many on their way.
+     */
     var region: Region = .()
     var columns: Array<Int> = []
     var next: Int = 0
+    var away: Int = 0
 }
 
 /** The sculpted land of an entity, for as long as it is in the world. Made by [refreshLands]. */
@@ -100,15 +130,22 @@ pack Land {
     var lost: HashMap<Long, Int> = .()
     /** Another number whenever what is seen of it or stood on is. */
     var revision: Long = 0
-    /** What it is cut for: [Ground.layout], and each piece of it. */
+    /** What it is cut for: [Ground.layout], each piece of it, and its sheets. */
     var layout: Long = 0
     var pieces: HashMap<Long, GroundArea> = .()
+    var sheets: Array<SyncShared<GroundSheet>> = []
     var task: LandTask = .()
+    /** What is being cut beside the game. */
+    var cutting: Array<CutTask> = []
     /** Whether there was nothing left to do when it was last looked after, and for whom that was. */
     var settled: Bool = false
     var watched: Long = 0
     /** Whether anybody ever looked: the first to do so finds all he wants ready. */
     var seen: Bool = false
+}
+
+impl Land {
+    dtor .() { for one in self.cutting then while !one.job[0].ready { } }
 }
 
 // ── Making one ──────────────────────────────────────────────────────────
@@ -167,15 +204,18 @@ func bringLand(world: World&, root: String, id: Int): Land {
 
 // ── Whom for ────────────────────────────────────────────────────────────
 
-/** From now on the lands are kept ready around [place] too; [name] is who asks, and has one place at a time. */
-func lookAtLand(world: World!, name: String, place: Vec3&, reach: Double = 0.0) {
+/**
+ * From now on the lands are kept ready around [place] too; [name] is who asks, and has one place at a time. See
+ * [LandEye].
+ */
+func lookAtLand(world: World!, name: String, place: Vec3&, reach: Double = 0.0, patient: Bool = false) {
     if !hasResource<LandEyes>(world) then insertResource(world, LandEyes())
     let watching = borrowResource<LandEyes>(world)
     for i: Int in 0..<watching.eyes.size then if watching.eyes[i].name == name {
-        watching.eyes[i] = .(name, place.x, place.z, reach)
+        watching.eyes[i] = .(name, place.x, place.z, reach, patient)
         return
     }
-    watching.eyes.add(.(name, place.x, place.z, reach))
+    watching.eyes.add(.(name, place.x, place.z, reach, patient))
 }
 
 /** [name] needs the lands no longer. */
@@ -196,7 +236,9 @@ func landEyes(world: World!): Array<LandEye> {
 /**
  * Brings the lands of [world] up to date: opens the ones that came, cuts them where the ground changed, and gets the
  * regions around everybody who looks ready. What is within somebody's [LandEye.reach] is ready on return, and so is
- * all that is wanted when a land is new; the rest takes [work] units a call. Comes after [refreshGround].
+ * all that is wanted when a land is new; the rest takes [work] units a call, or is done beside the game: see
+ * [LandEye.patient]. With [endlessWork] everything is ready on return. Comes after [refreshGround]. A land is new
+ * until something looks at it and nothing that is to stand on it waits for it any more.
  */
 func refreshLands(world: World!, root: String, work: Int = landWork) {
     let sources = ensureStorage<PluginObject>(world)
@@ -216,8 +258,9 @@ func refreshLands(world: World!, root: String, work: Int = landWork) {
         fin frame = landFrame(worldMatrix(world, entity))
         let land: Land! = lands.values[storageIndexOf<Land>(lands, entity)]
         land.settle(frame, groundOf(world))
-        land.stream(eyes, groundOf(world), if land.seen then work else 2147483647)
-        if eyes.size > 0 then land.seen = true
+        land.stream(eyes, groundOf(world), if land.seen then work else endlessWork)
+        // What waits for the heights of a new land belongs to its first sight too.
+        if eyes.size > 0 && !groundOf(world).waiting then land.seen = true
     }
 }
 
@@ -275,8 +318,11 @@ impl Land {
         fin layout = if frame.upright then ground.layout else 0
         if layout == self.layout then return
         fin pieces: HashMap<Long, GroundArea> = if layout == 0 then .() else groundPieces(ground)
-        fin areas = pieceChanges(self.pieces, pieces)
+        var areas = pieceChanges(self.pieces, pieces)
         self.pieces = pieces.clone()
+        fin sheets: Array<SyncShared<GroundSheet>> = if layout == 0 then [] else groundSheets(ground)
+        for area in sheetChanges(self.sheets, sheets) then areas.add(area.clone())
+        self.sheets = sheets.clone()
         self.layout = layout
         self.settled = false
         for level: Int in 0..<self.levels.size {
@@ -296,6 +342,7 @@ impl Land {
                 then one.cut.regions[at] = one.sculpted.regions[at].clone()
         }
         self.pieces.clear()
+        self.sheets.clear()
         self.layout = 0
         self.settled = false
         self.revision++
@@ -309,9 +356,16 @@ impl Land {
         return take all
     }
 
-    /** Gets what is wanted ready: at once within somebody's reach, otherwise [work] units of it. */
+    /**
+     * Gets what is wanted ready: at once within somebody's reach, otherwise [work] units of it. Where all [eyes] are
+     * patient, what is cut is cut beside the game, and only what is missing within reach is waited for: nobody falls
+     * through a land that is as it was.
+     */
     func !.stream(eyes: Array<LandEye>&, ground: Ground&, work: Int) {
         if !self.exists then return
+        var beside = cutsBeside && work < endlessWork
+        for eye in eyes then if !eye.patient then beside = false
+        self.takeCut(wait: !beside)
         fin watches = self.watches(eyes)
         // Whoever moved less than two blocks still has all he needs.
         var print: Long = 1
@@ -326,10 +380,11 @@ impl Land {
         // What nobody can wait for.
         for watch in watches then if watch.reach > 0.0 {
             var near: Array<LandWatch> = [LandWatch(watch.x, watch.z, watch.reach)]
-            self.ready(near, ground)
+            self.ready(near, ground, beside)
         }
         var left = work
-        for level: Int in 0..<self.levels.size then if self.levels[level].stale.size > 0 && left > 0
+        if beside then self.cutStaleBeside(watches, ground)
+        else for level: Int in 0..<self.levels.size then if self.levels[level].stale.size > 0 && left > 0
             then left -= self.cutStale(level, watches, ground, left, everywhere: true)
         while left > 0 {
             if self.task.level < 0 {
@@ -337,26 +392,157 @@ impl Land {
                 if wish.level < 0 then break
                 self.start(wish)
             }
+            if beside && self.task.region.at != 0 {
+                self.cutComing(ground)
+                break
+            }
             left -= self.proceed(ground, left)
         }
         self.settled = self.task.level < 0 && self.wish(watches, false).level < 0 && self.staleColumns() == 0
     }
 
+    // ── Beside the game ──
+
+    /** Hands [columns] of [level] to a thread, or only makes the job if it is not to be [begun] yet. */
+    func !.handOut(level: Int, columns: Array<Int>, ground: Ground&, coming: Bool, begun: Bool = true) {
+        fin field = self.levels[level].sculpted.&
+        var area: GroundArea = .(1.0e30, 1.0e30, -1.0e30, -1.0e30)
+        for column in columns {
+            fin one = columnArea(field, self.frame, column % field.blocksX(), column / field.blocksX())
+            area = .(lower(area.x0, one.x0), lower(area.z0, one.z0), higher(area.x1, one.x1), higher(area.z1, one.z1))
+        }
+        fin near: Array<GroundPart> = if self.frame.upright then groundParts(ground, area) else []
+        fin source = field.clone()
+        self.cutting.add(CutTask(alloc^ CutJob(level, take columns, take source, self.frame.clone(), take near,
+            done: alloc^ 0), coming))
+        if begun then cutBeside(self.cutting[self.cutting.size - 1].job)
+    }
+
+    /** Has threads that are free cut what is stale, the nearest to [watches] first. */
+    func !.cutStaleBeside(watches: Array<LandWatch>&, ground: Ground&) {
+        for level: Int in 0..<self.levels.size {
+            if self.levels[level].stale.size == 0 then continue
+            fin busy = self.busy().0
+            if busy >= mostCutters then return
+            fin order = nearestFirst(self.staleAways(level, watches, everywhere: true))
+            fin count = min(order.size, (mostCutters - busy) * cutterColumns)
+            var gone: Array<Bool> = .() * order.size
+            var columns: Array<Int> = []
+            for i: Int in 0..<count {
+                gone[order[i]] = true
+                columns.add(self.levels[level].stale[order[i]])
+                if columns.size < cutterColumns && i + 1 < count then continue
+                self.handOut(level, take columns, ground, coming: false)
+                columns = []
+            }
+            let one: LandLevel! = self.levels[level]
+            var rest: Array<Int> = []
+            for i: Int in 0..<one.stale.size then if !gone[i] then rest.add(one.stale[i])
+            one.stale = take rest
+        }
+    }
+
+    /** Has threads that are free cut the region that is on its way. */
+    func !.cutComing(ground: Ground&) {
+        while self.task.next < self.task.columns.size && self.busy().0 < mostCutters {
+            var columns: Array<Int> = []
+            while columns.size < cutterColumns && self.task.next < self.task.columns.size {
+                columns.add(self.task.columns[self.task.next])
+                self.task.next++
+            }
+            self.task.away++
+            self.handOut(self.task.level, take columns, ground, coming: true)
+        }
+        if self.task.next == self.task.columns.size && self.task.away == 0 then self.arrive()
+    }
+
+    /** The region on its way is ready. */
+    func !.arrive() {
+        let one: LandLevel! = self.levels[self.task.level]
+        one.cut.regions[self.task.at] = self.task.region.clone()
+        self.task = .()
+        self.revision++
+    }
+
+    /** How many threads are at work, and how many of them are done but still to be looked at. */
+    func &.busy(): (Int, Int) {
+        var done = 0
+        for one in self.cutting then if one.job[0].ready then done++
+        return (self.cutting.size - done, done)
+    }
+
+    /**
+     * Puts what threads have cut in its place, or with [wait] all they are cutting. What changed together comes
+     * together, unless it is so much that somebody would wait for it: every time a region is changed, it is copied for
+     * those who still draw it as it was.
+     */
+    func !.takeCut(wait: Bool = false) {
+        fin (busy, done) = self.busy()
+        var stale = false
+        for one in self.levels then if one.stale.size > 0 then stale = true
+        if !wait && self.task.away == 0 && done < mostHeld && (busy > 0 || stale) then return
+        var i = 0
+        // In the order they were handed out: a column may be in two of them, and the later one is right.
+        var earlier = false
+        while i < self.cutting.size {
+            while wait && !self.cutting[i].job[0].ready { }
+            fin coming = self.cutting[i].coming
+            if !self.cutting[i].job[0].ready || (earlier && !coming) {
+                if !coming then earlier = true
+                i++
+                continue
+            }
+            var done = self.cutting.removeAt(i)
+            if !done.overtaken then self.place(done.job[0], done.coming)
+        }
+    }
+
+    func !.place(job: CutJob!, coming: Bool) {
+        if coming {
+            for i: Int in 0..<job.columns.size then job.place(i, self.task.region)
+            self.task.away--
+            return
+        }
+        // Moved away meanwhile: everything is stale again as it is.
+        if !sameFrame(job.frame, self.frame) then return
+        let one: LandLevel! = self.levels[job.level]
+        fin wide = one.cut.blocksX()
+        for i: Int in 0..<job.columns.size {
+            fin column = job.columns[i]
+            fin a = column % wide
+            fin c = column / wide
+            // One that went is cut when it comes back.
+            if !one.cut.has(a, c) || !one.sculpted.has(a, c) then continue
+            fin at = one.cut.regionOf(a, c)
+            // Somebody sculpted it meanwhile, or it went and came.
+            if one.sculpted.regions[at].at != job.source.regions[at].at {
+                if !one.stale.contains(column) then one.stale.add(column)
+                continue
+            }
+            let region: Region! = one.cut.regions[at]
+            region.own()
+            job.place(i, region)
+        }
+        self.settled = false
+        self.revision++
+    }
+
     func &.staleColumns(): Int {
         var count = 0
         for one in self.levels then count += one.stale.size
+        for one in self.cutting then if !one.coming then count += one.job[0].columns.size
         return count
     }
 
-    /** Reads and cuts all of the finest level that is within reach of [watches]. */
-    func !.ready(watches: Array<LandWatch>&, ground: Ground&) {
+    /** Reads and cuts all of the finest level that is within reach of [watches]; what changed of it not if [beside]. */
+    func !.ready(watches: Array<LandWatch>&, ground: Ground&, beside: Bool) {
         while true {
             fin wish = self.wish(watches, true)
             if wish.level < 0 then break
             if self.task.level != wish.level || self.task.at != wish.at then self.start(wish)
             while self.task.level >= 0 then self.proceed(ground, 1000000)
         }
-        self.cutStale(0, watches, ground, 2147483647, everywhere: false)
+        if !beside then self.cutStale(0, watches, ground, endlessWork, everywhere: false)
     }
 
     /**
@@ -413,7 +599,9 @@ impl Land {
 
     func !.start(wish: LandWish&) {
         self.task = .(wish.level, wish.at)
-        self.task.reader = openLandRegion(self.root, self.file, wish.level, wish.at)
+        // It may have been read for its heights.
+        if self.levels[wish.level].sculpted.regions[wish.at].at != 0 then self.startCut()
+        else self.task.reader = openLandRegion(self.root, self.file, wish.level, wish.at)
     }
 
     /** Goes on with the region on its way, for up to [work] units; how many it took. */
@@ -437,6 +625,11 @@ impl Land {
             }
             return max((self.task.reader.blocks.size - before) / unitBlocks, 1)
         }
+        if self.task.away > 0 {
+            // Threads have some of it.
+            self.takeCut(wait: true)
+            if self.task.level != level || self.task.away > 0 then return 1
+        }
         fin first = self.task.next
         fin end = min(self.task.columns.size, first + work)
         for i: Int in first..<end {
@@ -446,12 +639,7 @@ impl Land {
                 level > 0)
         }
         self.task.next = end
-        if end == self.task.columns.size {
-            let one: LandLevel! = self.levels[level]
-            one.cut.regions[at] = self.task.region.clone()
-            self.task = .()
-            self.revision++
-        }
+        if end == self.task.columns.size then self.arrive()
         return max(end - first, 1)
     }
 
@@ -460,6 +648,12 @@ impl Land {
         fin level = self.task.level
         fin at = self.task.at
         fin field = self.levels[level].sculpted.&
+        // What threads have of it is of a ground that changed.
+        for i: Int in 0..<self.cutting.size then if self.cutting[i].coming {
+            let one: CutTask! = self.cutting[i]
+            one.overtaken = true
+        }
+        self.task.away = 0
         self.task.next = 0
         self.task.columns.clear()
         self.task.region = field.regions[at].clone()
@@ -469,17 +663,17 @@ impl Land {
         only.regions[at] = field.regions[at].clone()
         var areas: Array<GroundArea> = []
         self.pieces.forEach([areas.!] { print, area -> areas.add(area.clone()) })
+        for sheet in self.sheets {
+            fin whole = sheet.get
+            for strip in whole.strips then if strip.cuts then areas.add(stripArea(strip))
+            for tube in whole.tubes then areas.add(tubeArea(tube))
+        }
         self.task.columns = columnsIn(only, self.frame, areas)
         if self.task.columns.size > 0 then self.task.region.own()
     }
 
-    /**
-     * Cuts up to [work] of the columns of [level] that the ground changed, the nearest to [watches] first, and all of
-     * them or only those within reach; how many it cut.
-     */
-    func !.cutStale(level: Int, watches: Array<LandWatch>&, ground: Ground&, work: Int, everywhere: Bool): Int {
-        if self.levels[level].stale.size == 0 then return 0
-        fin frame = self.frame.clone()
+    /** How far each stale column of [level] is from the nearest of [watches]; beyond their reach very far. */
+    func &.staleAways(level: Int, watches: Array<LandWatch>&, everywhere: Bool): Array<Double> {
         fin wide = self.levels[level].cut.blocksX()
         fin block = self.levels[level].cut.cell * 16.0
         fin x0 = self.levels[level].cut.originX
@@ -495,6 +689,17 @@ impl Land {
             }
             aways.add(if everywhere && away > 1.0e29 then 1.0e29 else away)
         }
+        return take aways
+    }
+
+    /**
+     * Cuts up to [work] of the columns of [level] that the ground changed, the nearest to [watches] first, and all of
+     * them or only those within reach; how many it cut.
+     */
+    func !.cutStale(level: Int, watches: Array<LandWatch>&, ground: Ground&, work: Int, everywhere: Bool): Int {
+        if self.levels[level].stale.size == 0 then return 0
+        fin frame = self.frame.clone()
+        fin aways = self.staleAways(level, watches, everywhere)
         let one: LandLevel! = self.levels[level]
         fin order = nearestFirst(aways)
         fin count = min(order.size, work)
@@ -579,13 +784,12 @@ func nearestFirst(aways: Array<Double>&): Array<Int> {
     return take order
 }
 
-/** The land under a square of World Partition: read and cut as far as whoever looks needs it. */
-@CellPart
+/** Whether the land under a square of World Partition is read, and cut as far as whoever looks needs it. */
 func landCell(world: World!, root: String, area: GroundArea&, stage: CellStage): Bool {
     if stage == .Leaving then return true
     if stage != .Wanted then refreshGround(world)
     if stage == .Now {
-        refreshLands(world, root, 2147483647)
+        refreshLands(world, root, endlessWork)
         return true
     }
     let lands = ensureStorage<Land>(world)
@@ -881,6 +1085,72 @@ func untilSide(at: Double, d: Double, span: Double, cell: Double): Double {
     return higher(if d > 0.0 then span - cell * 3.0 - inside else inside - cell * 3.0, 0.0) / magnitude(d)
 }
 
+/** How high a sculpted land of [world] is at a place, without anything built on it. */
+func sculptedHeight(world: World!, x: Double, z: Double): NaturalHeight {
+    let sources = ensureStorage<PluginObject>(world)
+    let lands = ensureStorage<Land>(world)
+    var best: NaturalHeight = .()
+    for i: Int in 0..<storageLength<PluginObject>(sources) {
+        fin entity = storageEntityAt<PluginObject>(sources, i)
+        if landOf(sources, entity) == 0 || !visibleInWorld(world, entity) then continue
+        fin at = storageIndexOf<Land>(lands, entity)
+        if at < 0 {
+            best.later = true
+            continue
+        }
+        let land: Land! = lands.values[at]
+        if !land.exists || !land.frame.upright then continue
+        fin height = land.naturalAt(land.frame.landX(x, z), land.frame.landZ(x, z))
+        if height <= beyondLand then continue
+        fin up = land.frame.y + height * land.frame.scale
+        if best.found && up <= best.height then continue
+        best.found = true
+        best.height = up
+    }
+    return best
+}
+
+/** No height at all. */
+inline fin beyondLand: Double = -1.0e29
+
+impl Land {
+    /**
+     * The highest place of the land as it was sculpted, over ([x], [z]) of its plan; [beyondLand] where there is none.
+     * A region that was not read yet is.
+     */
+    func !.naturalAt(x: Double, z: Double): Double {
+        fin span = self.span(0)
+        fin off = self.levels[0].sculpted.cell * 3.0
+        for corner: Int in 0..<4 {
+            fin field = self.levels[0].sculpted.&
+            fin a = floor((x + (if (corner & 1) == 0 then -off else off) - field.originX) / span) as Int
+            fin c = floor((z + (if corner < 2 then -off else off) - field.originZ) / span) as Int
+            if a < 0 || c < 0 || a >= field.regionsX() || c >= field.regionsZ() then continue
+            fin at = c * field.regionsX() + a
+            if field.regions[at].at == 0 then self.bring(at)
+        }
+        fin field = self.levels[0].sculpted.&
+        fin top = field.worldY(field.cellsY)
+        fin hit = field.raycast(x, top, z, 0.0, -1.0, 0.0, top - field.originY)
+        return if hit.found then hit.point.y else beyondLand
+    }
+
+    /** Reads region [at] of the finest level now, if it is on disk; it is cut when somebody comes near it. */
+    func !.bring(at: Int) {
+        if !self.onDisk(0, at) then return
+        var reader = openLandRegion(self.root, self.file, 0, at)
+        while !reader.read(2000000) { }
+        if reader.region.at == 0 {
+            self.lost.put(lostKey(0, at), 0)
+            return
+        }
+        let finest: LandLevel! = self.levels[0]
+        finest.sculpted.regions[at] = reader.region.clone()
+        // Whoever was reading it goes on from here.
+        if self.task.level == 0 && self.task.at == at then self.startCut()
+    }
+}
+
 test scope {
     fin landRoot: String = "/tmp/azora-land-test-2"
 
@@ -926,6 +1196,12 @@ test scope {
         var count = 0
         for region in land.levels[level].cut.regions then if region.at != 0 then count++
         return count
+    }
+
+    /** [cutRight] for the first land of [world] and its ground. */
+    func allCutRight(world: World!): Bool {
+        fin ground = groundOf(world).clone()
+        return cutRight(landIn(world), ground)
     }
 
     /** Whether each region that is ready is as if all had been cut at once. */
@@ -992,7 +1268,7 @@ test "roads are cut into what is there and into what comes later, all the same" 
     layTestRoad(world, 2.0, 0.0)
     lookAtLand(world, "eye", .(-600.0, 0.0, 0.0))
     refreshLands(world, landRoot)
-    assert landIn(world).staleColumns() == 0 && cutRight(landIn(world), groundOf(world)) panic "Cut as it was read"
+    assert landIn(world).staleColumns() == 0 && allCutRight(world) panic "Cut as it was read"
     fin under = landIn(world).shape().cast(-600.0, 40.0, 0.0, 0.0, -1.0, 0.0, 100.0)
     assert under.found && magnitude(under.point.y - 1.65) < 0.02 panic "Its bed is at ${under.point.y}"
     layTestRoad(world, 2.0, 30.0)
@@ -1007,11 +1283,84 @@ test "roads are cut into what is there and into what comes later, all the same" 
         calls++
     }
     assert landIn(world).settled panic "It never ends"
-    assert cutRight(landIn(world), groundOf(world)) panic "Cut piece by piece it is another land"
+    assert allCutRight(world) panic "Cut piece by piece it is another land"
     insertResource(world, Ground())
-    refreshLands(world, landRoot, 100000)
+    refreshLands(world, landRoot, endlessWork)
     for one in landIn(world).levels then for at: Int in 0..<one.cut.regions.size
         then assert regionPrint(one.cut.regions[at].at) == regionPrint(one.sculpted.regions[at].at) panic "It is cut"
+}
+
+test "what waits for a new land is cut into it at once, and what comes later a little at a time" {
+    savedHills(1, 512)
+    var world = worldWith(1)
+    lookAtLand(world, "eye", .(0.0, 0.0, 0.0))
+    var ground: Ground = .()
+    ground.layers.add(.("streets", waiting: true))
+    insertResource(world, take ground)
+    refreshLands(world, landRoot)
+    // Now that the land is there, so are the streets.
+    layTestRoad(world, 3.0, 0.0)
+    refreshLands(world, landRoot)
+    assert landIn(world).staleColumns() == 0 && allCutRight(world) panic
+        "The streets of the beginning are still to come"
+    layTestRoad(world, 6.0, 40.0)
+    refreshLands(world, landRoot)
+    assert landIn(world).staleColumns() > 0 panic "A later road stops everything"
+}
+
+test "what is cut beside the game is what is cut at once, whatever is done to the land meanwhile" {
+    savedHills(11, 512)
+    var world = worldWith(11)
+    lookAtLand(world, "feet", .(0.0, 0.0, 0.0), reach: 100.0, patient: true)
+    refreshLands(world, landRoot)
+    assert landIn(world).staleColumns() == 0 && landIn(world).cutting.size == 0 panic "A new land is ready at once"
+    var memory: LandMemory = .()
+    for i: Int in 0..<12 {
+        layTestRoad(world, 1.0 + (i as Double) * 0.5, (i as Double) * 9.0 - 40.0)
+        refreshLands(world, landRoot)
+        // Threads are at it now.
+        assert !cutsBeside || landIn(world).cutting.size > 0 panic "Somebody waits for a road"
+        fin ground = groundOf(world).clone()
+        if i % 3 == 1 then landIn(world).stamp(memory, ground, "raise", .((i * 20 - 100) as Double, 0.0, 0.0), 30.0,
+            2.0, 1.0, 0.0, .(), .(0.0, 1.0, 0.0))
+        if i % 5 == 4 then memory.swap(landIn(world), ground)
+        if i % 2 == 0 then landIn(world).takeCut(wait: true)
+    }
+    var calls = 0
+    while (!landIn(world).settled || calls == 0) && calls < 200 {
+        refreshLands(world, landRoot)
+        landIn(world).takeCut(wait: true)
+        calls++
+    }
+    assert landIn(world).settled && landIn(world).cutting.size == 0 panic "It never ends"
+    assert allCutRight(world) panic "It is another land"
+}
+
+test "what was handed out last lies on top, whoever is done first" {
+    savedHills(12, 256)
+    var world = worldWith(12)
+    lookAtLand(world, "feet", .(0.0, 0.0, 0.0), reach: 100.0, patient: true)
+    refreshLands(world, landRoot)
+    // Two cuts of the same columns: the older one takes so long that the newer one is there before it.
+    for height in [9.0 as Double, 2.0 as Double] {
+        layTestRoad(world, height, 0.0)
+        fin ground = groundOf(world).clone()
+        let land = landIn(world)
+        land.settle(land.frame.clone(), ground)
+        var columns = land.levels[0].stale.clone()
+        land.levels[0].stale.clear()
+        land.handOut(0, take columns, ground, coming: false, begun: false)
+    }
+    // A region is on its way too, so nobody waits until all is done.
+    landIn(world).task.away = 1
+    landIn(world).cutting[1].job[0].run()
+    landIn(world).takeCut()
+    landIn(world).cutting[0].job[0].run()
+    landIn(world).takeCut()
+    landIn(world).task.away = 0
+    assert landIn(world).cutting.size == 0 panic "Something was left"
+    refreshLands(world, landRoot, endlessWork)
+    assert allCutRight(world) panic "The older cut lies on the newer one"
 }
 
 test "a stroke reaches every level and the cut, can be taken back, and is saved" {
@@ -1095,6 +1444,57 @@ test "a draft is the land wherever it comes next, until it is saved" {
         100.0).point.y == hill panic "On disk it is another"
 }
 
+test "its natural height is there far from everybody, and does not know about roads" {
+    savedHills(8, 2048)
+    var world = worldWith(8)
+    assert sculptedHeight(world, 0.0, 0.0).later panic "Nobody opened it yet"
+    lookAtLand(world, "eye", .(-900.0, 0.0, -900.0))
+    refreshLands(world, landRoot)
+    fin whole = openLand(landRoot, 8)
+    layTestRoad(world, 30.0, 0.0)
+    for i: Int in 0..<60 {
+        fin x: Double = ((i * 37 % 2000) as Double) - 1000.0
+        fin z: Double = ((i * 13 % 160) as Double) - 80.0
+        fin here = sculptedHeight(world, x, z)
+        assert here.found panic "There is land at ${x}, ${z}"
+        fin land = landIn(world).&
+        assert land.levels[0].sculpted.sample(x, here.height + 0.4, z) > 0.0 &&
+            land.levels[0].sculpted.sample(x, here.height - 0.4, z) < 0.0 panic "It is not at ${here.height}"
+    }
+    refreshLands(world, landRoot, endlessWork)
+    assert allCutRight(world) panic "What was read on the way is cut as the rest is"
+    assert whole.exists && !sculptedHeight(world, 1200.0, 0.0).found panic "Beyond it there is none"
+}
+
+test "sheets are cut into the land as strips are" {
+    savedHills(10, 512)
+    var world = worldWith(10)
+    lookAtLand(world, "eye", .(0.0, 0.0, 0.0))
+    refreshLands(world, landRoot)
+    var ground: Ground = .([GroundLayer("sheets")])
+    for i: Int in 0..<10 {
+        var sheet: GroundSheet = .([GroundStrip((i * 20 - 100) as Double, 2.0, 0.0, (i * 20 - 80) as Double, 2.0, 0.0,
+            0.0, 1.0, 5.0, 5.0)])
+        closeSheet(sheet)
+        ground.layers[0].sheets.add(syncSharedOf(take sheet))
+    }
+    fileSheets(ground.layers[0])
+    insertResource(world, ground.clone())
+    refreshLands(world, landRoot, endlessWork)
+    assert allCutRight(world) panic "Cut for the sheets"
+    fin under = landIn(world).shape().cast(-30.0, 40.0, 0.0, 0.0, -1.0, 0.0, 100.0)
+    assert magnitude(under.point.y - 1.65) < 0.02 panic "Its bed is at ${under.point.y}"
+    ground.layers[0].sheets.removeAt(3)
+    fileSheets(ground.layers[0])
+    insertResource(world, ground.clone())
+    fin layout = landIn(world).layout
+    refreshLands(world, landRoot, 0)
+    fin stale = landIn(world).staleColumns()
+    assert layout != landIn(world).layout && stale > 0 && stale < 400 panic "Only around it is anything cut: ${stale}"
+    refreshLands(world, landRoot, endlessWork)
+    assert allCutRight(world) panic "Cut again without the one that went"
+}
+
 test "a new land is a draft before it is on disk" {
     var world = worldWith(9)
     keepDraft(world, landFrom(9, "New", landRoot, startingField(300, 64, 200, 1.0, bottom: false)).draft())
@@ -1117,10 +1517,10 @@ test "a land that is gone, moved or not there" {
     assert !storageGet<Land>(ensureStorage<Land>(world), missing).shape().cast(0.0, 9.0, 0.0, 0.0, -1.0, 0.0,
         50.0).found panic "Nobody stands on a missing one"
     layTestRoad(world, 1.0, 0.0)
-    refreshLands(world, landRoot, 100000)
+    refreshLands(world, landRoot, endlessWork)
     fin entity = storageEntityAt<Land>(ensureStorage<Land>(world), 0)
     storageInsert<Transform>(ensureStorage<Transform>(world), entity, .(translation: .(0.0, 5.0, 40.0)))
-    refreshLands(world, landRoot, 100000)
+    refreshLands(world, landRoot, endlessWork)
     assert cutRight(storageGet<Land>(ensureStorage<Land>(world), entity),
         groundOf(world)) panic "Moved, its cut is another"
     fin bed = storageGet<Land>(ensureStorage<Land>(world), entity).shape().cast(0.0, 40.0, -40.0, 0.0, -1.0, 0.0, 100.0)

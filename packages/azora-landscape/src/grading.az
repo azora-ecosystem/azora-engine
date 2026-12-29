@@ -19,6 +19,7 @@
 module engine.landscape.grading
 
 import std.math
+import std.memory.syncshared
 import std.traits::Clone
 import engine.math
 import engine.math.mat
@@ -151,7 +152,8 @@ func gradeStrip(column: GradeColumn!, strip: GroundStrip&, x: Double, z: Double,
     if away >= strip.blend + bankEnd then return
     fin t = clampReal(along / long, 0.0, 1.0)
     fin edge = strip.y0 + t * (strip.y1 - strip.y0) - lower(lateral, side) * strip.fall
-    fin height = edge - (if fine && beside > 0.0 then lower(verge, strip.bed) else strip.bed)
+    fin bed = if fine then lower(strip.fineBed, strip.bed) else strip.bed
+    fin height = edge - (if fine && beside > 0.0 then lower(verge, bed) else bed)
     if away == 0.0 then column.cover(height, wall)
     else column.bank(height, away, clampReal(strip.slope, 0.2, 10.0), strip.blend, wall)
 }
@@ -243,14 +245,49 @@ pack GroundHere {
 func groundHere(ground: Ground&, area: GroundArea&): GroundHere {
     var here: GroundHere = .()
     for layer in ground.layers {
-        for item in groundNear(layer.grid, area) {
-            fin strip = layer.strips[item].&
-            if strip.cuts && areasMeet(stripArea(strip), area) then here.strips.add(strip.clone())
-        }
+        for strip in stripsNear(layer, area) then if strip.cuts then here.strips.add(strip.clone())
         for disc in layer.discs then if areasMeet(discArea(disc), area) then here.discs.add(disc.clone())
-        for item in groundNear(layer.tubeGrid, area) {
-            fin tube = layer.tubes[item].&
-            if areasMeet(tubeArea(tube), area) then here.tubes.add(tube.clone())
+        for tube in tubesNear(layer, area) then here.tubes.add(tube.clone())
+    }
+    return take here
+}
+
+/** What a layer has within reach of an area, for whoever cuts the land beside the game: its sheets are only held. */
+pack GroundPart {
+    var strips: Array<GroundStrip> = []
+    var discs: Array<GroundDisc> = []
+    var tubes: Array<GroundTube> = []
+    var sheets: Array<SyncShared<GroundSheet>> = []
+}
+
+/** Everything of [ground] that can reach [area], layer by layer. */
+func groundParts(ground: Ground&, area: GroundArea&): Array<GroundPart> {
+    var parts: Array<GroundPart> = []
+    for layer in ground.layers {
+        var part: GroundPart = .()
+        for strip in ownStripsNear(layer, area) then if strip.cuts then part.strips.add(strip.clone())
+        for disc in layer.discs then if areasMeet(discArea(disc), area) then part.discs.add(disc.clone())
+        for tube in ownTubesNear(layer, area) then part.tubes.add(tube.clone())
+        part.sheets = sheetsNear(layer, area)
+        parts.add(take part)
+    }
+    return take parts
+}
+
+/**
+ * What of [parts] can reach [area]: the same as [groundHere] finds there in the whole ground, and in the same order.
+ */
+func partsHere(parts: Array<GroundPart>&, area: GroundArea&): GroundHere {
+    var here: GroundHere = .()
+    for part in parts {
+        for strip in part.strips then if areasMeet(stripArea(strip), area) then here.strips.add(strip.clone())
+        for disc in part.discs then if areasMeet(discArea(disc), area) then here.discs.add(disc.clone())
+        for tube in part.tubes then if areasMeet(tubeArea(tube), area) then here.tubes.add(tube.clone())
+        for one in part.sheets {
+            fin sheet = one.get
+            if areasMeet(sheet.reach, area) then for strip in sheet.strips
+                then if strip.cuts && areasMeet(stripArea(strip), area) then here.strips.add(strip.clone())
+            for tube in sheet.tubes then if areasMeet(tubeArea(tube), area) then here.tubes.add(tube.clone())
         }
     }
     return take here
@@ -269,14 +306,16 @@ func columnArea(field: Field&, frame: LandFrame&, a: Int, c: Int): GroundArea {
     return take area
 }
 
+/** In the place of a block that nothing reaches: it is the sculpted one. */
+inline fin asSculpted: Long = -1
+
 /**
- * Gives column ([a], [c]) of [region], which is one's own, what [ground] leaves of the same column of [source]; the
- * blocks nothing reaches are the sculpted ones themselves. A [coarse] level's cut is wider, so that its land never
- * rises over a road.
+ * What [here] leaves of column ([a], [c]) of [source]: its blocks from the lowest up, each one's own and to be let go
+ * of, or [asSculpted] where nothing reaches it. A [coarse] level's cut is wider, so that its land never rises over
+ * a road. Nothing is written to but the new blocks, so this may be done beside whoever draws and drives on the land.
  */
-func gradeColumn(source: Field&, region: Region!, ground: Ground&, frame: LandFrame&, a: Int, c: Int, coarse: Bool) {
+func gradedBlocks(source: Field&, here: GroundHere&, frame: LandFrame&, a: Int, c: Int, coarse: Bool): Array<Long> {
     fin layers = source.blocksY()
-    var here: GroundHere = if frame.upright then groundHere(ground, columnArea(source, frame, a, c)) else .()
     var shaft: Shaft = .()
     for b: Int in 0..<layers {
         shaft.sculpted.add(source.blockAt(a, b, c))
@@ -284,18 +323,40 @@ func gradeColumn(source: Field&, region: Region!, ground: Ground&, frame: LandFr
     }
     if here.strips.size + here.discs.size > 0 then gradeSurface(shaft, source, here, frame, a, c, coarse)
     if here.tubes.size > 0 then gradeTubes(shaft, source, here.tubes, frame, a, c)
+    var blocks: Array<Long> = []
     for b: Int in 0..<layers {
-        fin old = shaft.sculpted[b]
         if shaft.written[b] == 0 {
-            keepBlock(old)
-            region.put(regionSlot(a, b, c), Block(old))
+            blocks.add(asSculpted)
             continue
         }
-        setBlockError(shaft.written[b], if coarse then higher(blockError(old), coarseCut) else blockError(old))
+        fin old = blockError(shaft.sculpted[b])
+        setBlockError(shaft.written[b], if coarse then higher(old, coarseCut) else old)
         fin block = settledBlock(Block(shaft.written[b]))
         shaft.written[b] = 0
-        region.put(regionSlot(a, b, c), block)
+        keepBlock(block.at)
+        blocks.add(block.at)
     }
+    return take blocks
+}
+
+/** Puts [blocks], as [gradedBlocks] made them, into column ([a], [c]) of [region], which is one's own. */
+func placeBlocks(source: Field&, region: Region!, a: Int, c: Int, blocks: Array<Long>&, first: Int = 0) {
+    for b: Int in 0..<source.blocksY() {
+        fin made = blocks[first + b]
+        fin at = if made == asSculpted then source.blockAt(a, b, c) else made
+        // One that was made is given away; the sculpted one is held once more.
+        if made == asSculpted then keepBlock(at)
+        region.put(regionSlot(a, b, c), Block(at))
+    }
+}
+
+/**
+ * Gives column ([a], [c]) of [region], which is one's own, what [ground] leaves of the same column of [source]; the
+ * blocks nothing reaches are the sculpted ones themselves.
+ */
+func gradeColumn(source: Field&, region: Region!, ground: Ground&, frame: LandFrame&, a: Int, c: Int, coarse: Bool) {
+    var here: GroundHere = if frame.upright then groundHere(ground, columnArea(source, frame, a, c)) else .()
+    placeBlocks(source, region, a, c, gradedBlocks(source, here, frame, a, c, coarse))
 }
 
 /** Whether something may write to column ([i], [k]): the sides of a body stay as they are. */
@@ -514,7 +575,8 @@ test scope {
 test "a road in a cut and on a bank has its bed, and banks at their slope" {
     fin land = startingField(256, 128, 256, 1.0, bottom: false)
     fin frame = uprightFrame()
-    for height in [-9.0 as Double, 9.0 as Double] {
+    // The last one so deep that whole blocks of earth become air.
+    for height in [-9.0 as Double, 9.0 as Double, -34.0 as Double] {
         fin cut = gradedAll(land, groundWith(roadAlong(height, -100.0, 100.0)), frame)
         for x: Int in -80..80 {
             for z: Int in -5..5 {
@@ -529,7 +591,7 @@ test "a road in a cut and on a bank has its bed, and banks at their slope" {
             fin wanted = height - 0.05 + ((z as Double) - 6.5) * rise
             assert magnitude(bank - wanted) < 0.12 panic "${z} m beside it the bank is at ${bank}, not ${wanted}"
         }
-        assert magnitude(surfaceUnder(cut, 0.0, 40.0, 40.0)) < 0.001 panic "The land beyond the bank moved"
+        assert magnitude(surfaceUnder(cut, 0.0, 40.0, 100.0)) < 0.001 panic "The land beyond the bank moved"
     }
 }
 

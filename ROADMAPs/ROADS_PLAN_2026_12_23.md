@@ -8,7 +8,7 @@ only land new work is built on, in place of the heightfield this plan first prop
 [plan of 24 November](WATER_ROADS_VEGETATION_PLAN_2026_11_24.md) and answers the open items of the
 [road roadmap](0.1/roads/README.md). Steps of the stages done:
 [stage 0](ROADS_STAGE_0_GROUND_2026_12_24.md), [stage 1](ROADS_STAGE_1_LANDSCAPE_2026_12_24.md),
-[stage 2](ROADS_STAGE_2_DECALS_LIGHTS_2026_12_26.md).
+[stage 2](ROADS_STAGE_2_DECALS_LIGHTS_2026_12_26.md), [stage 3](ROADS_STAGE_3_NETWORK_2026_12_28.md).
 
 ## Goal
 
@@ -103,7 +103,7 @@ reads `engine.scene.cells`: it does not know roads, and roads do not know it.
 | | `BridgeStyle`, `TunnelStyle`, `RoadBanking`, `SpeedLimit`, `RoadWear` | Only where they differ from the type |
 | A child of either | `HeightPin`, `LaneLink`, `RoadMarking`, `RoadSign`, `SignalHead`, `StreetProp`, `TransitStop`, `Crosswalk` | One thing set by hand, and its place: `OnRoad` with metres along, metres aside, height and turn |
 
-- **A road type** is a file, `.azroad`: an ordered list of strips from left to right, each with its use, width,
+- **A road type** is an `.azon` file: an ordered list of strips from left to right, each with its use, width,
   direction, height, surface, edge marking, and what is attached. Streets share it; changing it changes them all. The
   plan of November had a child entity for each lane; ten thousand segments would have carried the same lanes ten
   thousand times.
@@ -348,9 +348,11 @@ the same. From stage 3 on, so is a world loaded cell by cell, in several orders,
 - [x] **2. Decals and lights** (2026-12-26, [evidence](ROADS_STAGE_2_DECALS_LIGHTS_2026_12_26.md#evidence)).
   `azora-decals` with both kinds, fading, limits, a tool to place them; lights and decals by cell; instances. *Usable:
   decals on anything, streets full of lamps.*
-- [ ] **3. The network.** Nodes, segments, types, curves, curbs and sidewalks, contact, lanes, old scenes, local rebuild;
-  the panel, straight, curve, free, grid and parallel, snapping, height, undo; the cross-section editor. Saved and loaded by cell, drawn
-  across cells. *Usable: draw any street.*
+- [x] **3. The network** (2026-12-29, [evidence](ROADS_STAGE_3_NETWORK_2026_12_28.md#evidence)). Nodes, segments, types,
+  curves, curbs and sidewalks, contact, lanes, old scenes, local rebuild; the panel, straight, curve, free, grid and
+  parallel, snapping, height, undo; the cross-section editor. Saved and loaded by cell, drawn across cells. The main
+  thread still does more than 2 ms in a frame after an edit (3.5 in the middle, 7.2 at most). *Usable: draw any
+  street.*
 - [ ] **4. Intersections.** The solver, corners, islands, turn lanes, tapers, merges, roundabouts, movements, the lane
   connection editor. Intersections on the edge of a cell; the lanes of the whole world; generated worlds make the network.
   *Usable: a street network that is driven by the traffic of today.*

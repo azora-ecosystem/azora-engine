@@ -351,8 +351,7 @@ func layDecals(app: App!, world: World!, settings: DecalSettings&): MarkMesh {
             decal.repeatZ, decal.fadeDistance * settings.distance)
         for layer in ground.layers {
             fin area: GroundArea = .(place.m03 - wide, place.m23 - deep, place.m03 + wide, place.m23 + deep)
-            for t in groundNear(layer.paving.grid, area) {
-                fin triangle = layer.paving.triangles[t].&
+            for triangle in pavingNear(layer.paving, area) {
                 if triangle.material == 0 && pavedNormal(triangle).dot(up) >= steepest * up.length
                     then mesh.layInBox(triangle, inverse, look)
             }

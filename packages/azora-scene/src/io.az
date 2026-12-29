@@ -113,6 +113,14 @@ func azonMember(members: String, name: String, value: String): String {
     return if stringLength(members) == 0 then entry else "${members}, ${entry}"
 }
 
+/** [values] as an AZON array, to the sixth decimal. */
+func realsAzon(values: Array<Double>&): String {
+    var text = "["
+    for i: Int in 0..<values.size then text += if i == 0 then formatDecimal(values[i], 6)
+        else ", ${formatDecimal(values[i], 6)}"
+    return text + "]"
+}
+
 /** Every inspectable component [entity] carries, as one AZON object. */
 func componentsAzon(world: World!, entity: Entity): String {
     var members = ""
@@ -141,6 +149,10 @@ func componentsAzon(world: World!, entity: Entity): String {
                     }
                     inline if f.typeName == "Vec3" {
                         fields = azonMember(fields, f.name, "[${formatDecimal(value.${f.name}.x, 6)}, ${formatDecimal(value.${f.name}.y, 6)}, ${formatDecimal(value.${f.name}.z, 6)}]")
+                    }
+                    // An array that is saved is one of Double: reflection does not tell what it holds.
+                    inline if f.typeName == "Array" {
+                        fields = azonMember(fields, f.name, realsAzon(value.${f.name}))
                     }
                     inline if f.typeName == "Rgba" {
                         fields = azonMember(fields, f.name, "[${formatDecimal(value.${f.name}.r, 4)}, ${formatDecimal(value.${f.name}.g, 4)}, ${formatDecimal(value.${f.name}.b, 4)}, ${formatDecimal(value.${f.name}.a, 4)}]")
@@ -176,19 +188,25 @@ func writeScene(world: World!): String {
         if sceneEntity(world, id) then count = count + 1
         id++
     }
-    var entities = ""
+    var records: Array<String> = []
     id = 0
     while id < world.entityCount {
         if sceneEntity(world, id) {
             fin entity = world.entityAt(id)
             fin above = world.getParent(entity)
             fin parent = if above.isValid then positions[above.id] else -1
-            fin record = "{\"parent\": ${parent}, \"components\": ${componentsAzon(world, entity)}}"
-            entities = if stringLength(entities) == 0 then record else { "${entities},\n    ${record}" }
+            records.add("{\"parent\": ${parent}, \"components\": ${componentsAzon(world, entity)}}")
         }
         id++
     }
-    return "{\"format\": \"azora-scene\", \"version\": 2, \"entities\": [\n    ${entities}\n]}\n"
+    return sceneText(records)
+}
+
+/** The text of a scene that has [records], each an entity's AZON object, one on a line. */
+func sceneText(records: Array<String>&): String {
+    var text = "{\"format\": \"azora-scene\", \"version\": 2, \"entities\": [\n    "
+    for i: Int in 0..<records.size then text += if i == 0 then records[i] else ",\n    ${records[i]}"
+    return text + "\n]}\n"
 }
 
 // ── Reading ─────────────────────────────────────────────────────────────
@@ -203,6 +221,16 @@ func memberIndex(fields: List<SerialField>&, name: String): Int {
 
 /** [value] as a number, or [fallback] when it is not one. */
 func serialNumberOr(value: SerialValue&, fallback: Double): Double = serialAsReal(value) catch fallback
+
+/** The numbers of the array [value]; none where it is no array. */
+func serialReals(value: SerialValue&): Array<Double> {
+    var numbers: Array<Double> = []
+    when value {
+        .Array(elements) { for i: Int in 0..<elements.size then numbers.add(serialNumberOr(elements[i], 0.0)) }
+        else { }
+    }
+    return take numbers
+}
 
 /** Element [index] of the array [value] as a number, or [fallback]. */
 func serialElementOr(value: SerialValue&, index: Int, fallback: Double): Double {
@@ -271,6 +299,9 @@ func readComponents(world: World!, entity: Entity, components: List<SerialField>
                                     value.${f.name}.y = serialElementOr(fields[slot].value, 1, value.${f.name}.y)
                                     value.${f.name}.z = serialElementOr(fields[slot].value, 2, value.${f.name}.z)
                                 }
+                                inline if f.typeName == "Array" {
+                                    value.${f.name} = serialReals(fields[slot].value)
+                                }
                                 inline if f.typeName == "Rgba" {
                                     value.${f.name}.r = serialElementOr(fields[slot].value, 0, value.${f.name}.r)
                                     value.${f.name}.g = serialElementOr(fields[slot].value, 1, value.${f.name}.g)
@@ -291,6 +322,17 @@ func readComponents(world: World!, entity: Entity, components: List<SerialField>
             fin encoded = encodeSerialValue(component.value, serializerOptions()) catch ""
             if encoded != "" then setExternalComponent(world, entity, component.name, encoded)
         }
+    }
+}
+
+/** Gives [entity] exactly the components in the AZON object [text], as [componentsAzon] writes them. */
+func setComponents(world: World!, entity: Entity, text: String) {
+    storageRemove<ExternalSceneComponents>(ensureStorage(world), entity)
+    inline for C in reflect<*>.withAnnot<Inspectable> { storageRemove<C>(ensureStorage(world), entity) }
+    fin root = decodeSerialValue(text, serializerOptions()) catch SerialValue.Null
+    when root {
+        .Object(fields) then readComponents(world, entity, fields)
+        else { }
     }
 }
 

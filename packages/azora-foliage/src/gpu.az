@@ -359,12 +359,15 @@ func<L: FoliageLand> populateFoliage(tile: FoliageTile!, device: Long, id: Int, 
         fin place = land.foliagePlace(tile.form,x,z)
         if !place.found || foliageSlope(place,grid,model) > steepest then continue
         fin world = foliageTransform(model,x,place.height,z)
-        if groundCovered(ground,world.x,world.y,world.z,kind.roadMargin) then continue
+        fin stands = plantPlace(ground,world.x,world.y,world.z,kind.roadMargin)
+        // On a green strip it stands as high as the strip, which only a plant that comes with its height can.
+        if !stands.grows || (stands.raised && follows) then continue
+        fin local = if stands.raised then place.height+(stands.height-world.y)/model.m11 else place.height
         fin scale = result.height*kind.height*(0.68+variance*0.64)
         fin offset = (count as Long)*16
         azPokeF32(bytes,offset,x)
         azPokeF32(bytes,offset+4,z)
-        azPokeF32(bytes,offset+8,if follows then scale else place.height)
+        azPokeF32(bytes,offset+8,if follows then scale else local)
         azPokeF32(bytes,offset+12,if follows then turn else foliagePacked(scale,turn))
         count++
     }

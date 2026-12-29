@@ -1,0 +1,885 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0.
+ */
+
+/**
+ * The network as a plan to draw on.
+ *
+ * A [RoadSketch] is a copy of the world's nodes and streets that knows nothing of entities. Everything somebody can do
+ * to roads is one of its functions: [RoadSketch.draw] a street, [RoadSketch.split] one, [RoadSketch.bend],
+ * [RoadSketch.moveNode], [RoadSketch.retype], [RoadSketch.remove]. Where a street that is new, or was moved, crosses
+ * another at the same height, both are split and meet in a node; where it passes well above or below, neither is.
+ *
+ * It remembers what it changed. [RoadSketch.rollBack] undoes all of it, so that whoever drags something begins anew
+ * with every movement of the pointer, and `engine.roads.edit` makes the world like it, or keeps it as an edit.
+ */
+module engine.roads.sketch
+
+import std.container.map
+import std.math
+import std.traits::{Copy, Clone}
+import engine.core
+import engine.ecs
+import engine.math
+import engine.scene.ground
+import engine.roads.curve
+import engine.roads.network
+import engine.roads.solve
+import engine.roads.types
+
+/** Room for whoever drives below a bridge, in metres: streets that cross with less between them meet in a node. */
+inline fin headroom: Double = 4.5
+
+/** A crossing nearer than this to a node, beside what the streets take up themselves, is at that node. */
+inline fin nodeRoom: Double = 4.0
+
+/** Streets that turn less than this into each other, in radians, are one line, and stay it when one of them is bent. */
+inline fin evenTurn: Double = 0.05
+
+pack SketchNode derives Clone {
+    var key: String = ""
+    var place: Vec3 = .(0.0, 0.0, 0.0)
+    /** Whether it is in the world; of one in a square that is not there only the place is known. */
+    var here: Bool = true
+    var gone: Bool = false
+}
+
+pack SketchStreet derives Clone {
+    var key: String = ""
+    /** Its nodes in [RoadSketch.nodes]. */
+    var start: Int = -1
+    var end: Int = -1
+    var type: String = ""
+    var form: RoadForm = .Automatic
+    var startHandle: PlanPoint = .()
+    var endHandle: PlanPoint = .()
+    /** What follows from them. */
+    var curve: RoadCurve = .()
+    var measure: CurveMeasure = .([0.0])
+    var heights: RoadHeights = .()
+    /** From its middle to its edges. */
+    var half: Double = 0.0
+    var gone: Bool = false
+}
+
+/** Where a street is to begin or end: at a node, on a street, which is split there, or in the open. */
+pack SketchEnd derives Clone {
+    var place: Vec3 = .(0.0, 0.0, 0.0)
+    var node: Int = -1
+    var street: Int = -1
+    /** Where on that street: see [RoadCurve.pointAt]. */
+    var part: Double = 0.0
+}
+
+/** Where a street meets others. */
+pack StreetMeet derives (Copy, Clone) {
+    var part: Double = 0.0
+    var at: PlanPoint = .()
+    /** The node that is there already, or -1. */
+    var node: Int = -1
+}
+
+pack RoadSketch {
+    var nodes: Array<SketchNode> = []
+    var streets: Array<SketchStreet> = []
+    /** How many of each there were before anything was done, and those of them that are not as they were. */
+    var nodesFirst: Int = 0
+    var streetsFirst: Int = 0
+    var nodesBefore: HashMap<Int, SketchNode> = .()
+    var streetsBefore: HashMap<Int, SketchStreet> = .()
+    /** The names of what is new, in order: what is drawn again after [rollBack] is called the same. */
+    var keys: Array<String> = []
+    var keysUsed: Int = 0
+}
+
+/** The streets of [world] as they are, those too that were added a moment ago. */
+func sketchOf(world: World!): RoadSketch {
+    planRoads(world)
+    var sketch: RoadSketch = .()
+    if !hasResource<RoadNet>(world) then return take sketch
+    fin net = borrowResource<RoadNet>(world)
+    let types = roadTypes(world)
+    var at: Array<Int> = []
+    var absent: HashMap<String, Int> = .()
+    for node in net.nodes {
+        at.add(if node.holders.size > 0 then sketch.nodes.size else -1)
+        if node.holders.size > 0 then sketch.nodes.add(SketchNode(node.key, node.place.clone()))
+    }
+    for segment in net.segments {
+        if segment.holders.size == 0 || !segment.first.known || !segment.last.known then continue
+        var ends: Array<Int> = []
+        for side: Int in 0..1 {
+            fin node = if side == 0 then segment.startNode else segment.endNode
+            fin key = if side == 0 then segment.start else segment.end
+            fin end = segment.endAt(side == 1)
+            if node >= 0 then ends.add(at[node])
+            else if absent.containsKey(key) then ends.add(absent.getOrDefault(key, -1))
+            else {
+                ends.add(sketch.nodes.size)
+                absent.put(key, sketch.nodes.size)
+                sketch.nodes.add(SketchNode(key, .(end.x, end.y, end.z), here: false))
+            }
+        }
+        sketch.streets.add(SketchStreet(segment.key, ends[0], ends[1], segment.type, segment.form, segment.startHandle,
+            segment.endHandle, segment.curve, segment.measure.clone(), segment.heights.clone(),
+            types.known[segment.typeRow].type.width * 0.5))
+    }
+    sketch.begin()
+    return take sketch
+}
+
+// ── What was changed ────────────────────────────────────────────────────
+
+impl RoadSketch {
+    /** Takes everything as it is now for what [rollBack] goes back to. */
+    func !.begin() {
+        self.nodesFirst = self.nodes.size
+        self.streetsFirst = self.streets.size
+        self.nodesBefore = .()
+        self.streetsBefore = .()
+        self.keys = []
+        self.keysUsed = 0
+    }
+
+    /** Undoes whatever was done since [begin]. */
+    func !.rollBack() {
+        while self.nodes.size > self.nodesFirst then self.nodes.removeLast()
+        while self.streets.size > self.streetsFirst then self.streets.removeLast()
+        for i: Int in 0..<self.nodesFirst
+            then if self.nodesBefore.containsKey(i) then self.nodes[i] = self.nodesBefore.getOrDefault(i, .()).clone()
+        for i: Int in 0..<self.streetsFirst then if self.streetsBefore.containsKey(i)
+            then self.streets[i] = self.streetsBefore.getOrDefault(i, .()).clone()
+        self.nodesBefore = .()
+        self.streetsBefore = .()
+        self.keysUsed = 0
+    }
+
+    /** Whether anything is not as it was. */
+    prop &.changed: Bool = self.nodes.size > self.nodesFirst || self.streets.size > self.streetsFirst ||
+        self.nodesBefore.size > 0 || self.streetsBefore.size > 0
+
+    func &.nodeChanged(i: Int): Bool = i >= self.nodesFirst || self.nodesBefore.containsKey(i)
+    func &.streetChanged(i: Int): Bool = i >= self.streetsFirst || self.streetsBefore.containsKey(i)
+
+    /** Node [i], to be changed. */
+    func !.node(i: Int): SketchNode! {
+        if i < self.nodesFirst && !self.nodesBefore.containsKey(i) then self.nodesBefore.put(i, self.nodes[i].clone())
+        return self.nodes[i]
+    }
+
+    /** Street [i], to be changed; [shape] it afterwards. */
+    func !.street(i: Int): SketchStreet! {
+        if i < self.streetsFirst && !self.streetsBefore.containsKey(i)
+            then self.streetsBefore.put(i, self.streets[i].clone())
+        return self.streets[i]
+    }
+
+    func !.newKey(): String {
+        if self.keysUsed == self.keys.size then self.keys.add(roadKey())
+        self.keysUsed++
+        return self.keys[self.keysUsed - 1]
+    }
+
+    func !.addNode(place: Vec3): Int {
+        self.nodes.add(SketchNode(self.newKey(), asPlace(place)))
+        return self.nodes.size - 1
+    }
+
+    /** [street] with its curve and its heights, between its nodes as they are. */
+    func &.shaped(world: World!, street: SketchStreet): SketchStreet {
+        var shaped = take street
+        fin start = self.nodes[shaped.start].place.&
+        fin end = self.nodes[shaped.end].place.&
+        shaped.curve = streetCurve(.(start.x, start.z), shaped.startHandle, shaped.endHandle, .(end.x, end.z))
+        shaped.measure = measured(shaped.curve)
+        shaped.half = halfWidth(world, shaped.type)
+        var below: LandBelow = .()
+        fin land = landAlong(world, shaped.curve, shaped.measure, below)
+        shaped.heights = solveHeights(shaped.measure.length, .(start.y), .(end.y), land, shaped.form)
+        return take shaped
+    }
+
+    func !.shape(world: World!, i: Int) {
+        self.street(i)
+        self.streets[i] = self.shaped(world, self.streets[i].clone())
+    }
+
+    /** Adds a street from node [start] to node [end]; without handles it is straight. */
+    func !.addStreet(world: World!, start: Int, end: Int, startHandle: PlanPoint, endHandle: PlanPoint, type: String,
+        form: RoadForm): Int {
+        var street: SketchStreet = .(self.newKey(), start, end, type, form, settledPlace(startHandle),
+            settledPlace(endHandle))
+        self.streets.add(self.shaped(world, take street))
+        return self.streets.size - 1
+    }
+
+    /** The node at [place], where two would lie on each other; a new one if there is none. */
+    func !.nodeOn(place: Vec3): Int {
+        fin near = self.nodeAt(.(place.x, place.z), 1.0)
+        return if near >= 0 && absValue(self.nodes[near].place.y - place.y) < headroom then near
+            else self.addNode(take place)
+    }
+
+    // ── Finding ─────────────────────────────────────────────────────────
+
+    /** The streets that begin or end at node [i]. */
+    func &.arms(i: Int): Array<Int> {
+        var arms: Array<Int> = []
+        for k: Int in 0..<self.streets.size {
+            fin street = self.streets[k].&
+            if !street.gone && (street.start == i || street.end == i) then arms.add(k)
+        }
+        return take arms
+    }
+
+    func &.nodeOf(key: String): Int {
+        for i: Int in 0..<self.nodes.size then if self.nodes[i].key == key && !self.nodes[i].gone then return i
+        return -1
+    }
+
+    func &.streetOf(key: String): Int {
+        for i: Int in 0..<self.streets.size then if self.streets[i].key == key && !self.streets[i].gone then return i
+        return -1
+    }
+
+    /** The node nearest to [at] within [reach], but for node [apart]; -1 for none. */
+    func &.nodeAt(at: PlanPoint, reach: Double, apart: Int = -1): Int {
+        var best = -1
+        var nearest = reach
+        for i: Int in 0..<self.nodes.size {
+            fin node = self.nodes[i].&
+            if node.gone || !node.here || i == apart then continue
+            fin away = at.distanceTo(.(node.place.x, node.place.z))
+            if away > nearest then continue
+            nearest = away
+            best = i
+        }
+        return best
+    }
+
+    /**
+     * The street nearest to [at] whose middle is within [reach], or whose pavement is there, but for those of node
+     * [apart]; its street is -1 for none.
+     */
+    func &.streetAt(at: PlanPoint, reach: Double, apart: Int = -1): SketchEnd {
+        var best: SketchEnd = .()
+        var nearest: Double = 1.0e30
+        for i: Int in 0..<self.streets.size {
+            fin street = self.streets[i].&
+            if street.gone || (apart >= 0 && (street.start == apart || street.end == apart)) then continue
+            fin most = max(reach, street.half)
+            if !withinReach(street.curve, at, most) then continue
+            fin there = street.curve.nearest(at)
+            if there.away > most || there.away >= nearest then continue
+            nearest = there.away
+            best = .(self.placeOn(i, there.part), street: i, part: there.part)
+        }
+        return take best
+    }
+
+    /** Where street [i] is at [part] of its curve. */
+    func &.placeOn(i: Int, part: Double): Vec3 {
+        fin street = self.streets[i].&
+        fin at = street.curve.pointAt(part)
+        return .(at.x, street.heights.heightAt(street.curve.distanceTo(street.measure, part)), at.z)
+    }
+
+    /** The way street [i] leaves node [node]. */
+    func &.wayFrom(i: Int, node: Int): PlanPoint {
+        fin street = self.streets[i].&
+        return if street.start == node then street.curve.wayAt(0.0) else street.curve.wayAt(1.0).scaled(-1.0)
+    }
+
+    /** The other street at node [node] if only two meet there and go evenly on into each other; -1 for none. */
+    func &.goesOnFrom(i: Int, node: Int): Int {
+        fin arms = self.arms(node)
+        if arms.size != 2 then return -1
+        fin other = if arms[0] == i then arms[1] else arms[0]
+        if other == i then return -1
+        fin way = self.wayFrom(i, node)
+        fin on = self.wayFrom(other, node).scaled(-1.0)
+        return if absValue(atan2(way.cross(on), way.dot(on))) < evenTurn then other else -1
+    }
+
+    /** Street [i] with all that it goes evenly on into, on both sides, up to the next crossing or end. */
+    func &.runOf(i: Int): Array<Int> {
+        var run: Array<Int> = [i]
+        for last in [true, false] {
+            var here = i
+            var node = if last then self.streets[i].end else self.streets[i].start
+            while true {
+                fin next = self.goesOnFrom(here, node)
+                if next < 0 || run.contains(next) then break
+                run.add(next)
+                node = if self.streets[next].start == node then self.streets[next].end else self.streets[next].start
+                here = next
+            }
+        }
+        return take run
+    }
+}
+
+/** From the middle of a street of [type] to its edges, in metres. */
+func halfWidth(world: World!, type: String): Double {
+    // Asked first, because a type that nobody used yet is only then in the list.
+    fin row = roadTypeRow(world, type)
+    return roadTypes(world).known[row].type.width * 0.5
+}
+
+/** Whether [at] can be within [reach] of [curve]: which lies within the box around its four points. */
+func withinReach(curve: RoadCurve&, at: PlanPoint, reach: Double): Bool =
+    at.x >= min(min(curve.start.x, curve.first.x), min(curve.second.x, curve.end.x)) - reach &&
+    at.x <= max(max(curve.start.x, curve.first.x), max(curve.second.x, curve.end.x)) + reach &&
+    at.z >= min(min(curve.start.z, curve.first.z), min(curve.second.z, curve.end.z)) - reach &&
+    at.z <= max(max(curve.start.z, curve.first.z), max(curve.second.z, curve.end.z)) + reach
+
+/** Whether the boxes around two curves touch. */
+func nearEachOther(a: RoadCurve&, b: RoadCurve&, reach: Double): Bool {
+    fin low: PlanPoint = .(min(min(a.start.x, a.first.x), min(a.second.x, a.end.x)),
+        min(min(a.start.z, a.first.z), min(a.second.z, a.end.z)))
+    fin high: PlanPoint = .(max(max(a.start.x, a.first.x), max(a.second.x, a.end.x)),
+        max(max(a.start.z, a.first.z), max(a.second.z, a.end.z)))
+    return max(max(b.start.x, b.first.x), max(b.second.x, b.end.x)) >= low.x - reach &&
+        min(min(b.start.x, b.first.x), min(b.second.x, b.end.x)) <= high.x + reach &&
+        max(max(b.start.z, b.first.z), max(b.second.z, b.end.z)) >= low.z - reach &&
+        min(min(b.start.z, b.first.z), min(b.second.z, b.end.z)) <= high.z + reach
+}
+
+// ── Doing ───────────────────────────────────────────────────────────────
+
+impl RoadSketch {
+    /** The node at [end]: the one it names, one that splits its street there, or a new one. */
+    func !.nodeFor(world: World!, end: SketchEnd&): Int {
+        if end.node >= 0 then return end.node
+        if end.street < 0 then return self.nodeOn(end.place.clone())
+        // It may have been split since: by the other end of the same street.
+        fin at: PlanPoint = .(end.place.x, end.place.z)
+        var street = end.street
+        if self.streets[street].gone || self.streets[street].curve.nearest(at).away > 0.5
+            then street = self.streetAt(at, 0.5).street
+        if street < 0 then return self.nodeOn(end.place.clone())
+        return self.split(world, street, self.streets[street].curve.nearest(at).part)
+    }
+
+    /**
+     * Splits street [i] at [part] of its curve, and answers with the node there. What was before it keeps the key. Near
+     * one of its ends it is the node of that end.
+     */
+    func !.split(world: World!, i: Int, part: Double): Int {
+        fin old = self.streets[i].clone()
+        fin along = old.curve.distanceTo(old.measure, part)
+        fin room = min(old.half + nodeRoom, old.measure.length * 0.25)
+        if along < room && self.nodes[old.start].here then return old.start
+        if old.measure.length - along < room && self.nodes[old.end].here then return old.end
+        fin node = self.nodeOn(self.placeOn(i, part))
+        if node != old.start && node != old.end then self.divide(world, i, part, node)
+        return node
+    }
+
+    /**
+     * Ends street [i] at [node], near [part] of its curve, and has another go on from there: the one it answers with.
+     */
+    func !.divide(world: World!, i: Int, part: Double, node: Int): Int {
+        fin old = self.streets[i].clone()
+        fin before = old.curve.before(part)
+        fin after = old.curve.after(part)
+        // A straight one stays straight when somebody moves its nodes.
+        fin bent = old.startHandle.length > 0.001 || old.endHandle.length > 0.001
+        fin none: PlanPoint = .()
+        let first = self.street(i).!
+        first.end = node
+        first.startHandle = if bent then settledPlace(before.first.minus(before.start)) else none
+        first.endHandle = if bent then settledPlace(before.second.minus(before.end)) else none
+        self.shape(world, i)
+        return self.addStreet(world, node, old.end, if bent then after.first.minus(after.start) else none,
+            if bent then after.second.minus(after.end) else none, old.type, old.form)
+    }
+
+    /**
+     * Draws a street along [curve] from [from] to [to], and has it meet whatever it crosses. Answers with its pieces.
+     */
+    func !.draw(world: World!, from: SketchEnd&, to: SketchEnd&, curve: RoadCurve, type: String,
+        form: RoadForm = .Automatic): Array<Int> {
+        fin start = self.nodeFor(world, from)
+        fin end = self.nodeFor(world, to)
+        if start == end then return []
+        fin none: PlanPoint = .()
+        fin straight = straightness(curve) < 0.001
+        fin street = self.addStreet(world, start, end, if straight then none else curve.first.minus(curve.start),
+            if straight then none else curve.second.minus(curve.end), type, form)
+        return self.meet(world, street)
+    }
+
+    /** Has street [i] meet whatever it crosses at its height; answers with the pieces it is then. */
+    func !.meet(world: World!, i: Int): Array<Int> {
+        fin meets = self.meetsOf(i)
+        var pieces: Array<Int> = [i]
+        var here = i
+        // A street that goes on along another would come back to nodes it has been at.
+        var been: Array<Int> = [self.streets[i].start, self.streets[i].end]
+        for meet in meets {
+            var node = meet.node
+            if node < 0 {
+                fin other = self.otherAt(meet.at, i, pieces)
+                if other.street < 0 then continue
+                node = self.split(world, other.street, other.part)
+            }
+            if been.contains(node) then continue
+            fin there = self.streets[here].curve.nearest(meet.at)
+            if there.part <= 0.0 || there.part >= 1.0 then continue
+            here = self.divide(world, here, there.part, node)
+            pieces.add(here)
+            been.add(node)
+        }
+        return take pieces
+    }
+
+    /** The street that [at] is on, but for [i] and [pieces]. */
+    func &.otherAt(at: PlanPoint, i: Int, pieces: Array<Int>&): SketchEnd {
+        var best: SketchEnd = .()
+        var nearest: Double = 0.5
+        for k: Int in 0..<self.streets.size {
+            if self.streets[k].gone || k == i || pieces.contains(k) || !withinReach(self.streets[k].curve, at, nearest)
+                then continue
+            fin there = self.streets[k].curve.nearest(at)
+            if there.away > nearest then continue
+            nearest = there.away
+            best = .(street: k, part: there.part)
+        }
+        return take best
+    }
+
+    /** Where street [i] meets others, or nodes, at its height, from its start to its end. */
+    func &.meetsOf(i: Int): Array<StreetMeet> {
+        fin mine = self.streets[i].&
+        var meets: Array<StreetMeet> = []
+        for k: Int in 0..<self.streets.size {
+            fin other = self.streets[k].&
+            if k == i || other.gone || !nearEachOther(mine.curve, other.curve, 0.0) then continue
+            fin found = crossings(mine.curve, other.curve)
+            for n: Int in 0..<found.size / 2 {
+                fin part = found[n * 2]
+                fin on = self.placeOn(k, found[n * 2 + 1])
+                if absValue(self.placeOn(i, part).y - on.y) >= headroom then continue
+                fin at: PlanPoint = .(on.x, on.z)
+                // As near as that to where the other ends, it is there that they meet.
+                var node = -1
+                for end in [other.start, other.end] {
+                    fin place = self.nodes[end].place.&
+                    if self.nodes[end].here && at.distanceTo(.(place.x, place.z)) < mine.half + other.half + nodeRoom
+                        then node = end
+                }
+                addMeet(meets, StreetMeet(part, at, node))
+            }
+        }
+        // An end that no street of its own crosses is met as well, if it lies on the way.
+        for n: Int in 0..<self.nodes.size {
+            fin node = self.nodes[n].&
+            if node.gone || !node.here || n == mine.start || n == mine.end then continue
+            fin at: PlanPoint = .(node.place.x, node.place.z)
+            if !withinReach(mine.curve, at, mine.half) then continue
+            fin there = mine.curve.nearest(at)
+            if there.away > mine.half || there.part <= 0.0 || there.part >= 1.0 ||
+                absValue(self.placeOn(i, there.part).y - node.place.y) >= headroom then continue
+            addMeet(meets, StreetMeet(there.part, at, n))
+        }
+        return take meets
+    }
+
+    /** Takes [streets] away, and the nodes nothing is at any more. Two halves that are left become one street again. */
+    func !.remove(world: World!, streets: Array<Int>&) {
+        var ends: Array<Int> = []
+        for i in streets {
+            if self.streets[i].gone then continue
+            self.street(i).gone = true
+            for node in [self.streets[i].start, self.streets[i].end] then if !ends.contains(node) then ends.add(node)
+        }
+        for node in ends {
+            if self.arms(node).size == 0 then self.node(node).gone = true
+            else self.mend(world, node)
+        }
+    }
+
+    /** Makes the two streets at node [node] one, if that is what they would be without it. */
+    func !.mend(world: World!, node: Int): Bool {
+        if !self.nodes[node].here then return false
+        fin arms = self.arms(node)
+        if arms.size != 2 || arms[0] == arms[1] then return false
+        // From the one that ends here to the one that starts here.
+        fin turned = self.streets[arms[0]].start == node
+        fin a = if turned then arms[1] else arms[0]
+        fin b = if turned then arms[0] else arms[1]
+        fin first = self.streets[a].&
+        fin second = self.streets[b].&
+        if first.end != node || second.start != node || first.type != second.type || first.form != second.form ||
+            first.start == second.end then return false
+        fin whole = joined(first.curve, second.curve)
+        if whole.away > 0.1 then return false
+        fin none: PlanPoint = .()
+        fin straight = straightness(whole.curve) < 0.02
+        var street = first.clone()
+        street.end = second.end
+        street.startHandle = if straight then none else settledPlace(whole.curve.first.minus(whole.curve.start))
+        street.endHandle = if straight then none else settledPlace(whole.curve.second.minus(whole.curve.end))
+        fin one = self.shaped(world, take street)
+        fin place = self.nodes[node].place.clone()
+        fin along = one.curve.distanceTo(one.measure, one.curve.nearest(.(place.x, place.z)).part)
+        // It was held at another height there.
+        if absValue(one.heights.heightAt(along) - place.y) > 0.5 then return false
+        self.street(a)
+        self.streets[a] = one.clone()
+        self.street(b).gone = true
+        self.node(node).gone = true
+        return true
+    }
+
+    /**
+     * Moves node [i] to [to]. Its streets go with it, and meet what they then cross. On another node, or on a street,
+     * the two become one, which is the one it answers with.
+     */
+    func !.moveNode(world: World!, i: Int, to: SketchEnd&): Int {
+        fin target = if to.node == i then -1 else if to.node >= 0 || to.street >= 0 then self.nodeFor(world, to) else -1
+        fin place = if target >= 0 then self.nodes[target].place.clone() else asPlace(to.place)
+        fin arms = self.arms(i)
+        fin was = self.nodes[i].place.clone()
+        self.node(i).place = place.clone()
+        for arm in arms {
+            let street = self.street(arm).!
+            fin far = self.nodes[if street.start == i then street.end else street.start].place.&
+            // What pulls it does so as much as before, for its length.
+            fin before = max(was.distanceTo(far), 0.001)
+            fin longer = place.distanceTo(far) / before
+            street.startHandle = settledPlace(street.startHandle.scaled(longer))
+            street.endHandle = settledPlace(street.endHandle.scaled(longer))
+            if target < 0 then continue
+            if street.start == i then street.start = target
+            if street.end == i then street.end = target
+            if street.start == street.end then street.gone = true
+        }
+        if target >= 0 then self.node(i).gone = true
+        for arm in arms then if !self.streets[arm].gone then self.shape(world, arm)
+        for arm in arms then if !self.streets[arm].gone then self.meet(world, arm)
+        return if target >= 0 then target else i
+    }
+
+    /**
+     * Bends street [i] so that what was at [part] of it, as it is in [from], comes to [to]. Streets it goes evenly on
+     * into turn with it.
+     */
+    func !.bend(world: World!, i: Int, part: Double, to: PlanPoint) {
+        fin curve = self.streets[i].curve
+        fin at = clamp(part, 0.1, 0.9)
+        fin off = to.minus(curve.pointAt(at))
+        fin first = 3.0 * (1.0 - at) * (1.0 - at) * at
+        fin second = 3.0 * (1.0 - at) * at * at
+        fin whole = first * first + second * second
+        let street = self.street(i).!
+        street.startHandle = settledPlace(curve.first.plus(off, first / whole).minus(curve.start))
+        street.endHandle = settledPlace(curve.second.plus(off, second / whole).minus(curve.end))
+        self.shapeWith(world, i, [self.goesOnFrom(i, street.start), self.goesOnFrom(i, street.end)])
+    }
+
+    /**
+     * Pulls the handle at the start of street [i], or at its end if [last], to [to]. A street it goes evenly on into
+     * turns with it.
+     */
+    func !.pull(world: World!, i: Int, last: Bool, to: PlanPoint) {
+        fin curve = self.streets[i].curve
+        let street = self.street(i).!
+        fin others = [self.goesOnFrom(i, street.start), self.goesOnFrom(i, street.end)]
+        // One that was straight needs both, or it would not know how to arrive.
+        street.startHandle = settledPlace((if last then curve.first else to).minus(curve.start))
+        street.endHandle = settledPlace((if last then to else curve.second).minus(curve.end))
+        self.shapeWith(world, i, others)
+    }
+
+    /** Shapes street [i] anew, turns [others], that went on from its start and its end, with it, and has all meet. */
+    func !.shapeWith(world: World!, i: Int, others: Array<Int>&) {
+        fin start = self.streets[i].start
+        fin end = self.streets[i].end
+        self.shape(world, i)
+        for side: Int in 0..1 {
+            fin other = others[side]
+            if other < 0 || other == i then continue
+            fin node = if side == 0 then start else end
+            fin way = self.wayFrom(i, node).scaled(-1.0)
+            let next = self.street(other).!
+            fin curve = next.curve
+            fin from = next.start == node
+            fin handle = if from then next.startHandle else next.endHandle
+            fin long = if handle.length > 0.001 then handle.length else next.measure.length / 3.0
+            // The one that was straight needs both, or it would not know how to arrive.
+            if next.startHandle.length < 0.001 then next.startHandle = settledPlace(curve.first.minus(curve.start))
+            if next.endHandle.length < 0.001 then next.endHandle = settledPlace(curve.second.minus(curve.end))
+            if from then next.startHandle = settledPlace(way.scaled(long))
+            else next.endHandle = settledPlace(way.scaled(long))
+            self.shape(world, other)
+        }
+        self.meet(world, i)
+        for other in others then if other >= 0 && other != i then self.meet(world, other)
+    }
+
+    /** Has [streets] be of [type]. */
+    func !.retype(world: World!, streets: Array<Int>&, type: String) {
+        for i in streets {
+            if self.streets[i].type == type then continue
+            self.street(i).type = type
+            self.shape(world, i)
+        }
+    }
+
+    /** Has [streets] be bridges, tunnels, or what the land makes of them. */
+    func !.reform(world: World!, streets: Array<Int>&, form: RoadForm) {
+        for i in streets {
+            if self.streets[i].form == form then continue
+            self.street(i).form = form
+            self.shape(world, i)
+        }
+    }
+
+    /** Turns [streets] round: what was on the left is on the right, and a street of one way goes the other. */
+    func !.turnRound(world: World!, streets: Array<Int>&) {
+        for i in streets {
+            let street = self.street(i).!
+            fin start = street.start
+            fin startHandle = street.startHandle
+            street.start = street.end
+            street.end = start
+            street.startHandle = street.endHandle
+            street.endHandle = startHandle
+            self.shape(world, i)
+        }
+    }
+
+    /** Puts node [i] at [height]. */
+    func !.raise(world: World!, i: Int, height: Double) {
+        fin at = self.nodes[i].place.clone()
+        self.node(i).place = asPlace(.(at.x, height, at.z))
+        for arm in self.arms(i) then self.shape(world, arm)
+    }
+}
+
+/** Two curves that follow each other as one, and how far that is off them, in metres. */
+pack JoinedCurve derives (Copy, Clone) {
+    var curve: RoadCurve
+    var away: Double = 0.0
+}
+
+/** The curve that [a] and [b] are the halves of; far away where they are not of one. */
+func joined(a: RoadCurve&, b: RoadCurve&): JoinedCurve {
+    fin before = a.end.distanceTo(a.second)
+    fin after = b.start.distanceTo(b.first)
+    if before + after < 0.001 then return .(a.clone(), 1.0e30)
+    fin part = clamp(before / (before + after), 0.01, 0.99)
+    fin curve: RoadCurve = .(a.start, a.start.plus(a.first.minus(a.start), 1.0 / part),
+        b.end.plus(b.second.minus(b.end), 1.0 / (1.0 - part)), b.end)
+    var away: Double = 0.0
+    for i: Int in 1..15 {
+        fin at: Double = (i as Double) / 16.0
+        fin there = if at < part then a.pointAt(at / part) else b.pointAt((at - part) / (1.0 - part))
+        away = max(away, curve.pointAt(at).distanceTo(there))
+    }
+    return .(curve, away)
+}
+
+/** How far [curve] is off the straight line between its ends, in metres. */
+func straightness(curve: RoadCurve&): Double {
+    fin chord = curve.end.minus(curve.start)
+    fin long = chord.length
+    if long < 0.001 then return max(curve.first.distanceTo(curve.start), curve.second.distanceTo(curve.start))
+    return max(absValue(chord.cross(curve.first.minus(curve.start))),
+        absValue(chord.cross(curve.second.minus(curve.start)))) / long
+}
+
+/** Adds [meet] in the order along the street, unless the same node is met already. */
+func addMeet(meets: Array<StreetMeet>!, meet: StreetMeet) {
+    for one in meets then if (meet.node >= 0 && one.node == meet.node) || (meet.node < 0 && one.node < 0 &&
+        one.at.distanceTo(meet.at) < 0.5) then return
+    var at = meets.size
+    while at > 0 && meets[at - 1].part > meet.part then at--
+    meets.insert(at, meet)
+}
+
+// ── Many at once ────────────────────────────────────────────────────────
+
+impl RoadSketch {
+    /**
+     * Draws a grid from [from]: [columns] blocks of [along] one way and [rows] of [across] the other. Its corners are
+     * the nodes and streets that are there already, where there are some.
+     */
+    func !.drawGrid(world: World!, from: SketchEnd&, along: PlanPoint, across: PlanPoint, columns: Int, rows: Int,
+        type: String): Array<Int> {
+        fin half = halfWidth(world, type)
+        var corners: Array<Int> = []
+        for row: Int in 0..(rows) {
+            for column: Int in 0..(columns) {
+                fin at = PlanPoint(from.place.x, from.place.z).plus(along, column as Double).plus(across, row as Double)
+                fin first = row == 0 && column == 0
+                corners.add(self.nodeFor(world, if first then from.clone()
+                    else self.endAt(world, at, half, from.place.y)))
+            }
+        }
+        var streets: Array<Int> = []
+        for row: Int in 0..(rows) {
+            for column: Int in 0..(columns) {
+                fin here = corners[row * (columns + 1) + column]
+                if column < columns
+                    then self.drawBetween(world, here, corners[row * (columns + 1) + column + 1], type, streets)
+                if row < rows
+                    then self.drawBetween(world, here, corners[(row + 1) * (columns + 1) + column], type, streets)
+            }
+        }
+        return take streets
+    }
+
+    /** What is at [at] for a street [half] as wide: a node, a street, or the land; [otherwise] high without any. */
+    func &.endAt(world: World!, at: PlanPoint, half: Double, otherwise: Double): SketchEnd {
+        fin node = self.nodeAt(at, half + nodeRoom)
+        if node >= 0 then return .(self.nodes[node].place.clone(), node)
+        fin on = self.streetAt(at, half)
+        if on.street >= 0 then return on
+        fin land = naturalLand(world, at.x, at.z)
+        return .(.(at.x, if land.found then land.height else otherwise, at.z))
+    }
+
+    /** A straight street from node [start] to node [end], unless there is one. */
+    func !.drawBetween(world: World!, start: Int, end: Int, type: String, streets: Array<Int>!) {
+        if start == end then return
+        for arm in self.arms(start) {
+            fin street = self.streets[arm].&
+            if (street.start == end || street.end == end) && straightness(street.curve) < street.half then return
+        }
+        fin street = self.addStreet(world, start, end, .(), .(), type, .Automatic)
+        for piece in self.meet(world, street) then streets.add(piece)
+    }
+}
+
+exposed test scope {
+    /** Streets from place to place, given by x and z, on no land at all. */
+    func testSketch(world: World!, places: Array<Double>, streets: Array<Int>): RoadSketch {
+        keepRoadType(world, "street", testStreet())
+        for i: Int in 0..<places.size / 2 then testNode(world, "n${i}", places[i * 2], 5.0, places[i * 2 + 1])
+        for i: Int in 0..<streets.size / 2 then testRoad(world, "s${i}", "n${streets[i * 2]}", "n${streets[i * 2 + 1]}")
+        return sketchOf(world)
+    }
+
+    /** All of [sketch] that is not gone, as a text. */
+    func testText(sketch: RoadSketch&): String {
+        var text = ""
+        for node in sketch.nodes then if !node.gone
+            then text += "${node.key} ${node.place.x} ${node.place.y} ${node.place.z}\n"
+        for street in sketch.streets then if !street.gone
+            then text += "${street.key} ${sketch.nodes[street.start].key} ${sketch.nodes[street.end].key} " +
+            "${street.startHandle.x} ${street.startHandle.z} " +
+            "${street.endHandle.x} ${street.endHandle.z} ${street.type}\n"
+        return text
+    }
+
+    func testCount(sketch: RoadSketch&): (Int, Int) {
+        var nodes = 0
+        for node in sketch.nodes then if !node.gone then nodes++
+        var streets = 0
+        for street in sketch.streets then if !street.gone then streets++
+        return (nodes, streets)
+    }
+
+    func testDraw(world: World!, sketch: RoadSketch!, ax: Double, az: Double, bx: Double, bz: Double,
+        y: Double): Array<Int> =
+        sketch.draw(world, .(.(ax, y, az)), .(.(bx, y, bz)), straightCurve(.(ax, az), .(bx, bz)), "street")
+}
+
+test "a street that crosses another at its height meets it, and one above it does not" {
+    var world: World = .()
+    var sketch = testSketch(world, [-100.0, 0.0, 100.0, 0.0], [0, 1])
+    fin before = testText(sketch)
+    assert testDraw(world, sketch, 20.0, -60.0, 20.0, 60.0, 5.0).size == 2 panic "The new street is not in two"
+    fin (nodes, streets) = testCount(sketch)
+    assert nodes == 5 && streets == 4 panic "There are ${nodes} nodes and ${streets} streets"
+    fin node = sketch.nodeAt(.(20.0, 0.0), 0.01)
+    assert node >= 0 && sketch.arms(node).size == 4 panic "They do not meet"
+    assert absValue(sketch.streets[0].measure.length - 120.0) < 0.001 panic
+        "The old street is not split where they meet"
+    sketch.rollBack()
+    assert testText(sketch) == before panic "It is not as it was"
+    assert testDraw(world, sketch, 20.0, -60.0, 20.0, 60.0, 5.0 + headroom).size == 1 && testCount(sketch).1 == 2 panic
+        "A street high above it was joined to it"
+}
+
+test "a street that is taken away leaves the ones it crossed as they were" {
+    var world: World = .()
+    var sketch = testSketch(world, [-100.0, 0.0, 100.0, 0.0], [0, 1])
+    let bent = sketch.street(0).!
+    bent.startHandle = .(60.0, 40.0)
+    bent.endHandle = .(-60.0, 40.0)
+    sketch.shape(world, 0)
+    fin before = testText(sketch)
+    fin pieces = testDraw(world, sketch, 20.0, -60.0, 20.0, 60.0, 5.0)
+    assert testCount(sketch).1 == 4 panic "They do not meet"
+    sketch.remove(world, pieces)
+    fin curve = sketch.streets[0].curve
+    assert testCount(sketch).1 == 1 && testCount(sketch).0 == 2 panic "Something is left"
+    assert curve.first.distanceTo(.(-40.0, 40.0)) < 0.01 && curve.second.distanceTo(.(40.0, 40.0)) < 0.01 panic
+        "The street that stays is another now: ${before} is ${testText(sketch)}"
+}
+
+test "a street drawn over nodes goes through them, and one drawn twice over many meets them all" {
+    var world: World = .()
+    var sketch = testSketch(world, [0.0, 0.0, 0.0, 100.0, 60.0, 0.0, 60.0, 100.0, 120.0, 50.0], [0, 1, 2, 3])
+    fin pieces = testDraw(world, sketch, -50.0, 50.0, 200.0, 50.0, 5.0)
+    // Two crossings, and the lone node on the way.
+    assert pieces.size == 4 panic "It is in ${pieces.size} pieces"
+    for i in pieces then for end in [sketch.streets[i].start, sketch.streets[i].end]
+        then assert sketch.arms(end).size > 0 panic "A piece hangs loose"
+    assert sketch.arms(4).size == 2 panic "It passes the lone node by"
+}
+
+test "a node that is moved takes its streets along, and joins what it is put on" {
+    var world: World = .()
+    var sketch = testSketch(world, [0.0, 0.0, 100.0, 0.0, 40.0, 60.0, 40.0, 100.0], [0, 1, 2, 3])
+    // Onto the first street: a T.
+    fin node = sketch.moveNode(world, 2, sketch.streetAt(.(40.0, 1.0), 5.0))
+    assert node != 2 && sketch.arms(node).size == 3 && testCount(sketch).1 == 3 panic "It did not join the street"
+    sketch.rollBack()
+    // Across it: they cross.
+    assert sketch.moveNode(world, 2, .(.(40.0, 5.0, -50.0))) == 2 panic "It is another node"
+    assert testCount(sketch).1 == 4 && testCount(sketch).0 == 5 panic "The street it was pulled across is not met"
+    sketch.rollBack()
+    assert sketch.moveNode(world, 2, .(node: 1)) == 1 && sketch.arms(1).size == 2 && testCount(sketch).0 == 3 panic
+        "It did not join the node"
+}
+
+test "a street that is bent comes to the pointer, and the next one leaves it evenly" {
+    var world: World = .()
+    var sketch = testSketch(world, [0.0, 0.0, 100.0, 0.0, 200.0, 0.0], [0, 1, 1, 2])
+    sketch.bend(world, 0, 0.4, .(45.0, 20.0))
+    assert sketch.streets[0].curve.pointAt(0.4).distanceTo(.(45.0, 20.0)) < 0.01 panic "It is not at the pointer"
+    assert sketch.goesOnFrom(0, 1) == 1 panic "There is a corner between the two"
+    fin once = testText(sketch)
+    sketch.rollBack()
+    sketch.bend(world, 0, 0.4, .(45.0, 20.0))
+    assert testText(sketch) == once panic "The same again is not the same"
+}
+
+test "a grid is drawn in one go, on what is there" {
+    var world: World = .()
+    var sketch = testSketch(world, [150.0, -50.0, 150.0, 500.0], [0, 1])
+    fin streets = sketch.drawGrid(world, .(.(-30.0, 5.0, 0.0)), .(80.0, 0.0), .(0.0, 60.0), 3, 2, "street")
+    fin (nodes, all) = testCount(sketch)
+    // Twelve corners and seventeen sides; the street crosses three of them, and is in four then.
+    assert nodes == 2 + 12 + 3 && streets.size == 17 + 3 && all == 20 + 4 panic "${nodes} nodes and ${all} streets"
+}
+
+test "streets go round, and are the same after two turns" {
+    var world: World = .()
+    var sketch = testSketch(world, [0.0, 0.0, 100.0, 0.0], [0, 1])
+    sketch.bend(world, 0, 0.3, .(30.0, 12.0))
+    fin once = testText(sketch)
+    fin at = sketch.streets[0].curve.pointAt(0.25)
+    sketch.turnRound(world, [0])
+    assert sketch.streets[0].start == 1 && sketch.streets[0].curve.pointAt(0.75).distanceTo(at) < 0.001 panic
+        "It lies elsewhere, or did not turn"
+    sketch.turnRound(world, [0])
+    assert testText(sketch) == once panic "It is not as it was"
+}

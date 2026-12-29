@@ -117,7 +117,7 @@ def assets():
         # Only export public game assets. A project may also hold tool
         # configuration, signing keys and other non-distributable files.
         if path.name not in ("Assets","Audio","Characters","Geometry","Landscapes","Maps",
-                             "Materials","Scenes","Terrain","Textures","Fonts","Video") and path.suffix != ".azscene":
+                             "Materials","Roads","Scenes","Terrain","Textures","Fonts","Video") and path.suffix != ".azscene":
             continue
         for file in sorted(path.rglob("*")) if path.is_dir() else [path]:
             rel = file.relative_to(project)

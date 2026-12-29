@@ -13,12 +13,19 @@
  * nor of the partition. So whoever has work to do for a square marks one function with
  * `@CellPart`, and [tellCell] finds it by compile-time reflection, as the schedule finds
  * systems.
+ *
+ * Who writes into such a world, as an editor of roads does, needs three things more: which squares there are and what
+ * is under a place ([CellGrid]), that those around the work are there ([lookAtCells], [openCells]), and a place for
+ * what was changed until it is saved (`engine.scene.celldrafts`).
  */
 module engine.scene.cells
 
+import std.math
 import std.reflection
+import std.traits::{Copy, Clone}
 import engine.core
 import engine.ecs
+import engine.math
 import engine.scene.ground
 
 /**
@@ -49,6 +56,110 @@ enum CellStage {
 /** Tells every `@CellPart` of the program of the square [area] of the plan; whether all are ready. */
 func tellCell(world: World!, root: String, area: GroundArea&, stage: CellStage): Bool {
     var ready = true
-    inline for P in reflect<*>.withAnnot<CellPart> { if !P(world, root, area, stage) then ready = false }
+    // What one makes ready another may stand on, whichever is asked first: who cannot wait asks twice.
+    for round: Int in 0..<(if stage == .Now then 2 else 1) {
+        ready = true
+        inline for P in reflect<*>.withAnnot<CellPart> { if !P(world, root, area, stage) then ready = false }
+    }
     return ready
+}
+
+// ── The squares ─────────────────────────────────────────────────────────
+
+/** A square by its place in the grid. */
+pack CellPlace derives (Copy, Clone) {
+    var column: Int = 0
+    var row: Int = 0
+}
+
+/**
+ * The squares a world is kept in as files, for whoever writes into them. Who brings them in keeps this; a world that is
+ * one scene, or is made up as it is walked, has none.
+ */
+@Resource
+pack CellGrid derives Clone {
+    /** The project's folder, and that of the squares' files below it. */
+    var root: String = ""
+    var folder: String = ""
+    /** From the world to the metres of the grid, whose first corner is at 0. */
+    var into: Mat4 = mat4Identity()
+    /** The side of a square, and how many there are. */
+    var size: Double = 1.0
+    var columns: Int = 0
+    var rows: Int = 0
+    /** Whether the squares are where they were made, and not taken elsewhere with whoever brings them in. */
+    var inPlace: Bool = true
+}
+
+impl CellGrid {
+    /** The square under a place, also beyond the last one. */
+    func &.under(x: Double, y: Double, z: Double): CellPlace {
+        fin at = self.into.transformPoint(.(x, y, z))
+        return .(floor(at.x / self.size) as Int, floor(at.z / self.size) as Int)
+    }
+
+    /** Whether there is such a square. */
+    func &.has(at: CellPlace): Bool = at.column >= 0 && at.row >= 0 && at.column < self.columns && at.row < self.rows
+}
+
+/** Somewhere that squares are to be there, besides where the player or the camera is. */
+pack CellEye derives Clone {
+    var name: String = ""
+    var at: Vec3 = .(0.0, 0.0, 0.0)
+    var reach: Double = 0.0
+    /** The squares themselves, whatever is around them, for who has some in hand: see [holdCells]. */
+    var held: Array<CellPlace> = []
+}
+
+@Resource
+pack CellEyes {
+    var all: Array<CellEye> = []
+    /** Another number whenever one is new, gone or somewhere else. */
+    var revision: Int = 0
+}
+
+/** Keeps the squares within [reach] of [at] there for whoever is called [name], until [leaveCells]. */
+func lookAtCells(world: World!, name: String, at: Vec3&, reach: Double) {
+    if !hasResource<CellEyes>(world) then insertResource(world, CellEyes())
+    let eyes = editResource<CellEyes>(world)
+    for i: Int in 0..<eyes.all.size {
+        if eyes.all[i].name != name then continue
+        if eyes.all[i].at.distanceTo(at) < 0.001 && eyes.all[i].reach == reach then return
+        eyes.all[i] = .(name, at.clone(), reach)
+        eyes.revision++
+        return
+    }
+    eyes.all.add(CellEye(name, at.clone(), reach))
+    eyes.revision++
+}
+
+/** Has the squares [places] there, however far away they are, and keeps them for [name] until [leaveCells]. */
+func holdCells(world: World!, name: String, places: Array<CellPlace>&) {
+    openCells(world, places)
+    leaveCells(world, name)
+    if !hasResource<CellEyes>(world) then insertResource(world, CellEyes())
+    let eyes = editResource<CellEyes>(world)
+    eyes.all.add(CellEye(name, held: places.clone()))
+    eyes.revision++
+}
+
+func leaveCells(world: World!, name: String) {
+    if !hasResource<CellEyes>(world) then return
+    let eyes = editResource<CellEyes>(world)
+    for i: Int in 0..<eyes.all.size then if eyes.all[i].name == name {
+        eyes.all.removeAt(i)
+        eyes.revision++
+        return
+    }
+}
+
+/**
+ * Marks the function of who brings squares in that has the given ones there on return, with what was drafted for them:
+ * `func bringCells(world: World!, places: Array<CellPlace>&)`. It does not wait until everybody is ready for them.
+ */
+annot @CellStore for (.Func)
+
+/** Has the squares [places] there, and what is drafted for any square that is there already. */
+func openCells(world: World!, places: Array<CellPlace>&) {
+    inline for S in reflect<*>.withAnnot<CellStore> { S(world, places) }
 }

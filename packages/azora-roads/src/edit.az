@@ -1,0 +1,693 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0.
+ */
+
+/**
+ * Changing the streets of a world, and taking it back.
+ *
+ * Whoever draws or drags has a [RoadDraft]: [RoadDraft.show] makes the world like a [RoadSketch] as often as the
+ * pointer moves, so what is seen is the road itself. [RoadDraft.takeBack] leaves the world as it was, and
+ * [RoadDraft.finish] makes what is shown lasting and answers with the [RoadEdit]: every node and street that is not as
+ * it was, by key, before and after. [putRoads] takes an edit back, or does it again, whatever its size, and wherever
+ * the entities are by then.
+ *
+ * In a world that is one scene the streets are entities under its [RoadGroup]. In one that is kept in squares
+ * (`engine.scene.cells`) they are in the squares: a node in the one it stands in, a street in every one it passes, and
+ * an edit writes all of those, also the ones that are not there at the moment.
+ */
+module engine.roads.edit
+
+import std.container.list
+import std.container.map
+import std.io
+import std.math
+import std.serializer
+import std.string
+import std.traits::{Copy, Clone}
+import engine.core
+import engine.ecs
+import engine.io
+import engine.math
+import engine.scene
+import engine.scene.celldrafts
+import engine.scene.cells
+import engine.scene.io
+import engine.scene.transforms
+import engine.roads.curve
+import engine.roads.network
+import engine.roads.sketch
+import engine.roads.solve
+import engine.roads.types
+
+/** The folder of the roads of a world that is kept in squares, below that of its squares. */
+inline fin roadLayer: String = "roads"
+
+/**
+ * A street is in every square within so many metres of its middle: also a wide one is all there where it is driven on,
+ * and which squares have it does not depend on its type.
+ */
+inline fin besideStreet: Double = 32.0
+
+/** A node or a street as an entity has it. */
+pack RoadRecord derives Clone {
+    var key: String = ""
+    var node: Bool = false
+    /** Its components as `componentsAzon` writes them; empty where there is none. */
+    var text: String = ""
+    /** Whether it is in the squares of the world, and not in the scene. */
+    var cells: Bool = false
+}
+
+/** What one action did to the streets of a world; the same places in both are the same node or street. */
+pack RoadEdit derives Clone {
+    var before: Array<RoadRecord> = []
+    var after: Array<RoadRecord> = []
+}
+
+/** A change of the streets of a world that is still being made. */
+pack RoadDraft {
+    /** Everything it can have to do with, as it was. */
+    var before: Array<RoadRecord> = []
+    var rows: HashMap<String, Int> = .()
+    /** The places in [before] of what is not as it was. */
+    var shown: Array<Int> = []
+}
+
+/** Whether new streets of [world] go into its squares. */
+func roadsInCells(world: World!): Bool = hasResource<CellGrid>(world) && borrowResource<CellGrid>(world).inPlace
+
+/** The entities that are node, or street, [key] of [world]. */
+func holdersOf(world: World!, key: String, node: Bool): Array<Entity> {
+    if !hasResource<RoadNet>(world) then return []
+    fin net = borrowResource<RoadNet>(world)
+    fin at = if node then net.nodeAt.getOrDefault(key, -1) else net.segmentAt.getOrDefault(key, -1)
+    return if at < 0 then [] else if node then net.nodes[at].holders.clone() else net.segments[at].holders.clone()
+}
+
+/** Node, or street, [key] of [world] as it is. */
+func roadRecord(world: World!, key: String, node: Bool): RoadRecord {
+    fin holders = holdersOf(world, key, node)
+    if holders.size == 0 then return .(key, node, cells: roadsInCells(world))
+    return .(key, node, componentsAzon(world, holders[0]),
+        storageHas<Streamed>(ensureStorage<Streamed>(world), holders[0]))
+}
+
+// ── Showing ─────────────────────────────────────────────────────────────
+
+impl RoadDraft {
+    /** Notes how node, or street, [key] is, unless that is known; its place in [before]. */
+    func !.remember(world: World!, key: String, node: Bool): Int {
+        fin name = if node then "node ${key}" else key
+        fin known = self.rows.getOrDefault(name, -1)
+        if known >= 0 then return known
+        self.before.add(roadRecord(world, key, node))
+        self.rows.put(name, self.before.size - 1)
+        return self.before.size - 1
+    }
+
+    /**
+     * Notes all that can change with node [key]: its streets end elsewhere then, and the ones beyond them that they go
+     * on into rise in another way.
+     */
+    func !.rememberAround(world: World!, key: String) {
+        if !hasResource<RoadNet>(world) then return
+        var streets: Array<String> = []
+        fin net = borrowResource<RoadNet>(world)
+        fin at = net.nodeAt.getOrDefault(key, -1)
+        if at < 0 then return
+        for arm in net.nodes[at].arms {
+            fin near = net.segments[arm.segment].&
+            streets.add(near.key)
+            fin far = if arm.last then near.startNode else near.endNode
+            if far >= 0 then for other in net.nodes[far].arms then streets.add(net.segments[other.segment].key)
+        }
+        for street in streets then self.remember(world, street, false)
+    }
+
+    /** Makes [world] like [sketch]; what was shown before and is not in it any more is as it was. */
+    func !.show(world: World!, sketch: RoadSketch&) {
+        // Before anything is changed, or what is noted would not be how it was.
+        for i: Int in 0..<sketch.nodes.size then if sketch.nodeChanged(i) {
+            self.remember(world, sketch.nodes[i].key, true)
+            self.rememberAround(world, sketch.nodes[i].key)
+        }
+        for i: Int in 0..<sketch.streets.size then if sketch.streetChanged(i) {
+            self.remember(world, sketch.streets[i].key, false)
+            for end in [sketch.streets[i].start, sketch.streets[i].end]
+                then self.rememberAround(world, sketch.nodes[end].key)
+        }
+        var now: Array<Int> = []
+        for i: Int in 0..<sketch.nodes.size then if sketch.nodeChanged(i) {
+            now.add(self.remember(world, sketch.nodes[i].key, true))
+            self.showNode(world, sketch.nodes[i], now[now.size - 1])
+        }
+        for i: Int in 0..<sketch.streets.size then if sketch.streetChanged(i) {
+            now.add(self.remember(world, sketch.streets[i].key, false))
+            self.showStreet(world, sketch, i, now[now.size - 1])
+        }
+        for row in self.shown then if !now.contains(row) then self.showAsBefore(world, row)
+        self.shown = take now
+        planRoads(world)
+    }
+
+    func &.showNode(world: World!, node: SketchNode&, row: Int) {
+        if node.gone {
+            self.setAside(world, row)
+            return
+        }
+        var holders = self.entitiesOf(world, row)
+        if holders.size == 0 then holders = [self.spawn(world, row)]
+        for entity in holders {
+            storageInsert<RoadNode>(ensureStorage<RoadNode>(world), entity, .(node.key))
+            if !storageHas<Name>(ensureStorage<Name>(world), entity)
+                then storageInsert<Name>(ensureStorage<Name>(world), entity, .("Road Node"))
+            putAt(world, entity, node.place)
+        }
+    }
+
+    func &.showStreet(world: World!, sketch: RoadSketch&, i: Int, row: Int) {
+        fin street = sketch.streets[i].&
+        if street.gone {
+            self.setAside(world, row)
+            return
+        }
+        var holders = self.entitiesOf(world, row)
+        if holders.size == 0 then holders = [self.spawn(world, row)]
+        for entity in holders {
+            nameStreet(world, entity, street.type)
+            storageInsert<RoadSegment>(ensureStorage<RoadSegment>(world), entity, .(street.key,
+                sketch.nodes[street.start].key, sketch.nodes[street.end].key, street.type,
+                .(street.startHandle.x, 0.0, street.startHandle.z), .(street.endHandle.x, 0.0, street.endHandle.z)))
+            if formOf(world, entity) != street.form
+                then storageInsert<RoadElevation>(ensureStorage<RoadElevation>(world), entity, .(street.form))
+        }
+    }
+
+    /** The entities of what is in [row], also if they are set aside. */
+    func &.entitiesOf(world: World!, row: Int): Array<Entity> {
+        fin record = self.before[row].&
+        fin holders = holdersOf(world, record.key, record.node)
+        if holders.size > 0 then return holders
+        var aside: Array<Entity> = []
+        let all = ensureStorage<SetAside>(world)
+        for i: Int in 0..<storageLength<SetAside>(all) {
+            if all.values[i].row != row then continue
+            aside.add(storageEntityAt<SetAside>(all, i))
+        }
+        for entity in aside {
+            storageRemove<SetAside>(ensureStorage<SetAside>(world), entity)
+            storageRemove<Visibility>(ensureStorage<Visibility>(world), entity)
+        }
+        return take aside
+    }
+
+    func &.spawn(world: World!, row: Int): Entity {
+        fin entity = world.spawn()
+        storageInsert<Transform>(ensureStorage<Transform>(world), entity, .())
+        if !self.before[row].cells then world.setParent(entity, roadGroup(world))
+        return entity
+    }
+
+    /** Has what is in [row] not count, without losing its entities: a square of the world has them on its list. */
+    func &.setAside(world: World!, row: Int) {
+        for entity in holdersOf(world, self.before[row].key, self.before[row].node) {
+            if self.before[row].text == "" {
+                world.despawn(entity)
+                continue
+            }
+            storageInsert<SetAside>(ensureStorage<SetAside>(world), entity, .(row))
+            storageInsert<Visibility>(ensureStorage<Visibility>(world), entity, .(false))
+        }
+    }
+
+    func &.showAsBefore(world: World!, row: Int) {
+        for entity in self.entitiesOf(world, row) {
+            if self.before[row].text == "" then world.despawn(entity)
+            else setComponents(world, entity, self.before[row].text)
+        }
+    }
+
+    /** Leaves [world] as it was before anything was shown. */
+    func !.takeBack(world: World!) {
+        for row in self.shown then self.showAsBefore(world, row)
+        self.shown = []
+        clearRoadGroup(world)
+        planRoads(world)
+        // What followed from it is as it was as well, whatever happened to the land meanwhile.
+        for record in self.before then for entity in holdersOf(world, record.key, record.node)
+            then if componentsAzon(world, entity) != record.text then setComponents(world, entity, record.text)
+        planRoads(world)
+        self.before = []
+        self.rows = .()
+    }
+
+    /** Makes what is shown lasting, and begins anew; what it answers with has nothing in it if nothing is different. */
+    func !.finish(world: World!): RoadEdit {
+        planRoads(world)
+        var edit: RoadEdit = .()
+        for record in self.before {
+            fin after = roadRecord(world, record.key, record.node)
+            if after.text == record.text then continue
+            edit.before.add(record.clone())
+            edit.after.add(.(record.key, record.node, after.text, record.cells))
+        }
+        let aside = ensureStorage<SetAside>(world)
+        while storageLength<SetAside>(aside) > 0 then world.despawn(storageEntityAt<SetAside>(aside, 0))
+        self.before = []
+        self.rows = .()
+        self.shown = []
+        clearRoadGroup(world)
+        putInCells(world, edit.before, edit.after)
+        planRoads(world)
+        return take edit
+    }
+}
+
+/**
+ * The edit of somebody who changed the components of [entity], a node or a street, by hand: they were [before]. What
+ * follows from it for others is part of it, as if it had been drawn. Without a node or a street on it there is none.
+ */
+func editByHand(world: World!, entity: Entity, before: String): RoadEdit {
+    fin after = componentsAzon(world, entity)
+    fin node = storageHas<RoadNode>(ensureStorage<RoadNode>(world), entity)
+    fin now = keysOf(world, entity, node)
+    if now.size == 0 then return .()
+    setComponents(world, entity, before)
+    planRoads(world)
+    fin old = keysOf(world, entity, node)
+    var draft: RoadDraft = .()
+    draft.rememberKeys(world, old, node)
+    draft.rememberKeys(world, now, node)
+    // Every square that has it has an entity for it.
+    if old.size > 0 then for holder in holdersOf(world, old[0], node) then setComponents(world, holder, after)
+    setComponents(world, entity, after)
+    return draft.finish(world)
+}
+
+/** Notes what [keysOf] answered with, and all that can change with it. */
+func RoadDraft!.rememberKeys(world: World!, keys: Array<String>&, node: Bool) {
+    for i: Int in 0..<keys.size {
+        if i == 0 then self.remember(world, keys[i], node)
+        if i > 0 || node then self.rememberAround(world, keys[i])
+    }
+}
+
+/** The key of the node on [entity], or of its street and then those of the nodes of that; none without either. */
+func keysOf(world: World!, entity: Entity, node: Bool): Array<String> {
+    if node {
+        fin one = storageGetOrDefault<RoadNode>(ensureStorage<RoadNode>(world), entity, .())
+        return if one.key == "" then [] else [one.key]
+    }
+    fin one = storageGetOrDefault<RoadSegment>(ensureStorage<RoadSegment>(world), entity, .())
+    return if one.key == "" then [] else [one.key, one.start, one.end]
+}
+
+/** On an entity whose node or street is taken away while a [RoadDraft] is shown. */
+@Component
+pack SetAside derives Clone {
+    /** Its place in [RoadDraft.before]. */
+    var row: Int = 0
+}
+
+/** Names street [entity] after its new [type], unless somebody gave it another name than that of its old one. */
+func nameStreet(world: World!, entity: Entity, type: String) {
+    let segments = ensureStorage<RoadSegment>(world)
+    fin at = storageIndexOf<RoadSegment>(segments, entity)
+    fin name = storageGetOrDefault<Name>(ensureStorage<Name>(world), entity, .("")).value
+    if name != "" && (at < 0 || name != roadTypeAt(world, segments.values[at].type).name) then return
+    storageInsert<Name>(ensureStorage<Name>(world), entity, .(roadTypeAt(world, type).name))
+}
+
+/** Moves [entity] to [place], whatever it stands under. */
+func putAt(world: World!, entity: Entity, place: Vec3&) {
+    fin above = world.getParent(entity)
+    fin local = if world.isAlive(above) then mat4Inverse(worldMatrix(world, above)).transformPoint(place)
+        else place.clone()
+    let transforms = ensureStorage<Transform>(world)
+    fin at = storageIndexOf<Transform>(transforms, entity)
+    var transform: Transform = if at < 0 then .() else transforms.values[at].clone()
+    if at >= 0 && transform.translation.distanceTo(local) < 0.00001 then return
+    transform.translation = take local
+    storageInsert<Transform>(transforms, entity, take transform)
+}
+
+/** The entity the streets of the scene stand under; a new one if there is none. */
+func roadGroup(world: World!): Entity {
+    let groups = ensureStorage<RoadGroup>(world)
+    for i: Int in 0..<storageLength<RoadGroup>(groups)
+        then if world.isAlive(storageEntityAt<RoadGroup>(groups, i)) then return storageEntityAt<RoadGroup>(groups, i)
+    fin group = world.spawn()
+    storageInsert<Name>(ensureStorage<Name>(world), group, .("Roads"))
+    storageInsert<Transform>(ensureStorage<Transform>(world), group, .())
+    storageInsert<RoadGroup>(ensureStorage<RoadGroup>(world), group, .())
+    return group
+}
+
+/** Takes away a [RoadGroup] that nothing stands under. */
+func clearRoadGroup(world: World!) {
+    let groups = ensureStorage<RoadGroup>(world)
+    if storageLength<RoadGroup>(groups) == 0 then return
+    fin group = storageEntityAt<RoadGroup>(groups, 0)
+    if world.isAlive(group) && world.childrenOf(group).size == 0 then world.despawn(group)
+}
+
+// ── Taking back, and doing again ────────────────────────────────────────
+
+/** Makes [world] have [to] where it has [from]: the two sides of a [RoadEdit], either way. */
+func putRoads(world: World!, from: Array<RoadRecord>&, to: Array<RoadRecord>&) {
+    planRoads(world)
+    for i: Int in 0..<to.size {
+        if to[i].cells then continue
+        var holders = holdersOf(world, to[i].key, to[i].node)
+        if to[i].text == "" {
+            for entity in holders then world.despawn(entity)
+            continue
+        }
+        if holders.size == 0 {
+            holders = [world.spawn()]
+            world.setParent(holders[0], roadGroup(world))
+        }
+        for entity in holders then setComponents(world, entity, to[i].text)
+    }
+    clearRoadGroup(world)
+    putInCells(world, from, to)
+    planRoads(world)
+}
+
+// ── In squares ──────────────────────────────────────────────────────────
+
+/** Writes [to] in the place of [from] into every square one of them is in, and has those that are here be so. */
+func putInCells(world: World!, from: Array<RoadRecord>&, to: Array<RoadRecord>&) {
+    if !hasResource<CellGrid>(world) then return
+    fin grid = borrowResource<CellGrid>(world).clone()
+    fin layer = "${grid.folder}/${roadLayer}"
+    var places: Array<CellPlace> = []
+    var loose: Array<Entity> = []
+    var after: Array<Array<CellPlace>> = []
+    for i: Int in 0..<to.size {
+        after.add(if to[i].cells then cellsOf(grid, to[i]) else [])
+        if !to[i].cells then continue
+        for place in cellsOf(grid, from[i]) then addPlace(places, place)
+        for place in after[i] then addPlace(places, place)
+        // What was only shown makes room for what the squares bring.
+        for entity in holdersOf(world, to[i].key, to[i].node)
+            then if !storageHas<Streamed>(ensureStorage<Streamed>(world), entity) then loose.add(entity)
+    }
+    if places.size == 0 then return
+    var texts: Array<String> = []
+    for one in to then texts.add(if one.cells && one.text != "" then entityText(one.text) catch "" else "")
+    for place in places {
+        fin text = cellText(world, grid.root, layer, place)
+        var records = squareRecords(text) catch []
+        if records.size == 0 && text != "" && !isEmptyScene(text) {
+            println("azora-engine: ${cellFile(layer, place)} cannot be read, so it stays as it is and misses an edit")
+            continue
+        }
+        for i: Int in 0..<to.size then if to[i].cells
+            then putRecord(records, to[i].key, to[i].node, if hasPlace(after[i], place) then texts[i] else "")
+        draftCell(world, layer, place, sceneOf(records))
+    }
+    openCells(world, places)
+    for entity in loose then world.despawn(entity)
+}
+
+/**
+ * Has every square there that a change of the streets between [low] and [high] has to do with: those under the box, and
+ * those where the streets in it end, and the next ones. Whoever takes a [RoadSketch] to change does this before; who
+ * goes on changing it says who it is, and has them there until [leaveCells] of that [name].
+ */
+func openStreets(world: World!, low: PlanPoint, high: PlanPoint, name: String = "") {
+    if !hasResource<CellGrid>(world) then return
+    fin grid = borrowResource<CellGrid>(world).clone()
+    var places: Array<CellPlace> = []
+    fin first = grid.under(low.x - besideStreet, 0.0, low.z - besideStreet)
+    fin last = grid.under(high.x + besideStreet, 0.0, high.z + besideStreet)
+    for row: Int in max(first.row, 0)..min(last.row, grid.rows - 1)
+        then for column: Int in max(first.column, 0)..min(last.column, grid.columns - 1)
+        then places.add(CellPlace(column, row))
+    var known = 0
+    while places.size > known {
+        known = places.size
+        openCells(world, places)
+        planRoads(world)
+        if !hasResource<RoadNet>(world) then break
+        fin net = borrowResource<RoadNet>(world)
+        for near in net.segments {
+            if near.holders.size == 0 || !near.first.known || !near.last.known || !touchesBox(near.curve, low, high)
+                then continue
+            for side: Int in 0..1 {
+                fin end = near.endAt(side == 1)
+                addPlace(places, grid.under(end.x, end.y, end.z))
+                fin node = if side == 0 then near.startNode else near.endNode
+                if node < 0 then continue
+                for arm in net.nodes[node].arms {
+                    fin next = net.segments[arm.segment].endAt(!arm.last)
+                    if next.known then addPlace(places, grid.under(next.x, next.y, next.z))
+                }
+            }
+        }
+    }
+    if name != "" then holdCells(world, name, places)
+}
+
+/** Whether the box around the points of [curve] touches that from [low] to [high]. */
+func touchesBox(curve: RoadCurve&, low: PlanPoint, high: PlanPoint): Bool =
+    max(max(curve.start.x, curve.first.x), max(curve.second.x, curve.end.x)) >= low.x - besideStreet &&
+    min(min(curve.start.x, curve.first.x), min(curve.second.x, curve.end.x)) <= high.x + besideStreet &&
+    max(max(curve.start.z, curve.first.z), max(curve.second.z, curve.end.z)) >= low.z - besideStreet &&
+    min(min(curve.start.z, curve.first.z), min(curve.second.z, curve.end.z)) <= high.z + besideStreet
+
+func hasPlace(places: Array<CellPlace>&, place: CellPlace): Bool {
+    for one in places then if one.column == place.column && one.row == place.row then return true
+    return false
+}
+
+func addPlace(places: Array<CellPlace>!, place: CellPlace) {
+    if !hasPlace(places, place) then places.add(place)
+}
+
+/** The squares of [grid] that a node or a street is written in. */
+func cellsOf(grid: CellGrid&, record: RoadRecord&): Array<CellPlace> {
+    var places: Array<CellPlace> = []
+    if record.text == "" then return take places
+    var alone: World = .()
+    fin entity = alone.spawn()
+    setComponents(alone, entity, record.text)
+    if record.node {
+        fin at = worldPosition(alone, entity)
+        fin place = grid.under(at.x, at.y, at.z)
+        if grid.has(place) then places.add(place)
+        return take places
+    }
+    fin segment = storageGet<RoadSegment>(ensureStorage<RoadSegment>(alone), entity).&
+    fin profile = profileOf(alone, entity)
+    fin start = endFrom(profile.start)
+    fin end = endFrom(profile.end)
+    fin curve = streetCurve(.(start.x, start.z), .(segment.startHandle.x, segment.startHandle.z),
+        .(segment.endHandle.x, segment.endHandle.z), .(end.x, end.z))
+    // Whatever lies in the box around a short piece and what is beside it.
+    fin measure = measured(curve)
+    fin steps = clamp(ceil(measure.length / besideStreet) as Int, 1, 1000)
+    var before = curve.start
+    for i: Int in 1..steps {
+        fin at = curve.pointAt(curve.partAt(measure, measure.length * (i as Double) / (steps as Double)))
+        fin low = grid.under(min(before.x, at.x) - besideStreet, 0.0, min(before.z, at.z) - besideStreet)
+        fin high = grid.under(max(before.x, at.x) + besideStreet, 0.0, max(before.z, at.z) + besideStreet)
+        for row: Int in low.row..high.row then for column: Int in low.column..high.column {
+            fin place: CellPlace = .(column, row)
+            if grid.has(place) then addPlace(places, place)
+        }
+        before = at
+    }
+    return take places
+}
+
+/** What a square has of a node or a street. */
+pack SquareRecord derives Clone {
+    var key: String = ""
+    var node: Bool = false
+    /** The entity as the serializer writes it. */
+    var text: String = ""
+}
+
+/** The nodes and streets in the scene of a square, by the standard serializer. */
+func squareRecords(text: String): Array<SquareRecord> ?! SerializationError {
+    var records: Array<SquareRecord> = []
+    if text == "" then return take records
+    fin options = serializerOptions()
+    fin scene = try decodeSerialValue(text, options)
+    when try serialField(scene, "entities") {
+        .Array(entities) {
+            for i: Int in 0..<entities.size {
+                fin components = try serialField(entities[i], "components")
+                fin node = hasField(components, "RoadNode")
+                fin road = try serialField(components, if node then "RoadNode" else "RoadSegment")
+                fin key = try serialAsText(try serialField(road, "key"))
+                records.add(SquareRecord(key, node, try encodeSerialValue(entities[i], options)))
+            }
+        }
+        else return .UnexpectedType
+    }
+    return take records
+}
+
+/** Whether [text] is a scene without anything in it, and not one that cannot be read. */
+func isEmptyScene(text: String): Bool {
+    fin scene = decodeSerialValue(text, serializerOptions()) catch SerialValue.Null
+    fin entities = serialField(scene, "entities") catch SerialValue.Null
+    return when entities {
+        .Array(items) then items.size == 0
+        else false
+    }
+}
+
+/** An entity with the components in the AZON object [text], as the serializer writes it. */
+func entityText(text: String): String ?! SerializationError {
+    fin options = serializerOptions()
+    var fields: ArrayList<SerialField> = .()
+    fields.add(SerialField("parent", try serialNumber("-1")))
+    fields.add(SerialField("components", try decodeSerialValue(text, options)))
+    return try encodeSerialValue(SerialValue.Object(take fields), options)
+}
+
+/**
+ * Puts the entity [text] of node, or street, [key] among [records], or takes it out if empty. They are in the order of
+ * their keys, so what a square has written in it does not depend on what was done to it before.
+ */
+func putRecord(records: Array<SquareRecord>!, key: String, node: Bool, text: String) {
+    var at = 0
+    while at < records.size && records[at].key < key then at++
+    fin there = at < records.size && records[at].key == key && records[at].node == node
+    if text == "" {
+        if there then records.removeAt(at)
+        return
+    }
+    if there then records[at].text = text else records.insert(at, SquareRecord(key, node, text))
+}
+
+/** The scene of a square with [records]; empty for none. */
+func sceneOf(records: Array<SquareRecord>&): String {
+    var texts: Array<String> = []
+    for one in records then texts.add(one.text)
+    return if texts.size == 0 then "" else sceneText(texts)
+}
+
+test scope {
+    import engine.roads.tiles
+
+    /** All streets of [world], with their names and what was solved for them, in the order of their keys. */
+    func testState(world: World!): String {
+        var lines: Array<String> = []
+        fin net = borrowResource<RoadNet>(world)
+        for node in net.nodes then if node.holders.size > 0 then lines.add(componentsAzon(world, node.holders[0]))
+        for segment in net.segments
+            then if segment.holders.size > 0 then lines.add(componentsAzon(world, segment.holders[0]))
+        var text = ""
+        while lines.size > 0 {
+            var least = 0
+            for i: Int in 1..<lines.size then if lines[i] < lines[least] then least = i
+            text += lines.removeAt(least) + "\n"
+        }
+        return text
+    }
+
+    /** Something somebody could do to [sketch]. */
+    func testAction(world: World!, sketch: RoadSketch!, dice: TestDice!) {
+        fin street = dice.roll(sketch.streets.size)
+        fin x = (dice.roll(300) as Double) - 150.0
+        fin z = (dice.roll(300) as Double) - 150.0
+        when dice.roll(6) {
+            0 {
+                fin from: SketchEnd = if sketch.streets[street].gone then .(.(x, 5.0, z))
+                    else .(sketch.placeOn(street, 0.5), street: street, part: 0.5)
+                fin start: PlanPoint = .(from.place.x, from.place.z)
+                sketch.draw(world, from, .(.(-z, 5.0, x)), arcCurve(start, .(1.0, 0.3), .(-z, x)), "street")
+            }
+            1 { if !sketch.streets[street].gone then sketch.bend(world, street, 0.5, .(x * 0.2, z * 0.2)) }
+            2 { if !sketch.streets[street].gone
+                then sketch.moveNode(world, sketch.streets[street].end, .(.(x, 6.0, z))) }
+            3 { if !sketch.streets[street].gone then sketch.remove(world, [street]) }
+            4 { if !sketch.streets[street].gone then sketch.retype(world, [street], "avenue") }
+            else { if !sketch.streets[street].gone then sketch.turnRound(world, [street]) }
+        }
+    }
+}
+
+test "what is shown and taken back leaves nothing behind, and what is kept can be undone and done again" {
+    var world: World = .()
+    keepRoadType(world, "avenue", .("Avenue", "Streets", strips: [
+        RoadStrip(.Lane, 3.5, .Backward), RoadStrip(.Lane, 3.5, .Backward), RoadStrip(.Lane, 3.5, .Forward)]))
+    var sketch = testSketch(world, [-100.0, 0.0, 0.0, 0.0, 100.0, 0.0, 0.0, 100.0], [0, 1, 1, 2, 1, 3])
+    var dice: TestDice = .(7)
+    var states: Array<String> = [testState(world)]
+    var edits: Array<RoadEdit> = []
+    for round: Int in 0..<25 {
+        var draft: RoadDraft = .()
+        fin before = testState(world)
+        // As a pointer does that goes over many places before it lets go.
+        for step: Int in 0..<3 {
+            sketch.rollBack()
+            testAction(world, sketch, dice)
+            draft.show(world, sketch)
+        }
+        if round % 3 == 0 {
+            draft.takeBack(world)
+            sketch.rollBack()
+            assert testState(world) == before panic "Round ${round}: taken back, it is not as it was"
+            continue
+        }
+        fin edit = draft.finish(world)
+        if edit.after.size > 0 {
+            edits.add(edit.clone())
+            states.add(testState(world))
+        } else assert testState(world) == before panic "Round ${round}: something changed that the edit does not have"
+        sketch = sketchOf(world)
+    }
+    assert edits.size > 8 panic "Only ${edits.size} edits"
+    for back: Int in 1..edits.size {
+        fin i = edits.size - back
+        putRoads(world, edits[i].after, edits[i].before)
+        assert testState(world) == states[i] panic "Edit ${i} undone is not what was before it"
+    }
+    for i: Int in 0..<edits.size {
+        putRoads(world, edits[i].before, edits[i].after)
+        assert testState(world) == states[i + 1] panic "Edit ${i} done again is not what it was"
+    }
+}
+
+test "a square keeps its streets in the order of their keys, however its file is laid out" {
+    fin street = "{\"RoadSegment\": {\"key\": \"KEY\"}}"
+    var records: Array<SquareRecord> = []
+    for key in ["m", "c", "x"] then putRecord(records, key, false, entityText(replace(street, "KEY", key)) catch "")
+    fin text = sceneOf(records)
+    assert records.size == 3 && records[0].key == "c" && records[2].key == "x" panic "their order"
+    // Somebody opened the file and saved it in another layout.
+    fin tidy = "{\n \"format\": \"azora-scene\",\n \"version\": 2, \"entities\":\n[\n${records[0].text}\n," +
+        "${records[1].text},"
+    var read = squareRecords("${tidy}\n\n${records[2].text}]}") catch []
+    assert read.size == 3 && sceneOf(read) == text panic "it is another scene"
+    putRecord(read, "d", false, entityText(replace(street, "KEY", "d")) catch "")
+    putRecord(read, "d", false, "")
+    assert sceneOf(read) == text panic "what came and went leaves nothing"
+    for key in ["m", "c", "x"] then putRecord(read, key, false, "")
+    assert sceneOf(read) == "" && isEmptyScene(sceneText([])) && !isEmptyScene("half of a sc") panic "nothing is left"
+}
+
+test "what is changed by hand on an entity is an edit with all that follows from it" {
+    var world: World = .()
+    var sketch = testSketch(world, [0.0, 0.0, 100.0, 0.0, 200.0, 0.0], [0, 1, 1, 2])
+    fin first = testState(world)
+    fin node = holdersOf(world, "n1", true)[0]
+    fin before = componentsAzon(world, node)
+    testMove(world, node, 100.0, 9.0, 30.0)
+    fin edit = editByHand(world, node, before)
+    assert edit.before.size == 3 panic "a node and the two streets there, not ${edit.before.size}"
+    fin changed = testState(world)
+    assert changed != first panic "nothing happened"
+    putRoads(world, edit.after, edit.before)
+    assert testState(world) == first panic "it is not undone"
+    putRoads(world, edit.before, edit.after)
+    assert testState(world) == changed panic "it is not done again"
+}

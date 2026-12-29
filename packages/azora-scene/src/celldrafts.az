@@ -1,0 +1,187 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0.
+ */
+
+/**
+ * What was changed in the squares of a world and is not in their files yet.
+ *
+ * The squares of a [CellGrid] are scenes, one file each. Beside the folder with what was placed by hand there can be
+ * others over the same grid, its *layers*. Somebody who writes into squares does so in a layer of their own: roads
+ * never touch the file of a square, and are read beside it, also where the square itself was baked.
+ *
+ * [draftCell] takes the new text of a square, [cellText] gives what it is now, and [saveCellDrafts] writes the files.
+ * Whoever brings squares in reads them through [draftedCell], so that a change is there at once and after a square has
+ * gone and come back.
+ */
+module engine.scene.celldrafts
+
+import std.string
+import std.traits::Clone
+import engine.core
+import engine.ecs
+import engine.io
+import engine.scene.cells
+
+/** The file in a grid's folder with the layers that were written by tools, one after the other with commas. */
+inline fin addedLayers: String = "cells.azadded"
+
+/** The new text of one square in one layer; empty where nothing is left in it. */
+pack CellDraft derives Clone {
+    /** The layer's folder, below the project. */
+    var layer: String = ""
+    var place: CellPlace = .()
+    var text: String = ""
+    /** That of [CellDrafts] when it became this. */
+    var revision: Int = 0
+    var saved: Bool = false
+}
+
+/** The drafts of a world. */
+@Resource
+pack CellDrafts {
+    var all: Array<CellDraft> = []
+    var revision: Int = 0
+}
+
+func cellFile(layer: String, place: CellPlace): String = "${layer}/${place.column}-${place.row}.azscene"
+
+/** The place of a draft in [CellDrafts.all]; -1 for none. */
+func draftAt(drafts: CellDrafts&, layer: String, place: CellPlace): Int {
+    for i: Int in 0..<drafts.all.size {
+        fin one = drafts.all[i].&
+        if one.place.column == place.column && one.place.row == place.row && one.layer == layer then return i
+    }
+    return -1
+}
+
+/** Makes [text] what square [place] has in [layer]; an empty one leaves nothing there. */
+func draftCell(world: World!, layer: String, place: CellPlace, text: String) {
+    if !hasResource<CellDrafts>(world) then insertResource(world, CellDrafts())
+    let drafts = editResource<CellDrafts>(world)
+    fin at = draftAt(drafts, layer, place)
+    if at >= 0 && drafts.all[at].text == text then return
+    drafts.revision++
+    fin draft: CellDraft = .(layer, place, text, drafts.revision)
+    if at < 0 then drafts.all.add(take draft) else drafts.all[at] = take draft
+}
+
+/** Whether square [place] is drafted in [layer]. */
+func isDrafted(world: World!, layer: String, place: CellPlace): Bool =
+    hasResource<CellDrafts>(world) && draftAt(borrowResource<CellDrafts>(world), layer, place) >= 0
+
+/** The scene of square [place] in [layer], drafted or as its file has it; empty for none. */
+func cellText(world: World!, root: String, layer: String, place: CellPlace): String {
+    if hasResource<CellDrafts>(world) {
+        fin drafts = borrowResource<CellDrafts>(world)
+        fin at = draftAt(drafts, layer, place)
+        if at >= 0 then return drafts.all[at].text
+    }
+    return textOf("${root}/${cellFile(layer, place)}")
+}
+
+func textOf(path: String): String {
+    var file = readFile(path)
+    defer { file.release() }
+    return if file.ok() then file.text(0, file.size) else ""
+}
+
+/** Whether anything is drafted that no file has. */
+func hasUnsavedCells(world: World!): Bool {
+    if !hasResource<CellDrafts>(world) then return false
+    for one in borrowResource<CellDrafts>(world).all then if !one.saved then return true
+    return false
+}
+
+// ── Files ───────────────────────────────────────────────────────────────
+
+/** What an index of squares begins with; then come the column and the row of each, in two bytes. */
+inline fin indexMark: String = "AZCELL1"
+
+/** The squares the index of [folder] has. */
+func readCellPlaces(root: String, folder: String): Array<CellPlace> {
+    var file = readFile("${root}/${folder}/cells.azindex")
+    defer { file.release() }
+    var places: Array<CellPlace> = []
+    fin first = stringLength(indexMark)
+    if file.size < first || (file.size - first) % 4 != 0 || !file.matches(0, indexMark) then return []
+    for i: Int in 0..<(file.size - first) / 4
+        then places.add(CellPlace(file.u16(first + i * 4), file.u16(first + i * 4 + 2)))
+    return take places
+}
+
+func writeCellPlaces(root: String, folder: String, places: Array<CellPlace>&): Bool {
+    fin first = stringLength(indexMark)
+    fin size = (first + places.size * 4) as Long
+    fin data = azAlloc(size)
+    defer { azFree(data) }
+    for i: Int in 0..<first then azPoke8(data, i as Long, charAt(indexMark, i) as Int)
+    for i: Int in 0..<places.size
+        then azPoke32(data, (first + i * 4) as Long, places[i].column | (places[i].row << 16))
+    return writeBinaryFile("${root}/${folder}/cells.azindex", data, size)
+}
+
+/** The layers that tools added to the squares of [folder]. */
+func layersAdded(root: String, folder: String): Array<String> {
+    var layers: Array<String> = []
+    for one in split(textOf("${root}/${folder}/${addedLayers}"), ",") then if one != "" then layers.add(one)
+    return take layers
+}
+
+/**
+ * Writes what is drafted to the files of [grid], and the lists of the squares and layers there are. False, and nothing
+ * is lost, if it could not be.
+ */
+func saveCellDrafts(world: World!, grid: CellGrid&): Bool {
+    if !hasUnsavedCells(world) then return true
+    let drafts = editResource<CellDrafts>(world)
+    var layers: Array<String> = []
+    for i: Int in 0..<drafts.all.size {
+        fin one = drafts.all[i].&
+        if one.saved then continue
+        if !layers.contains(one.layer) {
+            layers.add(one.layer)
+            makeFolders("${grid.root}/${one.layer}")
+        }
+        fin path = "${grid.root}/${cellFile(one.layer, one.place)}"
+        // One that is empty now is not in the index any more; its file says so too, for whoever goes without it.
+        if (one.text != "" || fileExists(path)) && !writeTextFile(path, one.text) then return false
+    }
+    var added = layersAdded(grid.root, grid.folder)
+    for layer in layers {
+        var places: Array<CellPlace> = []
+        for place in readCellPlaces(grid.root, layer) then if draftAt(drafts, layer, place) < 0 then places.add(place)
+        for one in drafts.all then if one.layer == layer && one.text != "" then places.add(one.place)
+        if !writeCellPlaces(grid.root, layer, places) then return false
+        if !added.contains(layer) then added.add(layer)
+    }
+    var list = ""
+    for layer in added then list += if list == "" then layer else ",${layer}"
+    makeFolders("${grid.root}/${grid.folder}")
+    if !writeTextFile("${grid.root}/${grid.folder}/${addedLayers}", list) then return false
+    for i: Int in 0..<drafts.all.size then drafts.all[i].saved = true
+    return true
+}
+
+test "a square is its draft until it is saved, and its file after that" {
+    fin root = ".azora-build/celldrafts"
+    makeFolders(root)
+    fin place: CellPlace = .(3, 700)
+    fin grid: CellGrid = .(root, "town", columns: 1000, rows: 1000)
+    var world: World = .()
+    draftCell(world, "town/roads", place, "first")
+    draftCell(world, "town/roads", .(1, 2), "second")
+    assert cellText(world, root, "town/roads", place) == "first" && hasUnsavedCells(world) panic
+        "The draft is not there"
+    assert saveCellDrafts(world, grid) && !hasUnsavedCells(world) panic "The drafts were not saved"
+    var again: World = .()
+    assert cellText(again, root, "town/roads", place) == "first" panic "The file does not have the text"
+    assert readCellPlaces(root, "town/roads").size == 2 panic "The index does not have both squares"
+    assert layersAdded(root, "town").size == 1 panic "The layer is not listed"
+    draftCell(again, "town/roads", place, "")
+    assert saveCellDrafts(again, grid) panic "The emptied square was not saved"
+    fin places = readCellPlaces(root, "town/roads")
+    assert places.size == 1 && places[0].column == 1 && places[0].row == 2 panic "The emptied square is still listed"
+    assert cellText(World(), root, "town/roads", place) == "" panic "The emptied square still has its text"
+}

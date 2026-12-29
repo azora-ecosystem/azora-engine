@@ -1,0 +1,28 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0.
+ */
+
+/** Threads that cut a land beside the game. The web, which has none, has its own copy. */
+module engine.landscape.cutters
+
+import engine.landscape.cutting
+
+/** Whether there are such threads. */
+inline fin cutsBeside: Bool = true
+
+bridge .C {
+    func azThread(work: (Long) -> Long, given: Long): Int
+}
+
+/** Does [job] while the game goes on. */
+func cutBeside(job: CutJob^) {
+    if azThread({ given: Long -> runCut(given) }, job as* Long) == 0 then job[0].run()
+}
+
+func runCut(given: Long): Long {
+    let job = given as* CutJob^
+    job[0].run()
+    return 0
+}

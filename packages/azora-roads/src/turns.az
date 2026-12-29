@@ -1,0 +1,116 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * Which lanes lead on to which where roads meet.
+ *
+ * Every road that comes to a place has a [RoadMouth] there, and [turnsFrom] says who may drive on where, as drivers do
+ * it: the leftmost lane turns left, the rightmost right, and all go on. Junctions of either kind use it.
+ */
+module engine.roads.turns
+
+import std.container.array
+import std.math
+import std.traits::{Copy, Clone}
+import engine.math
+import engine.math.vec
+import engine.roads.lanes
+
+/** Turned by less than this, in radians, a way across a junction goes straight on. */
+inline fin straightTurn = 0.6
+
+/** Where a piece of road ends: at a junction, or in the open. */
+pack RoadMouth derives Clone {
+    /** The junction's place among all, or -1. */
+    var junction: Int
+    var place: Vec3
+    /** From the end into the road, one long and level. */
+    var into: Vec3
+    /** The lanes that begin here and those that end here, from the leftmost each. */
+    var leaving: Array<Int> = []
+    var arriving: Array<Int> = []
+}
+
+/** A way on from one lane to another. */
+pack LaneTurn derives (Copy, Clone) {
+    var from: Int
+    var to: Int
+    var turning: Turning
+}
+
+/** How much whoever comes out of mouth [from] and into [to] turns, in radians; right is positive. */
+func turnBetween(from: RoadMouth&, to: RoadMouth&): Double {
+    fin came = -from.into
+    fin goes = to.into.&
+    return atan2(came.x * goes.z - came.z * goes.x, came.x * goes.x + came.z * goes.z)
+}
+
+/** Every way on for the lanes that arrive at mouth [from] of [all], into those that leave by the others of [here]. */
+func turnsFrom(all: Array<RoadMouth>&, here: Array<Int>&, from: Int): Array<LaneTurn> {
+    fin arriving = all[from].arriving.clone()
+    if arriving.size == 0 then return []
+    var ways: Array<Turning> = []
+    var straight = false
+    var others = 0
+    for to in here {
+        fin turn = turnBetween(all[from], all[to])
+        ways.add(if turn > straightTurn then .Right else if turn < -straightTurn then .Left else .Straight)
+        if to == from || all[to].leaving.size == 0 then continue
+        others++
+        if ways[ways.size - 1] == .Straight then straight = true
+    }
+    var turns: Array<LaneTurn> = []
+    for k: Int in 0..<here.size {
+        fin to = here[k]
+        if to == from || all[to].leaving.size == 0 then continue
+        fin leaving = all[to].leaving.clone()
+        for i: Int in 0..<arriving.size {
+            // Beside a way straight on only the outer lanes turn; without one the lanes share the turns.
+            fin goes = when ways[k] {
+                .Straight then true
+                .Left then if straight then i == 0 else i < (arriving.size + 1) / 2
+                .Right then if straight then i == arriving.size - 1 else i >= arriving.size / 2
+            }
+            if !goes && others > 1 then continue
+            fin into = if ways[k] == .Right then leaving.size - arriving.size + i else i
+            turns.add(.(arriving[i], leaving[clamp(into, 0, leaving.size - 1)], ways[k]))
+        }
+    }
+    return take turns
+}
+
+/** [way] without its rise, one long. */
+func levelled(way: Vec3&): Vec3 {
+    fin length = sqrt(way.x * way.x + way.z * way.z)
+    return if length < 0.000001 then .(0.0, 0.0, -1.0) else .(way.x / length, 0.0, way.z / length)
+}
+
+/** Points of the curve that leaves [from] along [ahead] and comes to [to] along [after]. */
+func curveBetween(from: Vec3&, ahead: Vec3&, to: Vec3&, after: Vec3&): Array<Vec3> {
+    fin gap = from.distanceTo(to)
+    // With this much of the gap a quarter turn is as good as a circle.
+    fin first = from + ahead * (gap * 0.39)
+    fin second = to - after * (gap * 0.39)
+    fin steps = max(ceil(gap / 1.0) as Int, 4)
+    var points: Array<Vec3> = []
+    for i: Int in 0..(steps) {
+        fin part: Double = (i as Double) / (steps as Double)
+        fin rest = 1.0 - part
+        points.add(from * (rest * rest * rest) + first * (3.0 * rest * rest * part) +
+            second * (3.0 * rest * part * part) + to * (part * part * part))
+    }
+    return points
+}

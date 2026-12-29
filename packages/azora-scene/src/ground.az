@@ -18,8 +18,9 @@ module engine.scene.ground
 
 import std.math
 import std.container.map
+import std.memory.syncshared
 import std.reflection
-import std.traits::Clone
+import std.traits::{Copy, Clone}
 import engine.core
 import engine.ecs
 import engine.io
@@ -40,6 +41,18 @@ import engine.scene.terrain
  * where it imports its module, itself or through an `exposed import`.
  */
 annot @GroundSource for (.Func)
+
+/**
+ * Marks a function that a [GroundSource] has work to do in before it can lay anything:
+ *
+ * ```azora
+ * @BeforeGround
+ * func planRails(world: World!, ask: GroundAsk&) { … }
+ * ```
+ *
+ * It runs first, while the world still has its [Ground] as it was, and may ask [naturalLand].
+ */
+annot @BeforeGround for (.Func)
 
 /** What whoever asks for the ground needs of it. */
 pack GroundAsk derives Clone {
@@ -98,6 +111,8 @@ pack GroundStrip derives Clone {
     /** Where the land is left standing beside it and beyond, behind it and ahead: the mouths of tunnels. */
     var behind: GroundWall = .()
     var ahead: GroundWall = .()
+    /** What [bed] is where the land is drawn as finely as it was made: there less keeps it under the surface. */
+    var fineBed: Double = 0.35
 }
 
 /** A round place on the land, level, with an open middle where `inner` is not zero. */
@@ -166,10 +181,46 @@ pack GroundGrid derives Clone {
     var items: Array<Int> = []
 }
 
+/** Squares of [sheetSquare] metres over a [GroundSheet]: square s has `items` from `starts[s]` to `starts[s + 1]`. */
+pack SheetSquares {
+    var columns: Int = 0
+    var rows: Int = 0
+    var starts: Array<Int> = []
+    var items: Array<Int> = []
+}
+
+/**
+ * A part of a [GroundLayer] that comes and goes on its own, such as one square of a net of streets. Once [closeSheet]
+ * has filed it, it is never changed: whoever copies a layer or its paving has the same sheets, and whoever wants to
+ * know what changed looks only at the sheets that are new.
+ */
+pack GroundSheet {
+    var strips: Array<GroundStrip> = []
+    var tubes: Array<GroundTube> = []
+    /** What is driven on; the material of all of them is 0. */
+    var triangles: Array<PavedTriangle> = []
+    /** Which of [triangles] plants grow on, as they do on a green verge; from the first through the last. */
+    var greens: Array<Bool> = []
+    /** Where its strips and tubes may change the land, and where its triangles are. */
+    var reach: GroundArea = .(1.0e30, 1.0e30, -1.0e30, -1.0e30)
+    var paved: GroundArea = .(1.0e30, 1.0e30, -1.0e30, -1.0e30)
+    var squares: SheetSquares = .()
+    /** Another value for another content. */
+    var print: Long = 0
+}
+
 /** Surfaces to drive on, found by where they are once [indexPaving] has filed them. */
 pack PavedGround derives Clone {
     var triangles: Array<PavedTriangle> = []
     var grid: GroundGrid = .()
+    /** Those of the layer's sheets, and which of them have triangles in which square; see [fileSheets]. */
+    var sheets: Array<SyncShared<GroundSheet>> = []
+    var sheetGrid: GroundGrid = .()
+}
+
+impl PavedGround {
+    /** Whether there is nothing to drive on. */
+    prop &.bare: Bool = self.triangles.size == 0 && self.sheets.size == 0
 }
 
 /** What one package has put on the land. */
@@ -181,9 +232,14 @@ pack GroundLayer derives Clone {
     /** Where [strips] are; and [tubes], where there are any. */
     var grid: GroundGrid = .()
     var tubeGrid: GroundGrid = .()
+    /** What it is made of beside [strips], [discs] and [tubes], and where each may change the land. */
+    var sheets: Array<SyncShared<GroundSheet>> = []
+    var sheetGrid: GroundGrid = .()
     var paving: PavedGround = .()
     /** Whether [paving] was made too: it is only for who asks. */
     var paved: Bool = false
+    /** Whether something of it is still to be laid, since it waits for the height of a land that is only now coming. */
+    var waiting: Bool = false
     /** A fingerprint of what it was laid from; 0 for nothing. The same things in another world give the same. */
     var layout: Long = 0
     /** For the source: what it last looked at. */
@@ -193,7 +249,7 @@ pack GroundLayer derives Clone {
 
 impl GroundLayer {
     /** Whether there is nothing in it. */
-    prop &.bare: Bool = self.strips.size == 0 && self.discs.size == 0 && self.tubes.size == 0
+    prop &.bare: Bool = self.strips.size == 0 && self.discs.size == 0 && self.tubes.size == 0 && self.sheets.size == 0
 }
 
 /** Everything that stands on a world's land. Kept by [refreshGround]. */
@@ -216,6 +272,12 @@ impl Ground {
         return true
     }
 
+    /** Whether something waits for the land, and will stand on it in a frame. */
+    prop &.waiting: Bool {
+        for layer in self.layers then if layer.waiting then return true
+        return false
+    }
+
     /**
      * A fingerprint of all that stands on the land; 0 where nothing does. What is made
      * from the ground is out of date when this is another, and only then.
@@ -233,6 +295,7 @@ impl Ground {
 
 /** Brings the world's [Ground] up to date: every `@GroundSource` of the program lays what changed. */
 func refreshGround(world: World!, ask: GroundAsk& = .()) {
+    inline for S in reflect<*>.withAnnot<BeforeGround> { S(world, ask) }
     var ground: Ground = if hasResource<Ground>(world) then takeResource<Ground>(world) else .()
     inline for S in reflect<*>.withAnnot<GroundSource> { S(world, ground, ask) }
     insertResource(world, take ground)
@@ -247,6 +310,43 @@ func groundOf(world: World!): Ground& {
 /** The [Ground.layout] of the world, as [refreshGround] left it. */
 func groundLayout(world: World&): Long
 scope return if hasResource<Ground>(world) then borrowResource<Ground>(world).layout else 0
+
+// ── The land as it is by itself ─────────────────────────────────────────
+
+/** How high the land is at a place, before anything was built on it. */
+pack NaturalHeight derives (Copy, Clone) {
+    var found: Bool = false
+    var height: Double = 0.0
+    /** Whether a land is there whose heights nobody can know yet: ask again in a frame. */
+    var later: Bool = false
+}
+
+/**
+ * Marks a function that knows a land, as it is without anything that stands on it:
+ *
+ * ```azora
+ * @LandSource
+ * func hillAt(world: World!, x: Double, z: Double): NaturalHeight { … }
+ * ```
+ *
+ * It answers with the highest land at a place in plan, not found where it has none. Found as [GroundSource]s are. It is
+ * asked while the world has its [Ground], so not by a [GroundSource].
+ */
+annot @LandSource for (.Func)
+
+/** The highest land at a place in plan before anything was built on it; not found where there is none. */
+func naturalLand(world: World!, x: Double, z: Double): NaturalHeight {
+    var best: NaturalHeight = .()
+    inline for S in reflect<*>.withAnnot<LandSource> {
+        fin here = S(world, x, z)
+        if here.later then best.later = true
+        if here.found && (!best.found || here.height > best.height) {
+            best.found = true
+            best.height = here.height
+        }
+    }
+    return best
+}
 
 // ── Finding things by where they are ────────────────────────────────────
 
@@ -399,15 +499,182 @@ func groundNear(grid: GroundGrid&, area: GroundArea&): Array<Int> {
     return take found
 }
 
+/** Grows [area] so that [other] is in it. */
+func widen(area: GroundArea!, other: GroundArea&) {
+    area.x0 = min(area.x0, other.x0)
+    area.z0 = min(area.z0, other.z0)
+    area.x1 = max(area.x1, other.x1)
+    area.z1 = max(area.z1, other.z1)
+}
+
 func areasMeet(a: GroundArea&, b: GroundArea&): Bool = a.x0 <= b.x1 && a.x1 >= b.x0 && a.z0 <= b.z1 && a.z1 >= b.z0
+
+// ── Sheets ──────────────────────────────────────────────────────────────
+
+/** How wide the squares are that the triangles of a sheet are filed under, in metres. */
+inline fin sheetSquare: Double = 8.0
+
+func triangleArea(t: PavedTriangle&): GroundArea =
+    .(least(t.x0, t.x1, t.x2), least(t.z0, t.z1, t.z2), most(t.x0, t.x1, t.x2), most(t.z0, t.z1, t.z2))
+
+/** Files what is in [sheet], which stays as it is from now on. */
+func closeSheet(sheet: GroundSheet!) {
+    var print: Fingerprint = .()
+    for strip in sheet.strips {
+        widen(sheet.reach, stripArea(strip))
+        print.add(stripPrint(strip))
+        print.addBool(strip.cuts)
+    }
+    for tube in sheet.tubes {
+        widen(sheet.reach, tubeArea(tube))
+        print.add(tubePrint(tube))
+    }
+    for t in sheet.triangles {
+        widen(sheet.paved, triangleArea(t))
+        print.add(trianglePrint(t))
+    }
+    for green in sheet.greens then print.addBool(green)
+    sheet.print = print.value
+    if sheet.triangles.size == 0 then return
+    let squares: SheetSquares! = sheet.squares
+    squares.columns = squareIn(sheet.paved.x1 - sheet.paved.x0) + 1
+    squares.rows = squareIn(sheet.paved.z1 - sheet.paved.z0) + 1
+    squares.starts = .() * (squares.columns * squares.rows + 1)
+    for pass: Int in 0..1 {
+        for i: Int in 0..<sheet.triangles.size {
+            fin area = triangleArea(sheet.triangles[i])
+            for z: Int in squareIn(area.z0 - sheet.paved.z0)..squareIn(area.z1 - sheet.paved.z0) {
+                for x: Int in squareIn(area.x0 - sheet.paved.x0)..squareIn(area.x1 - sheet.paved.x0) {
+                    fin square = z * squares.columns + x
+                    if pass == 1 then squares.items[squares.starts[square]] = i
+                    // Counted one square on; placed from the start of its own, which ends where the next began.
+                    squares.starts[if pass == 0 then square + 1 else square]++
+                }
+            }
+        }
+        if pass == 1 then break
+        for s: Int in 0..<squares.columns * squares.rows then squares.starts[s + 1] += squares.starts[s]
+        squares.items = .() * squares.starts[squares.columns * squares.rows]
+    }
+    for back: Int in 0..<squares.columns * squares.rows {
+        fin s = squares.columns * squares.rows - back
+        squares.starts[s] = squares.starts[s - 1]
+    }
+    squares.starts[0] = 0
+}
+
+func squareIn(metres: Double): Int = floor(metres / sheetSquare) as Int
+
+func trianglePrint(t: PavedTriangle&): Long {
+    var print: Fingerprint = .()
+    for value in [t.x0, t.y0, t.z0, t.x1, t.y1, t.z1, t.x2, t.y2, t.z2, t.friction] then print.addReal(value)
+    return print.value
+}
+
+/** Lets the readers of [layer] find its sheets. Comes after every change to them. */
+func fileSheets(layer: GroundLayer!) {
+    var reaches: Array<Int> = []
+    var places: Array<Int> = []
+    var layout: Long = 0
+    for sheet in layer.sheets {
+        fin whole = sheet.get
+        fin cuts = whole.strips.size + whole.tubes.size > 0
+        addCells(reaches, if cuts then whole.reach else .(0.0, 0.0, -groundCell, -groundCell))
+        addCells(places, if whole.triangles.size > 0 then whole.paved else .(0.0, 0.0, -groundCell, -groundCell))
+        // Whatever order they are in.
+        layout += whole.print | 1
+    }
+    layer.sheetGrid = if layer.sheets.size == 0 then .() else groundGrid(reaches)
+    layer.paving.sheets = layer.sheets.clone()
+    layer.paving.sheetGrid = if layer.sheets.size == 0 then .() else groundGrid(places)
+    layer.layout = layout
+}
+
+/** Everything long that [layer] has within reach of [area], in the order it was laid. */
+func stripsNear(layer: GroundLayer&, area: GroundArea&): Array<GroundStrip> {
+    var near = ownStripsNear(layer, area)
+    for item in groundNear(layer.sheetGrid, area) {
+        fin sheet = layer.sheets[item].get
+        if areasMeet(sheet.reach, area) then for strip in sheet.strips
+            then if areasMeet(stripArea(strip), area) then near.add(strip.clone())
+    }
+    return take near
+}
+
+/** Every tunnel of [layer] within reach of [area]. */
+func tubesNear(layer: GroundLayer&, area: GroundArea&): Array<GroundTube> {
+    var near = ownTubesNear(layer, area)
+    for item in groundNear(layer.sheetGrid, area) {
+        fin sheet = layer.sheets[item].get
+        for tube in sheet.tubes then if areasMeet(tubeArea(tube), area) then near.add(tube.clone())
+    }
+    return take near
+}
+
+/** Whether [area] is so large that [count] things are sooner looked at one by one than gathered square by square. */
+func wideFor(area: GroundArea&, count: Int): Bool {
+    fin x = groundCellOf(area.x1) - groundCellOf(area.x0) + 1
+    fin z = groundCellOf(area.z1) - groundCellOf(area.z0) + 1
+    return ((x as Long) * (z as Long)) * 8 > (count as Long)
+}
+
+/** The same but for what is in sheets. */
+func ownStripsNear(layer: GroundLayer&, area: GroundArea&): Array<GroundStrip> {
+    var near: Array<GroundStrip> = []
+    if wideFor(area, layer.strips.size) {
+        for strip in layer.strips then if areasMeet(stripArea(strip), area) then near.add(strip.clone())
+        return take near
+    }
+    for item in groundNear(layer.grid, area) {
+        fin strip = layer.strips[item].&
+        if areasMeet(stripArea(strip), area) then near.add(strip.clone())
+    }
+    return take near
+}
+
+func ownTubesNear(layer: GroundLayer&, area: GroundArea&): Array<GroundTube> {
+    var near: Array<GroundTube> = []
+    for item in groundNear(layer.tubeGrid, area) {
+        fin tube = layer.tubes[item].&
+        if areasMeet(tubeArea(tube), area) then near.add(tube.clone())
+    }
+    return take near
+}
+
+/** Every sheet of [layer] that may have something within reach of [area]; they are only held. */
+func sheetsNear(layer: GroundLayer&, area: GroundArea&): Array<SyncShared<GroundSheet>> {
+    var near: Array<SyncShared<GroundSheet>> = []
+    if wideFor(area, layer.sheets.size) {
+        for sheet in layer.sheets then if areasMeet(sheet.get.reach, area) then near.add(sheet.clone())
+        return take near
+    }
+    for item in groundNear(layer.sheetGrid, area) then near.add(layer.sheets[item].clone())
+    return take near
+}
+
+/** Every triangle of [paving] that is driven on and within [area]. */
+func pavingNear(paving: PavedGround&, area: GroundArea&): Array<PavedTriangle> {
+    var near: Array<PavedTriangle> = []
+    for item in groundNear(paving.grid, area) {
+        fin t = paving.triangles[item].&
+        if areasMeet(triangleArea(t), area) then near.add(t.clone())
+    }
+    for item in groundNear(paving.sheetGrid, area) {
+        fin sheet = paving.sheets[item].get
+        if !areasMeet(sheet.paved, area) then continue
+        for t in sheet.triangles then if areasMeet(triangleArea(t), area) then near.add(t.clone())
+    }
+    return take near
+}
 
 // ── What changed ────────────────────────────────────────────────────────
 
 func stripPrint(strip: GroundStrip&): Long {
     var print: Fingerprint = .()
     for value in [strip.x0, strip.y0, strip.z0, strip.x1, strip.y1, strip.z1, strip.rightX, strip.rightZ, strip.left,
-        strip.right, strip.fall, strip.blend, strip.bed, strip.slope, strip.behind.x, strip.behind.z, strip.behind.dx,
-        strip.behind.dz, strip.ahead.x, strip.ahead.z, strip.ahead.dx, strip.ahead.dz] then print.addReal(value)
+        strip.right, strip.fall, strip.blend, strip.bed, strip.fineBed, strip.slope, strip.behind.x, strip.behind.z,
+        strip.behind.dx, strip.behind.dz, strip.ahead.x, strip.ahead.z, strip.ahead.dx, strip.ahead.dz]
+        then print.addReal(value)
     return print.value
 }
 
@@ -425,7 +692,7 @@ func tubePrint(tube: GroundTube&): Long {
     return print.value
 }
 
-/** Each thing of [ground] that changes the land, once: its print, and where it does. */
+/** Each thing of [ground] that changes the land, once: its print, and where it does. Not what is in its sheets. */
 func groundPieces(ground: Ground&): HashMap<Long, GroundArea> {
     var pieces: HashMap<Long, GroundArea> = .()
     for layer in ground.layers {
@@ -440,21 +707,52 @@ func groundPieces(ground: Ground&): HashMap<Long, GroundArea> {
 func groundPrint(ground: Ground&, area: GroundArea&): Long {
     var print: Fingerprint = .()
     for layer in ground.layers {
-        for item in groundNear(layer.grid, area) {
-            fin strip = layer.strips[item].&
-            if areasMeet(stripArea(strip), area) then print.add(stripPrint(strip))
-        }
+        for strip in stripsNear(layer, area) then print.add(stripPrint(strip))
         for disc in layer.discs then if areasMeet(discArea(disc), area) then print.add(discPrint(disc))
     }
     return print.value
+}
+
+/** All the sheets of [ground]. */
+func groundSheets(ground: Ground&): Array<SyncShared<GroundSheet>> {
+    var all: Array<SyncShared<GroundSheet>> = []
+    for layer in ground.layers then for sheet in layer.sheets then all.add(sheet.clone())
+    return take all
+}
+
+/** Where the land is no longer as [after] asks if it was made for [before]: around what changed in their sheets. */
+func sheetChanges(before: Array<SyncShared<GroundSheet>>&,
+    after: Array<SyncShared<GroundSheet>>&): Array<GroundArea> {
+    var kept: HashMap<Long, Int> = .()
+    for sheet in before then kept.put(sheet.get.print, 1)
+    var both: HashMap<Long, Int> = .()
+    for sheet in after then if kept.containsKey(sheet.get.print) then both.put(sheet.get.print, 1)
+    fin old = sheetPieces(before, both)
+    fin new = sheetPieces(after, both)
+    return pieceChanges(old, new)
+}
+
+/** The things in [sheets] that change the land, but for sheets that are among [both]. */
+func sheetPieces(sheets: Array<SyncShared<GroundSheet>>&, both: HashMap<Long, Int>&): HashMap<Long, GroundArea> {
+    var pieces: HashMap<Long, GroundArea> = .()
+    for sheet in sheets {
+        fin whole = sheet.get
+        if both.containsKey(whole.print) then continue
+        for strip in whole.strips then if strip.cuts then pieces.put(stripPrint(strip), stripArea(strip))
+        for tube in whole.tubes then pieces.put(tubePrint(tube), tubeArea(tube))
+    }
+    return take pieces
 }
 
 /**
  * Where the land is no longer as [after] asks if it was made for [before]: around everything that only one of the
  * two has. The land everywhere else stays as it is.
  */
-func groundChanges(before: Ground&, after: Ground&): Array<GroundArea> =
-    pieceChanges(groundPieces(before), groundPieces(after))
+func groundChanges(before: Ground&, after: Ground&): Array<GroundArea> {
+    var areas = pieceChanges(groundPieces(before), groundPieces(after))
+    for area in sheetChanges(groundSheets(before), groundSheets(after)) then areas.add(area.clone())
+    return take areas
+}
 
 /** The same from what [groundPieces] gave for each. */
 func pieceChanges(before: HashMap<Long, GroundArea>&, after: HashMap<Long, GroundArea>&): Array<GroundArea> {
@@ -566,6 +864,12 @@ func gradeGround(image: TerrainImage&, model: Mat4&, ground: Ground&, covered: L
                     for k: Int in layer.grid.starts[bucket]..<layer.grid.starts[bucket + 1]
                     then gradeForStrip(grade, wx, wz, layer.strips[layer.grid.items[k]], clearance)
                 }
+                if layer.sheetGrid.starts.size > 0 {
+                    for k: Int in layer.sheetGrid.starts[bucket]..<layer.sheetGrid.starts[bucket + 1] {
+                        fin sheet = layer.sheets[layer.sheetGrid.items[k]].get
+                        for strip in sheet.strips then gradeForStrip(grade, wx, wz, strip, clearance)
+                    }
+                }
                 for disc in layer.discs then gradeForDisc(grade, wx, wz, disc, clearance)
             }
             fin sample = (z * image.columns + x) as Long
@@ -580,16 +884,43 @@ func gradeGround(image: TerrainImage&, model: Mat4&, ground: Ground&, covered: L
     }
 }
 
+/** Where a plant stands that wants to grow at a point. */
+pack PlantPlace {
+    /** Not where something covers the land. */
+    var grows: Bool = true
+    /** Whether it stands on a green strip that was laid there, at [height], and not on the land under it. */
+    var raised: Bool = false
+    var height: Double = 0.0
+}
+
 /**
  * Whether something covers the land at a point, or comes nearer to it than [margin]:
  * where no plant can grow. What passes more than 2 m above or below does not count.
  */
-func groundCovered(ground: Ground&, x: Double, y: Double, z: Double, margin: Double): Bool {
+func groundCovered(ground: Ground&, x: Double, y: Double, z: Double, margin: Double): Bool =
+    !plantPlace(ground, x, y, z, margin).grows
+
+/** [groundCovered], and where on a green strip that was laid there a plant stands. */
+func plantPlace(ground: Ground&, x: Double, y: Double, z: Double, margin: Double): PlantPlace {
     fin bucket = groundBucketAt(groundCellOf(x), groundCellOf(z))
+    var place: PlantPlace = .()
     for layer in ground.layers {
         if layer.grid.starts.size > 0 {
             for k: Int in layer.grid.starts[bucket]..<layer.grid.starts[bucket + 1]
-            then if stripCovers(layer.strips[layer.grid.items[k]], x, y, z, margin) then return true
+            then if stripCovers(layer.strips[layer.grid.items[k]], x, y, z, margin) then return .(grows: false)
+        }
+        if layer.sheetGrid.starts.size > 0 {
+            for k: Int in layer.sheetGrid.starts[bucket]..<layer.sheetGrid.starts[bucket + 1] {
+                fin sheet = layer.sheets[layer.sheetGrid.items[k]].get
+                if !within(sheet.reach, x, z) then continue
+                var covers = false
+                for strip in sheet.strips then if stripCovers(strip, x, y, z, margin) {
+                    covers = true
+                    break
+                }
+                if covers then plantOnSheet(place, sheet, x, y, z, margin)
+                if !place.grows then return take place
+            }
         }
         for disc in layer.discs {
             fin dx = x - disc.x
@@ -598,11 +929,63 @@ func groundCovered(ground: Ground&, x: Double, y: Double, z: Double, margin: Dou
             fin outer = disc.radius + margin
             fin open = disc.inner - margin
             fin paved = away < outer * outer && (open <= 0.0 || away > open * open)
-            if paved && absValue(y - disc.y) < 2.0 then return true
+            if paved && absValue(y - disc.y) < 2.0 then return .(grows: false)
         }
     }
-    return false
+    return take place
 }
+
+/** Has [place] be what is left of it between the triangles of [sheet]: of the green ones the topmost carries it. */
+func plantOnSheet(place: PlantPlace!, sheet: GroundSheet&, x: Double, y: Double, z: Double, margin: Double) {
+    if !within(.(sheet.paved.x0 - margin, sheet.paved.z0 - margin, sheet.paved.x1 + margin, sheet.paved.z1 + margin),
+        x, z) then return
+    fin firstRow = max(squareIn(z - margin - sheet.paved.z0), 0)
+    fin lastRow = min(squareIn(z + margin - sheet.paved.z0), sheet.squares.rows - 1)
+    fin first = max(squareIn(x - margin - sheet.paved.x0), 0)
+    fin last = min(squareIn(x + margin - sheet.paved.x0), sheet.squares.columns - 1)
+    for row: Int in firstRow..lastRow then for column: Int in first..last {
+        fin square = row * sheet.squares.columns + column
+        for i: Int in sheet.squares.starts[square]..<sheet.squares.starts[square + 1] {
+            fin at = sheet.squares.items[i]
+            fin tri = sheet.triangles[at].&
+            if y > most(tri.y0, tri.y1, tri.y2) + 2.0 || y < least(tri.y0, tri.y1, tri.y2) - 2.0 then continue
+            if at >= sheet.greens.size || !sheet.greens[at] {
+                if planDistance(tri, x, z) >= margin then continue
+                place.grows = false
+                return
+            }
+            var under: GroundHeight = .()
+            considerPaved(tri, x, z, under)
+            if !under.found || (place.raised && place.height >= under.height) then continue
+            place.raised = true
+            place.height = under.height
+        }
+    }
+}
+
+/** How far a point of the plan is from [tri]; 0 over or under it. */
+func planDistance(tri: PavedTriangle&, x: Double, z: Double): Double {
+    fin a = (tri.x1 - tri.x0) * (z - tri.z0) - (tri.z1 - tri.z0) * (x - tri.x0)
+    fin b = (tri.x2 - tri.x1) * (z - tri.z1) - (tri.z2 - tri.z1) * (x - tri.x1)
+    fin c = (tri.x0 - tri.x2) * (z - tri.z2) - (tri.z0 - tri.z2) * (x - tri.x2)
+    if (a >= 0.0 && b >= 0.0 && c >= 0.0) || (a <= 0.0 && b <= 0.0 && c <= 0.0) then return 0.0
+    return sqrt(least(awayFromLine(tri.x0, tri.z0, tri.x1, tri.z1, x, z),
+        awayFromLine(tri.x1, tri.z1, tri.x2, tri.z2, x, z), awayFromLine(tri.x2, tri.z2, tri.x0, tri.z0, x, z)))
+}
+
+/** How far a point is from the line between two others, squared. */
+func awayFromLine(x0: Double, z0: Double, x1: Double, z1: Double, x: Double, z: Double): Double {
+    fin dx = x1 - x0
+    fin dz = z1 - z0
+    fin long = dx * dx + dz * dz
+    fin t = if long > 0.0 then terrainClamp(((x - x0) * dx + (z - z0) * dz) / long, 0.0, 1.0) else 0.0
+    fin px = x - x0 - t * dx
+    fin pz = z - z0 - t * dz
+    return px * px + pz * pz
+}
+
+func within(area: GroundArea&, x: Double, z: Double): Bool =
+    x >= area.x0 && x <= area.x1 && z >= area.z0 && z <= area.z1
 
 func stripCovers(strip: GroundStrip&, x: Double, y: Double, z: Double, margin: Double): Bool {
     fin dx = strip.x1 - strip.x0
@@ -648,28 +1031,76 @@ func pavedUnit(x: Double, y: Double, z: Double): Vec3 {
     return if length < 0.000001 then Vec3(0.0, 1.0, 0.0) else .(x / length, y / length, z / length)
 }
 
+/** Has [result] be the surface of [tri] at a place in plan, if it is over it and higher than what was found. */
+func considerPaved(tri: PavedTriangle&, x: Double, z: Double, result: GroundHeight!) {
+    fin ux = tri.x1 - tri.x0
+    fin uz = tri.z1 - tri.z0
+    fin vx = tri.x2 - tri.x0
+    fin vz = tri.z2 - tri.z0
+    fin dx = x - tri.x0
+    fin dz = z - tri.z0
+    fin det = ux * vz - uz * vx
+    fin s = (dx * vz - dz * vx) / det
+    fin t = (ux * dz - uz * dx) / det
+    if s >= -0.00001 && t >= -0.00001 && s + t <= 1.00001 {
+        fin height = tri.y0 + s * (tri.y1 - tri.y0) + t * (tri.y2 - tri.y0)
+        if !result.found || height > result.height {
+            result.found = true
+            result.height = height
+            result.normal = pavedNormal(tri)
+            result.friction = tri.friction
+        }
+    }
+}
+
 /** The topmost surface at a place in plan, on the very plane that is drawn. */
 func pavedHeight(paving: PavedGround&, x: Double, z: Double): GroundHeight {
     var result: GroundHeight = .()
-    if paving.grid.starts.size == 0 then return take result
     fin bucket = groundBucketAt(groundCellOf(x), groundCellOf(z))
-    for k: Int in paving.grid.starts[bucket]..<paving.grid.starts[bucket + 1] {
-        fin tri = paving.triangles[paving.grid.items[k]].&
-        fin ux = tri.x1 - tri.x0
-        fin uz = tri.z1 - tri.z0
-        fin vx = tri.x2 - tri.x0
-        fin vz = tri.z2 - tri.z0
-        fin dx = x - tri.x0
-        fin dz = z - tri.z0
-        fin det = ux * vz - uz * vx
-        fin s = (dx * vz - dz * vx) / det
-        fin t = (ux * dz - uz * dx) / det
-        if s >= -0.00001 && t >= -0.00001 && s + t <= 1.00001 {
-            fin height = tri.y0 + s * (tri.y1 - tri.y0) + t * (tri.y2 - tri.y0)
-            if !result.found || height > result.height then result = .(true, height, pavedNormal(tri), tri.friction)
+    if paving.grid.starts.size > 0 {
+        for k: Int in paving.grid.starts[bucket]..<paving.grid.starts[bucket + 1]
+            then considerPaved(paving.triangles[paving.grid.items[k]], x, z, result)
+    }
+    if paving.sheetGrid.starts.size > 0 {
+        for k: Int in paving.sheetGrid.starts[bucket]..<paving.sheetGrid.starts[bucket + 1] {
+            fin sheet = paving.sheets[paving.sheetGrid.items[k]].get
+            if !within(sheet.paved, x, z) then continue
+            fin square = squareIn(z - sheet.paved.z0) * sheet.squares.columns + squareIn(x - sheet.paved.x0)
+            for i: Int in sheet.squares.starts[square]..<sheet.squares.starts[square + 1]
+                then considerPaved(sheet.triangles[sheet.squares.items[i]], x, z, result)
         }
     }
     return take result
+}
+
+/** Has [hit] be where a ray meets [tri] from above, if that is after [entered] and before [limit], which it becomes. */
+func rayOnPaved(tri: PavedTriangle&, origin: Vec3&, direction: Vec3&, entered: Double, limit: Double!,
+    hit: GroundRayHit!) {
+    fin ux = tri.x1 - tri.x0
+    fin uy = tri.y1 - tri.y0
+    fin uz = tri.z1 - tri.z0
+    fin vx = tri.x2 - tri.x0
+    fin vy = tri.y2 - tri.y0
+    fin vz = tri.z2 - tri.z0
+    fin nx = uy * vz - uz * vy
+    fin ny = uz * vx - ux * vz
+    fin nz = ux * vy - uy * vx
+    fin dot = direction.x * nx + direction.y * ny + direction.z * nz
+    if dot >= -0.000001 then return
+    fin t = ((tri.x0 - origin.x) * nx + (tri.y0 - origin.y) * ny + (tri.z0 - origin.z) * nz) / dot
+    if t < entered - 0.00001 || t > limit then return
+    fin px = origin.x + t * direction.x - tri.x0
+    fin pz = origin.z + t * direction.z - tri.z0
+    fin a = (px * vz - pz * vx) / (-ny)
+    fin b = (ux * pz - uz * px) / (-ny)
+    if a >= -0.00001 && b >= -0.00001 && a + b <= 1.00001 {
+        limit = t
+        hit.distance = t
+        hit.surface.found = true
+        hit.surface.height = origin.y + t * direction.y
+        hit.surface.normal = pavedUnit(nx, ny, nz)
+        hit.surface.friction = tri.friction
+    }
 }
 
 /**
@@ -678,7 +1109,9 @@ func pavedHeight(paving: PavedGround&, x: Double, z: Double): GroundHeight {
  */
 func castPaving(paving: PavedGround&, origin: Vec3&, direction: Vec3&, length: Double): GroundRayHit {
     var hit: GroundRayHit = .()
-    if paving.grid.starts.size == 0 || length < 0.0 then return take hit
+    fin plain = paving.grid.starts.size > 0
+    fin sheeted = paving.sheetGrid.starts.size > 0
+    if (!plain && !sheeted) || length < 0.0 then return take hit
     fin below = pavedHeight(paving, origin.x, origin.z)
     if below.found && origin.y <= below.height && origin.y > below.height - 2.0 then return .(0.0, take below)
     // From square to square along the ray. For a vertical one both borders are as
@@ -699,33 +1132,15 @@ func castPaving(paving: PavedGround&, origin: Vec3&, direction: Vec3&, length: D
     for visit: Int in 0..<visits {
         if entered > limit then break
         fin bucket = groundBucketAt(x, z)
-        for k: Int in paving.grid.starts[bucket]..<paving.grid.starts[bucket + 1] {
-            fin tri = paving.triangles[paving.grid.items[k]].&
-            fin ux = tri.x1 - tri.x0
-            fin uy = tri.y1 - tri.y0
-            fin uz = tri.z1 - tri.z0
-            fin vx = tri.x2 - tri.x0
-            fin vy = tri.y2 - tri.y0
-            fin vz = tri.z2 - tri.z0
-            fin nx = uy * vz - uz * vy
-            fin ny = uz * vx - ux * vz
-            fin nz = ux * vy - uy * vx
-            fin dot = direction.x * nx + direction.y * ny + direction.z * nz
-            if dot >= -0.000001 then continue
-            fin t = ((tri.x0 - origin.x) * nx + (tri.y0 - origin.y) * ny + (tri.z0 - origin.z) * nz) / dot
-            if t < entered - 0.00001 || t > limit then continue
-            fin px = origin.x + t * direction.x - tri.x0
-            fin pz = origin.z + t * direction.z - tri.z0
-            fin a = (px * vz - pz * vx) / (-ny)
-            fin b = (ux * pz - uz * px) / (-ny)
-            if a >= -0.00001 && b >= -0.00001 && a + b <= 1.00001 {
-                limit = t
-                hit.distance = t
-                hit.surface.found = true
-                hit.surface.height = origin.y + t * direction.y
-                hit.surface.normal = pavedUnit(nx, ny, nz)
-                hit.surface.friction = tri.friction
-            }
+        if plain {
+            for k: Int in paving.grid.starts[bucket]..<paving.grid.starts[bucket + 1]
+                then rayOnPaved(paving.triangles[paving.grid.items[k]], origin, direction, entered, limit, hit)
+        }
+        if sheeted {
+            fin leaves = min(limit, min(nextX, nextZ))
+            for k: Int in paving.sheetGrid.starts[bucket]..<paving.sheetGrid.starts[bucket + 1]
+                then rayOnSheet(paving.sheets[paving.sheetGrid.items[k]].get, origin, direction, entered, leaves,
+                    limit, hit)
         }
         if nextX <= nextZ {
             entered = nextX
@@ -738,6 +1153,26 @@ func castPaving(paving: PavedGround&, origin: Vec3&, direction: Vec3&, length: D
         }
     }
     return take hit
+}
+
+/** The part of a ray between [entered] and [leaves] on [sheet]: only the squares that part is over are looked at. */
+func rayOnSheet(sheet: GroundSheet&, origin: Vec3&, direction: Vec3&, entered: Double, leaves: Double,
+    limit: Double!, hit: GroundRayHit!) {
+    fin area = areaAround(origin.x + direction.x * entered, origin.z + direction.z * entered,
+        origin.x + direction.x * leaves, origin.z + direction.z * leaves, 0.001)
+    if !areasMeet(area, sheet.paved) then return
+    fin squares = sheet.squares.&
+    fin firstRow = max(squareIn(area.z0 - sheet.paved.z0), 0)
+    fin lastRow = min(squareIn(area.z1 - sheet.paved.z0), squares.rows - 1)
+    fin firstColumn = max(squareIn(area.x0 - sheet.paved.x0), 0)
+    fin lastColumn = min(squareIn(area.x1 - sheet.paved.x0), squares.columns - 1)
+    for row: Int in firstRow..lastRow {
+        for column: Int in firstColumn..lastColumn {
+            fin square = row * squares.columns + column
+            for i: Int in squares.starts[square]..<squares.starts[square + 1]
+                then rayOnPaved(sheet.triangles[squares.items[i]], origin, direction, entered, limit, hit)
+        }
+    }
 }
 
 // ── Tests ───────────────────────────────────────────────────────────────
@@ -814,6 +1249,35 @@ test "plants keep off a road by their margin, and grow under a bridge" {
     assert !groundCovered(ground, 5.0, -8.0, 0.0, 0.5) panic "far below the surface"
 }
 
+test "plants stand on what is green of a sheet, and keep off the rest of it by their margin" {
+    // Along x: 4 m of pavement, 3 m of green 0.12 m higher, 4 m of pavement.
+    var sheet: GroundSheet = .()
+    sheet.strips.add(.(0.0, 1.0, 0.0, 20.0, 1.0, 0.0, 0.0, 1.0, 5.5, 5.5))
+    for band: Int in 0..2 {
+        fin z0: Double = if band == 0 then -5.5 else if band == 1 then -1.5 else 1.5
+        fin z1: Double = if band == 0 then -1.5 else if band == 1 then 1.5 else 5.5
+        fin y: Double = if band == 1 then 1.12 else 1.0
+        sheet.triangles.add(.(0.0, y, z0, 0.0, y, z1, 20.0, y, z1))
+        sheet.triangles.add(.(0.0, y, z0, 20.0, y, z1, 20.0, y, z0))
+        for i: Int in 0..1 then sheet.greens.add(band == 1)
+    }
+    closeSheet(sheet)
+    var layer: GroundLayer = .("streets")
+    layer.sheets.add(syncSharedOf(take sheet))
+    fileSheets(layer)
+    var ground: Ground = .()
+    ground.layers.add(take layer)
+    fin middle = plantPlace(ground, 10.0, 0.7, 0.0, 0.5)
+    assert middle.grows && middle.raised && near(middle.height, 1.12) panic "on the green, at its height"
+    assert plantPlace(ground, 10.0, 0.7, 0.9, 0.5).grows panic "as near the pavement as it may"
+    assert !plantPlace(ground, 10.0, 0.7, 1.1, 0.5).grows panic "not nearer"
+    assert !plantPlace(ground, 10.0, 0.7, 0.0, 2.0).grows panic "a tree needs more room than that"
+    assert !plantPlace(ground, 10.0, 0.7, 4.0, 0.5).grows panic "nothing on the pavement"
+    fin beside = plantPlace(ground, 10.0, 0.7, 6.1, 0.5)
+    assert beside.grows && !beside.raised panic "beside it all is land"
+    assert plantPlace(ground, 10.0, -4.0, 4.0, 0.5).grows panic "and far under it"
+}
+
 test "a surface is found from above, by a ray, and not from below" {
     var paving: PavedGround = .()
     paving.triangles.add(.(-50.0, 1.0, -5.0, -50.0, 1.0, 5.0, 50.0, 3.0, 5.0, 0, 0.9))
@@ -831,6 +1295,66 @@ test "a surface is found from above, by a ray, and not from below" {
     assert across.distance > 30.0 && near(under.height, across.surface.height) panic "over several squares"
     assert castPaving(paving, .(0.0, -6.0, 0.0), .(0.0, 1.0, 0.0), 20.0).distance < 0.0 panic "not from below"
     assert castPaving(paving, .(0.0, 1.5, 0.0), .(0.0, -1.0, 0.0), 5.0).distance == 0.0 panic "from just under it"
+}
+
+test "what lies on a sheet is found as what lies on a layer, and only sheets that are new change the land" {
+    var plain: GroundLayer = .("plain")
+    var sheeted: GroundLayer = .("sheeted")
+    for i: Int in 0..<12 {
+        fin x = (i * 20 - 120) as Double
+        fin strip: GroundStrip = .(x, 1.0, 0.0, x + 20.0, 1.5, 4.0, -0.196, 0.98, 5.0, 5.0, blend: 20.0)
+        fin first: PavedTriangle = .(x, 1.0, -5.0, x, 1.0, 5.0, x + 20.0, 1.5, 9.0, 0, 0.9)
+        fin second: PavedTriangle = .(x, 1.0, -5.0, x + 20.0, 1.5, 9.0, x + 20.0, 1.5, -1.0, 0, 0.9)
+        plain.strips.add(strip.clone())
+        plain.paving.triangles.add(first.clone())
+        plain.paving.triangles.add(second.clone())
+        var sheet: GroundSheet = .([strip.clone()], [], [first.clone(), second.clone()])
+        closeSheet(sheet)
+        sheeted.sheets.add(syncSharedOf(take sheet))
+    }
+    indexStrips(plain)
+    indexPaving(plain.paving)
+    fileSheets(sheeted)
+    var one: Ground = .([plain.clone()])
+    var other: Ground = .([sheeted.clone()])
+    assert !other.bare && other.layout != 0 && !other.layers[0].paving.bare panic "there is something on it"
+    for i: Int in 0..<400 {
+        fin x: Double = ((i * 7 % 260) as Double) - 131.3
+        fin z: Double = ((i * 11 % 30) as Double) - 14.7
+        fin a = pavedHeight(one.layers[0].paving, x, z)
+        fin b = pavedHeight(other.layers[0].paving, x, z)
+        assert a.found == b.found && a.height == b.height && a.friction == b.friction panic "at ${x}, ${z}"
+        // A strip ends straight; the triangles on it end where they end, and it is they that plants keep off.
+        fin covered = groundCovered(other, x, 1.0, z, 0.5)
+        assert covered || !a.found panic "plants grow on the pavement at ${x}, ${z}"
+        assert !covered || groundCovered(one, x, 1.0, z, 0.5) panic "nothing grows beside it at ${x}, ${z}"
+        fin east: Double = 0.3 - ((i % 7) as Double) * 0.1
+        fin south: Double = 0.2 - ((i % 5) as Double) * 0.1
+        fin way = pavedUnit(east, -0.12, south)
+        fin from = castPaving(one.layers[0].paving, .(x, 12.0, z), way, 300.0)
+        fin hits = castPaving(other.layers[0].paving, .(x, 12.0, z), way, 300.0)
+        assert from.distance == hits.distance panic "a ray from ${x}, ${z}: ${from.distance}, ${hits.distance}"
+    }
+    fin image = levelField()
+    fin same = levelField()
+    defer {
+        azFree(image.samples)
+        azFree(same.samples)
+    }
+    gradeGround(image, mat4Scale(200.0, 100.0, 200.0), one)
+    gradeGround(same, mat4Scale(200.0, 100.0, 200.0), other)
+    for i: Int in 0..<201 * 201
+        then assert azPeekF64(image.samples, (i as Long) * 8) == azPeekF64(same.samples, (i as Long) * 8) panic
+            "the land is cut in another way"
+    fin before = other.clone()
+    assert groundChanges(before, other).size == 0 panic "nothing changed"
+    var moved: GroundSheet = .([GroundStrip(0.0, 9.0, 0.0, 20.0, 9.0, 4.0, -0.196, 0.98, 5.0, 5.0, blend: 20.0)])
+    closeSheet(moved)
+    other.layers[0].sheets[6] = syncSharedOf(take moved)
+    fileSheets(other.layers[0])
+    assert before.layout != other.layout panic "another sheet is another layout"
+    assert groundChanges(before, other).size == 2 panic "${groundChanges(before, other).size} areas, not old and new"
+    assert before.layers[0].sheets[6].get.strips[0].y0 == 1.0 panic "who has the ground of before keeps it"
 }
 
 test "a world nobody builds in has bare ground" {

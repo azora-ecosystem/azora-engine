@@ -1,0 +1,225 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0.
+ */
+
+/**
+ * Curves through a line that somebody drew.
+ *
+ * A hand trembles, and a pointer gives a place for every frame. [fitCurves] finds the fewest curves that stay within a
+ * distance of all of them and go on evenly into each other: one curve is laid through the whole line by least squares,
+ * and where it is too far off, the line is cut there and both halves are done alike (after P. J. Schneider, "An
+ * Algorithm for Automatically Fitting Digitized Curves", 1990).
+ */
+module engine.roads.fitting
+
+import std.math
+import engine.math
+import engine.roads.curve
+
+/** How often places are moved to where the curve is nearest to them, before the line is cut. */
+inline fin fittingRounds: Int = 6
+
+/** The curves through [line], from its first place to its last, at most [off] metres beside any of it. */
+func fitCurves(line: Array<PlanPoint>&, off: Double): Array<RoadCurve> {
+    fin points = thinned(line, off * 0.25)
+    if points.size < 2 then return []
+    var curves: Array<RoadCurve> = []
+    fitPart(points, 0, points.size - 1, wayInto(points, 0, 1), wayInto(points, points.size - 1, -1), off, curves)
+    return take curves
+}
+
+/**
+ * The curve that leaves its start along [way], comes to its end from [back], and is as near to [line] as one can be.
+ */
+func fitCurve(line: Array<PlanPoint>&, way: PlanPoint, back: PlanPoint): RoadCurve {
+    var parts = partsOf(line, 0, line.size - 1)
+    var curve = nearestCurve(line, 0, line.size - 1, parts, way, back)
+    for round: Int in 0..<fittingRounds {
+        moveParts(curve, line, 0, parts)
+        curve = nearestCurve(line, 0, line.size - 1, parts, way, back)
+    }
+    return curve
+}
+
+/** [line] without places that are nearer than [apart] to the one before; its ends stay. */
+func thinned(line: Array<PlanPoint>&, apart: Double): Array<PlanPoint> {
+    var points: Array<PlanPoint> = []
+    for i: Int in 0..<line.size {
+        if points.size > 0 && points[points.size - 1].distanceTo(line[i]) < max(apart, 0.001) {
+            if i == line.size - 1 && points.size > 1 then points[points.size - 1] = line[i]
+            continue
+        }
+        points.add(line[i])
+    }
+    return take points
+}
+
+func fitPart(line: Array<PlanPoint>&, first: Int, last: Int, way: PlanPoint, back: PlanPoint, off: Double,
+    curves: Array<RoadCurve>!) {
+    if last - first == 1 {
+        fin reach = line[first].distanceTo(line[last]) / 3.0
+        curves.add(RoadCurve(line[first], line[first].plus(way, reach), line[last].plus(back, reach), line[last]))
+        return
+    }
+    var parts = partsOf(line, first, last)
+    var worst = first
+    for round: Int in 0..(fittingRounds) {
+        fin curve = nearestCurve(line, first, last, parts, way, back)
+        worst = farthest(curve, line, first, last, parts)
+        if curve.pointAt(parts[worst - first]).distanceTo(line[worst]) <= off {
+            curves.add(curve)
+            return
+        }
+        moveParts(curve, line, first, parts)
+    }
+    // Not at an end: both halves need a line of their own.
+    fin at = clamp(worst, first + 1, last - 1)
+    fin through = wayThrough(line, at)
+    fitPart(line, first, at, way, through.scaled(-1.0), off, curves)
+    fitPart(line, at, last, through, back, off, curves)
+}
+
+/** The way the line goes at its place [at]. */
+func wayThrough(line: Array<PlanPoint>&, at: Int): PlanPoint {
+    fin before = line[max(at - 2, 0)]
+    fin after = line[min(at + 2, line.size - 1)]
+    return if after.distanceTo(before) < 0.001 then line[at].minus(line[at - 1]).unit else after.minus(before).unit
+}
+
+/** The way the line leaves its end [at], going [step] by step. */
+func wayInto(line: Array<PlanPoint>&, at: Int, step: Int): PlanPoint {
+    fin far = clamp(at + step * 3, 0, line.size - 1)
+    return line[far].minus(line[at]).unit
+}
+
+/** How far along the line each of its places is, from 0 to 1. */
+func partsOf(line: Array<PlanPoint>&, first: Int, last: Int): Array<Double> {
+    var parts: Array<Double> = [0.0 as Double]
+    for i: Int in first + 1..last then parts.add(parts[parts.size - 1] + line[i].distanceTo(line[i - 1]))
+    fin whole = max(parts[parts.size - 1], 0.001)
+    for i: Int in 0..<parts.size then parts[i] /= whole
+    return take parts
+}
+
+/** The curve with the ends of the line and those ways whose places at [parts] are nearest to it in all. */
+func nearestCurve(line: Array<PlanPoint>&, first: Int, last: Int, parts: Array<Double>&, way: PlanPoint,
+    back: PlanPoint): RoadCurve {
+    fin start = line[first]
+    fin end = line[last]
+    // What each handle's length moves the places by, against how far off they are.
+    var ownOwn: Double = 0.0
+    var ownFar: Double = 0.0
+    var farFar: Double = 0.0
+    var own: Double = 0.0
+    var far: Double = 0.0
+    for i: Int in 0..<parts.size {
+        fin t = parts[i]
+        fin rest = 1.0 - t
+        fin a = way.scaled(3.0 * rest * rest * t)
+        fin b = back.scaled(3.0 * rest * t * t)
+        fin held = start.scaled(rest * rest * rest + 3.0 * rest * rest * t)
+            .plus(end, t * t * t + 3.0 * rest * t * t)
+        fin gap = line[first + i].minus(held)
+        ownOwn += a.dot(a)
+        ownFar += a.dot(b)
+        farFar += b.dot(b)
+        own += a.dot(gap)
+        far += b.dot(gap)
+    }
+    fin whole = ownOwn * farFar - ownFar * ownFar
+    fin chord = start.distanceTo(end)
+    var startLong = if absValue(whole) < 1.0e-9 then 0.0 else (own * farFar - far * ownFar) / whole
+    var endLong = if absValue(whole) < 1.0e-9 then 0.0 else (ownOwn * far - ownFar * own) / whole
+    // Backwards, or longer than the line could be: then as for an even one.
+    if startLong < chord * 0.02 || endLong < chord * 0.02 || startLong > chord * 3.0 || endLong > chord * 3.0 {
+        startLong = chord / 3.0
+        endLong = chord / 3.0
+    }
+    return .(start, start.plus(way, startLong), end.plus(back, endLong), end)
+}
+
+/** The place of the line that [curve] is farthest from. */
+func farthest(curve: RoadCurve&, line: Array<PlanPoint>&, first: Int, last: Int, parts: Array<Double>&): Int {
+    var worst = first
+    var most: Double = -1.0
+    for i: Int in first..last {
+        fin away = curve.pointAt(parts[i - first]).distanceTo(line[i])
+        if away <= most then continue
+        most = away
+        worst = i
+    }
+    return worst
+}
+
+/** Moves each of [parts] to where [curve] is nearer to its place: one step of Newton's method. */
+func moveParts(curve: RoadCurve&, line: Array<PlanPoint>&, first: Int, parts: Array<Double>!) {
+    for i: Int in 1..<parts.size - 1 {
+        fin t = parts[i]
+        fin off = curve.pointAt(t).minus(line[first + i])
+        fin pace = curve.paceAt(t)
+        fin turn = curve.first.minus(curve.start).scaled(-1.0).plus(curve.second.minus(curve.first))
+            .scaled(6.0 * (1.0 - t)).plus(curve.end.minus(curve.second).minus(curve.second.minus(curve.first)), 6.0 * t)
+        fin slope = pace.dot(pace) + off.dot(turn)
+        if absValue(slope) > 1.0e-9 then parts[i] = clamp(t - off.dot(pace) / slope, 0.0, 1.0)
+    }
+}
+
+test scope {
+    /** How far the worst of [line] is from the nearest of [curves]. */
+    func testOff(line: Array<PlanPoint>&, curves: Array<RoadCurve>&): Double {
+        var worst: Double = 0.0
+        for at in line {
+            var nearest: Double = 1.0e30
+            for curve in curves then nearest = min(nearest, curve.nearest(at).away)
+            worst = max(worst, nearest)
+        }
+        return worst
+    }
+
+    /** A line that winds along x, with a tremble of [shake] metres. */
+    func testLine(shake: Double): Array<PlanPoint> {
+        var line: Array<PlanPoint> = []
+        for i: Int in 0..200 {
+            fin x: Double = (i as Double) * 2.0
+            fin off = shake * ((i * 7919 % 13) as Double / 6.0 - 1.0)
+            line.add(.(x, 40.0 * sin(x / 60.0) + off))
+        }
+        return take line
+    }
+}
+
+test "a line that was drawn becomes few curves near it, which go on evenly into each other" {
+    for shake in [0.0 as Double, 0.6 as Double] {
+        fin line = testLine(shake)
+        fin curves = fitCurves(line, 2.0)
+        assert curves.size > 0 && curves.size <= 6 panic "${curves.size} curves for three bends"
+        assert testOff(line, curves) <= 2.0 panic "${testOff(line, curves)} m beside the line"
+        assert curves[0].start.distanceTo(line[0]) < 0.001 &&
+            curves[curves.size - 1].end.distanceTo(line[200]) < 0.001 panic
+            "It does not begin or end where the line does"
+        for i: Int in 1..<curves.size {
+            fin before = curves[i - 1].wayAt(1.0)
+            fin after = curves[i].wayAt(0.0)
+            assert curves[i - 1].end.distanceTo(curves[i].start) < 0.001 && before.dot(after) > 0.9999 panic
+                "There is a corner between curves ${i - 1} and ${i}"
+        }
+    }
+}
+
+test "a straight line is one straight curve, and a single place none" {
+    fin one = fitCurves([PlanPoint(0.0, 0.0), PlanPoint(5.0, 0.0), PlanPoint(9.0, 0.0), PlanPoint(30.0, 0.0)], 1.0)
+    assert one.size == 1 && absValue(one[0].first.z) < 0.001 && absValue(one[0].second.z) < 0.001 panic
+        "It is not straight"
+    assert fitCurves([PlanPoint(3.0, 4.0)], 1.0).size == 0 panic "A place is not a line"
+}
+
+test "one curve through places keeps the ways it is told" {
+    fin arc = arcCurve(.(0.0, 0.0), .(1.0, 0.0), .(50.0, 50.0))
+    var line: Array<PlanPoint> = []
+    for i: Int in 0..20 then line.add(arc.pointAt((i as Double) / 20.0))
+    fin curve = fitCurve(line, arc.wayAt(0.0), arc.wayAt(1.0).scaled(-1.0))
+    assert testOff(line, [curve]) < 0.05 panic "It is ${testOff(line, [curve])} m beside the arc"
+    assert curve.wayAt(0.0).dot(arc.wayAt(0.0)) > 0.99999 panic "It leaves another way"
+}

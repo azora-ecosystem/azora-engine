@@ -1,0 +1,207 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * What carries a road that is held up: a slab right under the pavement with a parapet at each edge, on pairs of
+ * pillars. One plain bridge for every road; its sizes are those of a [SplineRoad] that is one.
+ *
+ * A slab is made between two [DeckCut]s, as the pavement above it is made between two stations. Together with the
+ * pavement its faces are closed, and all of them look out.
+ */
+module engine.roads.deck
+
+import std.math
+import std.traits::Clone
+import engine.core
+import engine.math
+import engine.scene.ground
+import engine.roads
+
+/** How thick the slab is, and how high and how wide a parapet, in metres. */
+inline fin deckDepth: Double = 1.15
+inline fin parapetHeight: Double = 0.88
+inline fin parapetWidth: Double = 0.24
+
+/** How far a pillar is from the middle, as a part of the way to the edge, and from its middle to its sides. */
+inline fin pillarAside: Double = 0.45
+inline fin pillarHalf: Double = 0.85
+
+/** Where a slab is cut across: the edges of the pavement there, and the way from the left one to the right one. */
+pack DeckCut derives Clone {
+    var left: Vec3
+    var right: Vec3
+    /** Level, and 1 m long. */
+    var side: Vec3
+}
+
+/** A flat face, its corners against the clock as somebody sees it who looks at it. */
+pack DeckFace derives Clone {
+    var a: Vec3
+    var b: Vec3
+    var c: Vec3
+    var d: Vec3
+    var parapet: Bool = false
+}
+
+/** The way out of [face]. */
+func faceNormal(face: DeckFace&): Vec3 {
+    fin n = face.c.subtract(face.a).cross(face.d.subtract(face.b))
+    return pavedUnit(n.x, n.y, n.z)
+}
+
+func raisedBy(at: Vec3&, high: Double): Vec3 = .(at.x, at.y + high, at.z)
+
+/** The line around parapets and slab: from the left edge of the pavement up, out, down, and below to the right one. */
+func deckRing(cut: DeckCut&): Array<Vec3> {
+    fin left = cut.left.subtract(cut.side.scale(parapetWidth))
+    fin right = cut.right.add(cut.side.scale(parapetWidth))
+    return [cut.left.clone(), raisedBy(cut.left, parapetHeight), raisedBy(left, parapetHeight), left.clone(),
+        raisedBy(left, -deckDepth), raisedBy(right, -deckDepth), right.clone(), raisedBy(right, parapetHeight),
+        raisedBy(cut.right, parapetHeight), cut.right.clone()]
+}
+
+/** Which of the ten points of a [deckRing] is the first of its slab, and which the last. */
+inline fin slabFirst: Int = 3
+inline fin slabLast: Int = 6
+
+/** The faces between cut [a] and the next one [b]. */
+func deckBetween(faces: Array<DeckFace>!, a: DeckCut&, b: DeckCut&) {
+    fin near = deckRing(a)
+    fin far = deckRing(b)
+    for i: Int in 0..<near.size - 1 then faces.add(DeckFace(near[i].clone(), far[i].clone(), far[i + 1].clone(),
+        near[i + 1].clone(), i < slabFirst || i >= slabLast))
+}
+
+/** Closes a deck where it begins at [cut], or where it ends if [last]. */
+func deckEnd(faces: Array<DeckFace>!, cut: DeckCut&, last: Bool) {
+    fin ring = deckRing(cut)
+    for first in [0, slabFirst, slabLast] {
+        fin parapet = first != slabFirst
+        if last then faces.add(DeckFace(ring[first + 3].clone(), ring[first + 2].clone(), ring[first + 1].clone(),
+            ring[first].clone(), parapet))
+        else faces.add(DeckFace(ring[first].clone(), ring[first + 1].clone(), ring[first + 2].clone(),
+            ring[first + 3].clone(), parapet))
+    }
+}
+
+/** Parapet and slab along the side of a crossing from [a] to [b], which has the crossing to its right. */
+func rimFaces(faces: Array<DeckFace>!, a: Vec3&, b: Vec3&) {
+    fin way: Vec3 = .(b.x - a.x, 0.0, b.z - a.z)
+    if way.length < 0.001 then return
+    fin aside = pavedUnit(way.z, 0.0, -way.x).scale(parapetWidth)
+    fin near = [a.clone(), raisedBy(a, parapetHeight), raisedBy(a.add(aside), parapetHeight), a.add(aside),
+        raisedBy(a.add(aside), -deckDepth), raisedBy(a, -deckDepth)]
+    fin far = [b.clone(), raisedBy(b, parapetHeight), raisedBy(b.add(aside), parapetHeight), b.add(aside),
+        raisedBy(b.add(aside), -deckDepth), raisedBy(b, -deckDepth)]
+    for i: Int in 0..<near.size - 1
+        then faces.add(DeckFace(near[i].clone(), far[i].clone(), far[i + 1].clone(), near[i + 1].clone(),
+            i < slabFirst))
+    // Its two ends, of the parapet alone.
+    faces.add(DeckFace(near[0].clone(), near[1].clone(), near[2].clone(), near[3].clone(), true))
+    faces.add(DeckFace(far[3].clone(), far[2].clone(), far[1].clone(), far[0].clone(), true))
+}
+
+/** A pillar with its top at [top], along [side]. */
+func pillarAt(faces: Array<DeckFace>!, top: Vec3&, side: Vec3&, depth: Double) {
+    fin across = side.scale(pillarHalf)
+    fin ahead: Vec3 = .(across.z, 0.0, -across.x)
+    // Against the clock, seen from above.
+    fin around = [top.subtract(across).subtract(ahead), top.add(across).subtract(ahead), top.add(across).add(ahead),
+        top.subtract(across).add(ahead)]
+    for i: Int in 0..3 {
+        fin a = around[i].&
+        fin b = around[(i + 1) % 4].&
+        faces.add(DeckFace(raisedBy(a, -depth), raisedBy(b, -depth), b.clone(), a.clone()))
+    }
+}
+
+/** The pair of pillars under [cut]. */
+func pillarsUnder(faces: Array<DeckFace>!, cut: DeckCut&) {
+    fin middle = cut.left.add(cut.right).scale(0.5)
+    fin aside = cut.right.subtract(cut.left).scale(0.5 * pillarAside)
+    for top in [middle.subtract(aside), middle.add(aside)]
+        then pillarAt(faces, raisedBy(top, -deckDepth), cut.side, SplineRoad().pierDepth)
+}
+
+test scope {
+    func testCut(z: Double, wide: Double): DeckCut =
+        .(.(-wide, 5.0, z), .(wide, 5.0, z), .(1.0, 0.0, 0.0))
+
+    /** Six times the room that [faces] enclose: more than nothing where they look out. */
+    func roomIn(faces: Array<DeckFace>&): Double {
+        var room: Double = 0.0
+        for face in faces {
+            room += face.a.dot(face.b.cross(face.c))
+            room += face.a.dot(face.c.cross(face.d))
+        }
+        return room
+    }
+
+    /** How far the sides of [faces] are from each being there once in both directions. */
+    func openSides(faces: Array<DeckFace>&): Vec3 {
+        var sum: Vec3 = .(0.0, 0.0, 0.0)
+        for face in faces {
+            sum = sum.add(face.b.subtract(face.a).cross(face.c.subtract(face.a)))
+            sum = sum.add(face.c.subtract(face.a).cross(face.d.subtract(face.a)))
+        }
+        return sum
+    }
+}
+
+test "a bridge is closed under its pavement, and all of it looks out" {
+    fin a = testCut(0.0, 4.0)
+    fin b = testCut(-10.0, 6.0)
+    var faces: Array<DeckFace> = []
+    deckBetween(faces, a, b)
+    deckEnd(faces, a, false)
+    deckEnd(faces, b, true)
+    // The pavement, as it is made above it.
+    faces.add(DeckFace(a.left.clone(), a.right.clone(), b.right.clone(), b.left.clone()))
+    assert openSides(faces).length < 0.000001 panic "It has a hole: ${openSides(faces).length}"
+    // The slab with half of each parapet's width more on both sides, and the two parapets.
+    fin solid = 10.0 * (10.0 + parapetWidth * 2.0) * deckDepth + 2.0 * 10.0 * parapetWidth * parapetHeight
+    assert absValue(roomIn(faces) / 6.0 - solid) < 0.0001 panic "${roomIn(faces) / 6.0} m3 and not ${solid}"
+    var below = 0
+    for face in faces then if faceNormal(face).y < -0.99 then below++
+    assert below == 1 panic "${below} faces look down"
+}
+
+test "the side of a crossing looks out" {
+    var faces: Array<DeckFace> = []
+    // With the crossing to its right, which is where z is more.
+    rimFaces(faces, .(0.0, 5.0, 0.0), .(6.0, 5.0, 0.0))
+    var highest: Double = 0.0
+    for face in faces {
+        for corner in [face.a.clone(), face.b.clone(), face.c.clone(), face.d.clone()] {
+            assert corner.z > -parapetWidth - 0.0001 && corner.z < 0.0001 panic "it reaches ${corner.z} m into it"
+            highest = max(highest, corner.y)
+        }
+    }
+    assert faces.size == 7 && absValue(highest - 5.0 - parapetHeight) < 0.0001 panic
+        "${faces.size} faces up to ${highest}"
+}
+
+test "a pillar looks out on all sides" {
+    var faces: Array<DeckFace> = []
+    pillarAt(faces, .(3.0, 5.0, 2.0), .(0.6, 0.0, 0.8), 10.0)
+    for face in faces {
+        fin middle = face.a.add(face.c).scale(0.5)
+        fin away: Vec3 = .(middle.x - 3.0, 0.0, middle.z - 2.0)
+        assert faceNormal(face).dot(away) > 0.8 panic "One looks in"
+    }
+    assert faces.size == 4 && absValue(faces[0].a.y + 5.0) < 0.0001 panic
+        "${faces.size} sides down to ${faces[0].a.y}"
+}

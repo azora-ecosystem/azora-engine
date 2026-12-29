@@ -135,7 +135,8 @@ func speedAhead(
         fin used = min(allowed * allowed * turned / car.grip, 1.0)
         fin slowing = brakes * sqrt(max(1.0 - used * used, 0.05))
         fin gap = if !line.closed && at + line.spacing > line.length then line.length - at else line.spacing
-        allowed = min(most, min(bendSpeed(car, bend, skill.pace), sqrt(allowed * allowed + 2.0 * slowing * gap)))
+        fin there = route.limitAt(at, most)
+        allowed = min(there, min(bendSpeed(car, bend, skill.pace), sqrt(allowed * allowed + 2.0 * slowing * gap)))
         turned = absValue(bend)
     }
     return allowed

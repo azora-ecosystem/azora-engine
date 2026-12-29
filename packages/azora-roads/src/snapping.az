@@ -1,0 +1,225 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0.
+ */
+
+/**
+ * Where a hand means to put the end of a street.
+ *
+ * [snapEnd] takes a place on the land and answers with the one that is meant: a node or a street near it, or in the
+ * open a round length, an even angle, or a corner of a grid. Which of them count is up to whoever draws: see
+ * [SnapRules].
+ */
+module engine.roads.snapping
+
+import std.math
+import std.traits::{Copy, Clone}
+import engine.core
+import engine.ecs
+import engine.math
+import engine.scene.ground
+import engine.roads.curve
+import engine.roads.network
+import engine.roads.sketch
+
+pack SnapRules derives (Copy, Clone) {
+    /** The ends of streets, and the crossings. */
+    var nodes: Bool = true
+    /** Anywhere on a street, and right across from where one comes from. */
+    var streets: Bool = true
+    /** Even angles to the street that is gone on from, or to north. */
+    var angles: Bool = true
+    /** Lengths that are a multiple of [step]. */
+    var lengths: Bool = false
+    /** The corners of a grid of [step]. */
+    var grid: Bool = false
+    /** In metres, and in degrees. */
+    var step: Double = 8.0
+    var turn: Double = 15.0
+}
+
+/** What an end was put on. */
+enum SnapKind: Int { Nothing(0) Node(1) Street(2) Across(3) Angle(4) Length(5) Grid(6) }
+
+pack SnappedEnd derives Clone {
+    var end: SketchEnd = .()
+    var kind: SnapKind = .Nothing
+}
+
+/** Where the street comes from, if it was begun already. */
+pack SnapFrom derives (Copy, Clone) {
+    var known: Bool = false
+    var place: PlanPoint = .()
+    /** The way it has to leave there, or that even angles are counted from. */
+    var way: PlanPoint = .(0.0, -1.0)
+}
+
+/** A street is taken for so many metres more than it is wide, at least; whoever looks from far away adds to it. */
+inline fin snapReach: Double = 3.0
+
+/**
+ * What is meant with [at], a place on the land, for a street of [half] to each side. [lift] is how high above the land
+ * it is to be in the open, and [reach] how far the hand can be off, in metres. Neither node [apart] is meant, nor one
+ * of its streets: it is the one that is moved.
+ */
+func snapEnd(world: World!, sketch: RoadSketch&, at: Vec3&, from: SnapFrom, rules: SnapRules, half: Double,
+    lift: Double = 0.0, reach: Double = snapReach, apart: Int = -1): SnappedEnd {
+    fin hand: PlanPoint = .(at.x, at.z)
+    fin height = at.y + lift
+    if rules.nodes {
+        fin node = sketch.nodeAt(hand, max(reach, half), apart)
+        // One that lies far below or above is not what is meant.
+        if node >= 0 && absValue(sketch.nodes[node].place.y - height) < headroom
+            then return .(.(sketch.nodes[node].place.clone(), node), .Node)
+    }
+    if rules.streets {
+        fin on = sketch.streetAt(hand, max(reach, half), apart)
+        if on.street >= 0 && absValue(on.place.y - height) < headroom {
+            fin across = if from.known then sketch.streets[on.street].curve.nearest(from.place) else CurvePlace()
+            if across.part > 0.02 && across.part < 0.98 && across.point.distanceTo(hand) < reach * 2.0
+                then return .(.(sketch.placeOn(on.street, across.part), street: on.street, part: across.part), .Across)
+            return .(on, .Street)
+        }
+    }
+    var place = hand
+    var kind: SnapKind = .Nothing
+    if rules.grid {
+        place = .(wholeSteps(hand.x, rules.step), wholeSteps(hand.z, rules.step))
+        kind = .Grid
+    } else if from.known {
+        fin way = hand.minus(from.place)
+        var long = way.length
+        var ahead = way.unit
+        if rules.angles && long > 0.5 {
+            fin even = evenWay(from.way, ahead, rules.turn)
+            // As long as that is not further off than a hand can be.
+            if ahead.distanceTo(even) * long < reach * 2.0 {
+                ahead = even
+                kind = .Angle
+            }
+        }
+        if rules.lengths {
+            long = max(wholeSteps(long, rules.step), rules.step)
+            if kind == .Nothing then kind = .Length
+        }
+        if kind != .Nothing then place = from.place.plus(ahead, long)
+    }
+    if kind == .Nothing then return .(.(.(at.x, height, at.z)))
+    fin land = naturalLand(world, place.x, place.z)
+    return .(.(.(place.x, (if land.found then land.height else at.y) + lift, place.z)), kind)
+}
+
+/** The multiple of [step] that is nearest to [value]. */
+func wholeSteps(value: Double, step: Double): Double = (round(value / max(step, 0.01)) as Double) * max(step, 0.01)
+
+/** The way nearest to [ahead] that is a multiple of [turn] degrees off [from]. */
+func evenWay(from: PlanPoint, ahead: PlanPoint, turn: Double): PlanPoint {
+    fin off = atan2(from.cross(ahead), from.dot(ahead)) * 180.0 / PI
+    fin even = wholeSteps(off, max(turn, 1.0)) * PI / 180.0
+    fin start = from.unit
+    return .(start.x * cos(even) - start.z * sin(even), start.z * cos(even) + start.x * sin(even))
+}
+
+/** Where a street is met by whoever looks along a ray. */
+pack StreetHit derives (Copy, Clone) {
+    /** In [RoadSketch.streets], or -1 for none. */
+    var street: Int = -1
+    /** Where on its curve, and how far along the ray. */
+    var part: Double = 0.0
+    var distance: Double = 1.0e30
+}
+
+/** The pavement is looked at so many metres apart, and between two of those places it is taken for even. */
+inline fin castStep: Double = 4.0
+
+/**
+ * The first street of [sketch] that the ray from [origin] along [direction] meets, from above, before [far]. It asks
+ * the plan and not the pavement, so that it answers for the streets as [sketch] has them, whatever is shown of them at
+ * the moment.
+ */
+func castStreets(sketch: RoadSketch&, origin: Vec3&, direction: Vec3&, far: Double): StreetHit {
+    var hit: StreetHit = .(distance: far)
+    fin down = -direction.y
+    if down < 0.001 then return .()
+    for i: Int in 0..<sketch.streets.size {
+        fin street = sketch.streets[i].&
+        if street.gone then continue
+        // Between the heights of its ends, and what a street can be above or below them, the ray passes over a line.
+        fin start = sketch.nodes[street.start].place.y
+        fin end = sketch.nodes[street.end].place.y
+        fin near = (origin.y - max(start, end) - 30.0) / down
+        fin beyond = (origin.y - min(start, end) + 30.0) / down
+        if beyond < 0.0 || near > hit.distance then continue
+        fin first = max(near, 0.0)
+        fin a: PlanPoint = .(origin.x + direction.x * first, origin.z + direction.z * first)
+        fin b: PlanPoint = .(origin.x + direction.x * beyond, origin.z + direction.z * beyond)
+        if !nearEachOther(street.curve, straightCurve(a, b), street.half) then continue
+        fin steps = max(ceil(street.measure.length / castStep) as Int, 1)
+        for k: Int in 0..(steps) {
+            fin along = street.measure.length * (k as Double) / (steps as Double)
+            fin distance = (origin.y - street.heights.heightAt(along)) / down
+            if distance < 0.0 || distance >= hit.distance then continue
+            fin at: PlanPoint = .(origin.x + direction.x * distance, origin.z + direction.z * distance)
+            if !withinReach(street.curve, at, street.half) then continue
+            fin there = street.curve.pointAt(street.curve.partAt(street.measure, along))
+            if there.distanceTo(at) > max(street.half, castStep) then continue
+            fin nearest = street.curve.nearest(at)
+            if nearest.away <= street.half then hit = .(i, nearest.part, distance)
+        }
+    }
+    return if hit.street < 0 then .() else hit
+}
+
+/** [end] in a sketch that was taken anew: at the node or on the street that is there now. */
+func RoadSketch&.again(end: SketchEnd&): SketchEnd {
+    if end.node < 0 && end.street < 0 then return end.clone()
+    fin at: PlanPoint = .(end.place.x, end.place.z)
+    fin node = self.nodeAt(at, 0.5)
+    if node >= 0 && absValue(self.nodes[node].place.y - end.place.y) < headroom
+        then return .(self.nodes[node].place.clone(), node)
+    fin on = self.streetAt(at, 0.5)
+    return if on.street >= 0 && absValue(on.place.y - end.place.y) < headroom then on else .(end.place.clone())
+}
+
+test "an end goes to what is meant: a node, a street, across from where it came, or an even way" {
+    var world: World = .()
+    fin sketch = testSketch(world, [-100.0, 0.0, 100.0, 0.0], [0, 1])
+    fin none: SnapFrom = .()
+    fin rules: SnapRules = .()
+    fin node = snapEnd(world, sketch, .(97.0, 5.0, 2.0), none, rules, 5.0)
+    assert node.kind == .Node && sketch.nodes[node.end.node].key == "n1" panic "the end of the street"
+    fin on = snapEnd(world, sketch, .(40.0, 5.0, 3.0), none, rules, 5.0)
+    assert on.kind == .Street && absValue(on.end.place.x - 40.0) < 0.01 && absValue(on.end.place.z) < 0.001 panic
+        "on it"
+    fin across = snapEnd(world, sketch, .(38.0, 5.0, 3.0), .(true, .(42.0, 70.0)), rules, 5.0)
+    assert across.kind == .Across && absValue(across.end.place.x - 42.0) < 0.05 panic
+        "right across: ${across.end.place.x}"
+    fin above = snapEnd(world, sketch, .(40.0, 5.0, 3.0), none, rules, 5.0, lift: 8.0)
+    assert above.kind == .Nothing && above.end.place.y == 13.0 panic "well above it, it is not meant"
+    fin even = snapEnd(world, sketch, .(100.5, 5.0, 149.0), .(true, .(0.0, 50.0), .(1.0, 0.0)), rules, 5.0)
+    assert even.kind == .Angle && absValue((even.end.place.z - 50.0) - even.end.place.x) < 0.01 panic
+        "45 degrees: ${even.end.place.x}, ${even.end.place.z}"
+    fin whole = snapEnd(world, sketch, .(51.0, 5.0, 90.0), .(true, .(0.0, 90.0), .(1.0, 0.0)), .(lengths: true), 5.0)
+    assert absValue(whole.end.place.x - 48.0) < 0.001 panic "six times 8 m: ${whole.end.place.x}"
+    fin corner = snapEnd(world, sketch, .(51.0, 5.0, 91.0), none, .(grid: true), 5.0)
+    assert corner.kind == .Grid && corner.end.place.x == 48.0 && corner.end.place.z == 88.0 panic "the grid"
+    fin free = snapEnd(world, sketch, .(51.0, 5.0, 91.0), none, .(false, false, false), 5.0)
+    assert free.kind == .Nothing && free.end.place.x == 51.0 panic "nothing is meant but the place"
+}
+
+test "whoever looks at a street from above meets the upper one, and not the one that is shown" {
+    var world: World = .()
+    var sketch = testSketch(world, [-100.0, 0.0, 100.0, 0.0], [0, 1])
+    fin above = sketch.addStreet(world, sketch.addNode(.(0.0, 20.0, -60.0)),
+        sketch.addNode(.(0.0, 20.0, 60.0)), .(), .(),
+        "street", .Automatic)
+    fin first = castStreets(sketch, .(0.0, 60.0, 30.0), .(0.0, -1.0, -0.75), 1000.0)
+    assert first.street == above && absValue(first.distance - 40.0) < 0.01 panic "the bridge: ${first.street}"
+    fin eye: Vec3 = .(30.0, 60.0, 30.0)
+    fin way: Vec3 = .(0.0, -1.0, -0.6)
+    fin second = castStreets(sketch, eye, way, 1000.0)
+    assert second.street == 0 && absValue(second.part - 0.65) < 0.01 panic "beside it: ${second.street}, ${second.part}"
+    assert castStreets(sketch, eye, way, 20.0).street < 0 panic "the land is in front of it"
+    assert castStreets(sketch, .(60.0, 60.0, 60.0), .(0.0, -1.0, 0.0), 1000.0).street < 0 panic "nothing is there"
+}

@@ -1,0 +1,390 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * The middle of a street in the plan: a curve between two places, with a handle at each that says which way it
+ * leaves and how far it goes on that way. Heights are the business of `engine.roads.solve`.
+ */
+module engine.roads.curve
+
+import std.math
+import std.traits::{Copy, Clone}
+import engine.math
+
+/** A place in the plan, in world metres; x to the east and z to the south. */
+pack PlanPoint derives (Copy, Clone) {
+    var x: Double = 0.0
+    var z: Double = 0.0
+}
+
+impl PlanPoint {
+    func &.plus(way: PlanPoint, times: Double = 1.0): PlanPoint = .(self.x + way.x * times, self.z + way.z * times)
+    func &.minus(from: PlanPoint): PlanPoint = .(self.x - from.x, self.z - from.z)
+    func &.scaled(times: Double): PlanPoint = .(self.x * times, self.z * times)
+    func &.dot(other: PlanPoint): Double = self.x * other.x + self.z * other.z
+    /** Above zero where [other] turns to the right of this, seen from above. */
+    func &.cross(other: PlanPoint): Double = self.x * other.z - self.z * other.x
+    func &.distanceTo(other: PlanPoint): Double = sqrt((other.x - self.x) * (other.x - self.x) +
+        (other.z - self.z) * (other.z - self.z))
+    prop &.length: Double = sqrt(self.x * self.x + self.z * self.z)
+    /** One metre that way; to the north where it goes nowhere. */
+    prop &.unit: PlanPoint {
+        fin long = self.length
+        return if long < 0.000001 then .(0.0, -1.0) else .(self.x / long, self.z / long)
+    }
+    /** What is to its right. */
+    prop &.right: PlanPoint = .(-self.z, self.x)
+}
+
+/** From one place to another, by two between them that pull it: a cubic Bezier. */
+pack RoadCurve derives (Copy, Clone) {
+    var start: PlanPoint = .()
+    var first: PlanPoint = .()
+    var second: PlanPoint = .()
+    var end: PlanPoint = .()
+}
+
+/** A place on a curve. */
+pack CurvePlace derives (Copy, Clone) {
+    /** 0 at its start and 1 at its end, though not evenly between. */
+    var part: Double = 0.0
+    var point: PlanPoint = .()
+    var away: Double = 1.0e30
+}
+
+/** Straight from [start] to [end]. */
+func straightCurve(start: PlanPoint, end: PlanPoint): RoadCurve {
+    fin third = end.minus(start).scaled(1.0 / 3.0)
+    return .(start, start.plus(third), end.minus(third), end)
+}
+
+/** From [start], which it leaves along [way], to [end]: an arc of a circle as near as one curve can be to it. */
+func arcCurve(start: PlanPoint, way: PlanPoint, end: PlanPoint): RoadCurve {
+    fin chord = end.minus(start)
+    fin long = chord.length
+    if long < 0.001 then return straightCurve(start, end)
+    fin ahead = way.unit
+    fin off = atan2(ahead.cross(chord), ahead.dot(chord))
+    // An arc turns twice as much as its chord is off the way it begins.
+    fin half = clamp(absValue(off), 0.0, 2.6)
+    fin reach = if half < 0.001 then long / 3.0 else long / (2.0 * sin(half)) * 4.0 / 3.0 * tan(half * 0.5)
+    fin over = chord.scaled(1.0 / long)
+    // Mirrored in the middle of the chord, it comes in as it left.
+    fin arrives: PlanPoint = over.scaled(2.0 * ahead.dot(over)).minus(ahead)
+    return .(start, start.plus(ahead, reach), end.plus(arrives, -reach), end)
+}
+
+/** From [start] along [way] to [end], where it goes on along [after]. */
+func joiningCurve(start: PlanPoint, way: PlanPoint, end: PlanPoint, after: PlanPoint): RoadCurve {
+    fin gap = start.distanceTo(end)
+    fin turn = absValue(atan2(way.cross(after), way.dot(after)))
+    // As for an arc that turns so much; a straight one is evenly paced.
+    fin reach = if turn < 0.01 then gap / 3.0
+        else gap / (2.0 * sin(min(turn, 3.0) * 0.5)) * 4.0 / 3.0 * tan(min(turn, 3.0) * 0.25)
+    return .(start, start.plus(way.unit, reach), end.plus(after.unit, -reach), end)
+}
+
+func between(a: PlanPoint, b: PlanPoint, part: Double): PlanPoint =
+    .(a.x + (b.x - a.x) * part, a.z + (b.z - a.z) * part)
+
+impl RoadCurve {
+    func &.pointAt(part: Double): PlanPoint {
+        fin rest = 1.0 - part
+        fin a = rest * rest * rest
+        fin b = 3.0 * rest * rest * part
+        fin c = 3.0 * rest * part * part
+        fin d = part * part * part
+        return .(self.start.x * a + self.first.x * b + self.second.x * c + self.end.x * d,
+            self.start.z * a + self.first.z * b + self.second.z * c + self.end.z * d)
+    }
+
+    /** How the point moves at [part], for a whole step of it. */
+    func &.paceAt(part: Double): PlanPoint {
+        fin rest = 1.0 - part
+        fin a = 3.0 * rest * rest
+        fin b = 6.0 * rest * part
+        fin c = 3.0 * part * part
+        return .(
+            (self.first.x - self.start.x) * a + (self.second.x - self.first.x) * b + (self.end.x - self.second.x) * c,
+            (self.first.z - self.start.z) * a + (self.second.z - self.first.z) * b + (self.end.z - self.second.z) * c)
+    }
+
+    /** How fast that is. Measuring asks for it hundreds of times, so it makes no point on the way. */
+    func &.speedAt(part: Double): Double {
+        fin rest = 1.0 - part
+        fin a = 3.0 * rest * rest
+        fin b = 6.0 * rest * part
+        fin c = 3.0 * part * part
+        fin x = (self.first.x - self.start.x) * a + (self.second.x - self.first.x) * b +
+            (self.end.x - self.second.x) * c
+        fin z = (self.first.z - self.start.z) * a + (self.second.z - self.first.z) * b +
+            (self.end.z - self.second.z) * c
+        return sqrt(x * x + z * z)
+    }
+
+    /** The way along it, one metre long. */
+    func &.wayAt(part: Double): PlanPoint {
+        fin pace = self.paceAt(part)
+        if pace.length > 0.0001 then return pace.unit
+        // A handle of no length: the way is that of the next one.
+        return if part < 0.5 then self.second.minus(self.start).unit else self.end.minus(self.first).unit
+    }
+
+    /** How sharply it bends, one over the radius in metres; above zero to the right. */
+    func &.bendAt(part: Double): Double {
+        fin pace = self.paceAt(part)
+        fin rest = 1.0 - part
+        fin change = self.second.minus(self.first.scaled(2.0)).plus(self.start).scaled(6.0 * rest)
+            .plus(self.end.minus(self.second.scaled(2.0)).plus(self.first), 6.0 * part)
+        fin long = pace.length
+        return if long < 0.0001 then 0.0 else pace.cross(change) / (long * long * long)
+    }
+
+    /** The same from the other end. */
+    prop &.turned: RoadCurve = .(self.end, self.second, self.first, self.start)
+
+    /** What of it is before [part], and what after. */
+    func &.before(part: Double): RoadCurve {
+        fin a = between(self.start, self.first, part)
+        fin middle = between(self.first, self.second, part)
+        fin b = between(a, middle, part)
+        fin c = between(middle, between(self.second, self.end, part), part)
+        return .(self.start, a, b, between(b, c, part))
+    }
+    func &.after(part: Double): RoadCurve = self.turned.before(1.0 - part).turned
+
+    /** Where it is nearest to [to]. */
+    func &.nearest(to: PlanPoint): CurvePlace {
+        var best: CurvePlace = .()
+        for i: Int in 0..32 {
+            fin part: Double = (i as Double) / 32.0
+            fin at = self.pointAt(part)
+            fin away = at.distanceTo(to)
+            if away < best.away then best = .(part, at, away)
+        }
+        var reach: Double = 1.0 / 32.0
+        for i: Int in 0..<24 {
+            for side: Int in 0..1 {
+                fin part = clamp(best.part + (if side == 0 then -reach else reach), 0.0, 1.0)
+                fin at = self.pointAt(part)
+                fin away = at.distanceTo(to)
+                if away < best.away then best = .(part, at, away)
+            }
+            reach *= 0.6
+        }
+        return best
+    }
+}
+
+/** How far along a curve its parts are. */
+pack CurveMeasure derives Clone {
+    /** Metres from the start to every part, evenly spaced from 0 to 1. */
+    var along: Array<Double> = []
+}
+
+func measured(curve: RoadCurve&): CurveMeasure {
+    fin rough = curve.start.distanceTo(curve.first) + curve.first.distanceTo(curve.second) +
+        curve.second.distanceTo(curve.end)
+    fin steps = clamp(ceil(rough / 2.0) as Int, 16, 1024)
+    var measure: CurveMeasure = .([0.0])
+    var sum: Double = 0.0
+    for i: Int in 0..<steps {
+        sum += curve.lengthOf((i as Double) / (steps as Double), ((i + 1) as Double) / (steps as Double))
+        measure.along.add(sum)
+    }
+    return take measure
+}
+
+impl RoadCurve {
+    /** How long a short stretch of it is, by Simpson's rule over its pace. */
+    func &.lengthOf(from: Double, to: Double): Double = (self.speedAt(from) +
+        4.0 * self.speedAt((from + to) * 0.5) + self.speedAt(to)) * (to - from) / 6.0
+
+    /** Which part of it is [distance] metres along it, as [measure] has it. */
+    func &.partAt(measure: CurveMeasure&, distance: Double): Double {
+        fin last = measure.along.size - 1
+        if distance <= 0.0 then return 0.0
+        if distance >= measure.along[last] then return 1.0
+        var low = 0
+        var high = last
+        while high - low > 1 {
+            fin middle = (low + high) / 2
+            if measure.along[middle] <= distance then low = middle else high = middle
+        }
+        fin from: Double = (low as Double) / (last as Double)
+        fin to: Double = (high as Double) / (last as Double)
+        fin wide = measure.along[high] - measure.along[low]
+        if wide < 0.000001 then return from
+        var part = from + (to - from) * (distance - measure.along[low]) / wide
+        // It does not go evenly between the two.
+        for i: Int in 0..<3 {
+            fin pace = self.speedAt(part)
+            if pace < 0.0001 then break
+            part = clamp(part + (distance - measure.along[low] - self.lengthOf(from, part)) / pace, from, to)
+        }
+        return part
+    }
+
+    /** How far along it [part] is. */
+    func &.distanceTo(measure: CurveMeasure&, part: Double): Double {
+        fin steps = measure.along.size - 1
+        fin at = clamp(part, 0.0, 1.0)
+        fin low = min((at * (steps as Double)) as Int, steps - 1)
+        return measure.along[low] + self.lengthOf((low as Double) / (steps as Double), at)
+    }
+}
+
+impl CurveMeasure {
+    prop &.length: Double = self.along[self.along.size - 1]
+
+    /** That of the same curve from its other end. */
+    prop &.turned: CurveMeasure {
+        var other: CurveMeasure = .()
+        for i: Int in 1..self.along.size then other.along.add(self.length - self.along[self.along.size - i])
+        return take other
+    }
+}
+
+/** The smallest radius of [curve] in metres; very large for a straight one. */
+func sharpest(curve: RoadCurve&): Double {
+    var bend: Double = 0.0
+    for i: Int in 0..64 then bend = max(bend, absValue(curve.bendAt((i as Double) / 64.0)))
+    return if bend < 0.000001 then 1000000.0 else 1.0 / bend
+}
+
+/** Where [a] and [b] cross in the plan: the parts of both, one after the other; empty where they do not. */
+func crossings(a: RoadCurve&, b: RoadCurve&): Array<Double> {
+    var found: Array<Double> = []
+    fin stepsA = crossingSteps(a)
+    fin stepsB = crossingSteps(b)
+    for i: Int in 0..<stepsA {
+        fin a0: Double = (i as Double) / (stepsA as Double)
+        fin a1: Double = ((i + 1) as Double) / (stepsA as Double)
+        fin p = a.pointAt(a0)
+        fin q = a.pointAt(a1)
+        for k: Int in 0..<stepsB {
+            fin b0: Double = (k as Double) / (stepsB as Double)
+            fin b1: Double = ((k + 1) as Double) / (stepsB as Double)
+            fin r = b.pointAt(b0)
+            fin s = b.pointAt(b1)
+            if min(p.x, q.x) > max(r.x, s.x) || max(p.x, q.x) < min(r.x, s.x) ||
+                min(p.z, q.z) > max(r.z, s.z) || max(p.z, q.z) < min(r.z, s.z) then continue
+            fin one = q.minus(p)
+            fin other = s.minus(r)
+            fin det = one.cross(other)
+            if absValue(det) < 0.0000001 then continue
+            fin u = r.minus(p).cross(other) / det
+            fin v = r.minus(p).cross(one) / det
+            // Each piece has its first end and not its last, so that a crossing right between two is found once.
+            fin lastA = i + 1 == stepsA
+            fin lastB = k + 1 == stepsB
+            if u < 0.0 || v < 0.0 || u > 1.0 || v > 1.0 || (u == 1.0 && !lastA) || (v == 1.0 && !lastB) then continue
+            fin exact = crossingNear(a, b, .(a0 + (a1 - a0) * u, b0 + (b1 - b0) * v))
+            found.add(exact.x)
+            found.add(exact.z)
+        }
+    }
+    return take found
+}
+
+/** The parts of [a] and [b] where they cross, from [guess], which is near them: x of [a] and z of [b]. */
+func crossingNear(a: RoadCurve&, b: RoadCurve&, guess: PlanPoint): PlanPoint {
+    var at = guess
+    for i: Int in 0..<4 {
+        fin gap = b.pointAt(at.z).minus(a.pointAt(at.x))
+        fin one = a.paceAt(at.x)
+        fin other = b.paceAt(at.z)
+        fin det = one.cross(other)
+        if absValue(det) < 0.0001 then return at
+        at.x = clamp(at.x + gap.cross(other) / det, 0.0, 1.0)
+        at.z = clamp(at.z + gap.cross(one) / det, 0.0, 1.0)
+    }
+    return at
+}
+
+/** A straight curve needs one piece; a bent one enough that each is within some centimetres of it. */
+func crossingSteps(curve: RoadCurve&): Int {
+    fin chord = curve.end.minus(curve.start)
+    fin long = max(chord.length, 0.001)
+    fin off = max(absValue(chord.cross(curve.first.minus(curve.start))),
+        absValue(chord.cross(curve.second.minus(curve.start)))) / long
+    return if off < 0.01 then 1 else clamp(ceil(sqrt(off / 0.05)) as Int, 2, 96)
+}
+
+test "an arc is round, and leaves the way it is told" {
+    // A quarter of a circle of 50 m to the right, from the north to the east.
+    fin curve = arcCurve(.(0.0, 0.0), .(0.0, -1.0), .(50.0, -50.0))
+    for i: Int in 0..10 {
+        fin away = curve.pointAt((i as Double) / 10.0).distanceTo(.(50.0, 0.0))
+        assert absValue(away - 50.0) < 0.05 panic "${away} m from the middle"
+    }
+    assert absValue(curve.bendAt(0.5) - 0.02) < 0.0005 panic "bends to the right: ${curve.bendAt(0.5)}"
+    assert absValue(curve.turned.bendAt(0.5) + 0.02) < 0.0005 panic "and to the left on the way back"
+    fin long = measured(curve)
+    assert absValue(long.length - 78.54) < 0.05 panic "as long as a quarter circle: ${long.length}"
+    fin half = curve.pointAt(curve.partAt(long, long.length * 0.5))
+    assert half.distanceTo(.(50.0 - 35.355, -35.355)) < 0.05 panic "half way is in its middle"
+    assert absValue(sharpest(curve) - 50.0) < 1.5 panic "its radius is ${sharpest(curve)}"
+}
+
+test "places along a curve are where they should be, however unevenly it goes" {
+    // Without handles it is slow at both ends.
+    fin curve: RoadCurve = .(.(0.0, 0.0), .(0.0, 0.0), .(70.0, 0.0), .(70.0, 0.0))
+    fin measure = measured(curve)
+    assert absValue(measure.length - 70.0) < 0.0001 panic "${measure.length} m long"
+    for i: Int in 0..70 {
+        fin part = curve.partAt(measure, i as Double)
+        assert absValue(curve.pointAt(part).x - (i as Double)) < 0.0005 panic "${curve.pointAt(part).x}, not ${i}"
+        assert absValue(curve.distanceTo(measure, part) - (i as Double)) < 0.0005 panic "and back"
+    }
+}
+
+test "a curve cut in two is the same curve" {
+    fin curve: RoadCurve = .(.(0.0, 0.0), .(60.0, 10.0), .(20.0, 90.0), .(100.0, 100.0))
+    fin first = curve.before(0.3)
+    fin second = curve.after(0.3)
+    assert first.end.distanceTo(second.start) < 0.000001 panic "they meet"
+    for i: Int in 0..10 {
+        fin part: Double = (i as Double) / 10.0
+        assert first.pointAt(part).distanceTo(curve.pointAt(part * 0.3)) < 0.000001 panic "before the cut"
+        assert second.pointAt(part).distanceTo(curve.pointAt(0.3 + part * 0.7)) < 0.000001 panic "after it"
+    }
+    fin near = curve.nearest(curve.pointAt(0.42).plus(curve.wayAt(0.42).right, 5.0))
+    assert absValue(near.part - 0.42) < 0.001 && absValue(near.away - 5.0) < 0.001 panic "nearest at ${near.part}"
+}
+
+test "crossings are found once each, and none where none are" {
+    fin across = straightCurve(.(-50.0, 0.0), .(50.0, 0.0))
+    fin down = straightCurve(.(10.0, -50.0), .(10.0, 50.0))
+    fin one = crossings(across, down)
+    assert one.size == 2 && absValue(one[0] - 0.6) < 0.001 && absValue(one[1] - 0.5) < 0.001 panic "${one.size}"
+    assert crossings(across, straightCurve(.(-50.0, 5.0), .(50.0, 5.0))).size == 0 panic "beside each other"
+    fin wave: RoadCurve = .(.(-50.0, -10.0), .(0.0, 120.0), .(0.0, -120.0), .(50.0, 10.0))
+    fin many = crossings(across, wave)
+    assert many.size == 6 panic "a wave crosses three times, not ${many.size / 2}"
+    for i: Int in 0..2 {
+        fin gap = across.pointAt(many[i * 2]).distanceTo(wave.pointAt(many[i * 2 + 1]))
+        assert gap < 0.001 panic "the two are ${gap} m apart where they cross"
+    }
+}
+
+test "a joining curve takes over both ways" {
+    fin curve = joiningCurve(.(0.0, 0.0), .(0.0, -1.0), .(20.0, -20.0), .(1.0, 0.0))
+    assert curve.wayAt(0.0).z < -0.999 && curve.wayAt(1.0).x > 0.999 panic "in and out"
+    assert absValue(sharpest(curve) - 20.0) < 1.0 panic "round: ${sharpest(curve)}"
+    fin on = joiningCurve(.(0.0, 0.0), .(1.0, 0.0), .(30.0, 0.0), .(1.0, 0.0))
+    assert on.pointAt(0.5).distanceTo(.(15.0, 0.0)) < 0.001 && sharpest(on) > 1000.0 panic "straight on"
+}

@@ -1,0 +1,433 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * The pavement of a world's streets, square by square.
+ *
+ * [RoadTiles] knows which pieces are in which square. When a street changes, the squares it was in and the ones it is
+ * in now are built again, all of them together and beside the game; what is there stays until then. Changes that come
+ * while a worker is busy wait for it and are built as one, so nothing that was overtaken is ever built. Each square
+ * becomes a [GroundSheet] of the world's ground, and what is drawn of it is drawn by `engine.roads.tiledrawing`.
+ */
+module engine.roads.tiles
+
+import std.container.map
+import std.math
+import std.memory.syncshared
+import engine.core
+import engine.ecs
+import engine.io
+import engine.math.vec
+import engine.scene
+import engine.scene.cells
+import engine.scene.ground
+import engine.roads.network
+exposed import engine.roads.parts
+import engine.roads.surface
+import engine.roads.types
+import engine.roads.workers
+
+/** The name the network lays its [GroundLayer] under. */
+inline fin networkLayer: String = "road network"
+
+/** How many threads share a world that has to be ready at once, and how many squares each has at least. */
+inline fin mostWorkers: Int = 8
+inline fin workerTiles: Int = 6
+
+/** One square of [tileSize] metres. */
+pack TileRow {
+    var key: Long = 0
+    var pieces: Array<SyncShared<PavedPiece>> = []
+    /** What is built of it; none before the first time. */
+    var sheet: Array<SyncShared<GroundSheet>> = []
+    /** What is drawn of it, until somebody took it: see [RoadTiles.revision]. */
+    var built: BuiltTile = .()
+    /** The [RoadTiles.revision] it was built at. */
+    var revision: Int = 0
+    var dirty: Bool = false
+    var used: Bool = false
+}
+
+/** What was last made of a street or a node; none where there is nothing to build. */
+pack PieceSlot {
+    var piece: Array<SyncShared<PavedPiece>> = []
+}
+
+/** Squares on their way: a worker has the address of [job]. */
+pack TileTask {
+    var job: TileJob^
+}
+
+/** The pavement of a world. */
+@Resource
+pack RoadTiles {
+    var rows: Array<TileRow> = []
+    var at: HashMap<Long, Int> = .()
+    var free: Array<Int> = []
+    var streets: Array<PieceSlot> = []
+    var nodes: Array<PieceSlot> = []
+    /** The [RoadNet.revision] these are of. */
+    var seen: Int = 0
+    /** Another number whenever a square was built or went. */
+    var revision: Int = 0
+    /** Rows whose pieces changed since they were built. */
+    var dirty: Array<Int> = []
+    var tasks: Array<TileTask> = []
+}
+
+impl RoadTiles {
+    dtor .() {
+        for task in self.tasks then while !task.job[0].ready { }
+    }
+}
+
+impl RoadTiles {
+    /** Whether everything is built as the network has it. */
+    prop &.settled: Bool = self.dirty.size == 0 && self.tasks.size == 0
+
+    /** Makes the pieces of whatever changed in [net], and finds out which squares they touch. */
+    func !.follow(net: RoadNet&, types: RoadTypes&) {
+        if net.revision == self.seen then return
+        while self.streets.size < net.segments.size then self.streets.add(PieceSlot())
+        while self.nodes.size < net.nodes.size then self.nodes.add(PieceSlot())
+        for i: Int in 0..<net.segments.size {
+            fin segment = net.segments[i].&
+            // How it ends depends on who else is at its nodes.
+            fin start = if segment.startNode < 0 then 0 else net.nodes[segment.startNode].revision
+            fin end = if segment.endNode < 0 then 0 else net.nodes[segment.endNode].revision
+            if max(max(segment.revision, start), end) <= self.seen then continue
+            fin there = segment.holders.size > 0 && segment.solved
+            self.change(i, true, if there then streetPiece(net, segment, types.known[segment.typeRow].type)
+                else PavedPiece())
+        }
+        for i: Int in 0..<net.nodes.size {
+            fin node = net.nodes[i].&
+            if node.revision <= self.seen then continue
+            self.change(i, false, if node.holders.size > 0 then nodePiece(net, node, types) else PavedPiece())
+        }
+        self.seen = net.revision
+    }
+
+    /** Puts [piece] in the place of what was made of street or node [slot] before. */
+    func !.change(slot: Int, street: Bool, piece: PavedPiece) {
+        fin old = if street then self.streets[slot].piece.clone() else self.nodes[slot].piece.clone()
+        if (if old.size > 0 then old[0].get.print else 0) == piece.print then return
+        for one in old {
+            for key in one.get.tiles {
+                fin at = self.rowOf(key)
+                let row: TileRow! = self.rows[at]
+                fin id = one.get.id
+                for i: Int in 0..<row.pieces.size then if row.pieces[i].get.id == id {
+                    row.pieces.removeAt(i)
+                    break
+                }
+            }
+        }
+        var new: Array<SyncShared<PavedPiece>> = []
+        if piece.tiles.size > 0 {
+            new.add(syncSharedOf(take piece))
+            for key in new[0].get.tiles {
+                fin at = self.rowOf(key)
+                let row: TileRow! = self.rows[at]
+                row.pieces.add(new[0].clone())
+            }
+        }
+        if street then self.streets[slot].piece = take new else self.nodes[slot].piece = take new
+    }
+
+    /** The row of square [key], which is to be built again. */
+    func !.rowOf(key: Long): Int {
+        var at = self.at.getOrDefault(key, -1)
+        if at < 0 {
+            if self.free.size > 0 then at = self.free.removeAt(self.free.size - 1)
+            else {
+                at = self.rows.size
+                self.rows.add(TileRow())
+            }
+            self.rows[at].key = key
+            self.rows[at].used = true
+            self.at.put(key, at)
+        }
+        if !self.rows[at].dirty {
+            self.rows[at].dirty = true
+            self.dirty.add(at)
+        }
+        return at
+    }
+
+    /** Hands what is to be built to [workers] threads. */
+    func !.start(workers: Int) {
+        fin first = self.tasks.size
+        for i: Int in 0..<workers then self.tasks.add(TileTask(alloc^ TileJob(done: alloc^ 0)))
+        for i: Int in 0..<self.dirty.size {
+            let row: TileRow! = self.rows[self.dirty[i]]
+            row.dirty = false
+            let task: TileTask! = self.tasks[first + i % workers]
+            task.job[0].orders.add(TileOrder(self.dirty[i], row.key, row.pieces.clone()))
+        }
+        self.dirty.clear()
+    }
+
+    /** Takes over what is built; whether there was anything. */
+    func !.finish(): Bool {
+        for task in self.tasks then if !task.job[0].ready then return false
+        if self.tasks.size == 0 then return false
+        self.revision++
+        var tasks = take self.tasks
+        self.tasks = []
+        for i: Int in 0..<tasks.size {
+            let job: TileJob! = tasks[i].job[0]
+            while job.made.size > 0 {
+                fin at = job.made.size - 1
+                self.keep(job.orders[at].row, job.made.removeAt(at), job.orders[at].pieces.size > 0)
+            }
+        }
+        return true
+    }
+
+    func !.keep(at: Int, built: BuiltTile, pieces: Bool) {
+        let row: TileRow! = self.rows[at]
+        row.revision = self.revision
+        row.sheet.clear()
+        if pieces {
+            row.sheet.add(syncSharedOf(take built.sheet))
+            row.built = take built
+            return
+        }
+        row.built = .()
+        if row.dirty || row.pieces.size > 0 then return
+        self.at.remove(row.key)
+        self.rows[at] = .(revision: self.revision)
+        self.free.add(at)
+    }
+
+    /** Builds everything that is still to be built, and returns when it is there. */
+    func !.settle() {
+        for task in self.tasks then while !task.job[0].ready { }
+        self.finish()
+        if self.dirty.size == 0 then return
+        self.start(clamp(self.dirty.size / workerTiles, 1, mostWorkers))
+        var jobs: Array<TileJob^> = []
+        for task in self.tasks then jobs.add(task.job)
+        buildTogether(jobs)
+        self.finish()
+    }
+}
+
+/**
+ * Brings the pavement of [world] up to date with its streets: takes over what is built, and starts on what changed.
+ * With [now] all of it is there on return. The first streets of a world are, in any case.
+ */
+func buildRoads(world: World!, now: Bool = false) {
+    if !hasResource<RoadNet>(world) || !hasResource<RoadTypes>(world) then return
+    var tiles: RoadTiles = if hasResource<RoadTiles>(world) then takeResource<RoadTiles>(world) else .()
+    tiles.follow(borrowResource<RoadNet>(world), borrowResource<RoadTypes>(world))
+    if now || tiles.revision == 0 || !buildsBeside then tiles.settle()
+    else {
+        tiles.finish()
+        if tiles.tasks.size == 0 && tiles.dirty.size > 0 {
+            tiles.start(1)
+            buildBeside(tiles.tasks[0].job)
+        }
+    }
+    insertResource(world, take tiles)
+}
+
+/** Solves and builds all streets of [world] now: for whoever cannot wait a frame or two. */
+func settleRoads(world: World!) {
+    planRoads(world, frameAfter(world))
+    buildRoads(world, now: true)
+}
+
+/** A frame nobody drew yet: with it, streets that were only moved are noticed too. */
+func frameAfter(world: World&): Int =
+    if hasResource<RoadNet>(world) then borrowResource<RoadNet>(world).frame + 1 else 0
+
+/** Before anything is laid on the land the streets are solved. */
+@BeforeGround
+func planBeforeGround(world: World!, ask: GroundAsk&) {
+    planRoads(world, ask.frame)
+}
+
+/** What the world's streets ask of its land, and what is driven on. */
+@GroundSource
+func layStreets(world: World!, ground: Ground!, ask: GroundAsk&) {
+    if !hasResource<RoadNet>(world) then return
+    fin at = ground.layerAt(networkLayer)
+    let layer = ground.layers[at].!
+    buildRoads(world)
+    let tiles = editResource<RoadTiles>(world)
+    layer.paved = true
+    layer.waiting = borrowResource<RoadNet>(world).waiting
+    if layer.stamp == tiles.revision as Long then return
+    layer.stamp = tiles.revision as Long
+    layer.sheets.clear()
+    for row in tiles.rows then if row.sheet.size > 0 then layer.sheets.add(row.sheet[0].clone())
+    fileSheets(layer)
+}
+
+/** Streets in a square of a streamed world: ready once their pavement is in the ground. */
+@CellPart
+func streetCell(world: World!, root: String, area: GroundArea&, stage: CellStage): Bool {
+    if stage == .Leaving || stage == .Wanted then return true
+    if storageLength<RoadSegment>(ensureStorage<RoadSegment>(world)) == 0 &&
+        !hasResource<RoadNet>(world) then return true
+    if stage == .Now then settleRoads(world)
+    fin before = groundLayout(world)
+    refreshGround(world)
+    if !hasResource<RoadTiles>(world) then return true
+    fin tiles = borrowResource<RoadTiles>(world)
+    fin net = borrowResource<RoadNet>(world)
+    // Who else waits for the ground hears of it first.
+    return tiles.settled && !net.waiting && tiles.seen == net.revision && groundLayout(world) == before
+}
+
+exposed test scope {
+    /** What is in the ground of [world]: the prints of its sheets, whatever order they are in. */
+    func testGround(world: World!): Array<Long> {
+        var prints: Array<Long> = []
+        for sheet in groundSheets(groundOf(world)) {
+            fin print = sheet.get.print
+            var at = prints.size
+            while at > 0 && prints[at - 1] > print then at--
+            prints.insert(at, print)
+        }
+        return take prints
+    }
+
+    /** A world with the streets of [world], built in one go, with what was [solved] for them or without. */
+    func testAgain(world: World!, solved: Bool): World {
+        var again: World = .()
+        for known in roadTypes(world).known then keepRoadType(again, known.path, known.type.clone())
+        let nodes = ensureStorage<RoadNode>(world)
+        let segments = ensureStorage<RoadSegment>(world)
+        // The last ones first.
+        for back: Int in 1..storageLength<RoadSegment>(segments) {
+            fin i = storageLength<RoadSegment>(segments) - back
+            fin from = storageEntityAt<RoadSegment>(segments, i)
+            fin entity = again.spawn()
+            storageInsert<RoadSegment>(ensureStorage<RoadSegment>(again), entity, segments.values[i].clone())
+            storageInsert<RoadElevation>(ensureStorage<RoadElevation>(again), entity, .(formOf(world, from)))
+            if solved then storageInsert<RoadProfile>(ensureStorage<RoadProfile>(again), entity, profileOf(world, from))
+        }
+        for back: Int in 1..storageLength<RoadNode>(nodes) {
+            fin i = storageLength<RoadNode>(nodes) - back
+            fin node = storageEntityAt<RoadNode>(nodes, i)
+            fin at = storageGet<Transform>(ensureStorage<Transform>(world), node).translation
+            testNode(again, nodes.values[i].key, at.x, at.y, at.z)
+        }
+        settleRoads(again)
+        refreshGround(again)
+        return take again
+    }
+
+    /** Numbers that look random and are the same in every run. */
+    pack TestDice { var seed: Long = 7 }
+    impl TestDice {
+        func !.roll(sides: Int): Int {
+            self.seed = (self.seed * 1103515245 + 12345) % 2147483648
+            return ((self.seed / 65536) % (sides as Long)) as Int
+        }
+    }
+
+    /** Changes the streets of [world] in some way: moves, adds, removes or retypes something. */
+    func testEdit(world: World!, dice: TestDice!, made: Int) {
+        let nodes = ensureStorage<RoadNode>(world)
+        let segments = ensureStorage<RoadSegment>(world)
+        fin node = storageEntityAt<RoadNode>(nodes, dice.roll(storageLength<RoadNode>(nodes)))
+        fin row = dice.roll(max(storageLength<RoadSegment>(segments), 1))
+        fin what = dice.roll(6)
+        if what <= 1 || storageLength<RoadSegment>(segments) < 4 {
+            fin at = storageGet<Transform>(ensureStorage<Transform>(world), node).translation.clone()
+            storageInsert<Transform>(ensureStorage<Transform>(world), node,
+                .(translation: .(at.x + (dice.roll(41) as Double) - 20.0,
+                at.y + (dice.roll(5) as Double) - 2.0, at.z + (dice.roll(41) as Double) - 20.0)))
+        } else if what == 2 {
+            fin other = storageEntityAt<RoadNode>(nodes, dice.roll(storageLength<RoadNode>(nodes)))
+            if other != node then testRoad(world, "new${made}", nodes.values[storageIndexOf<RoadNode>(nodes, node)].key,
+                nodes.values[storageIndexOf<RoadNode>(nodes, other)].key, "street")
+        } else if what == 3 {
+            world.despawn(storageEntityAt<RoadSegment>(segments, row))
+        } else if what == 4 {
+            var one = segments.values[row].clone()
+            one.type = if one.type == "street" then "path" else "street"
+            storageInsert<RoadSegment>(segments, storageEntityAt<RoadSegment>(segments, row), take one)
+        } else {
+            var one = segments.values[row].clone()
+            one.startHandle = .((dice.roll(60) as Double) - 30.0, 0.0, (dice.roll(60) as Double) - 30.0)
+            storageInsert<RoadSegment>(segments, storageEntityAt<RoadSegment>(segments, row), take one)
+        }
+    }
+
+    /** Streets on a grid of [side] nodes each way, 70 m apart. */
+    func testGrid(side: Int): World {
+        var world: World = .()
+        keepRoadType(world, "street", testStreet())
+        keepRoadType(world, "path", .("Path", "Paths", strips: [RoadStrip(.Sidewalk, 3.0, .Both, surface: .Gravel)]))
+        for i: Int in 0..<side then for k: Int in 0..<side {
+            testNode(world, "${i}-${k}", (i * 70) as Double, 5.0 + ((i * k % 3) as Double), (k * 70) as Double)
+            if i > 0 then testRoad(world, "x${i}-${k}", "${i - 1}-${k}", "${i}-${k}")
+            if k > 0 then testRoad(world, "z${i}-${k}", "${i}-${k - 1}", "${i}-${k}")
+        }
+        return take world
+    }
+}
+
+test "after any number of edits the ground is that of a clean start" {
+    var world = testGrid(4)
+    refreshGround(world)
+    assert testGround(world).size > 12 && testGround(world) == testGround(testAgain(world, false)) panic "as it begins"
+    var dice: TestDice = .()
+    var frame = 1
+    for i: Int in 0..<120 {
+        testEdit(world, dice, i)
+        // Sometimes nobody waits for what is on its way.
+        fin frames = dice.roll(4)
+        for k: Int in 0..<frames {
+            refreshGround(world, .(frame: frame))
+            frame++
+        }
+        if i % 8 != 7 then continue
+        refreshGround(world, .(frame: frame))
+        frame++
+        settleRoads(world)
+        refreshGround(world)
+        fin now = testGround(world)
+        assert now == testGround(testAgain(world, false)) panic "after ${i + 1} edits, solved again"
+        assert now == testGround(testAgain(world, true)) panic "after ${i + 1} edits, as it was solved"
+    }
+}
+
+test "an edit builds only the squares it touches, and what is there stays until it is done" {
+    var world = testGrid(6)
+    settleRoads(world)
+    refreshGround(world)
+    fin before = borrowResource<RoadTiles>(world).revision
+    fin sheets = groundSheets(groundOf(world))
+    fin whole = groundOf(world).layers[0].paving.clone()
+    testMove(world, storageEntityAt<RoadNode>(ensureStorage<RoadNode>(world), 14), 145.0, 7.0, 143.0)
+    refreshGround(world)
+    settleRoads(world)
+    refreshGround(world)
+    var kept = 0
+    for sheet in groundSheets(groundOf(world))
+        then for old in sheets then if old.get.print == sheet.get.print then kept++
+    fin all = groundOf(world).layers[0].sheets.size
+    assert borrowResource<RoadTiles>(world).revision == before + 1 panic "it was built once"
+    assert all - kept > 2 && all - kept < 14 panic "${all - kept} of ${all} squares are new"
+    // Whoever has the ground of before still stands on it.
+    assert pavedHeight(whole, 140.0, 141.0).found panic "the old one is gone"
+}

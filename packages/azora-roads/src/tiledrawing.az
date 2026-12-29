@@ -1,0 +1,186 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * Drawing the streets of a world: each square of `engine.roads.tiles` is a few meshes, one for each of its surfaces,
+ * and the lines on it. What the view does not show is not drawn, and only squares that changed are sent to the GPU.
+ */
+module engine.roads.tiledrawing
+
+import std.math
+import engine.core
+import engine.decals
+import engine.decals.drawing
+import engine.decals.laid
+import engine.ecs
+import engine.gpu
+import engine.gpu.draw
+import engine.math
+import engine.math.mat
+import engine.objc.device
+import engine.platform
+import engine.render.clip
+import engine.scene.ground
+import engine.roads.surface
+import engine.roads.tiles
+import engine.roads.types
+
+/** Triangles of one surface on the GPU. */
+pack DrawnSurface {
+    var buffer: Long = 0
+    var count: Int = 0
+}
+
+/** One square as it is drawn; nothing in it where its row is free. */
+pack DrawnTile {
+    /** The [TileRow.revision] it was made of. */
+    var revision: Int = 0
+    /** By [RoadSurface], then the concrete of bridges and their parapets. */
+    var surfaces: Array<DrawnSurface> = []
+    var marks: DrawnMarks = .()
+    /** The box around it. */
+    var low: Vec3 = .(0.0, 0.0, 0.0)
+    var high: Vec3 = .(-1.0, 0.0, 0.0)
+}
+
+impl DrawnTile {
+    dtor .() { for one in self.surfaces then if one.buffer != 0 then gfxRelease(one.buffer) }
+}
+
+/** The streets of a world as they are drawn, row by row those of [RoadTiles]. */
+@Resource
+pack DrawnRoads {
+    var tiles: Array<DrawnTile> = []
+    var revision: Int = 0
+}
+
+/** The material a surface has in a project that has the Engine's road materials. */
+func surfaceMaterial(surface: Int): String = when surface {
+    0 then "Materials/Standard/asphalt.az"
+    1 then "Materials/Roads/concrete.az"
+    2 then "Materials/Roads/paving.az"
+    3 then "Materials/Roads/curbstone.az"
+    4 then "Materials/Standard/gravel.az"
+    5 then "Materials/Standard/soil-forest.az"
+    6 then "Materials/Standard/grass.az"
+    else ""
+}
+
+/** The colour of a surface without its material; bridges and parapets have only that. */
+func surfaceColor(surface: Int): Vec3 = when surface {
+    0 then .(0.115, 0.122, 0.13)
+    1 then .(0.42, 0.41, 0.39)
+    2 then .(0.36, 0.35, 0.34)
+    3 then .(0.47, 0.46, 0.44)
+    4 then .(0.31, 0.29, 0.26)
+    5 then .(0.2, 0.15, 0.1)
+    6 then .(0.12, 0.2, 0.06)
+    7 then .(0.37, 0.39, 0.4)
+    else .(0.53, 0.56, 0.57)
+}
+
+/** Brings what is drawn up to date with what is built; false where the world has no streets. */
+func prepareTiles(app: App!, world: World!): Bool {
+    if !hasResource<RoadTiles>(world) then return false
+    var drawn: DrawnRoads = if hasResource<DrawnRoads>(world) then takeResource<DrawnRoads>(world) else .()
+    let tiles = editResource<RoadTiles>(world)
+    if drawn.revision != tiles.revision {
+        while drawn.tiles.size < tiles.rows.size then drawn.tiles.add(DrawnTile())
+        for i: Int in 0..<tiles.rows.size {
+            let row: TileRow! = tiles.rows[i]
+            if row.revision == drawn.tiles[i].revision then continue
+            drawn.tiles[i] = drawnTile(app.gpu.device, row)
+        }
+        drawn.revision = tiles.revision
+    }
+    insertResource(world, take drawn)
+    return true
+}
+
+/** Sends the square of [row] to the GPU, and lets go of what was built for that. */
+func drawnTile(device: Long, row: TileRow!): DrawnTile {
+    var tile: DrawnTile = .(row.revision)
+    if row.sheet.size == 0 then return take tile
+    fin built = take row.built
+    row.built = .()
+    for mesh in built.meshes then tile.surfaces.add(if mesh.count == 0 then DrawnSurface()
+        else DrawnSurface(gfxUploadBuffer(device, mesh.data, (mesh.count as Long) * 24, 0), mesh.count))
+    tile.marks = uploadMarks(device, built.marks)
+    tile.low = built.low.clone()
+    tile.high = built.high.clone()
+    return take tile
+}
+
+/** Whether the view shows something of [tile]. */
+func shows(app: App&, tile: DrawnTile&): Bool = tile.high.x >= tile.low.x &&
+    boxInClip(app.gpu.view, tile.low.x, tile.low.y, tile.low.z, tile.high.x, tile.high.y, tile.high.z)
+
+/** The streets as a lamp sees them: what it lights ends at the deck of a bridge. */
+@System(phase: .RenderLampShadow, editor: true)
+func castStreetsForLamps(app: App!, world: World!) {
+    if !prepareTiles(app, world) then return
+    fin drawn = borrowResource<DrawnRoads>(world)
+    fin place = mat4Identity()
+    for tile in drawn.tiles {
+        if !shows(app, tile) then continue
+        for one in tile.surfaces then if one.buffer != 0
+            then app.drawMesh(.(one.buffer, one.count), place, 0.0, 0.0, 0.0)
+    }
+}
+
+/** The streets, with what else stands still. */
+@System(phase: .RenderOpaque, order: -30, editor: true)
+func drawStreets(app: App!, world: World!) {
+    if !prepareTiles(app, world) then return
+    fin drawn = borrowResource<DrawnRoads>(world)
+    fin place = mat4Identity()
+    var seen: Array<Int> = []
+    for i: Int in 0..<drawn.tiles.size then if shows(app, drawn.tiles[i]) then seen.add(i)
+    // One material after the other.
+    for surface: Int in 0..<surfaceCount {
+        fin asset = surfaceMaterial(surface)
+        fin color = surfaceColor(surface)
+        for i in seen {
+            fin one = drawn.tiles[i].surfaces[surface].&
+            if one.buffer == 0 then continue
+            fin pipeline = if asset == "" then 0 else app.gpu.fusion.resolve(app.gpu.device, asset)
+            app.drawMeshPipeline(.(one.buffer, one.count), place, color.x, color.y, color.z, pipeline)
+        }
+    }
+}
+
+/** Their lines, on them. */
+@System(phase: .RenderOpaque, order: -25, editor: true)
+func drawStreetLines(app: App!, world: World!) {
+    if !hasResource<DrawnRoads>(world) || app.gpu.mobilePerformance then return
+    // Drawing a mark needs the world for itself.
+    var drawn = takeResource<DrawnRoads>(world)
+    fin eye = viewEye(app)
+    fin sight = lineSight * decalSettings(world).distance
+    for tile in drawn.tiles {
+        if tile.marks.buffer == 0 || !shows(app, tile) || distanceTo(tile, eye) > sight then continue
+        drawMarks(app, world, tile.marks)
+    }
+    insertResource(world, take drawn)
+}
+
+/** How far the box around [tile] is from [at]. */
+func distanceTo(tile: DrawnTile&, at: Vec3&): Double {
+    fin x = max(max(tile.low.x - at.x, at.x - tile.high.x), 0.0)
+    fin y = max(max(tile.low.y - at.y, at.y - tile.high.y), 0.0)
+    fin z = max(max(tile.low.z - at.z, at.z - tile.high.z), 0.0)
+    return sqrt(x * x + y * y + z * z)
+}

@@ -31,7 +31,7 @@ def material_source(module, label, albedo, textures, body):
 def texture_material(module, label, path, tile, strength, directional):
     params = ", ".join(map(real, (tile, strength, 0, 0 if directional else 1.5, 0.6, 45,
                                   0 if directional else 1, 0)))
-    return material_source(module, [0.38, 0.55, 0.72], [path], [
+    return material_source(module, label, [0.38, 0.55, 0.72], [path], [
         "fin n = normalize(input.normal)",
         f"fin surface = textureSlab(context, input.world, n, base0, normal0, surfaceMap0, {params})",
         "return materialColor(surface, input, context, u, spots)",

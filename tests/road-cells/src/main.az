@@ -1,0 +1,279 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * Streets of a world that is kept in squares, without a window: that they are written into every square they pass, that
+ * squares which come in any order make the same streets, land and lanes as the whole world does, and that a square is
+ * only said to be there once its pavement is; that an edit reaches squares that are not there, and is undone in them;
+ * and that lap after lap leaves nothing behind.
+ */
+
+import std.io
+import std.math
+import std.os
+import std.string
+import country
+import engine.core
+import engine.ecs
+import engine.io
+import engine.landscape
+import engine.math
+import engine.roads.curve
+import engine.roads.edit
+import engine.roads.network
+import engine.roads.sketch
+import engine.roads.solve
+import engine.roads.tiles
+import engine.roads.types
+import engine.scene
+import engine.scene.celldrafts
+import engine.scene.cells
+import engine.scene.ground
+import engine.world.partition
+
+fin layer: String = "squares/roads"
+
+/** What every square has, of drafts and files. */
+func squares(world: World!): Array<String> {
+    var texts: Array<String> = []
+    for row: Int in 0..<8 then for column: Int in 0..<8
+        then texts.add("${column}-${row}\n${cellText(world, root, layer, .(column, row))}")
+    return take texts
+}
+
+/** Draws everything and saves it; answers with what each square has. */
+func theDrawing(): Array<String> {
+    var world = country("squares")
+    streamWorldAround(world, root, .(0.0, 0.0, 0.0))
+    standOnLands(world, root, .(0.0, 0.0, 0.0), -1.0)
+    assert roadsInCells(world) panic "the world has no squares to draw in"
+    var dice: Dice = .()
+    fin edits = drawAll(world, dice)
+    settle(world)
+    for row: Int in 0..<storageLength<RoadSegment>(ensureStorage<RoadSegment>(world))
+        then assert storageHas<Streamed>(ensureStorage<Streamed>(world),
+            storageEntityAt<RoadSegment>(ensureStorage<RoadSegment>(world), row)) panic "a street is not in a square"
+    var clean = whole(world)
+    assert laid(world) == laid(clean) panic "the streets of the squares are not those of one scene"
+    assert saveCellDrafts(world, borrowResource<CellGrid>(world).clone()) panic "the squares cannot be written"
+    fin net = borrowResource<RoadNet>(world)
+    var several = 0
+    for one in net.segments then if one.holders.size > 1 then several++
+    fin places = readCellPlaces(root, layer)
+    println("drawn: ${edits.size} edits, ${net.segments.size >= 60} streets, in several squares ${several > 40}, " +
+        "squares written ${places.size > 50}")
+    assert net.segments.size >= 60 && several > 40 && places.size > 50 panic
+        "${net.segments.size} streets, ${several} in several squares, ${places.size} squares"
+    return squares(world)
+}
+
+/** Whether a place is where a node that is not here would lay its patch. */
+func atMissingNode(world: World!, x: Double, z: Double): Bool {
+    for one in borrowResource<RoadNet>(world).segments {
+        if one.holders.size == 0 then continue
+        if one.startNode < 0 && absValue(one.first.x - x) + absValue(one.first.z - z) < 90.0 then return true
+        if one.endNode < 0 && absValue(one.last.x - x) + absValue(one.last.z - z) < 90.0 then return true
+    }
+    return false
+}
+
+/** Squares as somebody walks along [path], against [clean], which has everything; then all of them. */
+func theOrder(name: String, path: Array<Double>&, clean: World!) {
+    var world = country("squares", 150.0)
+    var dice: Dice = .(77)
+    var frame = 0
+    var looked = 0
+    var most = 0
+    for stop: Int in 0..<path.size / 2 {
+        fin x = path[stop * 2]
+        fin z = path[stop * 2 + 1]
+        var waited = 0
+        while waited < 3 || !worldSettled(world) {
+            walk(world, x, z, frame)
+            frame++
+            waited++
+            assert waited < 2000 panic "${name}: the squares around ${x}, ${z} are never ready"
+        }
+        most = max(most, waited)
+        for k: Int in 0..<200 {
+            fin px = x + dice.off(140.0)
+            fin pz = z + dice.off(140.0)
+            if absValue(px) > 511.0 || absValue(pz) > 511.0 || atMissingNode(world, px, pz) then continue
+            fin here = pavedUnder(world, px, pz)
+            fin there = pavedUnder(clean, px, pz)
+            looked++
+            assert here.found == there.found && absValue(here.height - there.height) < 0.0001 panic
+                "${name}: at ${px}, ${pz} the pavement is ${here.found} ${here.height}, not ${there.height}"
+        }
+    }
+    // Then everything, whatever is there already.
+    let settings = ensureStorage<WorldPartition>(world)
+    settings.values[0].loadRadius = 5000.0
+    settings.values[0].unloadRadius = 6000.0
+    streamWorld(world, root, .(0.0, 0.0, 0.0))
+    settle(world)
+    fin (count, length) = lanesOf(world)
+    fin (lanes, long) = lanesOf(clean)
+    assert laid(world) == laid(clean) panic "${name}: the streets are not those of the whole world"
+    assert count == lanes && absValue(length - long) < 0.001 panic "${name}: ${count} lanes, not ${lanes}"
+    println("${name}: the pavement of the whole world at every stop ${looked > 200}, and the same streets and lanes")
+    if envVar("AZORA_WORLD_VERBOSE") != "" then println("  ${looked} places, ready after ${most} frames at most")
+}
+
+func pavedUnder(world: World!, x: Double, z: Double): GroundHeight {
+    for one in groundOf(world).layers then if one.name == networkLayer then return pavedHeight(one.paving, x, z)
+    return .()
+}
+
+/**
+ * An edit where only a part of the world is there, against the same one in the whole world; and its undoing. With
+ * [held] somebody looks at the squares under the street before; without, the edit has to bring them itself.
+ */
+func theEdit(before: Array<String>&, held: Bool) {
+    fin from: Vec3 = .(-420.0, 4.0, -300.0)
+    fin to: Vec3 = .(430.0, 4.0, 250.0)
+    fin curve = arcCurve(.(from.x, from.z), .(1.0, -0.2), .(to.x, to.z))
+    var all = country("squares")
+    streamWorld(all, root, .(0.0, 0.0, 0.0))
+    settle(all)
+    fin whole = drawn(all, from.clone(), to.clone(), curve, "avenue")
+    assert squares(all) != before panic "the street is in no square"
+
+    var world = country("squares", 100.0)
+    if held then lookAtCells(world, "hand", .(0.0, 0.0, 0.0), 700.0)
+    streamWorld(world, root, from)
+    settle(world)
+    fin edit = drawn(world, from.clone(), to.clone(), curve, "avenue")
+    assert edit.after.size == whole.after.size panic
+        "${edit.after.size} streets and nodes changed, not ${whole.after.size}"
+    leaveCells(world, "hand")
+    var frame = 0
+    while frame < 5 || !worldSettled(world) {
+        walk(world, 480.0, 480.0, frame)
+        frame++
+    }
+    fin here = states(world).cells.size
+    assert here < 30 panic "${here} squares are still there"
+    putRoads(world, edit.after, edit.before)
+    assert squares(world) == before panic "undone from far away, the squares are not what they were"
+    putRoads(world, edit.before, edit.after)
+    putRoads(world, edit.after, edit.before)
+    assert squares(world) == before panic "undone again, the squares are not what they were"
+    println("an edit over squares that ${if held then "somebody holds" else "are not there"} is undone in all of them")
+}
+
+/** Takes away a street of which only the middle is there: the nodes in squares nobody looked at have to go too. */
+func theRemoval() {
+    fin folder = "alone/roads"
+    emptySquares(folder)
+    var all = country("alone")
+    streamWorld(all, root, .(0.0, 0.0, 0.0))
+    drawn(all, .(-450.0, 0.0, 40.0), .(450.0, 0.0, 60.0), straightCurve(.(-450.0, 40.0), .(450.0, 60.0)), "street")
+    assert saveCellDrafts(all, borrowResource<CellGrid>(all).clone()) panic "the squares cannot be written"
+    assert readCellPlaces(root, folder).size == 8 panic "the street is in ${readCellPlaces(root, folder).size} squares"
+
+    var world = country("alone", 100.0)
+    streamWorld(world, root, .(0.0, 0.0, 50.0))
+    settle(world)
+    openStreets(world, .(0.0, 50.0), .(0.0, 50.0), "hand")
+    // Whoever is at it takes a while, and the squares stay.
+    for frame: Int in 0..<10 then walk(world, 0.0, 50.0, frame)
+    var sketch = sketchOf(world)
+    sketch.remove(world, [sketch.streetAt(.(0.0, 50.0), 6.0).street])
+    var draft: RoadDraft = .()
+    draft.show(world, sketch)
+    draft.finish(world)
+    leaveCells(world, "hand")
+    assert saveCellDrafts(world, borrowResource<CellGrid>(world).clone()) panic "the squares cannot be written"
+    fin left = readCellPlaces(root, folder).size
+    assert left == 0 panic "the street is gone, and ${left} squares still have something of it"
+    println("a street of which only the middle is there is removed to its ends")
+}
+
+/** Has nothing of an earlier run in the squares of [layer]. */
+func emptySquares(layer: String) {
+    makeFolders("${root}/${layer}")
+    for place in readCellPlaces(root, layer) {
+        assert writeTextFile("${root}/${cellFile(layer, place)}", "") panic "a square cannot be emptied"
+    }
+    fin around = substring(layer, 0, indexOf(layer, "/"))
+    assert writeCellPlaces(root, layer, []) && writeTextFile("${root}/${around}/${addedLayers}", "") panic
+        "the squares cannot be emptied"
+}
+
+func states(world: World!): PartitionState& = ensureStorage<PartitionState>(world).values[0]
+
+bridge .C {
+    /** How many blocks the C library has handed out; harness.env asks for every block to be one of its. */
+    func @foreignName("az_live_heap")(bytes: Long): Long
+}
+
+/** The least of [all] from [from] up to [end], without it. */
+func leastOf(all: Array<Long>&, from: Int, end: Int): Long {
+    var least = all[from]
+    for i: Int in from + 1..<end then least = min(least, all[i])
+    return least
+}
+
+/** Around the world again and again, at 70 m/s. */
+func theLaps() {
+    var world = country("squares", 180.0)
+    fin statistics = azAlloc(32)
+    defer { azFree(statistics) }
+    var inUse: Array<Long> = []
+    var rows = 0
+    fin steps = 1500
+    for lap: Int in 1..10 {
+        for i: Int in 0..<steps {
+            fin turn: Double = (i as Double) / (steps as Double) * 6.283185307179586
+            walk(world, 280.0 * cos(turn), 280.0 * sin(turn), (lap - 1) * steps + i)
+        }
+        // How long the tables get goes by how far behind the workers once were; how much of them is in use does not.
+        settle(world)
+        inUse.add(azLiveHeap(statistics))
+        assert inUse[lap - 1] > 0 panic "the blocks in use cannot be counted"
+        fin net = borrowResource<RoadNet>(world)
+        fin tiles = borrowResource<RoadTiles>(world)
+        fin now = net.nodes.size - net.freeNodes.size + net.segments.size - net.freeSegments.size +
+            tiles.rows.size - tiles.free.size
+        if lap == 2 then rows = now
+        assert lap < 3 || now <= rows + rows / 10 panic
+            "after ${lap} laps ${now} rows of the tables are in use, after two ${rows}"
+    }
+    // Single laps differ by thousands, as the system loads something of its own when it likes: the least of the last
+    // four is held against the least of the four after the first. Of what is lost there are five laps more in it.
+    fin left = (leastOf(inUse, 6, 10) - leastOf(inUse, 1, 5)) / 5
+    assert left < 200 panic "a lap leaves ${left} blocks behind"
+    println("ten laps leave nothing behind")
+}
+
+func main() {
+    emptySquares(layer)
+    makeLand()
+    fin drawn = theDrawing()
+    var full = country("squares")
+    streamWorld(full, root, .(0.0, 0.0, 0.0))
+    settle(full)
+    var clean = whole(full)
+    theOrder("from west to east", [-400.0, -100.0, -200.0, -60.0, 0.0, 0.0, 200.0, 50.0, 400.0, 100.0], clean)
+    theOrder("from the middle around",
+        [0.0, 0.0, 250.0, 0.0, 250.0, 250.0, 0.0, 260.0, -260.0, 100.0, -260.0, -260.0], clean)
+    theOrder("from corner to corner", [450.0, 450.0, -450.0, -450.0, 450.0, -450.0, -450.0, 450.0, 0.0, 20.0], clean)
+    theEdit(drawn, held: true)
+    theEdit(drawn, held: false)
+    theRemoval()
+    theLaps()
+}
