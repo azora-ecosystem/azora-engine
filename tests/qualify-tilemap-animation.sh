@@ -34,4 +34,6 @@ for module in animation/core physics/d2 tilemap; do
         "$AZORA_COMPILER_BIN" check "$source"
     done
     "$AZORA_COMPILER_BIN" test --strict --llvm "$sources" "${link[@]}"
+    AZORA_WASM_TEST_HOST="$root/tests/tilemap-animation/memory.cjs" \
+        "$AZORA_COMPILER_BIN" test --strict --wasm "$sources"
 done
