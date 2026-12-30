@@ -368,15 +368,15 @@ func groundBucketAt(x: Int, z: Int): Int {
  * allocation an array and not a growing list for each square.
  */
 func groundGrid(cells: Array<Int>&): GroundGrid {
-    var grid: GroundGrid = .(.() * (groundBuckets + 1))
-    var last: Array<Int> = .() * groundBuckets
+    var grid: GroundGrid = .(.[groundBuckets + 1])
+    var last: Array<Int> = .[groundBuckets]
     var next: Array<Int> = []
     for pass: Int in 0..<2 {
         for b: Int in 0..<groundBuckets then last[b] = -1
         if pass == 1 {
             for b: Int in 0..<groundBuckets then grid.starts[b + 1] += grid.starts[b]
             for b: Int in 0..<groundBuckets then next.add(grid.starts[b])
-            grid.items = .() * grid.starts[groundBuckets]
+            grid.items = .[grid.starts[groundBuckets]]
         }
         for thing: Int in 0..<cells.size / 4 {
             for z: Int in cells[thing * 4 + 2]..<cells[thing * 4 + 3] + 1 {
@@ -539,7 +539,7 @@ func closeSheet(sheet: GroundSheet!) {
     let squares: SheetSquares! = sheet.squares
     squares.columns = squareIn(sheet.paved.x1 - sheet.paved.x0) + 1
     squares.rows = squareIn(sheet.paved.z1 - sheet.paved.z0) + 1
-    squares.starts = .() * (squares.columns * squares.rows + 1)
+    squares.starts = .[squares.columns * squares.rows + 1]
     for pass: Int in 0..1 {
         for i: Int in 0..<sheet.triangles.size {
             fin area = triangleArea(sheet.triangles[i])
@@ -554,7 +554,7 @@ func closeSheet(sheet: GroundSheet!) {
         }
         if pass == 1 then break
         for s: Int in 0..<squares.columns * squares.rows then squares.starts[s + 1] += squares.starts[s]
-        squares.items = .() * squares.starts[squares.columns * squares.rows]
+        squares.items = .[squares.starts[squares.columns * squares.rows]]
     }
     for back: Int in 0..<squares.columns * squares.rows {
         fin s = squares.columns * squares.rows - back

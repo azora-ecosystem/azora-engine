@@ -78,8 +78,8 @@ func packBlock(data: Short^, into: Long): Long {
     let widths = into as* Byte^
     for i: Int in 0..<widthBytes then widths[i] = 0
     var used: Long = widthBytes as Long
-    var steps: Array<Int> = .() * 16
-    var row: Array<Int> = .() * 16
+    var steps: Array<Int> = .[16]
+    var row: Array<Int> = .[16]
     for z: Int in 0..<16 {
         for y: Int in 0..<16 {
             fin at = 16 * (y + 16 * z)
@@ -128,7 +128,7 @@ func unpackBlock(bytes: Long, room: Long, data: Short^): Long {
     if room < widthBytes as Long then return -1
     fin widths = bytes as* Byte^
     var used: Long = widthBytes as Long
-    var steps: Array<Int> = .() * 16
+    var steps: Array<Int> = .[16]
     for z: Int in 0..<16 {
         for y: Int in 0..<16 {
             fin index = y + 16 * z
@@ -170,7 +170,7 @@ func writeRegion(path: String, region: Region&): Bool {
     fin table = regionTable(region.at)
     fin size = regionSize(layers)
     var blocks: Array<Long> = []
-    var numbers: Array<Int> = .() * size
+    var numbers: Array<Int> = .[size]
     var known: HashMap<Long, Int> = .()
     for i: Int in 0..<size {
         fin at = table[i]

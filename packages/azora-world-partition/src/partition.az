@@ -330,7 +330,7 @@ func takeDrafts(world: World!, state: PartitionState!, owner: Entity, columns: I
         for i: Int in 0..<state.layers.size then if state.layers[i].folder == draft.layer then at = i
         if at < 0 {
             at = state.layers.size
-            state.layers.add(CellLayer(draft.layer, .() * (columns * borrowResource<CellGrid>(world).rows)))
+            state.layers.add(CellLayer(draft.layer, .[columns * borrowResource<CellGrid>(world).rows]))
         }
         fin index = draft.place.row * columns + draft.place.column
         if index < 0 || index >= state.layers[at].occupied.size then continue
@@ -415,7 +415,7 @@ func readCellIndex(root: String, folder: String, columns: Int, rows: Int): Array
     var file = readFile("${root}/${folder}/cells.azindex")
     defer { file.release() }
     if file.size < 7 || (file.size - 7) % 4 != 0 || !file.matches(0, "AZCELL1") then return []
-    var occupied: Array<Bool> = .() * (columns * rows)
+    var occupied: Array<Bool> = .[columns * rows]
     var offset = 7
     while offset < file.size {
         fin column = file.u16(offset)

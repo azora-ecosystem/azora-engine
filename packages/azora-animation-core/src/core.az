@@ -261,7 +261,7 @@ func animWrap(value: Double, period: Double): Double {
 
 /** An empty track with room for [capacity] keyframes. */
 func<T> trackNew(name: String, capacity: Int): Track<T> {
-    var keys: Array<Keyframe<T>> = .() * animCapacity(capacity)
+    var keys: Array<Keyframe<T>> = .[animCapacity(capacity)]
     return Track<T>(name, take keys, 0)
 }
 
@@ -277,7 +277,7 @@ func animCapacity(capacity: Int): Int = if capacity > 0 then capacity else 0
 func<T> trackInsert(track: Track<T>!, key: Keyframe<T>): Int {
     if track.count >= track.keys.size {
         fin room = if track.keys.size * 2 > 4 then track.keys.size * 2 else 4
-        var grown: Array<Keyframe<T>> = .() * room
+        var grown: Array<Keyframe<T>> = .[room]
         for i: Int in 0..<track.count then grown[i] = track.keys[i]
         track.keys = take grown
     }
@@ -382,7 +382,7 @@ pack RealTrack {
 
 /** An empty scalar track with room for [capacity] keyframes. */
 func realTrackNew(name: String, capacity: Int): RealTrack {
-    var keys: Array<RealKeyframe> = .() * animCapacity(capacity)
+    var keys: Array<RealKeyframe> = .[animCapacity(capacity)]
     return .(name, take keys, 0)
 }
 
@@ -390,7 +390,7 @@ func realTrackNew(name: String, capacity: Int): RealTrack {
 func realTrackKey(track: RealTrack!, time: Double, value: Double, mode: Interpolation): Int {
     if track.count >= track.keys.size {
         fin room = if track.keys.size * 2 > 4 then track.keys.size * 2 else 4
-        var grown: Array<RealKeyframe> = .() * room
+        var grown: Array<RealKeyframe> = .[room]
         for i: Int in 0..<track.count then grown[i] = track.keys[i]
         track.keys = take grown
     }
@@ -473,7 +473,7 @@ func animationClip(name: String, duration: Double, loopMode: LoopMode): Animatio
 func clipEvent(clip: AnimationClip!, time: Double, name: String, payload: Int): Int {
     if clip.eventCount >= clip.events.size {
         fin room = if clip.events.size * 2 > 4 then clip.events.size * 2 else 4
-        var grown: Array<AnimationEvent> = .() * room
+        var grown: Array<AnimationEvent> = .[room]
         for i: Int in 0..<clip.eventCount then grown[i] = clip.events[i]
         clip.events = take grown
     }
@@ -693,7 +693,7 @@ func eventName(fire: EventFire&): String {
 
 /** An empty timeline with room for [capacity] players. */
 func timelineNew(name: String, capacity: Int): Timeline {
-    var players: Array<AnimationPlayer> = .() * animCapacity(capacity)
+    var players: Array<AnimationPlayer> = .[animCapacity(capacity)]
     return .(name, take players, 0, 1.0, .Stopped)
 }
 
@@ -702,7 +702,7 @@ impl Timeline {
     func !.add(player: AnimationPlayer): Int {
         if self.count >= self.players.size {
             fin room = if self.players.size * 2 > 4 then self.players.size * 2 else 4
-            var grown: Array<AnimationPlayer> = .() * room
+            var grown: Array<AnimationPlayer> = .[room]
             for i: Int in 0..<self.count then grown[i] = take self.players[i]
             self.players = take grown
         }
@@ -901,14 +901,14 @@ test "a timeline drives its players as one" {
 }
 
 test "weights normalise to one" {
-    var weights: Array<Double> = .() * 3
+    var weights: Array<Double> = .[3]
     weights[0] = 1.0
     weights[1] = 2.0
     weights[2] = 1.0
     normalizeWeights(weights, 3)
     assert animAbs(weights[0] - 0.25) < 0.001 && animAbs(weights[1] - 0.5) < 0.001 panic "weights must be scaled to sum to one"
 
-    var zeroed: Array<Double> = .() * 2
+    var zeroed: Array<Double> = .[2]
     zeroed[0] = 0.0
     zeroed[1] = 0.0
     normalizeWeights(zeroed, 2)

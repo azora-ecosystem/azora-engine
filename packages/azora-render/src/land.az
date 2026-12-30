@@ -479,7 +479,7 @@ test scope {
     func covers(meshes: LandMeshes&, land: Land&): Bool {
         fin wide = nodeCount(land.file.field.cellsX)
         fin deep = nodeCount(land.file.field.cellsZ)
-        var count: Array<Int> = .() * (wide * deep)
+        var count: Array<Int> = .[wide * deep]
         for at in meshes.chosen {
             fin column = meshes.columns[at].&
             fin side = 1 << column.level
@@ -495,7 +495,7 @@ test scope {
 test "the columns of a wide land are found at once" {
     // What a map of twice as many places makes of them: no place may be wanted by many.
     fin places = 131072
-    var wanted: Array<Int> = .() * places
+    var wanted: Array<Int> = .[places]
     for a: Int in 0..<256 then for c: Int in 0..<256 then wanted[(columnKey(0, a, c) % (places as Long)) as Int] += 1
     var most = 0
     for one in wanted then most = max(most, one)

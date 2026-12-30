@@ -134,7 +134,7 @@ impl LaneGraph {
         self.network.ended.clear()
         while self.network.streets.size < net.segments.size then self.network.streets.add(StreetLanes())
         while self.network.nodes.size < net.nodes.size then self.network.nodes.add([])
-        var meets: Array<Bool> = .() * net.nodes.size
+        var meets: Array<Bool> = .[net.nodes.size]
         for i: Int in 0..<net.segments.size {
             fin segment = net.segments[i].&
             if segment.revision <= seen then continue
@@ -370,7 +370,7 @@ test "after any edits the lanes are those of a clean start, and those far from t
         testEdit(world, dice, i)
         planRoads(world, i + 1)
         if !updateLaneGraph(world, lanes) then continue
-        var changed: Array<Bool> = .() * lanes.lanes.size
+        var changed: Array<Bool> = .[lanes.lanes.size]
         for number in lanes.network.redone then changed[number] = true
         for number in lanes.network.ended then changed[number] = true
         var kept = 0

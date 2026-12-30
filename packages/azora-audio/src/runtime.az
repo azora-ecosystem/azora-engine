@@ -129,11 +129,11 @@ func audioBufferPool(
 ): AudioBufferPool ?! AudioError {
     if format.sampleRate <= 0 || format.channels <= 0 || blockFrames <= 0 || blocks <= 0 then return .InvalidFormat
     fin sampleCount = blockFrames * blocks * format.channels
-    var samples: Array<Double> = .() * sampleCount
-    var states: Array<AudioBufferState> = .() * blocks
-    var generations: Array<Long> = .() * blocks
-    var frameCounts: Array<Int> = .() * blocks
-    var timestamps: Array<MediaTime> = .() * blocks
+    var samples: Array<Double> = .[sampleCount]
+    var states: Array<AudioBufferState> = .[blocks]
+    var generations: Array<Long> = .[blocks]
+    var frameCounts: Array<Int> = .[blocks]
+    var timestamps: Array<MediaTime> = .[blocks]
     for sampleIndex: Int in 0..<sampleCount then samples[sampleIndex] = 0.0
     for i: Int in 0..<blocks {
         states[i] = AudioBufferState.Free
@@ -326,7 +326,7 @@ pack AudioMixer {
 func audioMixer(capacity: Int): AudioMixer {
     var room = capacity
     if room < 6 then room = 6
-    var buses: Array<AudioBus> = .() * room
+    var buses: Array<AudioBus> = .[room]
     for i: Int in 0..<room then buses[i] = audioBusEmpty()
     buses[0] = AudioBus(audioMasterBus(), "Master", .(-1), 1.0, 0.0, false, false)
     buses[1] = AudioBus(audioMediaBus(), "Media", audioMasterBus(), 1.0, 0.0, false, false)

@@ -229,7 +229,7 @@ func laneRoute(owner: Entity, line: TrackLine, side: Double, grip: Double, cutsC
 /** A route whose best line is its middle: for who does not cut corners anyhow. */
 func middleRoute(owner: Entity, line: TrackLine, left: Double, right: Double, grip: Double): Route {
     fin bend = line.bend.clone()
-    fin best: Array<Double> = .() * line.x.size
+    fin best: Array<Double> = .[line.x.size]
     return .(owner, false, take line, left, right, grip, best.clone(), take bend)
 }
 
@@ -330,7 +330,7 @@ func keepLanes(world: World!, routes: Routes!) {
 
 /** For each lane whether the last change of [lanes] did something to it. */
 func lanesChanged(lanes: LaneGraph&): Array<Bool> {
-    var changed: Array<Bool> = .() * lanes.lanes.size
+    var changed: Array<Bool> = .[lanes.lanes.size]
     for number in lanes.network.redone then changed[number] = true
     for number in lanes.network.ended then changed[number] = true
     return take changed

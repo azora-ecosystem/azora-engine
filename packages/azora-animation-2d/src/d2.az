@@ -295,8 +295,8 @@ func frameAnimationClip(animation: FrameAnimation): AnimationClip {
 /** An empty flipbook with room for [capacity] frames. */
 func flipbookNew(name: String, capacity: Int, loopMode: LoopMode): Flipbook {
     fin room = animIntMax(capacity, 0)
-    var frames: Array<Int> = .() * room
-    var holds: Array<Double> = .() * room
+    var frames: Array<Int> = .[room]
+    var holds: Array<Double> = .[room]
     return .(name, take frames, take holds, 0, loopMode)
 }
 
@@ -305,8 +305,8 @@ impl Flipbook {
     func !.add(frame: Int, hold: Double): Int {
         if self.count >= self.frames.size {
             fin room = if self.frames.size * 2 > 4 then self.frames.size * 2 else 4
-            var grownFrames: Array<Int> = .() * room
-            var grownHolds: Array<Double> = .() * room
+            var grownFrames: Array<Int> = .[room]
+            var grownHolds: Array<Double> = .[room]
             for i: Int in 0..<self.count {
                 grownFrames[i] = self.frames[i]
                 grownHolds[i] = self.holds[i]
@@ -354,7 +354,7 @@ func flipbookClip(book: Flipbook): AnimationClip {
 
 /** An empty set of animations over [sheet]. */
 func spriteAnimation(sheet: SpriteSheet, capacity: Int): SpriteAnimation {
-    var animations: Array<FrameAnimation> = .() * animIntMax(capacity, 0)
+    var animations: Array<FrameAnimation> = .[animIntMax(capacity, 0)]
     return .(sheet, take animations, 0)
 }
 
@@ -363,7 +363,7 @@ impl SpriteAnimation {
     func !.add(animation: FrameAnimation): Int {
         if self.count >= self.animations.size {
             fin room = if self.animations.size * 2 > 4 then self.animations.size * 2 else 4
-            var grown: Array<FrameAnimation> = .() * room
+            var grown: Array<FrameAnimation> = .[room]
             for i: Int in 0..<self.count then grown[i] = self.animations[i]
             self.animations = take grown
         }

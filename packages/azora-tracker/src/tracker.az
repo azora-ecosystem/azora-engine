@@ -150,19 +150,19 @@ func parseModule(blob: Blob): TrackerModule {
     if channels <= 0 || headerSize <= 0 then return moduleEmpty()
 
     // Pattern order table, clamped to what the file declares.
-    var order: Array<Int> = .() * xmMaxOrder
+    var order: Array<Int> = .[xmMaxOrder]
     for i: Int in 0..<xmMaxOrder {
         order[i] = if i < songLength then blob.u8(80 + i) else 0
     }
 
     var cursor = xmHeaderStart + headerSize
-    var patterns: Array<TrackerPattern> = .() * patternCount
+    var patterns: Array<TrackerPattern> = .[patternCount]
     for p: Int in 0..<patternCount {
         patterns[p] = readPattern(blob, cursor, channels)
         cursor += patternByteLength(blob, cursor)
     }
 
-    var instruments: Array<TrackerInstrument> = .() * instrumentCount
+    var instruments: Array<TrackerInstrument> = .[instrumentCount]
     for n: Int in 0..<instrumentCount {
         instruments[n] = readInstrument(blob, cursor)
         cursor += instrumentByteLength(blob, cursor)
@@ -193,7 +193,7 @@ func readPattern(blob: Blob, at: Int, channels: Int): TrackerPattern {
     fin headerLength = blob.i32(at)
     fin rows = blob.u16(at + 5)
     fin packedSize = blob.u16(at + 7)
-    var notes: Array<TrackerNote> = .() * (rows * channels)
+    var notes: Array<TrackerNote> = .[rows * channels]
 
     var index = 0
     fin total = rows * channels
@@ -269,7 +269,7 @@ func readInstrument(blob: Blob, at: Int): TrackerInstrument {
     fin name = strTrim(blob.text(at + 4, 22))
     fin sampleCount = blob.u16(at + 27)
 
-    var sampleForNote: Array<Int> = .() * 96
+    var sampleForNote: Array<Int> = .[96]
     for n: Int in 0..<96 {
         sampleForNote[n] = if sampleCount > 0 then blob.u8(at + 33 + n) else 0
     }
@@ -277,7 +277,7 @@ func readInstrument(blob: Blob, at: Int): TrackerInstrument {
     if sampleCount <= 0 then return .(name, Array<TrackerSample>(), take sampleForNote)
 
     fin sampleHeaderSize = blob.i32(at + 29)
-    var samples: Array<TrackerSample> = .() * sampleCount
+    var samples: Array<TrackerSample> = .[sampleCount]
 
     // Sample headers come first, then all of their waveform data in order.
     var dataCursor = at + headerLength + sampleCount * sampleHeaderSize

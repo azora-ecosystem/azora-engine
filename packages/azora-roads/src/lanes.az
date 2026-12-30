@@ -160,10 +160,10 @@ func squareAt(x: Double, z: Double): Int = laneSquare(floor(x / laneCell) as Int
 impl LaneGraph {
     /** Files the samples of all lanes, for [nearest]. Whoever changes the lanes calls it again. */
     func !.index() {
-        self.loose = .() * self.lanes.size
+        self.loose = .[self.lanes.size]
         self.late.clear()
         self.lateAt = .()
-        self.starts = .() * (laneCells + 1)
+        self.starts = .[laneCells + 1]
         var squares: Array<Int> = []
         for lane in self.lanes {
             for i: Int in 0..<lane.line.x.size {
@@ -175,8 +175,8 @@ impl LaneGraph {
         for square: Int in 0..<laneCells then self.starts[square + 1] += self.starts[square]
         var next: Array<Int> = []
         for square: Int in 0..<laneCells then next.add(self.starts[square])
-        self.filedLane = .() * squares.size
-        self.filedSample = .() * squares.size
+        self.filedLane = .[squares.size]
+        self.filedSample = .[squares.size]
         var filed = 0
         for number: Int in 0..<self.lanes.size {
             for i: Int in 0..<self.lanes[number].line.x.size {
@@ -279,7 +279,7 @@ impl LaneGraph {
         if from < 0 || to < 0 || from >= self.lanes.size || to >= self.lanes.size then return []
         var cost: Array<Double> = []
         var before: Array<Int> = []
-        var closed: Array<Bool> = .() * self.lanes.size
+        var closed: Array<Bool> = .[self.lanes.size]
         for lane in self.lanes {
             cost.add(1000000000000.0)
             before.add(-1)

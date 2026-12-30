@@ -127,7 +127,7 @@ compiler's. They were fixed there the same day and measured here again with the 
 
 | What | Before | After |
 | --- | --- | --- |
-| Land changed under plants, each time (`field = .() * n` kept the old array) | 1.7 MB | Nothing: the same as with a road that stands still |
+| Land changed under plants, each time (`field = .[n]` kept the old array) | 1.7 MB | Nothing: the same as with a road that stands still |
 | 100 worlds with a road, dropped | 201 blocks | 1 block in all, however many worlds |
 
 `ground`, `world-partition` and `foliage` pass with that compiler too.

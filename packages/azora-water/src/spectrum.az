@@ -321,7 +321,7 @@ func beginSeaCascade(build: SeaBuild!, cascade: Int) {
     build.row = 0
     build.random = .(word: ((build.state.seed as Long) * 7919 + (cascade as Long) * 104729) % 2147483646 + 1)
     build.swellRandom = .(word: ((build.state.seed as Long) * 3301 + (cascade as Long) * 65537 + 17) % 2147483646 + 1)
-    build.h0 = .() * (n * n * 2)
+    build.h0 = .[n * n * 2]
     // The swell lives in the one cascade whose band holds its wavelength: there its shape is scaled so the
     // grid's sum is its variance, H² / 16, however coarse the grid is against its band.
     build.swellScale = 0.0
@@ -384,7 +384,7 @@ func stepSeaBuild(build: SeaBuild!, samples: Int): Bool {
 
 /** A tile of [n]² samples [length] metres wide from its [h0]: each sample with the conjugate of its mirror -k. */
 func finishWaveTile(n: Int, length: Double, h0: Array<Double>&): WaveTile {
-    var tile: WaveTile = .(n, length, .() * (n * n * 4))
+    var tile: WaveTile = .(n, length, .[n * n * 4])
     for row: Int in 0..<n {
         for column: Int in 0..<n {
             fin at = row * n + column
@@ -577,10 +577,10 @@ func cpuWaveGrid(waves: CpuWaves&, cascade: Int, time: Double): CpuWaveGrid {
     fin length = waves.lengths[cascade]
     fin dk = waterTau / length
     // Two transforms: height + i·shiftX, and shiftZ alone.
-    var aRe: Array<Double> = .() * (p * p)
-    var aIm: Array<Double> = .() * (p * p)
-    var bRe: Array<Double> = .() * (p * p)
-    var bIm: Array<Double> = .() * (p * p)
+    var aRe: Array<Double> = .[p * p]
+    var aIm: Array<Double> = .[p * p]
+    var bRe: Array<Double> = .[p * p]
+    var bIm: Array<Double> = .[p * p]
     fin base = cascade * p * p * 4
     for row: Int in 0..<p {
         for column: Int in 0..<p {
@@ -611,7 +611,7 @@ func cpuWaveGrid(waves: CpuWaves&, cascade: Int, time: Double): CpuWaveGrid {
     }
     waveInverse2d(aRe, aIm, p)
     waveInverse2d(bRe, bIm, p)
-    var grid: CpuWaveGrid = .(p, length, .() * (p * p), .() * (p * p), .() * (p * p))
+    var grid: CpuWaveGrid = .(p, length, .[p * p], .[p * p], .[p * p])
     for row: Int in 0..<p {
         for column: Int in 0..<p {
             fin at = row * p + column
