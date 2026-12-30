@@ -143,7 +143,7 @@ impl SystemPlan {
     func &.batches(phase: SystemPhase): Array<Array<Int>> {
         var groups: Array<Array<Int>> = []
         // Which group each system is in, by its number.
-        var place: Array<Int> = .() * self.count
+        var place: Array<Int> = .[self.count]
         for later: Int in 0..<self.resolved.size {
             fin slot = self.resolved[later]
             if self.systems[slot].phase != phase then continue
@@ -274,12 +274,12 @@ impl SystemPlan {
         self.resolved = []
         self.strangers = []
         var edges: SystemEdges = .()
-        edges.waits = .() * self.count
+        edges.waits = .[self.count]
         for i: Int in 0..<self.count {
             for name in namesListed(self.systems[i].runBefore) then self.connect(edges, i, name, true)
             for name in namesListed(self.systems[i].runAfter) then self.connect(edges, i, name, false)
         }
-        var placed: Array<Bool> = .() * self.count
+        var placed: Array<Bool> = .[self.count]
         for step: Int in 0..<self.count {
             var next = -1
             for i: Int in 0..<self.count {

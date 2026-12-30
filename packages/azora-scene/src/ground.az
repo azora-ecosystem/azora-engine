@@ -268,15 +268,15 @@ func groundBucketAt(x: Int, z: Int): Int {
  * allocation an array and not a growing list for each square.
  */
 func groundGrid(cells: Array<Int>&): GroundGrid {
-    var grid: GroundGrid = .(.() * (groundBuckets + 1))
-    var last: Array<Int> = .() * groundBuckets
+    var grid: GroundGrid = .(.[groundBuckets + 1])
+    var last: Array<Int> = .[groundBuckets]
     var next: Array<Int> = []
     for pass: Int in 0..<2 {
         for b: Int in 0..<groundBuckets then last[b] = -1
         if pass == 1 {
             for b: Int in 0..<groundBuckets then grid.starts[b + 1] += grid.starts[b]
             for b: Int in 0..<groundBuckets then next.add(grid.starts[b])
-            grid.items = .() * grid.starts[groundBuckets]
+            grid.items = .[grid.starts[groundBuckets]]
         }
         for thing: Int in 0..<cells.size / 4 {
             for z: Int in cells[thing * 4 + 2]..<cells[thing * 4 + 3] + 1 {

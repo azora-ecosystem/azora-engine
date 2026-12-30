@@ -186,8 +186,8 @@ impl ViewCells {
     func !.finish(perCell: Int, most: Int = 65536, ranked: Array<Int>& = []) {
         fin cells = self.grid.count
         if self.counts.size != cells {
-            self.counts = .() * cells
-            self.starts = .() * (cells + 1)
+            self.counts = .[cells]
+            self.starts = .[cells + 1]
         }
         for i: Int in 0..<cells then self.counts[i] = 0
         self.firsts.add(self.spans.size)
@@ -206,7 +206,7 @@ impl ViewCells {
         }
         self.starts[cells] = at
         self.used = at
-        if self.lists.size < at then self.lists = .() * max(at, self.lists.size * 2)
+        if self.lists.size < at then self.lists = .[max(at, self.lists.size * 2)]
         for k: Int in 0..<self.items {
             fin item = if ranked.size == self.items then ranked[k] else k
             for i: Int in self.firsts[item] / 2..<self.firsts[item + 1] / 2 then self.file(item, self.spans[i * 2 + 1])

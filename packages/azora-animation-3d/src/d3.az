@@ -202,7 +202,7 @@ impl Skeleton {
             depth++
             walk = self.bones[walk].parent
         }
-        var chain: Array<Int> = .() * depth
+        var chain: Array<Int> = .[depth]
         var cursor = 0
         walk = index
         while self.has(walk) {
@@ -293,14 +293,14 @@ pack Pose {
 
 /** A pose sized for [skeleton], holding its bind transforms. */
 func poseFromBind(skeleton: Skeleton&): Pose {
-    var locals: Array<BoneTransform> = .() * animIntMax(skeleton.count, 0)
+    var locals: Array<BoneTransform> = .[animIntMax(skeleton.count, 0)]
     for i in 0..(skeleton.count - 1) then locals[i] = skeleton.bones[i].bindLocal
     return .(take locals)
 }
 
 /** A pose of [count] identity transforms. */
 func poseIdentity(count: Int): Pose {
-    var locals: Array<BoneTransform> = .() * animIntMax(count, 0)
+    var locals: Array<BoneTransform> = .[animIntMax(count, 0)]
     for i in 0..(count - 1) then locals[i] = boneTransformIdentity()
     return .(take locals)
 }
@@ -320,7 +320,7 @@ impl Pose {
 
     /** An independent copy. */
     func &.clone(): Pose {
-        var locals: Array<BoneTransform> = .() * self.count
+        var locals: Array<BoneTransform> = .[self.count]
         for i in 0..(self.count - 1) then locals[i] = self.locals[i]
         return .(take locals)
     }
@@ -384,7 +384,7 @@ func boneDescendsFrom(skeleton: Skeleton&, bone: Int, root: Int): Bool {
  * transform is already final by the time a child reads it.
  */
 func poseToWorld(skeleton: Skeleton&, pose: Pose&): Array<BoneTransform> {
-    var world: Array<BoneTransform> = .() * animIntMax(skeleton.count, 0)
+    var world: Array<BoneTransform> = .[animIntMax(skeleton.count, 0)]
     for i in 0..(skeleton.count - 1) {
         fin bone = skeleton.bones[i]
         fin local = pose.at(i)
@@ -403,7 +403,7 @@ func poseToWorld(skeleton: Skeleton&, pose: Pose&): Array<BoneTransform> {
  */
 func poseToSkinning(skeleton: Skeleton&, pose: Pose&): Array<Mat4> {
     fin world = poseToWorld(skeleton, pose)
-    var matrices: Array<Mat4> = .() * animIntMax(skeleton.count, 0)
+    var matrices: Array<Mat4> = .[animIntMax(skeleton.count, 0)]
     var product = mat4Identity()
     for i in 0..(skeleton.count - 1) {
         var bone = world[i].matrix()
@@ -939,8 +939,8 @@ pack Skin {
 /** A skin over [vertexCount] vertices, every vertex unweighted. */
 func skinNew(name: String, vertexCount: Int): Skin {
     fin slots = animIntMax(vertexCount, 0) * maxBoneInfluences
-    var indices: Array<Int> = .() * slots
-    var weights: Array<Double> = .() * slots
+    var indices: Array<Int> = .[slots]
+    var weights: Array<Double> = .[slots]
     for i in 0..(slots - 1) {
         indices[i] = 0
         weights[i] = 0.0

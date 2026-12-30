@@ -264,7 +264,7 @@ impl TileAtlas {
 
 /** An empty set with room for [capacity] sheets. */
 func tileAtlasSetNew(capacity: Int): TileAtlasSet {
-    var sheets: Array<TileAtlas> = .() * intMax(capacity, 0)
+    var sheets: Array<TileAtlas> = .[intMax(capacity, 0)]
     return .(take sheets, 0)
 }
 
@@ -279,7 +279,7 @@ impl TileAtlasSet {
     func !.add(atlas: TileAtlas): Int {
         if self.count >= self.atlases.size {
             fin room = intMax(self.atlases.size * 2, 4)
-            var grown: Array<TileAtlas> = .() * room
+            var grown: Array<TileAtlas> = .[room]
             for i: Int in 0..<self.count then grown[i] = self.atlases[i]
             self.atlases = take grown
         }
