@@ -189,15 +189,15 @@ impl ViewCells {
             self.counts = .[cells]
             self.starts = .[cells + 1]
         }
-        for i: Int in 0..<cells then self.counts[i] = 0
+        for i in 0..<cells then self.counts[i] = 0
         self.firsts.add(self.spans.size)
-        for i: Int in 0..<self.spans.size / 2 then self.count(self.spans[i * 2 + 1])
+        for i in 0..<self.spans.size / 2 then self.count(self.spans[i * 2 + 1])
         // A shorter list for every cell, rather than none for the last ones.
         var room = clamp(perCell, 1, viewCellMost)
         while room > 1 && self.sizeWith(room) > most then room = room * 3 / 4
         var at = 0
         self.overflow = 0
-        for i: Int in 0..<cells {
+        for i in 0..<cells {
             self.starts[i] = at
             fin kept = min(self.counts[i], room)
             self.overflow += self.counts[i] - kept
@@ -209,7 +209,7 @@ impl ViewCells {
         if self.lists.size < at then self.lists = .[max(at, self.lists.size * 2)]
         for k: Int in 0..<self.items {
             fin item = if ranked.size == self.items then ranked[k] else k
-            for i: Int in self.firsts[item] / 2..<self.firsts[item + 1] / 2 then self.file(item, self.spans[i * 2 + 1])
+            for i in self.firsts[item] / 2..<self.firsts[item + 1] / 2 then self.file(item, self.spans[i * 2 + 1])
         }
     }
 
@@ -255,7 +255,7 @@ impl ViewCells {
     /** What is filed under a cell. */
     func &.itemsIn(cell: Int): Array<Int> {
         var found: Array<Int> = []
-        for i: Int in self.starts[cell]..<self.starts[cell] + self.counts[cell] then found.add(self.lists[i])
+        for i in self.starts[cell]..<self.starts[cell] + self.counts[cell] then found.add(self.lists[i])
         return take found
     }
 
@@ -286,7 +286,7 @@ impl ViewCells {
         azPokeF32(into, 92, lists as Double)
         for cell: Int in 0..<self.grid.count
             then azPoke32(into, ((table + cell) * 4) as Long, (self.starts[cell] << 8) | self.counts[cell])
-        for i: Int in 0..<self.used then azPoke32(into, ((lists + i) * 4) as Long, self.lists[i])
+        for i in 0..<self.used then azPoke32(into, ((lists + i) * 4) as Long, self.lists[i])
     }
 }
 
@@ -345,7 +345,7 @@ test "every ball that reaches a place is listed there" {
         cells.begin(testView(orthographic), testEye, testForward())
         var centers: Array<Vec3> = []
         var radii: Array<Double> = []
-        for i: Int in 0..<200 {
+        for i in 0..<200 {
             centers.add(dice.place(70.0))
             radii.add(dice.roll(0.5, 25.0))
             cells.addSphere(centers[i], radii[i])
@@ -354,7 +354,7 @@ test "every ball that reaches a place is listed there" {
         var seen = 0
         var asked = 0
         var reached = 0
-        for i: Int in 0..<12000 {
+        for i in 0..<12000 {
             fin p = dice.place(80.0)
             if !shows(cells, p) then continue
             seen++
@@ -376,14 +376,14 @@ test "every box that holds a place is listed there, with the eye in one too" {
     var cells: ViewCells = .()
     cells.begin(testView(), testEye, testForward())
     var places: Array<Mat4> = []
-    for i: Int in 0..<150 {
+    for i in 0..<150 {
         fin at = if i == 0 then testEye.clone() else dice.place(60.0)
         places.add(trsMatrix(at, dice.place(180.0), .(dice.roll(0.5, 20.0), dice.roll(0.5, 6.0), dice.roll(0.5, 20.0))))
         cells.addBox(places[i])
     }
     cells.finish(255)
     var held = 0
-    for i: Int in 0..<150 {
+    for i in 0..<150 {
         for k: Int in 0..<40 {
             fin p = places[i].transformPoint(.(dice.roll(-0.5, 0.5), dice.roll(-0.5, 0.5), dice.roll(-0.5, 0.5)))
             if !shows(cells, p) then continue
@@ -399,7 +399,7 @@ test "a full list keeps what matters most, in the order it was added" {
     cells.begin(testView(), testEye, testForward())
     fin at = testEye.add(testForward().scale(10.0))
     var ranked: Array<Int> = []
-    for i: Int in 0..<20 {
+    for i in 0..<20 {
         cells.addSphere(at, 1.0)
         ranked.add(19 - i)
     }

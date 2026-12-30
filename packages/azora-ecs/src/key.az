@@ -34,7 +34,7 @@ import std.container.array
 /** The FNV-1a hash of [name], in 64 bits. */
 inline func keyOf(name: String): Long {
     var hash: Long = -3750763034362895579
-    for i: Int in 0..<name.size then hash = (hash ^ (name[i] as Int as Long)) * 1099511628211
+    for i in 0..<name.size then hash = (hash ^ (name[i] as Int as Long)) * 1099511628211
     return hash
 }
 
@@ -79,7 +79,7 @@ impl KeyTable {
         self.keys = .[size]
         self.places = .[size]
         self.count = 0
-        for i: Int in 0..<keys.size then if places[i] > 0 then self.put(keys[i], places[i] - 1)
+        for i in 0..<keys.size then if places[i] > 0 then self.put(keys[i], places[i] - 1)
     }
 }
 
@@ -110,16 +110,16 @@ impl NameTable {
     func !.remove(place: Int) {
         self.names.remove(place)
         self.keys = .()
-        for i: Int in 0..<self.names.size then self.keys.put(keyOf(self.names[i]), i)
+        for i in 0..<self.names.size then self.keys.put(keyOf(self.names[i]), i)
     }
 }
 
 test "a key is found after the table has grown" {
     var table: KeyTable = .()
     assert table.find(7) == -1 panic "an empty table knows nothing"
-    for i: Int in 0..<200 then table.put((i as Long) * 4294967296, i)
+    for i in 0..<200 then table.put((i as Long) * 4294967296, i)
     assert table.count == 200 panic "every key is held once"
-    for i: Int in 0..<200 then assert table.find((i as Long) * 4294967296) == i panic "key ${i} is lost"
+    for i in 0..<200 then assert table.find((i as Long) * 4294967296) == i panic "key ${i} is lost"
     table.put(0, 900)
     assert table.find(0) == 900 && table.count == 200 panic "a key given again has its new place"
 }
@@ -128,7 +128,7 @@ test "a name's key is the same made by the compiler and by the program" {
     var name = "Posi"
     name += "tion"
     var hash: Long = -3750763034362895579
-    for i: Int in 0..<name.size then hash = (hash ^ (name[i] as Int as Long)) * 1099511628211
+    for i in 0..<name.size then hash = (hash ^ (name[i] as Int as Long)) * 1099511628211
     assert hash == keyOf("Position") panic "expected ${hash}"
     assert keyOf("Position") != keyOf("Rotation") panic "two names have two keys"
 }

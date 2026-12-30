@@ -76,7 +76,7 @@ impl LaneGraph {
         while self.network.streets.size < net.segments.size then self.network.streets.add(StreetLanes())
         while self.network.nodes.size < net.nodes.size then self.network.nodes.add(NodeLanes())
         var meets: Array<Bool> = .[net.nodes.size]
-        for i: Int in 0..<net.segments.size {
+        for i in 0..<net.segments.size {
             fin segment = net.segments[i].&
             if segment.revision <= seen then continue
             fin there = segment.holders.size > 0 && segment.solved
@@ -96,7 +96,7 @@ impl LaneGraph {
             if segment.startNode >= 0 then meets[segment.startNode] = true
             if segment.endNode >= 0 then meets[segment.endNode] = true
         }
-        for i: Int in 0..<net.nodes.size then if meets[i] || net.nodes[i].revision > seen then self.meet(net, types, i)
+        for i in 0..<net.nodes.size then if meets[i] || net.nodes[i].revision > seen then self.meet(net, types, i)
         self.revision++
         return true
     }
@@ -121,7 +121,7 @@ impl LaneGraph {
             self.replace(number, Lane())
             self.network.ended.add(number)
         }
-        for i: Int in 0..<lanes.size {
+        for i in 0..<lanes.size {
             if numbers[i] >= 0 && sameWay(self.lanes[numbers[i]], lanes[i].lane) {
                 // Built again, and nothing came of it.
                 self.lanes[numbers[i]].owner = lanes[i].lane.owner
@@ -137,7 +137,7 @@ impl LaneGraph {
             self.replace(numbers[i], lanes[i].lane.clone())
         }
         for number in left then self.network.free.add(number)
-        for i: Int in 0..<lanes.size {
+        for i in 0..<lanes.size {
             for into in lanes[i].into then self.lanes[numbers[i]].next.add(numbers[into])
             if lanes[i].left >= 0 then self.lanes[numbers[i]].left = numbers[lanes[i].left]
             if lanes[i].right >= 0 then self.lanes[numbers[i]].right = numbers[lanes[i].right]
@@ -281,7 +281,7 @@ impl LaneGraph {
             rim.heights.add(crowns[from])
             var along: Double = 0.0
             var since: Double = 0.0
-            for i: Int in 0..<edges[k].size {
+            for i in 0..<edges[k].size {
                 fin step: Double = if i > 0 then edges[k][i].distanceTo(edges[k][i - 1]) else 0.0
                 along += step
                 since += step
@@ -359,7 +359,7 @@ func movementArm(strips: Array<RoadStrip>&, end: SegmentEnd): MovementArm {
     fin (first, last) = carriageOf(atNode)
     var left = -there.leftLast
     var right = -there.leftLast
-    for i: Int in 0..<atNode.size {
+    for i in 0..<atNode.size {
         if i < first then left += atNode[i].width
         if i <= last then right += atNode[i].width
     }
@@ -557,7 +557,7 @@ test scope {
     /** Streets from ([x], [z]) to each of [ends], an X and a Z each, all of [type]. */
     func testStar(world: World!, ends: Array<Double>, type: String = "street") {
         testNode(world, "middle", 0.0, 2.0, 0.0)
-        for i: Int in 0..<(ends.size / 2) {
+        for i in 0..<(ends.size / 2) {
             testNode(world, "end${i}", ends[i * 2], 2.0, ends[i * 2 + 1])
             testRoad(world, "road${i}", "middle", "end${i}", type)
         }
@@ -572,7 +572,7 @@ test scope {
 
     /** That each lane begins where those that lead to it end, and neighbours know each other. */
     func testSound(lanes: LaneGraph&) {
-        for i: Int in 0..<lanes.lanes.size {
+        for i in 0..<lanes.lanes.size {
             fin lane = lanes.lanes[i].&
             for next in lane.next {
                 fin gap = lane.line.pointAt(lane.line.length).distanceTo(lanes.lanes[next].line.pointAt(0.0))
@@ -655,7 +655,7 @@ test "after any edits the lanes are those of a clean start, and those far from t
     var world = testGrid(5)
     var lanes = testLanes(world)
     var dice: TestDice = .(11)
-    for i: Int in 0..<80 {
+    for i in 0..<80 {
         fin before = lanes.lanes.clone()
         testEdit(world, dice, i)
         planRoads(world, i + 1)

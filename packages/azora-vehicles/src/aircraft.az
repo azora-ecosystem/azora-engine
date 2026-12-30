@@ -533,11 +533,11 @@ func mixAircraftSound(output: AudioOutput!, world: World!, aircraft: Entity, pau
     fin distance = output.distanceTo(nose.x, nose.y, nose.z)
     fin doppler = output.dopplerRatio(nose.x, nose.y, nose.z, motion.velocity.x, motion.velocity.y, motion.velocity.z)
     fin count = if output.frames < audioCapacity then output.frames else audioCapacity
-    for i: Int in 0..<count then setSample(sound.buffer, i, 0.0)
+    for i in 0..<count then setSample(sound.buffer, i, 0.0)
     if motion.rpm > 1.0 {
         if motion.running > 0.01 {
             sound.voice.render(sound.buffer, count, motion.rpm * doppler, motion.engine, motion.engine, false)
-            for i: Int in 0..<count then setSample(sound.buffer, i, sample(sound.buffer, i) * motion.running)
+            for i in 0..<count then setSample(sound.buffer, i, sample(sound.buffer, i) * motion.running)
         }
         sound.propeller.render(sound.buffer, count, motion.rpm * doppler, motion.engine * motion.running)
     }
@@ -546,7 +546,7 @@ func mixAircraftSound(output: AudioOutput!, world: World!, aircraft: Entity, pau
     fin rushing = planeClamp(speed * speed / 4900.0, 0.0, 1.5) * 0.09
     sound.air.tune(airCutoff(distance), 48000.0)
     fin fadeStep = 1.0 / (0.05 * 48000.0)
-    for i: Int in 0..<count {
+    for i in 0..<count {
         var x = sample(sound.buffer, i) + sound.rushBand.process(sound.rush.next()) * rushing
         sound.fade = if paused then realMaxOf(sound.fade - fadeStep, 0.0) else realMinOf(sound.fade + fadeStep, 1.0)
         x = sound.air.lowpass(x * sound.fade)

@@ -338,7 +338,7 @@ func runCountdowns(world: World!, clocks: @query [Countdown!]) {
 @System(phase: .PreUpdate)
 func followSession(world: World!, turns: Received<SessionChanged>) {
     fin before = Received<SessionChanged>::stamp(world) - turns.size
-    for i: Int in 0..<turns.size {
+    for i in 0..<turns.size {
         if turns[i].to == .Ready && before + i >= progressOf(world).after then resetProgress(world)
         if turns[i].to == .Playing then startObjectives(world)
     }
@@ -356,7 +356,7 @@ test scope {
         world.insert(player, Player())
         possess(world, player, hero)
         var made = [hero]
-        for i: Int in 0..<count {
+        for i in 0..<count {
             fin gate = world.spawn()
             world.insert(gate, Checkpoint(order: i, objective: "drive"))
             made.add(gate)

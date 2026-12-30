@@ -161,7 +161,7 @@ async func coarseTask(fine: Field&, made: Array<MadeBlock>&, first: Int, end: In
 }
 
 func coarseBlocks(fine: Field&, made: Array<MadeBlock>&, first: Int, end: Int) {
-    for i: Int in first..<end then if made[i].block.at > earthBlock
+    for i in first..<end then if made[i].block.at > earthBlock
         then fillCoarse(fine, made[i].a, made[i].b, made[i].c, made[i].block.at)
 }
 
@@ -182,7 +182,7 @@ func fillCoarse(fine: Field&, a: Int, b: Int, c: Int, into: Long) {
     let first = memory as* Short^
     let second = (memory + size * 2) as* Short^
     fine.window(a * 32 - 2 * rim, b * 32 - 2 * rim, c * 32 - 2 * rim, rimmedSide, first, 2)
-    for i: Int in 0..<size as Int {
+    for i in 0..<size as Int {
         fin units = first[i] as Int
         // What was too far for the finer level to know is still to be found out.
         first[i] = (if units > -landBand && units < landBand then units / 2 else units) as Short
@@ -276,7 +276,7 @@ test scope {
     func fieldOf(cells: Int, cell: Double, far: (Double, Double, Double) -> Double): Field {
         fin half = (cells as Double) * cell * 0.5
         var field = emptyField(cells, cells, cells, cell, .(-half, -half, -half), false)
-        for i: Int in 0..<field.regions.size then field.regions[i] = newRegion(field.blocksY())
+        for i in 0..<field.regions.size then field.regions[i] = newRegion(field.blocksY())
         for c: Int in 0..<field.blocksZ() then for b: Int in 0..<field.blocksY()
             then for a: Int in 0..<field.blocksX() {
             let block = newBlock()
@@ -293,7 +293,7 @@ test scope {
     /** The points where two fields of one size differ. */
     func differences(one: Field&, other: Field&): Int {
         var count = 0
-        for k: Int in 0..one.cellsZ then for j: Int in 0..one.cellsY then for i: Int in 0..one.cellsX
+        for k: Int in 0..one.cellsZ then for j: Int in 0..one.cellsY then for i in 0..one.cellsX
             then if one.units(i, j, k) != other.units(i, j, k) then count++
         return count
     }
@@ -325,7 +325,7 @@ test "a level says how far it is off a ball" {
         for c: Int in 0..<field.blocksZ() then for b: Int in 0..<field.blocksY() then for a: Int in 0..<field.blocksX()
             then said = higher(said, blockError(field.blockAt(a, b, c)) * field.cell)
         var off: Double = 0.0
-        for i: Int in 0..<400 {
+        for i in 0..<400 {
             fin angle = (i as Double) * 2.399963
             fin y = (i as Double) / 200.0 - 0.9975
             fin flat = sqrt(1.0 - y * y)
@@ -340,7 +340,7 @@ test "a change makes the levels that building them anew makes" {
     var levels: Array<Field> = [startingField(256, 96, 256, 1.0, bottom: false)]
     for level: Int in 1..<levelCount(256, 256) then levels.add(coarser(levels[level - 1]))
     assert levels.size == 3 panic "256 cells have ${levels.size} levels"
-    for i: Int in 0..<14 {
+    for i in 0..<14 {
         fin tool = when i % 3 {
             0 then "raise"
             1 then "dig"

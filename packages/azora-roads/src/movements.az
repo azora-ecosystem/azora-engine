@@ -303,10 +303,10 @@ func laneAround(
     var points: Array<PlanPoint> = []
     addLane(points, a, cutA, s, first)
     var turn = wayAcross(a.at(s, first), a.wayAt(s).scaled(-1.0), b.at(t, last), b.wayAt(t), widest)
-    for i: Int in (if points.size == 0 then 0 else 1)..<turn.size then points.add(turn[i])
+    for i in (if points.size == 0 then 0 else 1)..<turn.size then points.add(turn[i])
     var rest: Array<PlanPoint> = []
     addLane(rest, b, t, cutB, last)
-    for i: Int in 1..<rest.size then points.add(rest[i])
+    for i in 1..<rest.size then points.add(rest[i])
     return take points
 }
 
@@ -331,7 +331,7 @@ func roomFrom(edge: Array<PlanPoint>&, at: PlanPoint): EdgeRoom {
     var inside = true
     var fromX: Double = 0.0
     var fromZ: Double = 0.0
-    for i: Int in 0..<edge.size {
+    for i in 0..<edge.size {
         fin toX = edge[i].x
         fin toZ = edge[i].z
         fin wayX = toX - fromX
@@ -371,13 +371,13 @@ func comesNear(points: Array<PlanPoint>&, edge: Array<PlanPoint>&, reach: Double
     var lowZ: Double = 1.0e30
     var highX: Double = -1.0e30
     var highZ: Double = -1.0e30
-    for i: Int in 0..<edge.size {
+    for i in 0..<edge.size {
         lowX = min(lowX, edge[i].x)
         lowZ = min(lowZ, edge[i].z)
         highX = max(highX, edge[i].x)
         highZ = max(highZ, edge[i].z)
     }
-    for i: Int in 0..<points.size
+    for i in 0..<points.size
         then if points[i].x > lowX - reach && points[i].x < highX + reach && points[i].z > lowZ - reach &&
             points[i].z < highZ + reach then return true
     return false
@@ -393,7 +393,7 @@ func keptWithin(points: Array<PlanPoint>, edges: Array<Array<PlanPoint>>&): Arra
     if last < 4 then return take points
     var near: Array<Int> = []
     var least: Array<Double> = []
-    for i: Int in 0..<edges.size {
+    for i in 0..<edges.size {
         if !comesNear(points, edges[i], carHalf) then continue
         // Where its lane itself is nearer to the edge there is no more to be had than that.
         fin ends = min(roomFrom(edges[i], points[0]).room, roomFrom(edges[i], points[last]).room)
@@ -411,7 +411,7 @@ func keptWithin(points: Array<PlanPoint>, edges: Array<Array<PlanPoint>>&): Arra
         fin were = way.clone()
         var moved: Double = 0.0
         // The first two and the last two stay, and with them the way it goes there.
-        for i: Int in 2..<last - 1 {
+        for i in 2..<last - 1 {
             var at = if round == smoothings then were[i] else were[i].scaled(0.5).plus(were[i - 1], 0.25)
                 .plus(were[i + 1], 0.25)
             for k: Int in 0..<near.size {
@@ -432,7 +432,7 @@ func addLane(points: Array<PlanPoint>!, track: ArmTrack&, from: Double, to: Doub
     fin long = absValue(to - from)
     if long < 0.02 then return
     fin steps = max(ceil(long / (if track.straight then acrossStep * 2.0 else acrossStep)) as Int, 1)
-    for i: Int in 0..steps then points.add(track.at(from + (to - from) * (i as Double) / (steps as Double), aside))
+    for i in 0..steps then points.add(track.at(from + (to - from) * (i as Double) / (steps as Double), aside))
 }
 
 /** Whether another arm than [from] goes straight on into [to] too, more nearly so, and [from] comes from its right. */
@@ -575,7 +575,7 @@ func wayAcross(
     var points: Array<PlanPoint> = []
     if absValue(turn) < sameWayTurn && ahead.dot(gap) > 0.0 {
         fin steps = max(ceil(gap.length / acrossStep) as Int, 4)
-        for i: Int in 0..steps {
+        for i in 0..steps {
             fin part: Double = (i as Double) / (steps as Double)
             fin over = part * part * (3.0 - 2.0 * part)
             fin one = start.plus(ahead, gap.length * part)
@@ -614,7 +614,7 @@ func wayAcross(
     fin reach = gap.length * 0.39
     fin steps = max(ceil(gap.length / acrossStep) as Int, 4)
     fin curve: RoadCurve = .(start, start.plus(ahead, reach), end.plus(after, -reach), end)
-    for i: Int in 0..steps then points.add(curve.pointAt((i as Double) / (steps as Double)))
+    for i in 0..steps then points.add(curve.pointAt((i as Double) / (steps as Double)))
     return take points
 }
 
@@ -626,7 +626,7 @@ func addCircle(points: Array<PlanPoint>!, middle: PlanPoint, outward: PlanPoint,
     fin aside = sin(angle)
     var x = outward.x
     var z = outward.z
-    for i: Int in 1..steps {
+    for i in 1..steps {
         fin was = x
         x = was * ahead - z * aside
         z = was * aside + z * ahead
@@ -640,7 +640,7 @@ func addWay(points: Array<PlanPoint>!, from: PlanPoint, to: PlanPoint) {
     fin long = from.distanceTo(to)
     if long < 0.02 then return
     fin steps = max(ceil(long / (acrossStep * 2.0)) as Int, 1)
-    for i: Int in 1..steps then points.add(from.plus(to.minus(from), (i as Double) / (steps as Double)))
+    for i in 1..steps then points.add(from.plus(to.minus(from), (i as Double) / (steps as Double)))
 }
 
 // ── Who goes first ──────────────────────────────────────────────────────
@@ -678,7 +678,7 @@ func firstArms(turns: NodeTurns&, weights: Array<Double>&): Array<Int> {
     var one = -1
     var other = -1
     var best: Double = 0.0
-    for i: Int in 0..<turns.ahead.size {
+    for i in 0..<turns.ahead.size {
         fin k = turns.ahead[i]
         if k < 0 then continue
         fin weight = min(weights[i], weights[k])
@@ -688,7 +688,7 @@ func firstArms(turns: NodeTurns&, weights: Array<Double>&): Array<Int> {
         other = k
     }
     if one < 0 then return []
-    for i: Int in 0..<weights.size then if i != one && i != other && weights[i] >= best - 0.001 then return []
+    for i in 0..<weights.size then if i != one && i != other && weights[i] >= best - 0.001 then return []
     return [one, other]
 }
 
@@ -720,7 +720,7 @@ func whoWaits(a: Movement, b: Movement, turns: NodeTurns&, first: Array<Int>&): 
 /** Where the lines [a] and [b], both across one node, cross for the first time; below 0 where they do not. */
 func crossingOf(a: Array<PlanPoint>&, b: Array<PlanPoint>&): PlanPoint {
     var along: Double = 0.0
-    for i: Int in 1..<a.size {
+    for i in 1..<a.size {
         fin way = a[i].minus(a[i - 1])
         var beside: Double = 0.0
         for k: Int in 1..<b.size {
@@ -746,7 +746,7 @@ inline fin apartFrom: Double = 2.0
 /** How far along [a] and [b], which begin at one place, they are [apartFrom] from each other. */
 func partingOf(a: Array<PlanPoint>&, b: Array<PlanPoint>&): PlanPoint {
     var along: Double = 0.0
-    for i: Int in 1..<a.size {
+    for i in 1..<a.size {
         along += a[i].distanceTo(a[i - 1])
         var least: Double = 1.0e30
         var beside: Double = 0.0
@@ -772,7 +772,7 @@ func meetingsOf(
     round: Bool = false
 ): Array<MovementMeeting> {
     var found: Array<MovementMeeting> = []
-    for i: Int in 0..<made.size then for k: Int in i + 1..<made.size {
+    for i in 0..<made.size then for k: Int in i + 1..<made.size {
         fin a = made[i]
         fin b = made[k]
         if a.from == b.from && a.fromLane == b.fromLane {
@@ -802,13 +802,13 @@ func laterOf(one: Int, alongOne: Double, other: Int, alongOther: Double): Int =
 
 func turnedPoints(points: Array<PlanPoint>&): Array<PlanPoint> {
     var turned: Array<PlanPoint> = []
-    for i: Int in 1..points.size then turned.add(points[points.size - i])
+    for i in 1..points.size then turned.add(points[points.size - i])
     return take turned
 }
 
 func lengthOf(points: Array<PlanPoint>&): Double {
     var long: Double = 0.0
-    for i: Int in 1..<points.size then long += points[i].distanceTo(points[i - 1])
+    for i in 1..<points.size then long += points[i].distanceTo(points[i - 1])
     return long
 }
 
@@ -829,8 +829,8 @@ exposed test scope {
 
     func testMovementArm(comes: Int, goes: Int): MovementArm {
         var arm: MovementArm = .(room: 12.0, leftEdge: -3.5 * (comes as Double), rightEdge: 3.5 * (goes as Double))
-        for i: Int in 0..<comes then arm.arriving.add(-1.75 - (i as Double) * 3.5)
-        for i: Int in 0..<goes then arm.leaving.add(1.75 + (i as Double) * 3.5)
+        for i in 0..<comes then arm.arriving.add(-1.75 - (i as Double) * 3.5)
+        for i in 0..<goes then arm.leaving.add(1.75 + (i as Double) * 3.5)
         return take arm
     }
 
@@ -879,7 +879,7 @@ test "a line across a node begins and ends as its lanes do, and turns as wide as
         fin end = PlanPoint(after.x * 12.0, after.z * 12.0).plus(after.right, 1.75)
         fin line = wayAcross(start, .(0.0, -1.0), end, after)
         assert line[0].distanceTo(start) < 0.001 && line[line.size - 1].distanceTo(end) < 0.001 panic "at its ends"
-        for i: Int in 2..<line.size {
+        for i in 2..<line.size {
             fin a = line[i - 1].minus(line[i - 2]).unit
             fin b = line[i].minus(line[i - 1]).unit
             fin step = line[i].distanceTo(line[i - 1])
@@ -890,7 +890,7 @@ test "a line across a node begins and ends as its lanes do, and turns as wide as
     assert tried == 33 panic "all of them"
     fin right = wayAcross(.(1.75, 12.0), .(0.0, -1.0), .(12.0, 1.75), .(1.0, 0.0))
     var sharpest: Double = 1.0e30
-    for i: Int in 1..<right.size - 1 {
+    for i in 1..<right.size - 1 {
         fin a = right[i].minus(right[i - 1])
         fin b = right[i + 1].minus(right[i])
         fin bend = absValue(atan2(a.cross(b), a.dot(b)))
@@ -941,13 +941,13 @@ exposed test scope {
 
 test "a lane that would lead over a corner goes around it" {
     var straight: Array<PlanPoint> = []
-    for i: Int in 0..40 then straight.add(.(i as Double, 0.0))
+    for i in 0..40 then straight.add(.(i as Double, 0.0))
     // Two streets to the right of the lane with a round corner between them, first 5 m away and then on the lane.
     for reach: Int in 0..1 {
         fin middle: PlanPoint = .(20.0, if reach == 0 then 9.0 else 2.5)
         // The pavement is to the right of who comes back by the one, around the corner and leaves by the other.
         var edge: Array<PlanPoint> = []
-        for i: Int in -20..20 {
+        for i in -20..20 {
             fin angle = (i as Double) * 0.0785398
             edge.add(middle.plus(.(-sin(angle), -cos(angle)), 4.0))
         }
@@ -960,7 +960,7 @@ test "a lane that would lead over a corner goes around it" {
         }
         assert way[0].z == 0.0 && way[1].z == 0.0 && way[40].z == 0.0 panic "its ends stay"
         var sharpest: Double = 0.0
-        for i: Int in 1..39 {
+        for i in 1..39 {
             assert way[i].distanceTo(middle) > 4.0 + carHalf - 0.03 panic "${way[i].x}, ${way[i].z}: on the curb"
             fin a = way[i].minus(way[i - 1])
             fin b = way[i + 1].minus(way[i])
@@ -1000,7 +1000,7 @@ test "a turn keeps off the curb, and one too sharp for a car is none" {
         fin widest = widestCircle(curbs, start, .(0.0, -1.0), end, way)
         fin points = wayAcross(start.plus(.(0.0, 0.0), 0.0), .(0.0, -1.0), end, way, widest)
         var nearest: Double = 1000.0
-        for i: Int in 1..<points.size then for curb in curbs
+        for i in 1..<points.size then for curb in curbs
             then nearest = min(nearest, awayFrom(curb.middle, points[i - 1], points[i]) - curb.radius)
         fin free = circleOf(arms, [], one)
         assert nearest > carHalf - 0.05 panic "turning by ${turn} a car comes ${nearest} m from the curb"

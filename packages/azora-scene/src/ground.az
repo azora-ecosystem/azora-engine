@@ -263,7 +263,7 @@ pack Ground derives Clone {
 impl Ground {
     /** Which layer is [name]'s, made where there is none. */
     func !.layerAt(name: String): Int {
-        for i: Int in 0..<self.layers.size then if self.layers[i].name == name then return i
+        for i in 0..<self.layers.size then if self.layers[i].name == name then return i
         self.layers.add(GroundLayer(name))
         return self.layers.size - 1
     }
@@ -442,7 +442,7 @@ func indexTubes(layer: GroundLayer!) {
     var cells: Array<Int> = []
     for tube in layer.tubes then addCells(cells, tubeArea(tube))
     layer.tubeGrid = groundGrid(cells)
-    for i: Int in 0..<layer.tubes.size {
+    for i in 0..<layer.tubes.size {
         fin tube = layer.tubes[i].clone()
         fin length = sqrt((tube.x1 - tube.x0) * (tube.x1 - tube.x0) + (tube.z1 - tube.z0) * (tube.z1 - tube.z0))
         if length < 0.000001 then continue
@@ -493,7 +493,7 @@ func groundNear(grid: GroundGrid&, area: GroundArea&): Array<Int> {
                 while at > 0 && found[at - 1] > item then at--
                 if at > 0 && found[at - 1] == item then continue
                 found.add(item)
-                for i: Int in 0..<found.size - 1 - at then found[found.size - 1 - i] = found[found.size - 2 - i]
+                for i in 0..<found.size - 1 - at then found[found.size - 1 - i] = found[found.size - 2 - i]
                 found[at] = item
             }
         }
@@ -543,7 +543,7 @@ func closeSheet(sheet: GroundSheet!) {
     squares.rows = squareIn(sheet.paved.z1 - sheet.paved.z0) + 1
     squares.starts = .[squares.columns * squares.rows + 1]
     for pass: Int in 0..1 {
-        for i: Int in 0..<sheet.triangles.size {
+        for i in 0..<sheet.triangles.size {
             fin area = triangleArea(sheet.triangles[i])
             for z: Int in squareIn(area.z0 - sheet.paved.z0)..squareIn(area.z1 - sheet.paved.z0) {
                 for x: Int in squareIn(area.x0 - sheet.paved.x0)..squareIn(area.x1 - sheet.paved.x0) {
@@ -949,7 +949,7 @@ func plantOnSheet(place: PlantPlace!, sheet: GroundSheet&, x: Double, y: Double,
     fin last = min(squareIn(x + margin - sheet.paved.x0), sheet.squares.columns - 1)
     for row: Int in firstRow..lastRow then for column: Int in first..last {
         fin square = row * sheet.squares.columns + column
-        for i: Int in sheet.squares.starts[square]..<sheet.squares.starts[square + 1] {
+        for i in sheet.squares.starts[square]..<sheet.squares.starts[square + 1] {
             fin at = sheet.squares.items[i]
             fin tri = sheet.triangles[at].&
             if y > most(tri.y0, tri.y1, tri.y2) + 2.0 || y < least(tri.y0, tri.y1, tri.y2) - 2.0 then continue
@@ -1070,7 +1070,7 @@ func pavedHeight(paving: PavedGround&, x: Double, z: Double): GroundHeight {
             fin sheet = paving.sheets[paving.sheetGrid.items[k]].get
             if !within(sheet.paved, x, z) then continue
             fin square = squareIn(z - sheet.paved.z0) * sheet.squares.columns + squareIn(x - sheet.paved.x0)
-            for i: Int in sheet.squares.starts[square]..<sheet.squares.starts[square + 1]
+            for i in sheet.squares.starts[square]..<sheet.squares.starts[square + 1]
                 then considerPaved(sheet.triangles[sheet.squares.items[i]], x, z, result)
         }
     }
@@ -1173,7 +1173,7 @@ func rayOnSheet(sheet: GroundSheet&, origin: Vec3&, direction: Vec3&, entered: D
     for row: Int in firstRow..lastRow {
         for column: Int in firstColumn..lastColumn {
             fin square = row * squares.columns + column
-            for i: Int in squares.starts[square]..<squares.starts[square + 1]
+            for i in squares.starts[square]..<squares.starts[square + 1]
                 then rayOnPaved(sheet.triangles[squares.items[i]], origin, direction, entered, limit, hit)
         }
     }
@@ -1185,7 +1185,7 @@ test scope {
     /** A level field of 201 by 201 samples, a metre apart, at height zero; its image spans 100 m up and down. */
     func levelField(): TerrainImage {
         fin image: TerrainImage = .(201, 201, azAlloc(201 * 201 * 8))
-        for i: Int in 0..<201 * 201 then azPokeF64(image.samples, (i as Long) * 8, 0.0)
+        for i in 0..<201 * 201 then azPokeF64(image.samples, (i as Long) * 8, 0.0)
         return take image
     }
 
@@ -1210,7 +1210,7 @@ test "the land is cut to its bed under a road and comes back beyond it" {
     defer { azFree(image.samples) }
     fin marks = azAlloc(201 * 201)
     defer { azFree(marks) }
-    for i: Int in 0..<201 * 201 then azPoke8(marks, i as Long, 0)
+    for i in 0..<201 * 201 then azPoke8(marks, i as Long, 0)
     gradeGround(image, mat4Scale(200.0, 100.0, 200.0), roadThrough(-5.0), marks)
     assert near(heightAt(image, 0, 0), -5.35) panic "in the middle, 0.35 m under the surface"
     assert near(heightAt(image, 30, 5), -5.45) panic "under the right half, lower with its fall"
@@ -1263,7 +1263,7 @@ test "plants stand on what is green of a sheet, and keep off the rest of it by t
         fin y: Double = if band == 1 then 1.12 else 1.0
         sheet.triangles.add(.(0.0, y, z0, 0.0, y, z1, 20.0, y, z1))
         sheet.triangles.add(.(0.0, y, z0, 20.0, y, z1, 20.0, y, z0))
-        for i: Int in 0..1 then sheet.greens.add(band == 1)
+        for i in 0..1 then sheet.greens.add(band == 1)
     }
     closeSheet(sheet)
     var layer: GroundLayer = .("streets")
@@ -1304,7 +1304,7 @@ test "a surface is found from above, by a ray, and not from below" {
 test "what lies on a sheet is found as what lies on a layer, and only sheets that are new change the land" {
     var plain: GroundLayer = .("plain")
     var sheeted: GroundLayer = .("sheeted")
-    for i: Int in 0..<12 {
+    for i in 0..<12 {
         fin x = (i * 20 - 120) as Double
         fin strip: GroundStrip = .(x, 1.0, 0.0, x + 20.0, 1.5, 4.0, -0.196, 0.98, 5.0, 5.0, blend: 20.0)
         fin first: PavedTriangle = .(x, 1.0, -5.0, x, 1.0, 5.0, x + 20.0, 1.5, 9.0, 0, 0.9)
@@ -1322,7 +1322,7 @@ test "what lies on a sheet is found as what lies on a layer, and only sheets tha
     var one: Ground = .([plain.clone()])
     var other: Ground = .([sheeted.clone()])
     assert !other.bare && other.layout != 0 && !other.layers[0].paving.bare panic "there is something on it"
-    for i: Int in 0..<400 {
+    for i in 0..<400 {
         fin x: Double = ((i * 7 % 260) as Double) - 131.3
         fin z: Double = ((i * 11 % 30) as Double) - 14.7
         fin a = pavedHeight(one.layers[0].paving, x, z)
@@ -1347,7 +1347,7 @@ test "what lies on a sheet is found as what lies on a layer, and only sheets tha
     }
     gradeGround(image, mat4Scale(200.0, 100.0, 200.0), one)
     gradeGround(same, mat4Scale(200.0, 100.0, 200.0), other)
-    for i: Int in 0..<201 * 201
+    for i in 0..<201 * 201
         then assert azPeekF64(image.samples, (i as Long) * 8) == azPeekF64(same.samples, (i as Long) * 8) panic
             "the land is cut in another way"
     fin before = other.clone()
@@ -1392,7 +1392,7 @@ test "a changed ground names what it left and what it reached, and nothing else"
 
 test "a tunnel's mouth is a wall for all that leads up to it" {
     var layer: GroundLayer = .("test")
-    for i: Int in 0..<10
+    for i in 0..<10
         then layer.strips.add(.((i * 10) as Double - 50.0, 0.0, 0.0, (i * 10) as Double - 40.0, 0.0, 0.0,
         0.0, 1.0, 5.0, 5.0))
     layer.strips.add(.(150.0, 0.0, 0.0, 100.0, 0.0, 0.0, 0.0, -1.0, 5.0, 5.0))

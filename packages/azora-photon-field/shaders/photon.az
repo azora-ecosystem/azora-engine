@@ -62,7 +62,7 @@ func photonLighting(map: @ReadOnlyStorage Float, p: Float3, n: Float3, useShadow
         var slot = -1
         fin origin = Int2(map[1], map[2])
         for j: Int in -1..2 {
-            for i: Int in -1..2 {
+            for i in -1..2 {
                 fin offset = Float2(i, j)
                 fin tent = max(Float2(0.0), 1.65 - abs(offset - sub))
                 fin w = tent.x * tent.y
@@ -108,7 +108,7 @@ func photonLighting(map: @ReadOnlyStorage Float, p: Float3, n: Float3, useShadow
         }
         indirect = if gathered > 1.0e-4 then indirect / gathered else Float3(0.0)
     } else if useGI && map[8] > 0.0 {
-        for i: Int in 0..<8 {
+        for i in 0..<8 {
             fin angle = Float(i) * 2.39996323
             fin requested = uv + Float2(cos(angle), sin(angle)) * radius * sqrt((Float(i) + 0.5) / 8.0)
             fin grid = requested / pixel - 0.5
@@ -151,7 +151,7 @@ func detailVisibility(map: DepthTexture2D, d: @Constant Float4, p: Float3, n: Fl
     var lit = 0.0
     fin reference = c.z - d[4].w * (1.0 + slope)
     for j: Int in 0..<2 {
-        for i: Int in 0..<2 {
+        for i in 0..<2 {
             lit += map.sampleCompare(cascadeCompare, uv + Float2(i * 2 - 1, j * 2 - 1) * d[4].y * 0.75, reference)
         }
     }
@@ -191,7 +191,7 @@ func localLights(lights: @Constant Float4, p: Float3, n: Float3, v: Float3, albe
     fin ahead = aheadOfEye(lights, p)
     fin entry = cellOf(lights, p, ahead)
     fin lamps = Int(lights[7].x)
-    for i: Int in 0..<cellCount(entry) {
+    for i in 0..<cellCount(entry) {
         fin k = lamps + cellThing(lights, entry, i) * 4
         fin light = lampAt(lights, k, p)
         fin nl = saturate(dot(n, light.toward))

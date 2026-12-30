@@ -37,7 +37,7 @@ func skinEdits(world: World!, owner: Entity, joints: Int): Array<JointEdit> {
     var result: Array<JointEdit> = []
     let controls = ensureStorage<SkinJoint>(world)
     let poses = ensureStorage<Transform>(world)
-    for i: Int in 0..<storageLength<SkinJoint>(controls) {
+    for i in 0..<storageLength<SkinJoint>(controls) {
         fin node = storageEntityAt<SkinJoint>(controls,i)
         fin part = controls.values[i].&
         if !part.enabled || part.index < 0 || part.index >= joints then continue
@@ -74,7 +74,7 @@ func posePalette(world: World!, owner: Entity, joints: Int, edits: Array<JointEd
     var corrections: Array<Mat4> = []
     for edit in edits then corrections.add(jointCorrection(source,edit))
     let controls = ensureStorage<SkinJoint>(world)
-    for i: Int in 0..<storageLength<SkinJoint>(controls) {
+    for i in 0..<storageLength<SkinJoint>(controls) {
         fin part = controls.values[i].&
         if part.index < 0 || part.index >= joints || part.count <= 0 then continue
         var current = storageEntityAt<SkinJoint>(controls,i)
@@ -114,7 +114,7 @@ func correctedPalettes(world: World!, owner: Entity, joints: Int, device: Long, 
         gfxRelease(buffer)
         return 0
     }
-    for i: Int in 0..<offsets.size {
+    for i in 0..<offsets.size {
         posePalette(world,owner,joints,edits,source+offsets[i],target+(i as Long)*stride)
     }
     return buffer
@@ -145,7 +145,7 @@ func packMorphs(world: World!, owner: Entity, target: Long): Int {
     let controls = ensureStorage<SkinMorph>(world)
     let poses = ensureStorage<Transform>(world)
     var count = 0
-    for i: Int in 0..<storageLength<SkinMorph>(controls) {
+    for i in 0..<storageLength<SkinMorph>(controls) {
         fin region = controls.values[i].&
         if !region.enabled || region.radius.x <= 0.0 || region.radius.y <= 0.0 || region.radius.z <= 0.0 then continue
         fin node = storageEntityAt<SkinMorph>(controls,i)
@@ -280,7 +280,7 @@ func portraitUniforms(world: World!, owner: Entity, target: Long) {
     azPokeF32(target,92,look.fill)
     let tracks = ensureStorage<FaceTrack>(world)
     let poses = ensureStorage<Transform>(world)
-    for i: Int in 0..<storageLength<FaceTrack>(tracks) {
+    for i in 0..<storageLength<FaceTrack>(tracks) {
         if !tracks.values[i].enabled then continue
         fin node = storageEntityAt<FaceTrack>(tracks,i)
         if world.getParent(node) != owner || !storageHas<Transform>(poses,node) then continue

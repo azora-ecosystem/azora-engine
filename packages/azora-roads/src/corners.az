@@ -206,7 +206,7 @@ func roundLines(a: ArmTrack&, cutA: Double, b: ArmTrack&, cutB: Double, corner: 
     // Along it one turns away from the arm, against the clock.
     fin sweep = absValue(turn)
     fin steps = clamp(ceil(sweep / (2.0 * acos(1.0 - min(roundOff / max(corner.radius, 0.05), 0.5)))) as Int, 2, 48)
-    for i: Int in 1..<steps {
+    for i in 1..<steps {
         fin part: Double = (i as Double) / (steps as Double)
         fin angle = turn * part
         fin outward = turnedBy(start, angle)
@@ -219,7 +219,7 @@ func roundLines(a: ArmTrack&, cutA: Double, b: ArmTrack&, cutB: Double, corner: 
         }
     }
     fin up = stationsOf(cutB, join)
-    for i: Int in 1..up.size {
+    for i in 1..up.size {
         fin along = up[up.size - i]
         grid.parts.add(1.0)
         for line: Int in 0..<lines
@@ -290,7 +290,7 @@ func sideLines(a: ArmTrack&, cutA: Double, b: ArmTrack&, cutB: Double, border: C
         grid.parts.add(0.0)
         for line: Int in 0..<grid.lines then grid.places.add(a.at(along, border.first + border.leaves[line]))
     }
-    for i: Int in 1..<steps {
+    for i in 1..<steps {
         fin part: Double = (i as Double) / (steps as Double)
         fin faded = eased01(part)
         grid.parts.add(faded)
@@ -301,7 +301,7 @@ func sideLines(a: ArmTrack&, cutA: Double, b: ArmTrack&, cutB: Double, border: C
             grid.places.add(at.plus(outward, leaves + (border.joins[line] - border.joins[0] - leaves) * faded))
         }
     }
-    for i: Int in 1..up.size {
+    for i in 1..up.size {
         grid.parts.add(1.0)
         for line: Int in 0..<grid.lines then grid.places.add(b.at(up[up.size - i], border.second - border.joins[line]))
     }
@@ -329,7 +329,7 @@ func laneThrough(
         fin before = cutA - line.leaves
         fin round = line.curve.start.distanceTo(line.curve.end)
         fin whole = before + round + cutB - line.joins
-        for i: Int in 0..steps {
+        for i in 0..steps {
             fin along = whole * (i as Double) / (steps as Double)
             points.add(if along < before then a.at(cutA - along, first)
                 else if along > before + round then b.at(line.joins + along - before - round, last)
@@ -337,7 +337,7 @@ func laneThrough(
         }
         return take points
     }
-    for i: Int in 0..steps {
+    for i in 0..steps {
         fin along = cutA - (cutA + cutB) * (i as Double) / (steps as Double)
         points.add(between(a.at(along, first), b.at(-along, last), fadeAt(along, cutA * room, cutB * room)))
     }
@@ -368,7 +368,7 @@ func aroundLines(a: ArmTrack&, cutA: Double, b: ArmTrack&, cutB: Double, border:
     if turn < 0.0 then turn += 6.283185307179586
     fin widest = max(border.first, -border.second) + max(border.leaves[lines - 1], border.joins[lines - 1])
     fin steps = clamp(ceil(turn / (2.0 * acos(1.0 - min(roundOff / max(widest, 0.05), 0.5)))) as Int, 2, 64)
-    for i: Int in 1..<steps {
+    for i in 1..<steps {
         fin part: Double = (i as Double) / (steps as Double)
         fin angle = turn * part
         fin outward = turnedBy(start, angle)
@@ -381,7 +381,7 @@ func aroundLines(a: ArmTrack&, cutA: Double, b: ArmTrack&, cutB: Double, border:
         }
     }
     fin up = stationsOf(cutB, [0.0])
-    for i: Int in 1..up.size {
+    for i in 1..up.size {
         grid.parts.add(1.0)
         for line: Int in 0..<lines
             then grid.places.add(b.at(up[up.size - i], border.second - border.joins[line]))
@@ -416,7 +416,7 @@ test scope {
                 covered -= area
             }
             var whole: Double = 0.0
-            for i: Int in 0..<around.size then whole -= around[i].cross(around[(i + 1) % around.size]) * 0.5
+            for i in 0..<around.size then whole -= around[i].cross(around[(i + 1) % around.size]) * 0.5
             assert absValue(covered - whole) < 0.001 panic "${what}: ${covered} of ${whole} square metres"
         }
     }
@@ -499,7 +499,7 @@ test "the side of a road goes straight into a ramp, without coming back to the r
         fin grid = if turned == 0 then sideLines(road, 30.0, ramp, 40.0, .(-7.9, 2.75, [0.0], [0.0]))
             else sideLines(ramp, 40.0, road, 30.0, .(2.75, -7.9, [0.0], [0.0]))
         var last = grid.at(if turned == 0 then 0 else grid.stations - 1, 0).z
-        for i: Int in 1..<grid.stations {
+        for i in 1..<grid.stations {
             fin z = grid.at(if turned == 0 then i else grid.stations - 1 - i, 0).z
             assert z > last - 0.02 panic "it comes back from ${last} to ${z}"
             last = z

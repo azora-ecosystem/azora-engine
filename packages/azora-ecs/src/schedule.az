@@ -107,7 +107,7 @@ impl SystemPlan {
 
     /** The number of the system called [name], or -1. */
     func &.indexOf(name: String): Int
-    scope return for i: Int in 0..<self.count {
+    scope return for i in 0..<self.count {
         if self.systems[i].name == name then break i
     } else -1
 
@@ -121,7 +121,7 @@ impl SystemPlan {
 
     /** Whether any system runs in [phase]: a stage nobody uses costs nothing. */
     func &.uses(phase: SystemPhase): Bool {
-        for i: Int in 0..<self.count then if self.systems[i].phase == phase && self.takesPart(i) then return true
+        for i in 0..<self.count then if self.systems[i].phase == phase && self.takesPart(i) then return true
         return false
     }
 
@@ -275,24 +275,24 @@ impl SystemPlan {
         self.strangers = []
         var edges: SystemEdges = .()
         edges.waits = .[self.count]
-        for i: Int in 0..<self.count {
+        for i in 0..<self.count {
             for name in namesListed(self.systems[i].runBefore) then self.connect(edges, i, name, true)
             for name in namesListed(self.systems[i].runAfter) then self.connect(edges, i, name, false)
         }
         var placed: Array<Bool> = .[self.count]
         for step: Int in 0..<self.count {
             var next = -1
-            for i: Int in 0..<self.count {
+            for i in 0..<self.count {
                 if !placed[i] && edges.waits[i] == 0 && (next < 0 || self.goesFirst(i, next)) then next = i
             }
             if next < 0 then break
             placed[next] = true
             self.resolved.add(next)
-            for i: Int in 0..<edges.from.size then if edges.from[i] == next then edges.waits[edges.to[i]]--
+            for i in 0..<edges.from.size then if edges.from[i] == next then edges.waits[edges.to[i]]--
         }
         if self.resolved.size == self.count then return
         self.cyclic = true
-        for i: Int in 0..<self.count {
+        for i in 0..<self.count {
             if placed[i] then continue
             self.cycleReport += if self.cycleReport == "" then self.systems[i].name else ", ${self.systems[i].name}"
             self.resolved.add(i)
@@ -310,7 +310,7 @@ impl SystemPlan {
     /** Has system [slot] go before whoever [name] means in its phase, or after them. */
     func !.connect(edges: SystemEdges!, slot: Int, name: String, before: Bool) {
         var known = false
-        for i: Int in 0..<self.count {
+        for i in 0..<self.count {
             fin together = i != slot && self.systems[i].phase == self.systems[slot].phase
             if !together || !self.systems[i].answersTo(name) then continue
             known = true

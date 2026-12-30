@@ -137,7 +137,7 @@ func blockSite(
         fin first = max(blockClear + before, least + start - begins)
         if onRoad(lane) {
             fin steps = max(ceil((lane.line.length - blockClear - first) / 10.0) as Int, 0)
-            for i: Int in 0..<steps {
+            for i in 0..<steps {
                 fin along = first + (i as Double) * 10.0
                 fin bend = max(absValue(lane.line.bendAt(along)), absValue(lane.line.bendAt(along - before)))
                 if bend > blockBend then continue
@@ -191,7 +191,7 @@ func standsAcross(half: Double, opening: Double, onLeft: Bool, cars: Int, long: 
     fin count = min(cars, max(ceil(closed / (long + 0.6) - 0.2) as Int, 1))
     fin first: Double = if onLeft then half - closed else -half
     var stands: Array<Double> = []
-    for i: Int in 0..<count then stands.add(first + closed * ((i as Double) + 0.5) / (count as Double))
+    for i in 0..<count then stands.add(first + closed * ((i as Double) + 0.5) / (count as Double))
     return stands
 }
 
@@ -215,7 +215,7 @@ func build(
     fin across: Vec3 = .(-post.way.z, 0.0, post.way.x)
     fin model = configuredVehicle(world, waiting[0], .Car)
     fin stands = standsAcross(half, opening, onLeft, min(cars, waiting.size), model.bodyHalfLength * 2.0)
-    for i: Int in 0..<stands.size {
+    for i in 0..<stands.size {
         fin car = waiting[i].clone()
         // Across the road, every other one the other way, and none quite square.
         fin turned = (if i % 2 == 0 then across else across.scale(-1.0)) + post.way.scale(-0.25)

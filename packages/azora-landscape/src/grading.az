@@ -268,7 +268,7 @@ impl Shaft {
             fin old = self.sculpted[b]
             let into = blockData(fresh.at)
             fin all = (if old == airBlock then landBand else -landBand) as Short
-            for i: Int in 0..<blockSamples then into[i] = if old <= earthBlock then all else blockData(old)[i]
+            for i in 0..<blockSamples then into[i] = if old <= earthBlock then all else blockData(old)[i]
         }
         let data = blockData(self.written[b])
         data[index + 16 * (j & 15)] = units as Short
@@ -425,7 +425,7 @@ func gradeSurface(shaft: Shaft!, field: Field&, here: GroundHere&, frame: LandFr
             fin wx = frame.worldX(lx, lz)
             fin wz = frame.worldZ(lx, lz)
             var column: GradeColumn = .()
-            for i: Int in 0..<strips.size then gradeStrip(column, strips[i], wx, wz, margin)
+            for i in 0..<strips.size then gradeStrip(column, strips[i], wx, wz, margin)
             for disc in here.discs then gradeDisc(column, disc, wx, wz, margin, fine)
             column.agree()
             // Heights are points of the grid from here on.
@@ -598,7 +598,7 @@ test scope {
     func groundWith(layer: GroundLayer): Ground {
         var ground: Ground = .()
         ground.layers.add(take layer)
-        for i: Int in 0..<ground.layers.size {
+        for i in 0..<ground.layers.size {
             let one: GroundLayer! = ground.layers[i]
             indexStrips(one)
             indexTubes(one)
@@ -613,7 +613,7 @@ test scope {
     }
 
     func sameFields(one: Field&, other: Field&): Bool {
-        for i: Int in 0..<one.regions.size then if regionPrint(one.regions[i].at) != regionPrint(other.regions[i].at)
+        for i in 0..<one.regions.size then if regionPrint(one.regions[i].at) != regionPrint(other.regions[i].at)
             then return false
         return true
     }
@@ -646,7 +646,7 @@ test "a road in a cut and on a bank has its bed, and banks at their slope" {
 
 test "without its road the land is the very one that was sculpted" {
     var land = startingField(256, 128, 256, 1.0, bottom: false)
-    for i: Int in 0..<10 then brushField(land, "raise", .(20.0, 0.0, 5.0), 30.0, 1.0, 1.0, 0.0, .(), .(0.0, 1.0, 0.0))
+    for i in 0..<10 then brushField(land, "raise", .(20.0, 0.0, 5.0), 30.0, 1.0, 1.0, 0.0, .(), .(0.0, 1.0, 0.0))
     fin frame = uprightFrame()
     fin road = groundWith(roadAlong(2.0, -100.0, 100.0))
     var cut = gradedAll(land, road, frame)
@@ -658,7 +658,7 @@ test "without its road the land is the very one that was sculpted" {
 
 test "cutting where the ground changed is as cutting everything" {
     var land = startingField(256, 128, 256, 1.0, bottom: false)
-    for i: Int in 0..<12 {
+    for i in 0..<12 {
         brushField(land, "raise", .(30.0, 0.0, -10.0), 40.0, 1.5, 1.0, 0.0, .(), .(0.0, 1.0, 0.0))
         brushField(land, "dig", .(-50.0, 0.0, 20.0), 30.0, 1.0, 1.0, 0.0, .(), .(0.0, 1.0, 0.0))
     }
@@ -681,12 +681,12 @@ test "cutting where the ground changed is as cutting everything" {
 
 test "a cave under a road stays, and so does an arch over it" {
     var land = startingField(256, 160, 256, 1.0, bottom: false)
-    for i: Int in 0..<30 {
+    for i in 0..<30 {
         brushField(land, "cave", .(0.0, -20.0, 0.0), 8.0, 1.0, 0.5, 0.5, .(), .(0.0, 1.0, 0.0))
         brushField(land, "raise", .(60.0, 6.0, 0.0), 40.0, 1.0, 0.6, 0.0, .(), .(0.0, 1.0, 0.0))
     }
     // An open way through the hill, higher and wider than the road needs.
-    for i: Int in 0..<20 then for z: Int in -8..8
+    for i in 0..<20 then for z: Int in -8..8
         then brushField(land, "cave", .(60.0, 6.0, (z * 6) as Double), 11.0, 1.0, 0.5, 0.5, .(), .(0.0, 1.0, 0.0))
     fin top = surfaceUnder(land, 60.0, 90.0, 0.0)
     fin roof = land.raycast(60.0, 6.0, 0.0, 0.0, 1.0, 0.0, 60.0)
@@ -700,10 +700,10 @@ test "a cave under a road stays, and so does an arch over it" {
 
 test "a tunnel leaves the mountain over it, and its mouth is a wall" {
     var land = startingField(256, 160, 256, 1.0, bottom: false)
-    for i: Int in 0..<40 then brushField(land, "raise", .(0.0, 0.0, 0.0), 60.0, 1.0, 0.7, 0.0, .(), .(0.0, 1.0, 0.0))
+    for i in 0..<40 then brushField(land, "raise", .(0.0, 0.0, 0.0), 60.0, 1.0, 0.7, 0.0, .(), .(0.0, 1.0, 0.0))
     var layer = roadAlong(1.0, -110.0, -30.0)
     for strip in roadAlong(1.0, 30.0, 110.0).strips then layer.strips.add(strip.clone())
-    for i: Int in 0..<6 then layer.tubes.add(.((i * 10 - 30) as Double, 1.0, 0.0, (i * 10 - 20) as Double, 1.0, 0.0,
+    for i in 0..<6 then layer.tubes.add(.((i * 10 - 30) as Double, 1.0, 0.0, (i * 10 - 20) as Double, 1.0, 0.0,
         0.0, 1.0, 6.0, 6.0))
     fin cut = gradedAll(land, groundWith(take layer), uprightFrame())
     for x: Int in -28..28 {
@@ -729,7 +729,7 @@ test "the bank a road comes in on goes on under a tunnel's mouth" {
     assert magnitude(surfaceUnder(cut, -10.0, 40.0, 0.0) - 7.65) < 0.05 panic "There is no bank under the road"
     // Half a metre down for every metre, on and to the side.
     var last: Double = 7.65
-    for i: Int in 1..<20 {
+    for i in 1..<20 {
         fin height = surfaceUnder(cut, i as Double, 40.0, 8.0)
         assert height > 0.0 && height <= last &&
             last - height < 0.9 panic "The bank falls from ${last} to ${height} m at ${i}"

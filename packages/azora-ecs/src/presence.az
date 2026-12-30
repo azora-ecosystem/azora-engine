@@ -54,7 +54,7 @@ impl Presence {
     func !.add(id: Int): Bool {
         if id < 0 then return false
         fin word = id >> 6
-        for i: Int in self.words.size..word {
+        for i in self.words.size..word {
             if (i & 63) == 0 then self.summary.add(0)
             self.words.add(0)
         }
@@ -132,7 +132,7 @@ test "a presence remembers who was added" {
 
 test "a presence emptied takes the next ones" {
     var set: Presence = .()
-    for i: Int in 0..<200 then set.add(i * 97)
+    for i in 0..<200 then set.add(i * 97)
     set.clear()
     assert set.count == 0 && set.next(0) == -1 && !set.has(97) panic "nobody is left"
     assert set.add(97) && set.next(0) == 97 && set.next(98) == -1 && set.count == 1 panic "and it is used again"

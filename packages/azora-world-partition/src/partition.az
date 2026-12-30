@@ -102,7 +102,7 @@ pack PartitionState {
 /** The first enabled World Partition with a World Recipe, or an invalid entity. */
 func worldPartitionEntity(world: World!): Entity {
     let partitions = ensureStorage<WorldPartition>(world)
-    for i: Int in 0..<storageLength<WorldPartition>(partitions) {
+    for i in 0..<storageLength<WorldPartition>(partitions) {
         fin entity = storageEntityAt<WorldPartition>(partitions, i)
         if partitions.values[i].enabled && world.isAlive(entity) && storageHas<WorldRecipe>(ensureStorage(world), entity) then return entity
     }
@@ -208,7 +208,7 @@ func streamWorld(world: World!, root: String, center: Vec3&, limit: Int = -1, ru
     fin loadRadius = if settings.loadRadius > 0.0 then settings.loadRadius else 0.0
     fin unloadRadius = if settings.unloadRadius > loadRadius then settings.unloadRadius else loadRadius
     var eyes: Array<CellEye> = if hasResource<CellEyes>(world) then borrowResource<CellEyes>(world).all.clone() else []
-    for i: Int in 0..<eyes.size then eyes[i].at = partitionPoint(world, owner, eyes[i].at)
+    for i in 0..<eyes.size then eyes[i].at = partitionPoint(world, owner, eyes[i].at)
     fin eyesNow = if hasResource<CellEyes>(world) then borrowResource<CellEyes>(world).revision else 0
     if state.authored {
         let grid = editResource<CellGrid>(world)
@@ -261,7 +261,7 @@ func streamWorld(world: World!, root: String, center: Vec3&, limit: Int = -1, ru
         var cell: LoadedCell = .(column, row)
         if loadCell(world, recipe, state, cell, owner) then state.cells.add(take cell) else failed = true
     }
-    for i: Int in 0..<state.cells.size {
+    for i in 0..<state.cells.size {
         let cell: LoadedCell! = state.cells[i]
         if cell.ready then continue
         cell.ready = tellCell(world, state.root, cellArea(world, owner, recipe, cell.column, cell.row), if limit < 0 then .Now else .Loaded)
@@ -326,7 +326,7 @@ func addCandidates(candidates: Array<CellCandidate>!, state: PartitionState&, re
             fin distance = cellDistanceSquared(recipe, column, row, center)
             if distance > radius * radius || cellLoaded(state.cells, column, row) then continue
             var known = false
-            for i: Int in 0..<first then if candidates[i].column == column && candidates[i].row == row then known = true
+            for i in 0..<first then if candidates[i].column == column && candidates[i].row == row then known = true
             if !known then candidates.add(CellCandidate(column, row, distance))
         }
     }
@@ -341,7 +341,7 @@ func takeDrafts(world: World!, state: PartitionState!, owner: Entity, columns: I
     for draft in drafts {
         if draft.revision <= state.draftsSeen then continue
         var at = -1
-        for i: Int in 0..<state.layers.size then if state.layers[i].folder == draft.layer then at = i
+        for i in 0..<state.layers.size then if state.layers[i].folder == draft.layer then at = i
         if at < 0 {
             at = state.layers.size
             state.layers.add(CellLayer(draft.layer, .[columns * borrowResource<CellGrid>(world).rows]))
@@ -349,7 +349,7 @@ func takeDrafts(world: World!, state: PartitionState!, owner: Entity, columns: I
         fin index = draft.place.row * columns + draft.place.column
         if index < 0 || index >= state.layers[at].occupied.size then continue
         state.layers[at].occupied[index] = draft.text != ""
-        for i: Int in 0..<state.cells.size {
+        for i in 0..<state.cells.size {
             let cell: LoadedCell! = state.cells[i]
             if cell.column == draft.place.column && cell.row == draft.place.row
                 then swapLayer(world, cell, owner, draft)
@@ -460,7 +460,7 @@ func despawnStreamed(world: World!) {
     let streamed = ensureStorage<Streamed>(world)
     if storageLength<Streamed>(streamed) == 0 then return
     var gone: Array<Entity> = []
-    for i: Int in 0..<storageLength<Streamed>(streamed) then gone.add(storageEntityAt<Streamed>(streamed, i))
+    for i in 0..<storageLength<Streamed>(streamed) then gone.add(storageEntityAt<Streamed>(streamed, i))
     for entity in gone then if world.isAlive(entity) then world.despawn(entity)
 }
 
@@ -650,7 +650,7 @@ func streamWorldAround(world: World!, root: String, center: Vec3&, runtime: Bool
 /** Where the first enabled Player Start stands, or the origin. */
 func playerStartPosition(world: World!): Vec3 {
     let starts = ensureStorage<PlayerStart>(world)
-    for i: Int in 0..<storageLength<PlayerStart>(starts) {
+    for i in 0..<storageLength<PlayerStart>(starts) {
         fin entity = storageEntityAt<PlayerStart>(starts, i)
         if starts.values[i].enabled && world.isAlive(entity) then return worldPosition(world, entity)
     }

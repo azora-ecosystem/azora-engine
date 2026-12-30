@@ -158,7 +158,7 @@ impl TownGrid {
     /** How far the street along line [line] goes from the middle of that, either way; 0 where there is none. */
     func &.reachOf(line: Int): Double {
         var last = -1
-        for i: Int in 0..self.lines then if self.crosses(i, line) then last = i
+        for i in 0..self.lines then if self.crosses(i, line) then last = i
         if last < 0 then return 0.0
         fin aside = (line as Double) * self.spacing
         fin whole = sqrt(self.radius * self.radius - aside * aside)
@@ -180,7 +180,7 @@ func absInt(value: Int): Int = if value < 0 then -value else value
 func layGrid(plan: StreetPlan!, grid: TownGrid&, t: Int): Array<StreetGate> {
     fin side = grid.lines * 2 + 1
     var at: Array<Int> = .[side * side]
-    for i: Int in -grid.lines..grid.lines then for k: Int in -grid.lines..grid.lines {
+    for i in -grid.lines..grid.lines then for k: Int in -grid.lines..grid.lines {
         at[(i + grid.lines) * side + k + grid.lines] = -1
         if !grid.crosses(i, k) then continue
         fin place = grid.at(i, k)
@@ -291,7 +291,7 @@ func gateFor(plan: StreetPlan&, gates: Array<StreetGate>&, middle: PlanPoint, to
     fin way = towards.minus(middle).unit
     var best = 0
     var most: Double = -1000.0
-    for i: Int in 0..<gates.size {
+    for i in 0..<gates.size {
         fin outwards = plan.placeOf(gates[i].node).minus(middle).unit
         // One that a road leaves by already has more streets than its own.
         fin taken = plan.nodes[gates[i].node].ways.size
@@ -307,7 +307,7 @@ func gateFor(plan: StreetPlan&, gates: Array<StreetGate>&, middle: PlanPoint, to
 /** Points every [roadPitch] metres or so from [start] to [end], leaving them on the given ways. */
 func evenly(line: Array<PlanPoint>&, pitch: Double): Array<PlanPoint> {
     var length: Double = 0.0
-    for i: Int in 1..<line.size then length += line[i].distanceTo(line[i - 1])
+    for i in 1..<line.size then length += line[i].distanceTo(line[i - 1])
     fin count = max((length / pitch + 0.5) as Int, 2)
     fin step = length / (count as Double)
     var points: Array<PlanPoint> = [line[0]]
@@ -338,7 +338,7 @@ func windingLine(recipe: WorldRecipe&, towns: Array<WorldTown>&, start: PlanPoin
     fin steps = max((far / roadPitch) as Int, 4)
     fin swing = worldClamp(far * 0.06, 0.0, 700.0)
     var line: Array<PlanPoint> = [start]
-    for i: Int in 1..<steps {
+    for i in 1..<steps {
         fin part = (i as Double) / (steps as Double)
         // Straight at both ends, so that it comes to its gates as they lie.
         fin wide = swing * smoothRange(0.0, 0.2, part) * smoothRange(0.0, 0.2, 1.0 - part)
@@ -355,13 +355,13 @@ func windingLine(recipe: WorldRecipe&, towns: Array<WorldTown>&, start: PlanPoin
         }
     }
     for round: Int in 0..<60 {
-        for i: Int in 2..<line.size - 2 then for t in near {
+        for i in 2..<line.size - 2 then for t in near {
             fin away = line[i].minus(.(towns[t].x, towns[t].z))
             fin room = towns[t].radius + 90.0
             if away.length < room then line[i] = PlanPoint(towns[t].x, towns[t].z).plus(away.unit, room)
         }
         var now = line.clone()
-        for i: Int in 2..<line.size - 2 then now[i] = between(between(line[i - 1], line[i + 1], 0.5), line[i], 0.5)
+        for i in 2..<line.size - 2 then now[i] = between(between(line[i - 1], line[i + 1], 0.5), line[i], 0.5)
         line = take now
     }
     return evenly(snaked(evenly(line, roadPitch), climb / (steepest * 1.2)), roadPitch)
@@ -378,7 +378,7 @@ func snaked(line: Array<PlanPoint>, wanted: Double): Array<PlanPoint> {
     fin wide = windingBend * steep * steep
     var bent: Array<PlanPoint> = [line[0]]
     fin steps = (line.size - 1) * 4
-    for i: Int in 1..<steps {
+    for i in 1..<steps {
         fin at = (i as Double) / 4.0
         fin first = min(at as Int, line.size - 2)
         fin part = (i as Double) / (steps as Double)
@@ -423,7 +423,7 @@ func touchOf(roads: Array<MadeRoad>&, near: Array<Int>&, at: PlanPoint, reach: D
     var best: RoadTouch = .(distance: reach)
     for r in near {
         fin points = roads[r].points.&
-        for i: Int in 1..<points.size {
+        for i in 1..<points.size {
             // Pieces are no longer than a pitch and a bit.
             if absValue(points[i].x - at.x) > reach + 90.0 || absValue(points[i].z - at.z) > reach + 90.0 then continue
             fin way = points[i].minus(points[i - 1])
@@ -524,7 +524,7 @@ impl StreetPlan {
         if self.connected(from, to) && (last - first < 4 || climb > long * tooSteep) then return
         // What is near its ends makes way for the bends there.
         var middle: Array<PlanPoint> = []
-        for i: Int in first..last then if line[i].distanceTo(start) > 110.0 && line[i].distanceTo(end) > 110.0
+        for i in first..last then if line[i].distanceTo(start) > 110.0 && line[i].distanceTo(end) > 110.0
             then middle.add(line[i])
         fin startWay = self.takeWay(from, (if middle.size > 0 then middle[0] else end).minus(start).unit)
         fin endWay = self.takeWay(to, (if middle.size > 0 then middle[middle.size - 1] else start).minus(end).unit)
@@ -533,13 +533,13 @@ impl StreetPlan {
         else {
             fin next = if middle.size > 1 then middle[1].minus(middle[0]).unit else end.minus(middle[0]).unit
             bendInto(points, start, startWay, middle[0], next.scaled(-1.0))
-            for i: Int in 1..<middle.size then points.add(middle[i])
+            for i in 1..<middle.size then points.add(middle[i])
             fin before = if middle.size > 1 then middle[middle.size - 1].minus(middle[middle.size - 2]).unit else next
             bendInto(points, middle[middle.size - 1], before, end, endWay)
         }
         var road: MadeRoad = .(evenly(points, roadPitch), wide: wide)
         var length: Double = 0.0
-        for i: Int in 1..<road.points.size then length += road.points[i].distanceTo(road.points[i - 1])
+        for i in 1..<road.points.size then length += road.points[i].distanceTo(road.points[i - 1])
         road.pitch = length / ((road.points.size - 1) as Double)
         var rough: Array<Double> = []
         for at in road.points then rough.add(drawnHeight(recipe, landHeight(recipe, towns, at.x, at.z)) + streetLift)
@@ -573,7 +573,7 @@ impl StreetPlan {
             fin gap = road.marks[m].along - from
             fin pieces = max((gap / plainStretch + 0.5) as Int, 1)
             fin long = gap / (pieces as Double)
-            for i: Int in 1..pieces {
+            for i in 1..pieces {
                 fin along = from + long * (i as Double)
                 var node = road.marks[m].node
                 if i < pieces {
@@ -611,7 +611,7 @@ func bendInto(points: Array<PlanPoint>!, start: PlanPoint, startWay: PlanPoint, 
     fin long = start.distanceTo(end)
     fin curve: RoadCurve = .(start, start.plus(startWay, long * 0.4), end.plus(endWay, long * 0.4), end)
     fin steps = max((long / 10.0) as Int, 4)
-    for i: Int in 1..steps then points.add(curve.pointAt((i as Double) / (steps as Double)))
+    for i in 1..steps then points.add(curve.pointAt((i as Double) / (steps as Double)))
 }
 
 /** The streets of a world with [towns]; each of [edges] is a road, 100000 times the one settlement and the other. */

@@ -117,7 +117,7 @@ impl TileAnimationSet {
         if self.count >= self.animations.size {
             fin room = intMax(self.animations.size * 2, 4)
             var grown: Array<TileAnimation> = .[room]
-            for i: Int in 0..<self.count then grown[i] = self.animations[i]
+            for i in 0..<self.count then grown[i] = self.animations[i]
             self.animations = take grown
         }
         fin id = self.count
@@ -238,11 +238,11 @@ test "phase spreads identical tiles across the cycle" {
 
 test "growing an animation set keeps bindings and ignores invalid tiles" {
     var set = tileAnimationSetNew(18)
-    for i: Int in 0..<9 {
+    for i in 0..<9 {
         fin id = set.add(tileAnimation(i * 2, i * 2 + 1, 2.0, .Repeat))
         assert id == i panic "stable id"
     }
-    for i: Int in 0..<9 {
+    for i in 0..<9 {
         assert set.resolve(i * 2, 0.5) == i * 2 + 1 panic "frame after growth"
         assert !set.animates(i * 2 + 1) panic "only the first tile is bound"
         assert set.bindRange(i) == 2 && set.idOf(i * 2 + 1) == i panic "explicit range"

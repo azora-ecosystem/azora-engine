@@ -285,7 +285,7 @@ func solveNode(arms: Array<RoadArm>&, wishes: NodeWishes& = NodeWishes()): NodeS
 
 /** Says where the arms of [shape] end by how much is cut of them, how they lie there, and how far the node reaches. */
 func placeArms(shape: NodeShape!, arms: Array<RoadArm>&) {
-    for i: Int in 0..<arms.size {
+    for i in 0..<arms.size {
         shape.arms[i].cut = settled(shape.arms[i].cut)
         shape.arms[i].flat = settled(shape.arms[i].flat)
         if shape.arms[i].cut > 0.0 {
@@ -309,11 +309,11 @@ func hasMedian(arm: RoadArm&, approach: Approach): Bool =
 func opensMedian(shape: NodeShape!, arms: Array<RoadArm>&, wishes: NodeWishes&): Bool {
     var approaches = wishes.approaches.clone()
     while approaches.size < 2 then approaches.add(Approach())
-    for i: Int in 0..1 then if !hasMedian(arms[i], approaches[i]) then return false
+    for i in 0..1 then if !hasMedian(arms[i], approaches[i]) then return false
     var plain: NodeShape = .(arms: shape.arms.clone())
     joinTwo(plain, arms)
     if !roundCorners(shape, arms, approaches, wishes) then return false
-    for i: Int in 0..1 {
+    for i in 0..1 {
         // The noses reach into the node: see `noseOf` in `engine.roads.junction`.
         fin raised = raisedStrips(arms[i].strips)
         var wide: Double = 0.0
@@ -404,7 +404,7 @@ inline fin mostAlonePart: Double = 0.9
  */
 func fitApproaches(shape: NodeShape!, arms: Array<RoadArm>&, approaches: Array<Approach>!): Bool {
     var same = true
-    for i: Int in 0..<arms.size {
+    for i in 0..<arms.size {
         if approaches[i].plain then continue
         fin part = if arms[i].free then mostAlonePart else mostApproachPart
         fin fitted = fittedApproach(approaches[i], arms[i].length * part - shape.arms[i].cut)
@@ -424,14 +424,14 @@ func fitApproaches(shape: NodeShape!, arms: Array<RoadArm>&, approaches: Array<A
 func roundCorners(shape: NodeShape!, arms: Array<RoadArm>&, approaches: Array<Approach>&, wishes: NodeWishes&): Bool {
     var faces: Array<ArmFace> = []
     shape.corners.clear()
-    for i: Int in 0..<arms.size {
+    for i in 0..<arms.size {
         shape.arms[i].approach = approaches[i]
         faces.add(faceOf(arms[i], approaches[i], longestCut(arms[i])))
     }
     shape.around = clockwise(faces)
     var cuts: Array<Double> = []
     for arm in arms then cuts.add(leastCut)
-    for i: Int in 0..<arms.size {
+    for i in 0..<arms.size {
         fin from = shape.around[i]
         fin to = shape.around[(i + 1) % arms.size]
         fin a = faces[from].&
@@ -511,7 +511,7 @@ func roundCorners(shape: NodeShape!, arms: Array<RoadArm>&, approaches: Array<Ap
     for corner in shape.corners then if corner.kind == .Side then roomForSide(cuts, arms, faces, corner)
     shape.fill = .Patch
     shape.lean = leanOf(arms, faces)
-    for i: Int in 0..<arms.size {
+    for i in 0..<arms.size {
         shape.arms[i].cut = min(cuts[i] + patchMargin, longestCut(arms[i]))
         shape.arms[i].flat = shape.arms[i].cut + flatBeyond
     }
@@ -588,7 +588,7 @@ func leanOf(arms: Array<RoadArm>&, faces: Array<ArmFace>&): PlanPoint {
     var first = -1
     var second = -1
     var best: Double = 0.6
-    for i: Int in 0..<arms.size then for k: Int in i + 1..<arms.size {
+    for i in 0..<arms.size then for k: Int in i + 1..<arms.size {
         fin turn = turnFrom(faces[i].track, faces[k].track, kindLook)
         // The wider and the faster road says how it lies.
         fin off = absValue(turn - 3.141592653589793) - min(arms[i].speed, arms[k].speed) * 0.01 -
@@ -602,7 +602,7 @@ func leanOf(arms: Array<RoadArm>&, faces: Array<ArmFace>&): PlanPoint {
     fin along = faces[first].track.ways[0].minus(faces[second].track.ways[0]).unit
     fin main = leanAlong(arms[first], arms[second], mostLean)
     var across: Double = 0.0
-    for i: Int in 0..<arms.size then for k: Int in i + 1..<arms.size {
+    for i in 0..<arms.size then for k: Int in i + 1..<arms.size {
         if i == first || i == second || k == first || k == second || across != 0.0 then continue
         fin way = faces[i].track.ways[0].minus(faces[k].track.ways[0]).unit
         if absValue(turnFrom(faces[i].track, faces[k].track, kindLook) - 3.141592653589793) > 0.6 ||
@@ -626,7 +626,7 @@ func clockwise(faces: Array<ArmFace>&): Array<Int> {
     // Two that leave the same way part farther out.
     var look = kindLook
     for face in faces then look = min(look, face.track.length)
-    for i: Int in 0..<faces.size {
+    for i in 0..<faces.size {
         fin turn = if i == 0 then -1.0 else turnFrom(faces[0].track, faces[i].track, look)
         var at = order.size
         while at > 0 && turns[at - 1] > turn then at--
@@ -647,14 +647,14 @@ func plainPatch(shape: NodeShape!, arms: Array<RoadArm>&) {
     shape.corners = []
     shape.lean = .()
     var cuts: Array<Double> = .[arms.size]
-    for i: Int in 0..<arms.size {
+    for i in 0..<arms.size {
         fin here = shape.around[i]
         fin next = shape.around[(i + 1) % arms.size]
         fin meet = edgesMeet(arms[here], arms[next])
         cuts[here] = max(cuts[here], meet.x)
         cuts[next] = max(cuts[next], meet.z)
     }
-    for i: Int in 0..<arms.size {
+    for i in 0..<arms.size {
         shape.arms[i].approach = .()
         shape.arms[i].cut = min(max(cuts[i] + patchMargin, leastCut), longestCut(arms[i]))
         shape.arms[i].sunk = true
@@ -682,7 +682,7 @@ func joinTwo(shape: NodeShape!, arms: Array<RoadArm>&) {
     fin bend = if turn < straightOnTurn then 0.0 else tan(min(turn, 2.8) * 0.5) * (wide + bendRoom)
     fin taper = if same then 0.0
         else taperLength(goesAside(before, arms[1].strips), max(arms[0].speed, arms[1].speed)) * 0.5
-    for i: Int in 0..1 then shape.arms[i].cut = min(max(max(bend, taper), 1.0), longestCut(arms[i]))
+    for i in 0..1 then shape.arms[i].cut = min(max(max(bend, taper), 1.0), longestCut(arms[i]))
 }
 
 /** How long a road takes to move what is on it by [aside] metres, for whoever goes at [speed]. */
@@ -695,7 +695,7 @@ func taperLength(aside: Double, speed: Double): Double =
 func goesAside(first: Array<RoadStrip>&, last: Array<RoadStrip>&): Double {
     fin section = goingOver(first, last, 0.0, 0.0)
     var most: Double = 0.0
-    for i: Int in 0..<section.points then most = max(most, absValue(section.asideLast[i] - section.asideFirst[i]))
+    for i in 0..<section.points then most = max(most, absValue(section.asideLast[i] - section.asideFirst[i]))
     return most
 }
 
@@ -764,17 +764,17 @@ func solveHeights(length: Double, start: HeightEnd, end: HeightEnd, land: Array<
     var solved: RoadHeights = .(length / (last as Double), looseHeights(length, start.height, end.height, land, form))
     if start.grade != anyGrade && start.level == 0.0 && count > 2 {
         fin off = start.grade * solved.step - (solved.heights[1] - solved.heights[0])
-        for i: Int in 1..<last then solved.heights[i] += off * gradeWeight(i, solved.step, length)
+        for i in 1..<last then solved.heights[i] += off * gradeWeight(i, solved.step, length)
     }
     if end.grade != anyGrade && end.level == 0.0 && count > 2 {
         fin off = (solved.heights[last] - solved.heights[last - 1]) - end.grade * solved.step
-        for i: Int in 1..<last then solved.heights[last - i] += off * gradeWeight(i, solved.step, length)
+        for i in 1..<last then solved.heights[last - i] += off * gradeWeight(i, solved.step, length)
     }
     // Between two even parts there is a stretch to go from the one to the other, however short the road is.
     fin even = start.level + end.level
     fin room = if even > length * mostEven then length * mostEven / even else 1.0
     fin ease = min(levelEase, length - even * room)
-    for i: Int in 0..<count {
+    for i in 0..<count {
         fin along = solved.step * (i as Double)
         if start.level > 0.0 then solved.heights[i] = eased(solved.heights[i], start, along, room, ease)
         if end.level > 0.0 then solved.heights[i] = eased(solved.heights[i], end, length - along, room, ease)
@@ -808,7 +808,7 @@ func looseHeights(length: Double, start: Double, end: Double, land: Array<Double
     fin even: Array<Double> = if follows then evened(evened(land)) else .[count + beyondEnds * 2]
     fin first = start - even[beyondEnds]
     fin last = end - even[beyondEnds + count - 1]
-    for i: Int in 0..<count {
+    for i in 0..<count {
         fin part: Double = (i as Double) / ((count - 1) as Double)
         heights.add(even[beyondEnds + i] + first + (last - first) * part)
     }
@@ -837,7 +837,7 @@ func eased(height: Double, end: HeightEnd, away: Double, room: Double, ease: Dou
 /** Each of [values] with something of the two on either side. */
 func evened(values: Array<Double>&): Array<Double> {
     var even: Array<Double> = []
-    for i: Int in 0..<values.size {
+    for i in 0..<values.size {
         var sum: Double = 0.0
         var weights: Double = 0.0
         for off: Int in -2..2 {
@@ -877,7 +877,7 @@ impl RoadHeights {
     /** Its steepest part, in metres of height for each metre. */
     prop &.steepest: Double {
         var most: Double = 0.0
-        for i: Int in 1..<self.heights.size
+        for i in 1..<self.heights.size
             then most = max(most, absValue(self.heights[i] - self.heights[i - 1]) / max(self.step, 0.001))
         return most
     }
@@ -889,7 +889,7 @@ impl RoadHeights {
  */
 func heightsFrom(heights: Array<Double>&, holds: Array<Double>&, length: Double): RoadHeights {
     var read: RoadHeights = .()
-    for i: Int in 0..<heights.size {
+    for i in 0..<heights.size {
         read.heights.add(settled(heights[i]))
         read.holds.add(if i < holds.size then ((round(holds[i]) as Int) as? RoadHold) ?? .Ground else .Ground)
     }
@@ -1010,7 +1010,7 @@ test "whatever the angles are, the corners fit between the arms" {
     var plain = street.clone()
     plain.strips = [RoadStrip(.Lane, 2.4, .Backward), RoadStrip(.Lane, 2.4, .Forward)]
     var wide = street.clone()
-    for i: Int in 0..2 then wide.strips.insert(3, RoadStrip(.Lane, 3.5, .Backward))
+    for i in 0..2 then wide.strips.insert(3, RoadStrip(.Lane, 3.5, .Backward))
     fin types = [street.clone(), take plain, take wide]
     var solved = 0
     for one: Int in 2..34 then for two: Int in one + 2..34 {
@@ -1044,7 +1044,7 @@ test "a node leans as its streets rise" {
 
 test "a road follows the land evenly, begins and ends where it should, and is a bridge over a valley" {
     var land: Array<Double> = []
-    for i: Int in 0..<(heightPlaces(160.0) + 8) {
+    for i in 0..<(heightPlaces(160.0) + 8) {
         fin along = ((i - 4) as Double) * 8.0
         land.add(10.0 + along * 0.02 + (if i % 2 == 0 then 0.3 else -0.3) - (if i > 12 && i < 17 then 20.0 else 0.0))
     }
@@ -1070,7 +1070,7 @@ test "a road begins and ends with the grade that is asked for" {
 }
 
 test "what is written and read again is the same" {
-    for i: Int in 0..<200 {
+    for i in 0..<200 {
         fin value: Double = ((i * 7919 % 1000) as Double) * 0.37719 - 150.0
         // As a scene writes a number.
         fin again = strParseReal(formatDecimal(value, 6)) catch 0.0

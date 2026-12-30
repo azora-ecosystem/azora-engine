@@ -253,15 +253,15 @@ impl StreetLine {
         // Counted from its node, and not from where it begins: with another node at an end the rest of it stays, and
         // so does the land under it.
         fin first = floor(inner / longestStretch) as Int
-        for i: Int in first..(ceil(outer / longestStretch) as Int) {
+        for i in first..(ceil(outer / longestStretch) as Int) {
             fin along = (i as Double) * longestStretch
             if along > inner + shortestStretch && along < outer - shortestStretch then marks.add(along)
         }
         marks.add(outer)
         if sunkLast then marks.add(self.to)
         var stations: Array<RoadStation> = [self.stationAt(self.from)]
-        for i: Int in 1..<marks.size then self.fill(stations[stations.size - 1], self.stationAt(marks[i]), 6, stations)
-        for i: Int in 0..<stations.size {
+        for i in 1..<marks.size then self.fill(stations[stations.size - 1], self.stationAt(marks[i]), 6, stations)
+        for i in 0..<stations.size {
             fin along = stations[i].along
             if sunkFirst && along < ramp then stations[i].sunk = 1.0 - along / ramp
             if sunkLast && long - along < ramp then stations[i].sunk = 1.0 - (long - along) / ramp
@@ -353,7 +353,7 @@ func stretchesOf(segment: NetSegment&, type: RoadType&): Array<StreetStretch> {
 func streetPieces(net: RoadNet&, segment: NetSegment&, type: RoadType&): Array<PavedPiece> {
     fin stretches = stretchesOf(segment, type)
     var pieces: Array<PavedPiece> = []
-    for i: Int in 0..<stretches.size {
+    for i in 0..<stretches.size {
         fin stretch = stretches[i].&
         fin first = i == 0
         fin last = i == stretches.size - 1
@@ -391,7 +391,7 @@ func stationsAlong(
     stretches: Array<StreetStretch>&
 ): Array<Array<RoadStation>> {
     var all: Array<Array<RoadStation>> = []
-    for i: Int in 0..<stretches.size then all.add(streetLine(segment, type, stretches[i]).stations(
+    for i in 0..<stretches.size then all.add(streetLine(segment, type, stretches[i]).stations(
         i == 0 && segment.first.sunk, i == stretches.size - 1 && segment.last.sunk))
     return take all
 }
@@ -423,7 +423,7 @@ func streetLine(segment: NetSegment&, type: RoadType&, stretch: StreetStretch&):
     line.from = stretch.from
     line.to = stretch.to
     fin section = stretch.section.&
-    for i: Int in 0..<section.points {
+    for i in 0..<section.points {
         line.half = max(line.half, max(absValue(section.asideFirst[i]), absValue(section.asideLast[i])))
         line.shift = max(line.shift, absValue(section.asideLast[i] - section.asideFirst[i]))
     }
@@ -527,7 +527,7 @@ func bendPiece(piece: PavedPiece!, first: ArmEnd&, last: ArmEnd&) {
     // Heights that go on as both streets do.
     fin places = max(ceil(line.to) as Int, 4)
     line.heights.step = line.to / (places as Double)
-    for i: Int in 0..places {
+    for i in 0..places {
         fin t: Double = (i as Double) / (places as Double)
         fin rest = 1.0 - t
         line.heights.heights.add(first.height * (1.0 + 2.0 * t) * rest * rest - first.rise * line.to * t * rest * rest +
@@ -574,7 +574,7 @@ func patchPiece(piece: PavedPiece!, node: NetNode&, ends: Array<ArmEnd>&) {
         fin left = end.height + section.height(0, 0.0, 1.0)
         fin tilt = (section.height(outer, 0.0, 1.0) - section.height(0, 0.0, 1.0)) /
             max(section.aside(outer, 0.0) - section.aside(0, 0.0), 0.001)
-        for i: Int in 0..<section.points {
+        for i in 0..<section.points {
             fin aside = section.aside(i, 0.0)
             fin lean: Double = if aside < 0.0 then -end.fall else end.fall
             piece.rim.add(RimPoint(end.place.x + right.x * aside, end.height + section.height(i, 0.0, 1.0),
@@ -598,7 +598,7 @@ func patchPiece(piece: PavedPiece!, node: NetNode&, ends: Array<ArmEnd>&) {
         }
     }
     // And under the corners between them.
-    for i: Int in 0..<piece.rim.size {
+    for i in 0..<piece.rim.size {
         fin a = piece.rim[i]
         fin b = piece.rim[(i + 1) % piece.rim.size]
         fin over: PlanPoint = .(b.x - a.x, b.z - a.z)
@@ -614,7 +614,7 @@ func patchPiece(piece: PavedPiece!, node: NetNode&, ends: Array<ArmEnd>&) {
 func closePiece(piece: PavedPiece!) {
     var print: Fingerprint = .(piece.id)
     print.addInt(piece.kind.value)
-    for i: Int in 0..<piece.stations.size {
+    for i in 0..<piece.stations.size {
         fin at = piece.stations[i]
         for value in [at.x, at.y, at.z, at.rightX, at.rightZ, at.along, at.sunk, at.part, at.tilt]
             then print.addReal(value)
@@ -680,7 +680,7 @@ func addTile(tiles: Array<Long>!, key: Long) {
 
 func sectionPrint(section: CrossSection&): Long {
     var print: Fingerprint = .()
-    for i: Int in 0..<section.points {
+    for i in 0..<section.points {
         for value in [section.asideFirst[i], section.asideLast[i], section.raiseFirst[i], section.raiseLast[i]]
             then print.addReal(value)
         if i + 1 < section.points {
@@ -744,7 +744,7 @@ pack BuiltTile {
 func boxTile(tile: BuiltTile!) {
     var low: Array<Double> = [1.0e30, 1.0e30, 1.0e30]
     var high: Array<Double> = [-1.0e30, -1.0e30, -1.0e30]
-    for mesh in tile.meshes then for i: Int in 0..<mesh.count then for axis: Int in 0..2 {
+    for mesh in tile.meshes then for i in 0..<mesh.count then for axis: Int in 0..2 {
         fin at = azPeekF32(mesh.data, (i as Long) * 24 + ((axis * 4) as Long))
         if at < low[axis] then low[axis] = at
         if at > high[axis] then high[axis] = at
@@ -795,7 +795,7 @@ impl TileJob {
 
 func byId(pieces: Array<SyncShared<PavedPiece>>&): Array<Int> {
     var order: Array<Int> = []
-    for i: Int in 0..<pieces.size {
+    for i in 0..<pieces.size {
         var at = order.size
         while at > 0 && pieces[order[at - 1]].get.id > pieces[i].get.id then at--
         order.insert(at, i)
@@ -836,7 +836,7 @@ func skinNormal(piece: PavedPiece&, k: Int, i: Int): Vec3 {
 func buildStretch(tile: BuiltTile!, piece: PavedPiece&, k: Int) {
     fin section = piece.section.&
     fin first = tile.sheet.triangles.size
-    for i: Int in 0..<section.points - 1 {
+    for i in 0..<section.points - 1 {
         fin surface = section.surfaces[i]
         fin a = skinAt(piece, k - 1, i)
         fin b = skinAt(piece, k - 1, i + 1)
@@ -891,7 +891,7 @@ func skirt(tile: BuiltTile!, a: Vec3, b: Vec3, surface: Int) {
 
 /** Closes the pavement at station [k], where it ends; [last] where it ends and does not begin. */
 func closeEnd(tile: BuiltTile!, piece: PavedPiece&, k: Int, last: Bool) {
-    for i: Int in 0..<piece.section.points - 1 {
+    for i in 0..<piece.section.points - 1 {
         fin a = skinAt(piece, k, i)
         fin b = skinAt(piece, k, i + 1)
         fin surface = piece.section.surfaces[i].value
@@ -996,7 +996,7 @@ func buildPatch(tile: BuiltTile!, piece: PavedPiece&) {
         return
     }
     fin middle: SkinPoint = .(piece.middle.clone(), .(0.0, 1.0, 0.0))
-    for i: Int in 0..<piece.rim.size {
+    for i in 0..<piece.rim.size {
         fin a = piece.rim[i]
         fin b = piece.rim[(i + 1) % piece.rim.size]
         pave(tile, piece.surface, middle, rimPoint(b), rimPoint(a))
@@ -1014,7 +1014,7 @@ func layJunction(tile: BuiltTile!, plan: JunctionPlan&) {
         then pave(tile, skin.surfaces[t], skin.points[t * 3], skin.points[t * 3 + 1], skin.points[t * 3 + 2])
     for line in linesThrough(plan) then layAcross(tile, line, first)
     if plan.held then holdJunction(tile, plan, skin)
-    else for i: Int in 0..<skin.edges.size / 2
+    else for i in 0..<skin.edges.size / 2
         then skirt(tile, skin.edges[i * 2 + 1].clone(), skin.edges[i * 2].clone(), skin.edgeSurfaces[i].value)
     for strip in skin.strips then tile.sheet.strips.add(strip.clone())
 }
@@ -1022,7 +1022,7 @@ func layJunction(tile: BuiltTile!, plan: JunctionPlan&) {
 /** The slab under a junction that is held up, on one pillar, with parapets where no street begins. */
 func holdJunction(tile: BuiltTile!, plan: JunctionPlan&, skin: JunctionSkin&) {
     var faces: Array<DeckFace> = []
-    for i: Int in 0..<skin.edges.size / 2 then rimFaces(faces, skin.edges[i * 2], skin.edges[i * 2 + 1])
+    for i in 0..<skin.edges.size / 2 then rimFaces(faces, skin.edges[i * 2], skin.edges[i * 2 + 1])
     var outline: RaisedOutline = .()
     for at in skin.rim then outline.add(at)
     outline.close()
@@ -1051,7 +1051,7 @@ inline fin slabSpacing: Double = 8.0
 func holdPatch(tile: BuiltTile!, piece: PavedPiece&) {
     var faces: Array<DeckFace> = []
     fin low = raisedBy(piece.middle, -deckDepth)
-    for i: Int in 0..<piece.rim.size {
+    for i in 0..<piece.rim.size {
         fin one = piece.rim[i]
         fin other = piece.rim[(i + 1) % piece.rim.size]
         fin a: Vec3 = .(one.x, one.y, one.z)
@@ -1084,7 +1084,7 @@ func layLines(tile: BuiltTile!, piece: PavedPiece&, k: Int, first: Int) {
     fin end = tile.sheet.triangles.size
     for line in piece.section.lines {
         var points: Array<Vec3> = []
-        for i: Int in from..to then points.add(skinAt(piece, i, line.at))
+        for i in from..to then points.add(skinAt(piece, i, line.at))
         fin border = markLine(points)
         fin a = border.lengths[k - 1 - from]
         fin b = border.lengths[k - from]
@@ -1147,7 +1147,7 @@ func layAcross(tile: BuiltTile!, line: NodeLine&, first: Int) {
     fin count = max(round(whole / (look.dash + look.gap)) as Int, 1)
     fin each = whole / (count as Double)
     fin painted = each * look.dash / (look.dash + look.gap)
-    for i: Int in 0..count {
+    for i in 0..count {
         fin from = max(each * (i as Double) - painted * 0.5, 0.0)
         fin to = min(each * (i as Double) + painted * 0.5, whole)
         layOn(tile, triangles, border, mark, (from + to) * 0.5, 0.0, to - from, look.lineWidth)
@@ -1167,7 +1167,7 @@ func layDashes(tile: BuiltTile!, triangles: Array<Int>&, border: MarkLine&, mark
     fin start = piece.stations[k - 1].along
     fin end = piece.stations[k].along
     fin pace = (b - a) / max(end - start, 0.001)
-    for i: Int in (floor((start - painted) / each) as Int)..(ceil((end + painted) / each) as Int) {
+    for i in (floor((start - painted) / each) as Int)..(ceil((end + painted) / each) as Int) {
         fin middle = each * (i as Double)
         if middle + painted * 0.5 <= start || middle - painted * 0.5 >= end then continue
         layOn(tile, triangles, border, mark, a + (middle - start) * pace, aside, painted * pace, look.lineWidth)
@@ -1265,7 +1265,7 @@ exposed test scope {
     func testCovered(paving: PavedGround&, reach: Double, apart: Double): Double {
         fin across = (reach * 2.0 / apart) as Int
         var hits = 0
-        for i: Int in 0..<across then for k: Int in 0..<across {
+        for i in 0..<across then for k: Int in 0..<across {
             fin x = -reach + ((i as Double) + 0.4142) * apart
             fin z = -reach + ((k as Double) + 0.2718) * apart
             if pavedHeight(paving, x, z).found then hits++
@@ -1310,7 +1310,7 @@ test "a street that climbs from one even part to another is as high as it says a
         .(1.0, 0.0), 0.0, 24.0, 0.0, 3.0, 4.0)
     fin stations = line.stations(false, false)
     var off: Double = 0.0
-    for i: Int in 1..<stations.size then for k: Int in 1..7 {
+    for i in 1..<stations.size then for k: Int in 1..7 {
         fin part: Double = (k as Double) / 8.0
         fin a = stations[i - 1].clone()
         fin b = stations[i].clone()
@@ -1333,7 +1333,7 @@ test "bends, tapers and crossings of any streets have no gaps, and nothing lies 
         keepRoadType(world, "country", country.clone())
         testNode(world, "m", 1.0, 5.0, 2.0)
         fin arms = [2, 4, 5, 2][shape]
-        for i: Int in 0..<arms {
+        for i in 0..<arms {
             fin turn: Double = when shape {
                 0 then (i as Double) * 1.9
                 1 then (i as Double) * 1.5 + 0.2 * ((i % 2) as Double)
@@ -1368,7 +1368,7 @@ test "a square is the same in any order, and its pieces are the whole" {
     var world = testCrossing()
     fin pieces = testPieces(world)
     var turned: Array<SyncShared<PavedPiece>> = []
-    for i: Int in 0..<pieces.size then turned.add(pieces[pieces.size - 1 - i].clone())
+    for i in 0..<pieces.size then turned.add(pieces[pieces.size - 1 - i].clone())
     var one: Long = 0
     var other: Long = 0
     for tile in testTiles(pieces) then one += tile.sheet.print
@@ -1387,7 +1387,7 @@ test "dashes go on from street to street" {
     var painted: Double = 0.0
     var atJoint: Double = 0.0
     for tile in testTiles(testPieces(world)) {
-        for i: Int in 0..<tile.marks.count / 3 {
+        for i in 0..<tile.marks.count / 3 {
             var x: Array<Double> = []
             var z: Array<Double> = []
             for k: Int in 0..2 {

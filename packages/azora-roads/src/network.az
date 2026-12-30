@@ -66,7 +66,7 @@ inline fin keyLetters: String = "23456789abcdefghjkmnpqrstuvwxyz"
 func roadKey(): String {
     fin letters = stringLength(keyLetters)
     var key = ""
-    for i: Int in 0..<12 {
+    for i in 0..<12 {
         fin at = arc4randomUniform(letters as UInt) as Int
         key += substring(keyLetters, at, at + 1)
     }
@@ -314,7 +314,7 @@ impl RoadNet {
         fin count = storageLength<RoadNode>(store)
         var came: Array<Int> = []
         var gone: Array<NetSeen> = []
-        for i: Int in 0..<count {
+        for i in 0..<count {
             fin entity = storageEntityAt<RoadNode>(store, i)
             fin print = nodePrint(world, entity, store.values[i])
             if i >= self.nodesSeen.size then self.nodesSeen.add(NetSeen(entity))
@@ -351,7 +351,7 @@ impl RoadNet {
             self.nodes[slot] = .(key, keyPrint(key), moved: true)
             self.nodeAt.put(key, slot)
             // Streets that were here before it.
-            for i: Int in 0..<self.segments.size {
+            for i in 0..<self.segments.size {
                 fin segment = self.segments[i].&
                 if segment.holders.size > 0 && (segment.start == key || segment.end == key) then self.tie(i)
             }
@@ -385,7 +385,7 @@ impl RoadNet {
         fin count = storageLength<RoadSegment>(store)
         var came: Array<Int> = []
         var gone: Array<NetSeen> = []
-        for i: Int in 0..<count {
+        for i in 0..<count {
             fin entity = storageEntityAt<RoadSegment>(store, i)
             fin print = segmentPrint(world, entity, store.values[i], formOf(world, entity))
             if i >= self.segmentsSeen.size then self.segmentsSeen.add(NetSeen(entity))
@@ -498,7 +498,7 @@ impl RoadNet {
     }
 
     func !.lookAtTypes(world: World!) {
-        for i: Int in 0..<self.segments.size {
+        for i in 0..<self.segments.size {
             if self.segments[i].holders.size == 0 then continue
             // Read from another folder, it is in another row.
             fin row = roadTypeRow(world, self.segments[i].type)
@@ -560,7 +560,7 @@ func samePlace(a: Vec3&, b: Vec3&): Bool = a.x == b.x && a.y == b.y && a.z == b.
 func sameSpot(a: PlanPoint, b: PlanPoint): Bool = a.x == b.x && a.z == b.z
 
 func dropHolder(holders: Array<Entity>!, entity: Entity) {
-    for i: Int in 0..<holders.size then if holders[i] == entity {
+    for i in 0..<holders.size then if holders[i] == entity {
         holders.removeAt(i)
         return
     }
@@ -572,7 +572,7 @@ func sameProfile(a: RoadProfile&, b: RoadProfile&): Bool = a.print == b.print &&
 
 func sameNumbers(a: Array<Double>&, b: Array<Double>&): Bool {
     if a.size != b.size then return false
-    for i: Int in 0..<a.size then if absValue(a[i] - b[i]) > 0.0000005 then return false
+    for i in 0..<a.size then if absValue(a[i] - b[i]) > 0.0000005 then return false
     return true
 }
 
@@ -630,14 +630,14 @@ pack LandBelow {
 impl RoadNet {
     func !.solve(world: World!): Bool {
         // Whose nodes moved is bent, and whoever bends may end elsewhere at both nodes.
-        for i: Int in 0..<self.nodes.size then if self.nodes[i].moved {
+        for i in 0..<self.nodes.size then if self.nodes[i].moved {
             for arm in self.nodes[i].arms.clone() then self.segments[arm.segment].bent = true
             self.nodes[i].moved = false
             self.nodes[i].reshape = true
         }
         fin next = self.revision + 1
         var touched = false
-        for i: Int in 0..<self.segments.size {
+        for i in 0..<self.segments.size {
             if !self.segments[i].changed && !self.segments[i].bent then continue
             touched = true
             self.bend(i)
@@ -651,7 +651,7 @@ impl RoadNet {
         self.waiting = false
         var below: LandBelow = .()
         var raised = false
-        for i: Int in 0..<self.segments.size then if self.segments[i].check {
+        for i in 0..<self.segments.size then if self.segments[i].check {
             self.segments[i].check = false
             if self.raise(world, i, below) {
                 raised = true
@@ -677,7 +677,7 @@ impl RoadNet {
         while again {
             again = false
             // Those of one or two streets first: whether they take nothing is what the others go by.
-            for many in [false, true] then for i: Int in 0..<self.nodes.size {
+            for many in [false, true] then for i in 0..<self.nodes.size {
                 if !self.nodes[i].reshape || (self.nodes[i].arms.size > 2) != many then continue
                 any = true
                 again = true
@@ -952,7 +952,7 @@ exposed test scope {
 
 test "keys are never the same" {
     var seen: HashMap<String, Int> = .()
-    for i: Int in 0..<2000 {
+    for i in 0..<2000 {
         fin key = roadKey()
         assert stringLength(key) == 12 && !seen.containsKey(key) panic "${key} is not a new key"
         seen.put(key, i)

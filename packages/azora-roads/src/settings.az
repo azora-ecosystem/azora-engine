@@ -96,7 +96,7 @@ func armName(key: String, last: Bool): String = if last then "${key}/end" else "
 
 /** Which of [names] is [name]; -1 for none. */
 func placeIn(names: Array<String>&, name: String): Int {
-    for i: Int in 0..<names.size then if names[i] == name then return i
+    for i in 0..<names.size then if names[i] == name then return i
     return -1
 }
 
@@ -180,13 +180,13 @@ func readSettings(value: SerialValue&): NodeSettings ?! SerializationError {
     var settings: NodeSettings = .(opening: clamp(try realIn(value, "opening", 0.0), 0.0, 60.0),
         closed: try boolIn(value, "closed", false))
     if hasField(value, "corners") then when try serialField(value, "corners") {
-        .Array(items) { for i: Int in 0..<items.size then settings.corners.add(CornerSetting(
+        .Array(items) { for i in 0..<items.size then settings.corners.add(CornerSetting(
             try textIn(items[i], "from", ""), try textIn(items[i], "to", ""),
             try realIn(items[i], "radius", -1.0), try realIn(items[i], "slip", -1.0))) }
         else return .UnexpectedType
     }
     if hasField(value, "arms") then when try serialField(value, "arms") {
-        .Array(items) { for i: Int in 0..<items.size then settings.arms.add(ArmSetting(
+        .Array(items) { for i in 0..<items.size then settings.arms.add(ArmSetting(
             try textIn(items[i], "arm", ""), min(try wholeIn(items[i], "waiting", -1), mostAdded),
             min(try wholeIn(items[i], "turning", -1), mostAdded), min(try wholeIn(items[i], "joining", -1), mostAdded),
             try realIn(items[i], "length", -1.0), try realIn(items[i], "taper", -1.0),
@@ -194,7 +194,7 @@ func readSettings(value: SerialValue&): NodeSettings ?! SerializationError {
         else return .UnexpectedType
     }
     if hasField(value, "links") then when try serialField(value, "links") {
-        .Array(items) { for i: Int in 0..<items.size then settings.links.add(LaneLink(
+        .Array(items) { for i in 0..<items.size then settings.links.add(LaneLink(
             try textIn(items[i], "from", ""), try wholeIn(items[i], "fromLane", -1),
             try textIn(items[i], "to", ""), try wholeIn(items[i], "toLane", -1),
             try boolIn(items[i], "allowed", true))) }
@@ -305,18 +305,18 @@ func addLost(lost: Array<String>!, names: Array<String>&, name: String) {
 /** [settings] once the street that was called [was] here is [now]: it was split, mended or turned round. */
 func renamedIn(settings: NodeSettings&, was: String, now: String): NodeSettings {
     var made = settings.clone()
-    for i: Int in 0..<made.corners.size {
+    for i in 0..<made.corners.size {
         var corner = made.corners[i].clone()
         if corner.from == was then corner.from = now
         if corner.to == was then corner.to = now
         made.corners[i] = take corner
     }
-    for i: Int in 0..<made.arms.size then if made.arms[i].arm == was {
+    for i in 0..<made.arms.size then if made.arms[i].arm == was {
         var arm = made.arms[i].clone()
         arm.arm = now
         made.arms[i] = take arm
     }
-    for i: Int in 0..<made.links.size {
+    for i in 0..<made.links.size {
         var link = made.links[i].clone()
         if link.from == was then link.from = now
         if link.to == was then link.to = now
@@ -338,7 +338,7 @@ func withoutArm(settings: NodeSettings&, name: String): NodeSettings {
 /** The two of [arms] that go on into each other and have a median each, the fastest road of all such; or none. */
 func medianThrough(arms: Array<RoadArm>&, turns: NodeTurns&): Array<Int> {
     var best: Array<Int> = []
-    for i: Int in 0..<arms.size {
+    for i in 0..<arms.size {
         fin on = turns.ahead[i]
         if on <= i || turns.ahead[on] != i || !hasMedian(arms[i], .()) || !hasMedian(arms[on], .()) then continue
         if best.size == 0 || arms[i].speed + arms[i].half * 0.01 > arms[best[0]].speed + arms[best[0]].half * 0.01

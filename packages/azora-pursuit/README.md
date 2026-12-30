@@ -19,7 +19,7 @@ func lineUp(world: World!) {
     world.insert(runaway, VehicleSetup(sport: true))
     world.insert(runaway, DrivenVehicle())
     world.insert(runaway, Quarry())
-    for i: Int in 0..<3 {
+    for i in 0..<3 {
         fin car = world.spawn()
         world.insert(car, Transform(translation: .(0.0, 0.5, 20.0 + 9.0 * (i as Double))))
         world.insert(car, VehicleSetup(sport: true))

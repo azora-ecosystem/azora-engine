@@ -49,7 +49,7 @@ func cellFile(layer: String, place: CellPlace): String = "${layer}/${place.colum
 
 /** The place of a draft in [CellDrafts.all]; -1 for none. */
 func draftAt(drafts: CellDrafts&, layer: String, place: CellPlace): Int {
-    for i: Int in 0..<drafts.all.size {
+    for i in 0..<drafts.all.size {
         fin one = drafts.all[i].&
         if one.place.column == place.column && one.place.row == place.row && one.layer == layer then return i
     }
@@ -106,7 +106,7 @@ func readCellPlaces(root: String, folder: String): Array<CellPlace> {
     var places: Array<CellPlace> = []
     fin first = stringLength(indexMark)
     if file.size < first || (file.size - first) % 4 != 0 || !file.matches(0, indexMark) then return []
-    for i: Int in 0..<(file.size - first) / 4
+    for i in 0..<(file.size - first) / 4
         then places.add(CellPlace(file.u16(first + i * 4), file.u16(first + i * 4 + 2)))
     return take places
 }
@@ -116,8 +116,8 @@ func writeCellPlaces(root: String, folder: String, places: Array<CellPlace>&): B
     fin size = (first + places.size * 4) as Long
     fin data = azAlloc(size)
     defer { azFree(data) }
-    for i: Int in 0..<first then azPoke8(data, i as Long, charAt(indexMark, i) as Int)
-    for i: Int in 0..<places.size
+    for i in 0..<first then azPoke8(data, i as Long, charAt(indexMark, i) as Int)
+    for i in 0..<places.size
         then azPoke32(data, (first + i * 4) as Long, places[i].column | (places[i].row << 16))
     return writeBinaryFile("${root}/${folder}/cells.azindex", data, size)
 }
@@ -137,7 +137,7 @@ func saveCellDrafts(world: World!, grid: CellGrid&): Bool {
     if !hasUnsavedCells(world) then return true
     let drafts = editResource<CellDrafts>(world)
     var layers: Array<String> = []
-    for i: Int in 0..<drafts.all.size {
+    for i in 0..<drafts.all.size {
         fin one = drafts.all[i].&
         if one.saved then continue
         if !layers.contains(one.layer) {
@@ -161,7 +161,7 @@ func saveCellDrafts(world: World!, grid: CellGrid&): Bool {
     makeFolders("${grid.root}/${grid.folder}")
     if !writeTextFile("${grid.root}/${grid.folder}/${addedLayers}", list) then return false
     for layer in layers then if !tellWritten(world, grid, layer) then return false
-    for i: Int in 0..<drafts.all.size then drafts.all[i].saved = true
+    for i in 0..<drafts.all.size then drafts.all[i].saved = true
     return true
 }
 

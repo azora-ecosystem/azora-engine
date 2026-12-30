@@ -119,7 +119,7 @@ func armCut(arm: JunctionArm&): ArmCut {
     var cut: ArmCut = .(trackOf(arm.curve, arm.measure, arm.cut), section.clone(),
         if first > 0 then section.ends[first - 1] else 0, section.begins[last])
     fin right = arm.way.right
-    for i: Int in 0..<section.points {
+    for i in 0..<section.points {
         fin aside = section.asideFirst[i]
         cut.points.add(.(arm.place.x + right.x * aside, arm.height + section.height(i, 0.0, 0.0) + arm.tilt * aside,
             arm.place.z + right.z * aside))
@@ -286,7 +286,7 @@ impl JunctionSkin {
         var z: Array<Double> = .[stations * 2]
         // Where a line stands still its stations are one place, which has one normal.
         var names: Array<Int> = .[stations * 2]
-        for i: Int in 0..<stations * 2 {
+        for i in 0..<stations * 2 {
             fin at = (from + i % stations) * lines.grid.lines + line + i / stations
             x[i] = lines.grid.places[at].x
             y[i] = lines.heights[at]
@@ -313,7 +313,7 @@ impl JunctionSkin {
             }
         }
         var points: Array<SkinPoint> = []
-        for i: Int in 0..<stations * 2 {
+        for i in 0..<stations * 2 {
             fin name = names[i]
             fin long = sqrt(upX[name] * upX[name] + upY[name] * upY[name] + upZ[name] * upZ[name])
             points.add(SkinPoint(.(x[i], y[i], z[i]), pavedUnit(upX[name], max(upY[name], long * leastUp), upZ[name])))

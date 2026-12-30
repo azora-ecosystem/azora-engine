@@ -258,7 +258,7 @@ func resolveFragment(input: ResolvePoint, u: @Uniform(0) ResolveU, current: @Tex
     var front = base
     fin outward = full / low
     for j: Int in -1..1 {
-        for i: Int in -1..1 {
+        for i in -1..1 {
             fin at = clamp(base + Int2(i, j), Int2(0), limit)
             fin c = current.read(UInt2(at))
             fin v = Float4(toYCoCg(c.rgb), c.a)
@@ -363,7 +363,7 @@ func photonIrradiance(id: @GlobalInvocationId UInt3, map: @Storage(0) Float, cou
     fin depth = map[a]
     fin radius = map[9]
     var cube: Array<Float3, 6> = []
-    for i: Int in 0..<16 {
+    for i in 0..<16 {
         fin angle = Float(i) * 2.39996323
         fin requested = uv + Float2(cos(angle), sin(angle)) * radius * sqrt((Float(i) + 0.5) / 16.0)
         fin grid = requested / pixel - 0.5

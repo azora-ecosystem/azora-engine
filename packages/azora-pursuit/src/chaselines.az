@@ -146,14 +146,14 @@ pack WayAhead {
 func openWay(place: Vec3&, heading: Vec3&, length: Double): WayAhead {
     var way: WayAhead = .()
     fin steps = ceil(length / linePitch) as Int
-    for i: Int in 0..(steps) then way.points.add(place + heading.scale((i as Double) * linePitch))
+    for i in 0..(steps) then way.points.add(place + heading.scale((i as Double) * linePitch))
     return way
 }
 
 /** The way before who is at [at] of the roads, having come over [came]: straight on where there is a choice. */
 func roadWay(net: LaneGraph&, came: Array<Int>&, at: RoadPlace, place: Vec3&, length: Double): WayAhead {
     var row: Array<Int> = []
-    if !at.against then for i: Int in 0..<(came.size - 1) then row.add(came[i])
+    if !at.against then for i in 0..<(came.size - 1) then row.add(came[i])
     fin on = if at.against then [at.lane] else straightOn(net, at.lane, at.along + length)
     for lane in on then row.add(lane)
     fin road = corridorAlong(net, row, linePitch)
@@ -162,12 +162,12 @@ func roadWay(net: LaneGraph&, came: Array<Int>&, at: RoadPlace, place: Vec3&, le
     fin sign: Double = if at.against then -1.0 else 1.0
     fin left = if at.against then start else road.line.length - start
     fin steps = max(floor(min(left, length) / linePitch) as Int, 0)
-    for i: Int in 0..(steps) then way.points.add(road.line.pointAt(start + sign * (i as Double) * linePitch))
+    for i in 0..(steps) then way.points.add(road.line.pointAt(start + sign * (i as Double) * linePitch))
     if at.against {
         // Beyond where that lane begins nobody knows its way: straight on.
         fin last = way.points[way.points.size - 1].clone()
         fin heading = road.line.directionAt(start - left).scale(-1.0)
-        for i: Int in 1..<max(ceil((length - left) / linePitch) as Int, 1)
+        for i in 1..<max(ceil((length - left) / linePitch) as Int, 1)
         then way.points.add(last + heading.scale((i as Double) * linePitch))
     }
     return way
@@ -216,7 +216,7 @@ impl ChaseLine {
     /** Drops what is behind point [first], and answers how long that was. */
     func !.dropBefore(first: Int): Double {
         var length: Double = 0.0
-        for i: Int in 0..<first {
+        for i in 0..<first {
             length += self.between(0, 1)
             self.x.remove(0)
             self.y.remove(0)
@@ -271,7 +271,7 @@ impl ChaseLine {
                 self.dropped = -1.0
             }
         }
-        for i: Int in 0..<(self.x.size - 1) {
+        for i in 0..<(self.x.size - 1) {
             if self.awayFrom(i, place.x, place.z) < linePitch * 1.2 && absValue(self.y[i] - place.y) < 3.0 {
                 self.dropAfter(i)
                 break
@@ -285,7 +285,7 @@ impl ChaseLine {
         self.half.add(half)
         self.own.add(own)
         var length: Double = 0.0
-        for i: Int in 1..<self.x.size then length += self.between(i - 1, i)
+        for i in 1..<self.x.size then length += self.between(i - 1, i)
         var spare = 0
         while length > lineBehind {
             length -= self.between(spare, spare + 1)
@@ -370,18 +370,18 @@ func routeOver(
 ): Route {
     var points: Array<Vec3> = []
     var asides: Array<Double> = []
-    for i: Int in 0..<line.x.size {
+    for i in 0..<line.x.size {
         points.add(.(line.x[i], line.y[i], line.z[i]))
         asides.add(line.own[i])
     }
     line.along = 0.0
-    for i: Int in 1..<points.size then line.along += points[i].distanceTo(points[i - 1])
+    for i in 1..<points.size then line.along += points[i].distanceTo(points[i - 1])
     if points[points.size - 1].distanceTo(here) >= linePitch * 0.5 {
         line.along += points[points.size - 1].distanceTo(here)
         points.add(here.clone())
         asides.add(own)
     }
-    for i: Int in 1..<way.points.size {
+    for i in 1..<way.points.size {
         fin away = (i as Double) * linePitch
         points.add(way.points[i] + over.scale(max(1.0 - away / fade, 0.0)))
         asides.add(own * max(1.0 - away / 40.0, 0.0))
@@ -400,7 +400,7 @@ func valuesAlong(points: Array<Vec3>&, values: Array<Double>&, line: TrackLine&)
     var after = 1
     var before: Double = 0.0
     var next = points[1].distanceTo(points[0])
-    for i: Int in 0..<line.x.size {
+    for i in 0..<line.x.size {
         fin along = (i as Double) * line.spacing
         while after < points.size - 1 && next < along {
             after++
@@ -418,9 +418,9 @@ func calmed(values: Array<Double>, most: Double): Array<Double> {
     var calm = take values
     for round: Int in 0..<3 {
         fin rough = calm.clone()
-        for i: Int in 1..<(calm.size - 1) then calm[i] = (rough[i - 1] + rough[i] * 2.0 + rough[i + 1]) * 0.25
+        for i in 1..<(calm.size - 1) then calm[i] = (rough[i - 1] + rough[i] * 2.0 + rough[i + 1]) * 0.25
     }
-    for i: Int in 0..<calm.size then calm[i] = clamp(calm[i], -most, most)
+    for i in 0..<calm.size then calm[i] = clamp(calm[i], -most, most)
     return calm
 }
 
@@ -498,7 +498,7 @@ test scope {
 
     func testRun(net: LaneGraph&, places: Array<Double>): TestRun {
         var run: TestRun = .()
-        for i: Int in 1..<(places.size / 2) {
+        for i in 1..<(places.size / 2) {
             fin from: Vec3 = .(places[i * 2 - 2], 0.5, places[i * 2 - 1])
             fin to: Vec3 = .(places[i * 2], 0.5, places[i * 2 + 1])
             fin steps = max(from.distanceTo(to) / 2.5, 1.0) as Int
@@ -522,7 +522,7 @@ test "on a road the line is its middle, however the quarry drives on it" {
     fin net = testStreet(5.25, 1.75)
     fin run = testRun(net, [2.0, -20.0, 2.0, -100.0, -2.0, -160.0, -2.0, -260.0])
     let line = run.route.line.&
-    for i: Int in 0..<line.x.size then assert absValue(line.x[i]) < 0.01 panic "${line.x[i]} at ${line.z[i]}"
+    for i in 0..<line.x.size then assert absValue(line.x[i]) < 0.01 panic "${line.x[i]} at ${line.z[i]}"
     assert line.length > 300.0 && run.jump < 0.01 panic "behind it and before it: ${line.length} m"
     assert absValue(line.pointAt(run.line.along).z + 257.5) < 0.6 panic "there: ${line.pointAt(run.line.along).z}"
     assert absValue(run.line.aside + 2.0) < 0.01 && absValue(run.route.left - 2.2) < 0.01 panic "${run.route.left}"
@@ -541,7 +541,7 @@ test "off the road it is the trail, and it goes over without a jump" {
     assert trail.distance < 0.5 panic "over the field: ${trail.distance} m from the trail"
     assert leaves.route.line.nearest(.(0.0, 0.0, -60.0)).distance < 0.1 panic "and the road before it"
     assert leaves.jump < 0.6 && run.jump < 0.6 panic "jumps ${leaves.jump} and ${run.jump} m"
-    for i: Int in 0..<line.bend.size then assert absValue(line.bend[i]) < 0.12 panic "a kink: ${line.bend[i]}"
+    for i in 0..<line.bend.size then assert absValue(line.bend[i]) < 0.12 panic "a kink: ${line.bend[i]}"
     assert absValue(line.pointAt(run.line.along + 60.0).x) < 0.1 panic "back in the middle of the road"
 }
 
@@ -552,7 +552,7 @@ test "who turns around leaves a line that goes the other way, and circles are le
     assert back.directionAt(turned.line.along).z > 0.9 panic "the other way"
     assert back.pointAt(turned.line.along + 50.0).z > -110.0 panic "before it now"
     var places: Array<Double> = []
-    for i: Int in 0..<48 {
+    for i in 0..<48 {
         fin turn = (i as Double) * 0.5236
         places.add(500.0 + 9.0 * sin(turn))
         places.add(9.0 * cos(turn))

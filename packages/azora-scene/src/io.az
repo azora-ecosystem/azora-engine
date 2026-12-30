@@ -116,7 +116,7 @@ func azonMember(members: String, name: String, value: String): String {
 /** [values] as an AZON array, to the sixth decimal. */
 func realsAzon(values: Array<Double>&): String {
     var text = "["
-    for i: Int in 0..<values.size then text += if i == 0 then formatDecimal(values[i], 6)
+    for i in 0..<values.size then text += if i == 0 then formatDecimal(values[i], 6)
         else ", ${formatDecimal(values[i], 6)}"
     return text + "]"
 }
@@ -205,7 +205,7 @@ func writeScene(world: World!): String {
 /** The text of a scene that has [records], each an entity's AZON object, one on a line. */
 func sceneText(records: Array<String>&): String {
     var text = "{\"format\": \"azora-scene\", \"version\": 2, \"entities\": [\n    "
-    for i: Int in 0..<records.size then text += if i == 0 then records[i] else ",\n    ${records[i]}"
+    for i in 0..<records.size then text += if i == 0 then records[i] else ",\n    ${records[i]}"
     return text + "\n]}\n"
 }
 
@@ -213,7 +213,7 @@ func sceneText(records: Array<String>&): String {
 
 /** The position of member [name] in [fields], or -1. */
 func memberIndex(fields: List<SerialField>&, name: String): Int {
-    for i: Int in 0..<fields.size {
+    for i in 0..<fields.size {
         if fields[i].name == name then return i
     }
     return -1
@@ -226,7 +226,7 @@ func serialNumberOr(value: SerialValue&, fallback: Double): Double = serialAsRea
 func serialReals(value: SerialValue&): Array<Double> {
     var numbers: Array<Double> = []
     when value {
-        .Array(elements) { for i: Int in 0..<elements.size then numbers.add(serialNumberOr(elements[i], 0.0)) }
+        .Array(elements) { for i in 0..<elements.size then numbers.add(serialNumberOr(elements[i], 0.0)) }
         else { }
     }
     return take numbers

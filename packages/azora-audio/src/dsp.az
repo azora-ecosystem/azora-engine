@@ -48,7 +48,7 @@ func dspAbs(value: Double): Double = if value < 0.0 then -value else value
 /** The largest magnitude among the first [count] samples. */
 func peak(buffer: Long, count: Int): Double {
     var top: Double = 0.0
-    for i: Int in 0..<count {
+    for i in 0..<count {
         fin x = dspAbs(sample(buffer, i))
         if x > top then top = x
     }
@@ -58,7 +58,7 @@ func peak(buffer: Long, count: Int): Double {
 /** The largest step between neighbouring samples: a click shows up here. */
 func peakDelta(buffer: Long, count: Int): Double {
     var top: Double = 0.0
-    for i: Int in 1..<count {
+    for i in 1..<count {
         fin step = dspAbs(sample(buffer, i) - sample(buffer, i - 1))
         if step > top then top = step
     }
@@ -68,7 +68,7 @@ func peakDelta(buffer: Long, count: Int): Double {
 func rms(buffer: Long, count: Int): Double {
     if count <= 0 then return 0.0
     var sum: Double = 0.0
-    for i: Int in 0..<count {
+    for i in 0..<count {
         fin x = sample(buffer, i)
         sum += x * x
     }
@@ -78,7 +78,7 @@ func rms(buffer: Long, count: Int): Double {
 /** Writes the 44-byte header of a 16-bit stereo PCM WAV holding [frames] frames at the start of [bytes]. */
 func waveHeader(bytes: Long, frames: Int, rate: Int) {
     fin tags = "RIFFWAVEfmt data"
-    for i: Int in 0..<16 {
+    for i in 0..<16 {
         fin at = if i < 4 then i else if i < 12 then i + 4 else i + 24
         azPoke8(bytes, at as Long, ord(charAt(tags, i)))
     }
@@ -111,7 +111,7 @@ func writeWave(path: String, stereo: Long, frames: Int, rate: Int): Bool {
     fin bytes = azAlloc((frames * 4 + 44) as Long)
     if bytes == 0 then return false
     waveHeader(bytes, frames, rate)
-    for i: Int in 0..<frames * 2 then pokeSample16(bytes, (44 + i * 2) as Long, sample(stereo, i))
+    for i in 0..<frames * 2 then pokeSample16(bytes, (44 + i * 2) as Long, sample(stereo, i))
     fin written = saveBytes(bytes, frames * 4 + 44, path)
     azFree(bytes)
     return written

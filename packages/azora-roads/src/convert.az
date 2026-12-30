@@ -61,12 +61,12 @@ func typeOf(road: SplineRoad&): RoadType {
     fin shoulder = max(roadLimit(road.shoulder, 0.0, 5.0), if road.markings then leastShoulder else 0.0)
     var strips: Array<RoadStrip> = []
     if shoulder > 0.0 then strips.add(RoadStrip(.Shoulder, shoulder, line: edge, lineWidth: 0.13))
-    for i: Int in 0..<reverse {
+    for i in 0..<reverse {
         fin middle = i + 1 == reverse
         strips.add(RoadStrip(.Lane, width, .Backward, line: if middle && forward == 0 then edge else between,
             lineWidth: 0.13, paint: if middle && forward > 0 && road.yellowCenterline then .Yellow else .White))
     }
-    for i: Int in 0..<forward
+    for i in 0..<forward
         then strips.add(RoadStrip(.Lane, width, .Forward, line: if i + 1 == forward then edge else between,
         lineWidth: 0.13))
     if shoulder > 0.0 then strips.add(RoadStrip(.Shoulder, shoulder))
@@ -80,7 +80,7 @@ func typeOf(road: SplineRoad&): RoadType {
 func convertedPath(type: RoadType&): String {
     var rest = typePrint(type)
     var name = ""
-    for i: Int in 0..<6 {
+    for i in 0..<6 {
         fin letter = ((rest % 31 + 31) % 31) as Int
         name += substring(keyLetters, letter, letter + 1)
         rest /= 31
@@ -157,7 +157,7 @@ func fitRounds(world: World!, sketch: RoadSketch!, rounds: Array<ConvertedRound>
 
 /** Which of [rounds] [at] is in, or within [reach] of its edge; -1 for none. */
 func roundAt(at: Vec3&, rounds: Array<ConvertedRound>&, reach: Double): Int {
-    for i: Int in 0..<rounds.size {
+    for i in 0..<rounds.size {
         fin middle = rounds[i].middle.&
         if roadHorizontal(at, middle) < rounds[i].radius + reach && absValue(at.y - middle.y) < headroom then return i
     }
@@ -188,7 +188,7 @@ func betweenRounds(line: Array<Vec3>&, rounds: Array<ConvertedRound>&): Array<Li
     var parts: Array<LinePart> = []
     var part: LinePart = .()
     var inside = -1
-    for i: Int in 0..<line.size {
+    for i in 0..<line.size {
         fin now = roundAt(line[i], rounds, if i == 0 || i + 1 == line.size then rimReach else 0.0)
         if now < 0 then part.line.add(line[i].clone())
         else if now != inside {
@@ -235,7 +235,7 @@ func convertRoad(world: World!, sketch: RoadSketch!, road: Entity, type: String,
         if p == 0 then first = here
         var cuts: Array<Int> = [0]
         cutLine(world, part.line, 0, part.line.size - 1, form, rounds, cuts)
-        for i: Int in 1..<cuts.size {
+        for i in 1..<cuts.size {
             fin at = part.line[cuts[i]].clone()
             fin node = if i + 1 < cuts.size then sketch.addNode(at) else if part.last >= 0 then part.last
                 else if closed then first else sketch.nodeFor(world, convertedEnd(sketch, at, half))
@@ -283,7 +283,7 @@ func lineWay(line: Array<Vec3>&, at: Int): PlanPoint =
 /** The curve through [line] from its place [first] to [last]. */
 func pieceOf(line: Array<Vec3>&, first: Int, last: Int): RoadCurve {
     var part: Array<PlanPoint> = []
-    for i: Int in first..last then part.add(inPlan(line[i]))
+    for i in first..last then part.add(inPlan(line[i]))
     if part.size == 2 then return straightCurve(part[0], part[1])
     return fitCurve(part, lineWay(line, first), lineWay(line, last).scaled(-1.0))
 }
@@ -312,7 +312,7 @@ func cutLine(
     fin heights = solveHeights(measure.length, .(line[first].y), .(line[last].y), land, form)
     var worst = first + 1
     var most: Double = 0.0
-    for i: Int in first + 1..<last {
+    for i in first + 1..<last {
         fin there = curve.nearest(inPlan(line[i]))
         fin rise = absValue(heights.heightAt(curve.distanceTo(measure, there.part)) - line[i].y)
         // As a part of what is allowed, so that beside and above are weighed alike.
@@ -349,7 +349,7 @@ test scope {
         fin road = world.spawn()
         storageInsert<Transform>(ensureStorage<Transform>(world), road, .())
         storageInsert<SplineRoad>(ensureStorage<SplineRoad>(world), road, take style)
-        for i: Int in 0..<places.size / 3 {
+        for i in 0..<places.size / 3 {
             fin point = world.spawn()
             storageInsert<Transform>(ensureStorage<Transform>(world), point,
                 .(Vec3(places[i * 3], places[i * 3 + 1], places[i * 3 + 2])))
@@ -391,7 +391,7 @@ test "a road becomes streets that lie where it was, as high as it was" {
         }
         assert away < convertedBeside * 1.5 && rise < convertedRise * 1.5 panic "${away} m beside it, ${rise} m above"
     }
-    for i: Int in 1..<made.streets.size
+    for i in 1..<made.streets.size
         then assert sketch.goesOnFrom(made.streets[i], sketch.streets[made.streets[i]].start) ==
             made.streets[i - 1] panic
         "it has a corner before piece ${i}"

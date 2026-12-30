@@ -184,7 +184,7 @@ func lnGamma(x: Double): Double {
         -176.61502916214059, 12.507343278686905, -0.13857109526572012, 9.9843695780195716e-6, 1.5056327351493116e-7]
     fin z = x - 1.0
     var sum = c[0]
-    for i: Int in 1..<9 then sum += c[i] / (z + (i as Double))
+    for i in 1..<9 then sum += c[i] / (z + (i as Double))
     fin t = z + 7.5
     return 0.9189385332046727 + (z + 0.5) * log(t) - t + log(sum)
 }
@@ -410,7 +410,7 @@ func seaTiles(state: SeaState&): Array<WaveTile> {
 /** The significant wave height of [tile] (4 σ of its height field), in metres. */
 func tileSignificantHeight(tile: WaveTile&): Double {
     var variance: Double = 0.0
-    for i: Int in 0..<(tile.size * tile.size) {
+    for i in 0..<(tile.size * tile.size) {
         fin a = tile.amplitudes[i * 4]
         fin b = tile.amplitudes[i * 4 + 1]
         // |ĥ|² = |h0|² + |h0(-k)|² on average: each h0 counted once for itself and once as a mirror.
@@ -459,7 +459,7 @@ func surfSource(state: SeaState&, tiles: Array<WaveTile>&): SurfSource {
 func waveFft(re: Array<Double>!, im: Array<Double>!, start: Int, stride: Int, count: Int, inverse: Bool) {
     // Bit-reversed order.
     var j = 0
-    for i: Int in 0..<(count - 1) {
+    for i in 0..<(count - 1) {
         if i < j {
             fin a = start + i * stride
             fin b = start + j * stride
@@ -758,7 +758,7 @@ func waveHeightAt(waves: CpuWaves!, x: Double, z: Double, time: Double, large: D
     fin blend = waveClamp((time - waves.earlier) / (waves.later - waves.earlier), 0.0, 1.0)
     var px = x
     var pz = z
-    for i: Int in 0..<4 {
+    for i in 0..<4 {
         fin shift = waveDisplacement(waves, px, pz, blend, large, rest)
         px = x - shift.x
         pz = z - shift.z

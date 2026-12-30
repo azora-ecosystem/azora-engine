@@ -164,7 +164,7 @@ func aetherTransmittance(input: FullOut, u: @Uniform(0) AetherU): Float4 {
     fin span: Float = max(sphereHit(o, dir, Rt), 0.0)
     var depth: Float3 = Float3(0.0)
     fin dt: Float = span / 40.0
-    for i: Int in 0..<40 {
+    for i in 0..<40 {
         fin p: Float3 = o + dir * ((Float(i) + 0.5) * dt)
         depth += mediumAt(length(p) - Rg, u).extinction * dt
     }
@@ -180,7 +180,7 @@ func aetherMultiple(input: FullOut, u: @Uniform(0) AetherU, transmittance: @Text
     fin sun: Float3 = Float3(sqrt(max(1.0 - cosSun * cosSun, 0.0)), cosSun, 0.0)
     var total: Float3 = Float3(0.0)
     var transfer: Float3 = Float3(0.0)
-    for i: Int in 0..<8 {
+    for i in 0..<8 {
         for j: Int in 0..<8 {
             fin c: Float = 1.0 - 2.0 * (Float(j) + 0.5) / 8.0
             fin s: Float = sqrt(max(1.0 - c * c, 0.0))
@@ -262,7 +262,7 @@ func scatterAlong(
     fin pr1: Float = rayleighPhase(cm)
     fin pm1: Float = miePhase(cm, 0.8)
     var previous: Float = 0.0
-    for i: Int in 0..<steps {
+    for i in 0..<steps {
         fin f: Float = (Float(i) + 1.0) / Float(steps)
         fin t: Float = span * f * f
         fin dt: Float = t - previous
@@ -313,7 +313,7 @@ func aetherSkyView(
         fin lit: Float3 = (sunlit + overhead * PI) * u.air.w / PI
         // What of it gets through the air back to the eye.
         var depth: Float3 = Float3(0.0)
-        for i: Int in 0..<12 {
+        for i in 0..<12 {
             fin q: Float3 = o + dir * (ground * (Float(i) + 0.5) / 12.0)
             depth += mediumAt(length(q) - Rg, u).extinction * (ground / 12.0)
         }
@@ -749,7 +749,7 @@ func cloudMarch(
             var through: Float = 1.0
             var weighted: Float = 0.0
             var weights: Float = 0.0
-            for i: Int in 0..<steps {
+            for i in 0..<steps {
                 fin p: Float3 = eye + dir * t
                 fin lod: Float = clamp(log2(t / 6000.0 + 1.0) * 1.5, 0.0, 4.0)
                 fin density: Float = cloudDensity(p, eye, u, shape, detail, weather, lod, false)
@@ -852,7 +852,7 @@ func cloudShadow(
     fin t1: Float = (u.cloudShape.y - ground.y) / sun.y
     var depth: Float = 0.0
     fin dt: Float = (t1 - t0) / 12.0
-    for i: Int in 0..<12 {
+    for i in 0..<12 {
         fin p: Float3 = ground + sun * (t0 + (Float(i) + 0.5) * dt)
         depth += cloudDensity(p, eye, u, shape, detail, weather, 1.0, true) * dt
     }

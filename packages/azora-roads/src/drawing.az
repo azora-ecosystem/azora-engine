@@ -100,7 +100,7 @@ func castRoadsForLamps(app: App!, world: World!) {
     fin meshes = borrowResource<RoadMeshes>(world)
     fin place = mat4Identity()
     for mesh in meshes.asphalt then app.drawMesh(.(mesh.buffer, mesh.count), place, 0.0, 0.0, 0.0)
-    for i: Int in 0..<meshes.fittings.size {
+    for i in 0..<meshes.fittings.size {
         fin mesh = meshes.fittings[i].&
         if i + 1 == parapet then beginMeshCulling(app.gpu.enc, place)
         app.drawMesh(.(mesh.buffer, mesh.count), place, 0.0, 0.0, 0.0)
@@ -118,7 +118,7 @@ func drawRoads(app: App!, world: World!) {
         fin pipeline = app.gpu.fusion.resolve(app.gpu.device, mesh.asset)
         app.drawMeshPipeline(.(mesh.buffer, mesh.count), place, 0.115, 0.122, 0.13, pipeline)
     }
-    for i: Int in 0..<meshes.fittings.size {
+    for i in 0..<meshes.fittings.size {
         fin mesh = meshes.fittings[i].&
         fin paint = roadPaint(i + 1)
         fin color = paint.color.&
@@ -171,12 +171,12 @@ func roadLooks(world: World!, owners: Array<Entity>&): Long {
 func uploadRoadMesh(device: Long, network: RoadNetwork&, asset: String, material: Int,
     first: Int, limit: Int): RoadMesh {
     var count = 0
-    for i: Int in first..<limit then if network.triangles[i].material == material then count += 3
+    for i in first..<limit then if network.triangles[i].material == material then count += 3
     fin bytes = if count == 0 then 0 else azAlloc((count as Long) * 24)
     if bytes == 0 then return .(asset)
     defer { azFree(bytes) }
     var cursor: Long = 0
-    for i: Int in first..<limit {
+    for i in first..<limit {
         fin tri = network.triangles[i].&
         if tri.material != material then continue
         fin n = pavedNormal(tri)

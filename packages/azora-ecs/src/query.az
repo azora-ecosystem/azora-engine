@@ -208,7 +208,7 @@ impl QueryWhere<F, ...T> {
     /** Runs [body] for each entity, with what it has of each of `T`, in their order. */
     func !.unpack(body: inline (Entity, ...T) -> Unit) {
         inline for Ty in ...T with index then let store$index: Storage<Ty>! = storageIn<Ty>(self.world, self.place$index)
-        for i: Int in 0..<self.rows.words.size {
+        for i in 0..<self.rows.words.size {
             fin word = self.rows.words[i]
             var bits = self.rows.bits[i]
             while bits != 0 {
@@ -255,7 +255,7 @@ impl QueryWhere<F, ...T> {
     /** Everyone found, in order, whatever became of them since. */
     func &.entities(): Array<Entity> {
         var found: Array<Entity> = []
-        for i: Int in 0..<self.rows.words.size {
+        for i in 0..<self.rows.words.size {
             var bits = self.rows.bits[i]
             while bits != 0 {
                 found.add(self.world.entityAt((self.rows.words[i] << 6) + trailingZeros(bits)))
@@ -417,7 +417,7 @@ test scope {
 
 test "a query walks those who have what it reads" {
     var world: World = .()
-    for i: Int in 0..<200 {
+    for i in 0..<200 {
         fin entity = world.spawn()
         world.insert(entity, TestAt(i as Double))
         if i % 2 == 0 then world.insert(entity, TestSpeed(1))
@@ -443,7 +443,7 @@ test "a query walks those who have what it reads" {
 
 test "what a row holds is what the world has" {
     var world: World = .()
-    for i: Int in 0..<20 {
+    for i in 0..<20 {
         fin entity = world.spawn()
         world.insert(entity, TestAt(i as Double))
         world.insert(entity, TestSpeed(2))
@@ -455,7 +455,7 @@ test "what a row holds is what the world has" {
         at.x += 100
     }
     query.forEach { row -> row.1.x += 1000 }
-    for i: Int in 0..<20 then assert world.get<TestAt>(world.entityAt(i)).x == (1102 + i) as Double panic "${i} was not written"
+    for i in 0..<20 then assert world.get<TestAt>(world.entityAt(i)).x == (1102 + i) as Double panic "${i} was not written"
 }
 
 test "a query over nobody walks nobody" {
@@ -470,7 +470,7 @@ test "what a query walks over may change meanwhile" {
     var world: World = .()
     fin outer = world.beginSystem(0)
     var all: Array<Entity> = []
-    for i: Int in 0..<100 {
+    for i in 0..<100 {
         fin entity = world.spawn()
         world.insert(entity, TestAt(i as Double))
         all.add(entity)
@@ -490,10 +490,10 @@ test "what a query walks over may change meanwhile" {
 test "what a query lends stays where it is" {
     var world: World = .()
     fin outer = world.beginSystem(0)
-    for i: Int in 0..<20 then world.insert(world.spawn(), TestAt(i as Double))
+    for i in 0..<20 then world.insert(world.spawn(), TestAt(i as Double))
     var query = QueryOf<TestAt!>::provide(world)
     query.unpack { entity, at ->
-        for i: Int in 0..<30 then world.insert(world.spawn(), TestAt(-1))
+        for i in 0..<30 then world.insert(world.spawn(), TestAt(-1))
         if entity.id > 0 then world.despawn(world.entityAt(entity.id - 1))
         at.x += 100
     }

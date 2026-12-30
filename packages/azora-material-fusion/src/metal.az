@@ -132,7 +132,7 @@ func releaseFusionPipeline(pipeline: FusionPipeline&) {
 
 impl FusionLibrary {
     func &.index(key: String, alphaBlend: Bool = false): Int {
-        for i: Int in 0..<self.items.size {
+        for i in 0..<self.items.size {
             if self.items[i].key == key && self.items[i].alphaBlend == alphaBlend then return i
         }
         return -1
@@ -219,7 +219,7 @@ func loadFusionTextureSet(device: Long, queue: Long, path: String, handles: Arra
     if (blob.size as Long) != 12 + imageBytes * 3 then return false
     fin descriptor = send4TextureDescriptor(70, width, height, if queue != 0 then 1 else 0)
     fin from = handles.size
-    for i: Int in 0..<3 {
+    for i in 0..<3 {
         fin texture = gfxCreateTexture(device, descriptor)
         if texture == 0 then return false
         gfxUploadRegion(texture, 0, 0, 0, width, height, 1, 0, blob.data + 12 + (i as Long)*imageBytes, width*4)
@@ -228,7 +228,7 @@ func loadFusionTextureSet(device: Long, queue: Long, path: String, handles: Arra
     if queue != 0 {
         fin command = gfxCommandBuffer(queue)
         fin blit = gfxBlitCommandEncoder(command)
-        for i: Int in from..<handles.size then gfxMipmaps(blit, handles[i])
+        for i in from..<handles.size then gfxMipmaps(blit, handles[i])
         gfxEndEncoding(blit)
         gfxCommit(command)
         gfxWaitUntilCompleted(command)

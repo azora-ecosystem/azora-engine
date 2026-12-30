@@ -153,7 +153,7 @@ func hearSurf(hearing: SurfHearing!, sound: SurfSound&, surf: SurfState&, shore:
               mix: Long, frames: Int, rate: Double, time: Double) {
     if hearing.voices.size != surfVoiceCount {
         hearing.voices.clear()
-        for i: Int in 0..<surfVoiceCount then hearing.voices.add(SurfVoice())
+        for i in 0..<surfVoiceCount then hearing.voices.add(SurfVoice())
     }
     // Compare the crest's times at the same world point, even if the listener moved
     // between blocks. Ignore a large gap such as resuming after a pause.
@@ -219,7 +219,7 @@ func hearSurf(hearing: SurfHearing!, sound: SurfSound&, surf: SurfState&, shore:
         hearing.lastImpact[train] = time
         var slot = 0
         var quietest: Double = 1.0e9
-        for i: Int in 0..<surfVoiceCount {
+        for i in 0..<surfVoiceCount {
             fin voice = hearing.voices[i].&
             fin level = if voice.active then voice.level * exp(-(if voice.age > 0.0 then voice.age else 0.0) / voice.decay) else -1.0
             if level < quietest {
@@ -240,7 +240,7 @@ func hearSurf(hearing: SurfHearing!, sound: SurfSound&, surf: SurfState&, shore:
     fin dt = 1.0 / rate
     fin glide = 1.0 - exp(-dt / 0.4)
     fin volume = waveClamp(sound.volume, 0.0, 4.0)
-    for i: Int in 0..<frames {
+    for i in 0..<frames {
         hearing.washLevel += (targetWash - hearing.washLevel) * glide
         hearing.drainLevel += (targetDrain - hearing.drainLevel) * glide
         var l: Double = 0.0

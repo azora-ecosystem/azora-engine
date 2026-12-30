@@ -156,7 +156,7 @@ impl Storage<T> {
         self.staged = []
         self.given = 0
         self.leaving = .()
-        for i: Int in 0..<entities.size {
+        for i in 0..<entities.size {
             fin cell = storagePut<T>(self, entities[i], take values[i])
             self.addedAt[cell] = if i < added.size && added[i] then 1 else 0
             self.changedAt[cell] = if i < changed.size && changed[i] then 1 else 0
@@ -208,7 +208,7 @@ func<T> storageReach(store: Storage<T>!, id: Int): Int {
     // Who is nobody has no neighbours either, and is never looked for.
     if id < 0 then return storageBlock<T>(store)
     fin eight = id >> 3
-    for i: Int in store.blocks.size..eight then store.blocks.add(-1)
+    for i in store.blocks.size..eight then store.blocks.add(-1)
     if store.blocks[eight] < 0 then store.blocks[eight] = storageBlock<T>(store)
     return store.cellOf(id)
 }
@@ -216,7 +216,7 @@ func<T> storageReach(store: Storage<T>!, id: Int): Int {
 /** Eight cells more, answering the first. */
 func<T> storageBlock(store: Storage<T>!): Int {
     fin first = store.holders.size
-    for i: Int in 0..<8 {
+    for i in 0..<8 {
         store.holders.add(-1)
         store.places.add(-1)
         store.addedAt.add(0)
@@ -341,7 +341,7 @@ func<T> storageRemoveRow(store: Storage<T>!, index: Int) {
         store.values.order.remove(index)
         store.entities.remove(index)
         // Those after it are one place nearer the first.
-        for i: Int in index..<last then store.places[store.values.order[i]] = i
+        for i in index..<last then store.places[store.values.order[i]] = i
     } else {
         storageMovePlace<T>(store, last, index)
         store.values.order.remove(last)
@@ -384,11 +384,11 @@ func<T> storageRemoveAll(store: Storage<T>!, leaving: Presence&): Int {
     fin few = leaving.count * 8 < size
     // The first to leave; everything before it stays where it is.
     fin first = if few then storageFirstOf<T>(store, leaving)
-    else for i: Int in 0..<size { if leaving.has(store.entities.idAt(i)) then break i } else size
+    else for i in 0..<size { if leaving.has(store.entities.idAt(i)) then break i } else size
     if first == size then return 0
     if few && !store.ordered then return storageRemoveEach<T>(store, leaving)
     var kept = first
-    for i: Int in first..<size {
+    for i in first..<size {
         if leaving.has(store.entities.idAt(i)) {
             storageForget<T>(store, i)
         } else {
@@ -398,7 +398,7 @@ func<T> storageRemoveAll(store: Storage<T>!, leaving: Presence&): Int {
     }
     fin gone = size - kept
     // The places left over are all at the end now.
-    for i: Int in 0..<gone {
+    for i in 0..<gone {
         store.values.order.remove(size - 1 - i)
         store.entities.remove(size - 1 - i)
     }
@@ -431,14 +431,14 @@ func<T> storageRemoveEach(store: Storage<T>!, leaving: Presence&): Int {
 /** Forgets who lost their value at or before [horizon]. */
 func<T> storageForgetRemoved(store: Storage<T>!, horizon: Long) {
     fin size = store.removedAt.size
-    fin old = for i: Int in 0..<size { if store.removedAt[i] > horizon then break i } else size
+    fin old = for i in 0..<size { if store.removedAt[i] > horizon then break i } else size
     if old == 0 then return
     fin left = size - old
-    for i: Int in 0..<left {
+    for i in 0..<left {
         store.removed.copyRow(i + old, i)
         store.removedAt[i] = store.removedAt[i + old]
     }
-    for i: Int in 0..<old {
+    for i in 0..<old {
         store.removed.remove(store.removed.size - 1)
         store.removedAt.remove(store.removedAt.size - 1)
     }
@@ -462,16 +462,16 @@ test scope {
 
 test "a storage keeps the order its values came in" {
     var store: Storage<Int> = .()
-    for i: Int in 0..<6 then storageInsert(store, .(i, 0), i * 100)
+    for i in 0..<6 then storageInsert(store, .(i, 0), i * 100)
     assert storageRemove(store, .(2, 0)) && !storageRemove(store, .(2, 0)) panic "a value leaves once"
     assert store.size == 5 && store.values[2] == 300 && store.values[4] == 500 panic "the tail closes the gap"
-    for i: Int in 3..<6 then assert storageGet(store, .(i, 0)) == i * 100 panic "entity ${i} lost its value"
+    for i in 3..<6 then assert storageGet(store, .(i, 0)) == i * 100 panic "entity ${i} lost its value"
     assert !storageHas(store, .(2, 0)) && !storageHas(store, .(77, 0)) panic "nobody else has one"
 }
 
 test "the values of a storage are walked in the order they came" {
     var store: Storage<TestPlace> = .()
-    for i: Int in 0..<70 then storageInsert(store, .(69 - i, 0), .(x: i))
+    for i in 0..<70 then storageInsert(store, .(69 - i, 0), .(x: i))
     storageRemove(store, .(69, 0))
     var expected = 1
     for place in store.values {
@@ -484,7 +484,7 @@ test "the values of a storage are walked in the order they came" {
 test "an unordered storage fills a gap with its last value" {
     var store: Storage<Int> = .()
     store.unordered()
-    for i: Int in 0..<6 then storageInsert(store, .(i, 0), i * 100)
+    for i in 0..<6 then storageInsert(store, .(i, 0), i * 100)
     storageRemove(store, .(1, 0))
     assert store.values[1] == 500 && storageGet(store, .(5, 0)) == 500 && store.size == 5 panic "the last fills the gap"
     storageRemove(store, .(4, 0))
@@ -503,13 +503,13 @@ test "a handle to an entity that is gone finds nothing" {
 test "many values leave together" {
     var store: Storage<Int> = .()
     var leaving: Presence = .()
-    for i: Int in 0..<100 {
+    for i in 0..<100 {
         storageInsert(store, .(i, 0), i)
         if i % 3 == 0 then leaving.add(i)
     }
     assert storageRemoveAll(store, leaving) == 34 && store.size == 66 && storageCount(store) == 66 panic "a third leave"
-    for i: Int in 1..<store.size then assert store.values[i] > store.values[i - 1] panic "the others keep their order"
-    for i: Int in 0..<100
+    for i in 1..<store.size then assert store.values[i] > store.values[i - 1] panic "the others keep their order"
+    for i in 0..<100
     then assert storageHas(store, .(i, 0)) == (i % 3 != 0) panic "entity ${i} is where it should not be"
     assert storageRemoveAll(store, leaving) == 0 panic "nobody is left to leave"
 }
@@ -519,16 +519,16 @@ test "a few leave without a pass over the rest" {
     for ordered in orders {
         var store: Storage<Int> = .()
         store.ordered = ordered
-        for i: Int in 0..<200 then storageInsert(store, .(i, 0), i)
+        for i in 0..<200 then storageInsert(store, .(i, 0), i)
         var leaving: Presence = .()
         for id in [150, 20, 199, 500] then leaving.add(id)
         assert storageRemoveAll(store, leaving) == 3 && store.size == 197 panic "three of the four had a value"
-        for i: Int in 0..<200 {
+        for i in 0..<200 {
             fin stays = i != 20 && i != 150 && i != 199
             assert storageHas(store, .(i, 0)) == stays panic "entity ${i} is where it should not be"
             if stays then assert storageGet(store, .(i, 0)) == i panic "and has its own value"
         }
-        if ordered then for i: Int in 1..<store.size
+        if ordered then for i in 1..<store.size
         then assert store.values[i] > store.values[i - 1] panic "in the order they came"
     }
 }
@@ -536,7 +536,7 @@ test "a few leave without a pass over the rest" {
 test "a watched storage remembers who lost their value" {
     var store: Storage<Int> = .()
     store.watched = true
-    for i: Int in 0..<4 {
+    for i in 0..<4 {
         store.now = i as Long + 1
         storageInsert(store, .(i, 0), i)
         storageRemove(store, .(i, 0))
@@ -558,7 +558,7 @@ test "a storage made from arrays belongs to their entities" {
 
 test "ids that follow one another have their values side by side" {
     var store: Storage<TestPlace> = .()
-    for i: Int in 24>..0 then storageInsert(store, .(i, 0), TestPlace(i))
+    for i in 24>..0 then storageInsert(store, .(i, 0), TestPlace(i))
     storageInsert(store, .(80000, 0), TestPlace(80000))
     assert store.values[0].x == 23 && store.values[24].x == 80000 panic "they are read in the order they came"
     for id: Int in 1..<24 {

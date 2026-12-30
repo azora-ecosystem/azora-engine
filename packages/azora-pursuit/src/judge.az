@@ -197,7 +197,7 @@ test scope {
         world.insert(runaway, velocity3d(.(0.0, 0.0, 0.0)))
         world.insert(runaway, Quarry())
         var cars: Array<Entity> = []
-        for i: Int in 0..<count {
+        for i in 0..<count {
             fin car = world.spawn()
             world.insert(car, transform3d(.(i as Double, 0.0, 10.0 + (i as Double))))
             world.insert(car, Chaser())
@@ -209,7 +209,7 @@ test scope {
 
     /** Judges for [seconds]. */
     func testJudge(world: World!, seconds: Double) {
-        for i: Int in 0..<(seconds * 60.0 + 0.5) as Int
+        for i in 0..<(seconds * 60.0 + 0.5) as Int
         then judgeChases(world, QueryOf<Quarry&>::provide(world), QueryOf<Chaser&>::provide(world))
     }
 
@@ -265,7 +265,7 @@ test "caught when it is held long enough, and not when it gets going again" {
 test "a chase heats up to its levels, by time and by hits, and cools down" {
     var chase = testChase(1, .(heatPerSecond: 2.0, heatPerHit: 10.0, cooling: 5.0, catchDistance: 1.0))
     fin runaway = chase.runaway
-    for i: Int in 1..2 {
+    for i in 1..2 {
         fin level = chase.world.spawn()
         chase.world.insert(level, ChaseLevel(number: i, heat: (i as Double) * 6.0 - 6.0, rules: chase.police))
     }

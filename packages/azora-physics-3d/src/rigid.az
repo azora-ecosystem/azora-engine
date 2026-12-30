@@ -186,7 +186,7 @@ func collide(bodies: Array<RigidBox>!, settings: CollideSettings = .()): Array<B
     }
     if hits.size == 0 then return hits
     for round: Int in 0..<settings.rounds {
-        for i: Int in 0..<points.size then shareOut(bodies, points[i])
+        for i in 0..<points.size then shareOut(bodies, points[i])
     }
     for point in points then hits[point.hit].impulse += point.pushed
     moveApart(bodies, overlaps, settings.rounds)
@@ -341,12 +341,12 @@ test "a hit off the middle turns both" {
 
 test "a push goes through a row of cars" {
     var bodies: Array<RigidBox> = [testRigid(0.0, 19.98, -10.0)]
-    for i: Int in 1..<5 then bodies.add(testRigid(0.0, 20.0 - (i as Double) * 4.0, 0.0))
+    for i in 1..<5 then bodies.add(testRigid(0.0, 20.0 - (i as Double) * 4.0, 0.0))
     fin before = testMomentum(bodies)
     collide(bodies, .(rounds: 40))
     assert absReal(testMomentum(bodies) - before) < 0.01 panic "momentum: ${testMomentum(bodies)}"
     assert bodies[4].velocity.z < -1.0 panic "the first of the row is pushed too: ${bodies[4].velocity.z}"
-    for i: Int in 1..<5 {
+    for i in 1..<5 {
         fin closing = bodies[i].velocity.z - bodies[i - 1].velocity.z
         assert closing < 0.3 panic "car ${i} is still run into at ${closing} m/s"
     }

@@ -78,7 +78,7 @@ pack LaneBuild {
 func buildLaneGraph(world: World!): LaneGraph {
     var build: LaneBuild = .()
     let junctions = ensureStorage<RoadJunction>(world)
-    for i: Int in 0..<junctions.count {
+    for i in 0..<junctions.count {
         fin entity = storageEntityAt<RoadJunction>(junctions, i)
         if !world.isAlive(entity) || !junctions.values[i].enabled || !visibleInWorld(world, entity) then continue
         build.sites.add(.(worldPosition(world, entity), junctions.values[i].clone()))
@@ -87,7 +87,7 @@ func buildLaneGraph(world: World!): LaneGraph {
     build.near = roadJunctionGrid(build.sites)
     let roads = ensureStorage<SplineRoad>(world)
     fin table = roadKnotTable(world)
-    for i: Int in 0..<roads.count {
+    for i in 0..<roads.count {
         fin entity = storageEntityAt<SplineRoad>(roads, i)
         if !world.isAlive(entity) || !roads.values[i].enabled || !visibleInWorld(world, entity) then continue
         fin knots = roadKnotsOf(table, i)
@@ -110,7 +110,7 @@ impl LaneBuild {
         fin z = floor(point.z / self.near.cell) as Int
         for square: Int in 0..<9 {
             fin bucket = roadJunctionBucket(x + square % 3 - 1, z + square / 3 - 1)
-            for i: Int in self.near.starts[bucket]..<self.near.starts[bucket + 1] {
+            for i in self.near.starts[bucket]..<self.near.starts[bucket + 1] {
                 fin number = self.near.sites[i]
                 fin site = self.sites[number].&
                 if absValue(site.center.y - point.y) > junctionRise then continue
@@ -123,7 +123,7 @@ impl LaneBuild {
     /** Cuts the road along [line] at its junctions, and gives each piece its lanes. */
     func !.addRoad(owner: Entity, style: SplineRoad&, line: TrackLine&) {
         var inside: Array<Int> = []
-        for i: Int in 0..<line.x.size then inside.add(self.junctionAt(.(line.x[i], line.y[i], line.z[i]), -0.1))
+        for i in 0..<line.x.size then inside.add(self.junctionAt(.(line.x[i], line.y[i], line.z[i]), -0.1))
         fin count = inside.size
         var first = 0
         while line.closed && first < count && inside[first] < 0 then first++
@@ -179,7 +179,7 @@ impl LaneBuild {
             fin back = side == 1
             fin lanes = roadLaneCount(if back then style.reverseLanes else style.forwardLanes)
             fin begun = self.made.lanes.size
-            for i: Int in 0..<lanes {
+            for i in 0..<lanes {
                 fin aside = middle + width * ((i as Double) + 0.5) * (if back then -1.0 else 1.0)
                 var points: Array<Vec3> = []
                 for k: Int in 0..(steps) {
@@ -216,7 +216,7 @@ impl LaneBuild {
     /** Leads every mouth at [junction] to every other. */
     func !.join(junction: Int) {
         var here: Array<Int> = []
-        for i: Int in 0..<self.mouths.size then if self.mouths[i].junction == junction then here.add(i)
+        for i in 0..<self.mouths.size then if self.mouths[i].junction == junction then here.add(i)
         if self.sites[junction].config.kind == 2 {
             self.joinRing(junction, here)
         } else {
@@ -258,7 +258,7 @@ impl LaneBuild {
     /** Lets roads that end where another does go on into it. */
     func !.joinEnds() {
         var ends: Array<Int> = []
-        for i: Int in 0..<self.mouths.size then if self.mouths[i].junction < 0 then ends.add(i)
+        for i in 0..<self.mouths.size then if self.mouths[i].junction < 0 then ends.add(i)
         for from in ends {
             var others: Array<Int> = []
             fin at = self.mouths[from].place.&
@@ -298,13 +298,13 @@ impl LaneBuild {
         fin begun = self.made.lanes.size
         // Before each mouth the ring is left, and after it entered. Between these lie two parts of it for each mouth.
         var half: Array<Double> = []
-        for i: Int in 0..<count {
+        for i in 0..<count {
             fin before = if i > 0 then angles[i - 1] - angles[i] else angles[count - 1] + around - angles[0]
             fin after = if i + 1 < count then angles[i] - angles[i + 1] else angles[i] + around - angles[0]
             fin room = if count > 1 then min(before, after) else around
             half.add(min(room * 0.4, (site.config.carriageway * 0.5 + 2.0) / radius))
         }
-        for i: Int in 0..<count {
+        for i in 0..<count {
             fin following = if i + 1 < count then i + 1 else 0
             fin leaves = angles[i] + half[i]
             fin enters = angles[i] - half[i]
@@ -312,7 +312,7 @@ impl LaneBuild {
             self.addArc(junction, radius, leaves, enters, begun + i * 2 + 1)
             self.addArc(junction, radius, enters, beyond, begun + following * 2)
         }
-        for i: Int in 0..<count {
+        for i in 0..<count {
             fin mouth = self.mouths[order[i]].clone()
             fin onto = begun + i * 2 + 1
             fin leaving = begun + (if i > 0 then i * 2 - 1 else count * 2 - 1)
@@ -326,7 +326,7 @@ impl LaneBuild {
         fin center = self.sites[junction].center.&
         fin steps = max(ceil((from - to) * radius / 1.5) as Int, 2)
         var points: Array<Vec3> = []
-        for i: Int in 0..(steps) {
+        for i in 0..(steps) {
             fin angle = from + (to - from) * (i as Double) / (steps as Double)
             points.add(.(center.x + radius * cos(angle), center.y, center.z + radius * sin(angle)))
         }
@@ -346,7 +346,7 @@ test scope {
         fin road = world.spawn()
         world.insert(road, Transform())
         world.insert(road, take style)
-        for i: Int in 0..<(points.size / 3) {
+        for i in 0..<(points.size / 3) {
             fin knot = world.spawn()
             world.insert(knot, Transform(translation: .(points[i * 3], points[i * 3 + 1], points[i * 3 + 2])))
             world.insert(knot, RoadPoint(i))

@@ -184,13 +184,13 @@ func meetBoxes(a: TurnedBox&, b: TurnedBox&, moveA: Vec3&, moveB: Vec3&): BoxMee
     fin between = a.center - b.center
     fin motion = moveA - moveB
     var search: MeetingSearch = .()
-    for i: Int in 0..<6 {
+    for i in 0..<6 {
         fin direction = if i < 3 then a.axis(i) else b.axis(i - 3)
         search.along(direction, between.dot(direction), motion.dot(direction),
             a.reachAlong(direction) + b.reachAlong(direction), i)
         if search.apart then return null
     }
-    for i: Int in 0..<9 {
+    for i in 0..<9 {
         fin across = a.axis(i / 3).cross(b.axis(i % 3))
         fin length = across.length
         // Two edges that run the same way show nothing the faces have not.
@@ -220,7 +220,7 @@ func meetBoxes(a: TurnedBox&, b: TurnedBox&, moveA: Vec3&, moveB: Vec3&): BoxMee
 func facePoints(box: TurnedBox&, index: Int, outward: Vec3&, other: TurnedBox&): Array<Vec3> {
     // The face of the other box that looks back the most.
     var facing = 0
-    for i: Int in 1..<3 {
+    for i in 1..<3 {
         if absReal(other.axis(i).dot(outward)) > absReal(other.axis(facing).dot(outward)) then facing = i
     }
     fin toward = other.axis(facing)
@@ -252,7 +252,7 @@ inline fin contactSkin = 0.02
 /** What is left of the outline [corners] below [limit] along [direction]. */
 func cutBelow(corners: Array<Vec3>&, direction: Vec3&, limit: Double): Array<Vec3> {
     var kept: Array<Vec3> = []
-    for i: Int in 0..<corners.size {
+    for i in 0..<corners.size {
         fin next = if i + 1 == corners.size then 0 else i + 1
         fin here = corners[i].dot(direction) - limit
         fin there = corners[next].dot(direction) - limit

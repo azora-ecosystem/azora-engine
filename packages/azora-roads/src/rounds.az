@@ -72,7 +72,7 @@ inline fin splitLength: Double = 4.0
 /** How many lanes the ring gets where nobody says so: as many as any of [arms] brings with its approach. */
 func ringLanes(arms: Array<RoadArm>&, approaches: Array<Approach>&): Int {
     var most = 1
-    for i: Int in 0..<arms.size then most = max(most, arms[i].lanes(.Backward) + approaches[i].outer)
+    for i in 0..<arms.size then most = max(most, arms[i].lanes(.Backward) + approaches[i].outer)
     return min(most, mostRingLanes)
 }
 
@@ -147,7 +147,7 @@ func canSplit(arm: RoadArm&): Bool =
 /** Solves the corners of a roundabout, and how much it takes of each arm; whether there is room for it. */
 func ringNode(shape: NodeShape!, arms: Array<RoadArm>&, plain: Array<Approach>&, wishes: NodeWishes&): Bool {
     var approaches = plain.clone()
-    for i: Int in 0..<arms.size {
+    for i in 0..<arms.size {
         // Nobody waits in the middle of the road here.
         approaches[i].inner = 0
         if shape.round.radius < splitFrom || approaches[i].median >= 0.0 || !canSplit(arms[i]) then continue
@@ -169,14 +169,14 @@ func ringCorners(shape: NodeShape!, arms: Array<RoadArm>&, approaches: Array<App
     fin radius = shape.round.radius
     var faces: Array<ArmFace> = []
     shape.corners.clear()
-    for i: Int in 0..<arms.size {
+    for i in 0..<arms.size {
         shape.arms[i].approach = approaches[i]
         faces.add(faceOf(arms[i], approaches[i], longestCut(arms[i])))
     }
     shape.around = clockwise(faces)
     var cuts: Array<Double> = []
     for arm in arms then cuts.add(radius + patchMargin)
-    for i: Int in 0..<arms.size {
+    for i in 0..<arms.size {
         fin from = shape.around[i]
         fin to = shape.around[(i + 1) % arms.size]
         fin a = faces[from].&
@@ -216,7 +216,7 @@ func ringCorners(shape: NodeShape!, arms: Array<RoadArm>&, approaches: Array<App
         shape.corners.add(corner)
     }
     shape.lean = leanOf(arms, faces)
-    for i: Int in 0..<arms.size {
+    for i in 0..<arms.size {
         shape.arms[i].cut = min(cuts[i] + patchMargin, longestCut(arms[i]))
         shape.arms[i].flat = shape.arms[i].cut + flatBeyond
     }
@@ -252,7 +252,7 @@ test "a roundabout is as large as its streets are fast, and smaller where they a
     fin speeds: Array<Double> = [8.333, 13.889, 16.667]
     for speed in speeds {
         var arms: Array<RoadArm> = []
-        for i: Int in 0..3 {
+        for i in 0..3 {
             var arm = testArm(street, cos((i as Double) * 1.5707963), sin((i as Double) * 1.5707963), 150.0)
             arm.speed = speed
             arms.add(take arm)
@@ -265,7 +265,7 @@ test "a roundabout is as large as its streets are fast, and smaller where they a
     }
     assert sizes[0] < 10.0 && sizes[1] > 14.0 && sizes[2] > sizes[1] + 2.0 panic "${sizes[0]}, ${sizes[1]}, ${sizes[2]}"
     var near: Array<RoadArm> = []
-    for i: Int in 0..2 then near.add(testArm(street, cos((i as Double) * 2.0), sin((i as Double) * 2.0), 44.0))
+    for i in 0..2 then near.add(testArm(street, cos((i as Double) * 2.0), sin((i as Double) * 2.0), 44.0))
     fin small = solveRound(near, .(), .())
     assert small.fault == .None && small.round.radius < sizes[1] panic "${small.fault}, ${small.round.radius} m"
     // Somebody's own size is not made smaller: there is an intersection, and it says why.

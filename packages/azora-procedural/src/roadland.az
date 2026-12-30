@@ -61,7 +61,7 @@ func roadLandOf(plan: StreetPlan&): RoadLand {
         fin low = plan.nodes[link.start].place.y
         fin high = plan.nodes[link.end].place.y
         fin pieces = max((length / landPiece + 0.5) as Int, 1)
-        for i: Int in 0..<pieces {
+        for i in 0..<pieces {
             fin part = (i as Double) / (pieces as Double)
             fin next = ((i + 1) as Double) / (pieces as Double)
             land.starts.add(curve.pointAt(part))
@@ -79,11 +79,11 @@ func roadLandOf(plan: StreetPlan&): RoadLand {
     land.rows = ((max(high.z, otherHigh.z) + hillside - land.top) / hillside) as Int + 1
     // Counted first, and then put in their places.
     land.first = .[land.columns * land.rows + 1]
-    for i: Int in 0..<land.starts.size then for square in land.squaresOf(i) then land.first[square + 1] += 1
+    for i in 0..<land.starts.size then for square in land.squaresOf(i) then land.first[square + 1] += 1
     for k: Int in 1..<land.first.size then land.first[k] += land.first[k - 1]
     land.items = .[land.first[land.first.size - 1]]
     var filled = land.first.clone()
-    for i: Int in 0..<land.starts.size then for square in land.squaresOf(i) {
+    for i in 0..<land.starts.size then for square in land.squaresOf(i) {
         land.items[filled[square]] = i
         filled[square] += 1
     }
@@ -208,7 +208,7 @@ test "the land goes with the street, and is what it was away from it" {
 
 test "a grid of heights is lowered until it is below a place, and no more than that" {
     var land: LandGrid = .(0.0, 0.0, 100.0, 3, 3)
-    for i: Int in 0..<9 then land.heights.add(10.0 + ((i * 7) % 5) as Double)
+    for i in 0..<9 then land.heights.add(10.0 + ((i * 7) % 5) as Double)
     fin before = land.heights.clone()
     land.keepBelow(.(130.0, 40.0), 9.0)
     // By either of the two triangles that the place may be in.

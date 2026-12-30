@@ -104,7 +104,7 @@ func tilemapAddLayer(map: Tilemap!, layer: TileLayer): Int {
     if map.count >= map.layers.size {
         fin room = intMax(map.layers.size * 2, 4)
         var grown: Array<TileLayer> = .[room]
-        for i: Int in 0..<map.count then grown[i] = take map.layers[i]
+        for i in 0..<map.count then grown[i] = take map.layers[i]
         map.layers = take grown
     }
     layer.order = map.count
@@ -125,7 +125,7 @@ func tilemapFindLayer(map: Tilemap&, name: String): LayerPick {
 
 /** Look up the index without copying any cell data. */
 func tilemapLayerIndex(map: Tilemap&, name: String): Int {
-    for i: Int in 0..<map.count {
+    for i in 0..<map.count {
         if map.layers[i].name == name then return i
     }
     return -1
@@ -152,7 +152,7 @@ func tilemapRemoveLayer(map: Tilemap!, index: Int): Bool {
  * scene flicker.
  */
 func tilemapSortLayers(map: Tilemap!) {
-    for i: Int in 1..<map.count {
+    for i in 1..<map.count {
         fin moving = take map.layers[i]
         var j = i - 1
         while j >= 0 && map.layers[j].order > moving.order {
@@ -366,8 +366,8 @@ test "layer growth, stable sorting and removal preserve owned cell planes" {
     var map = tilemapSquare("stack", 2, 2, 16.0, 16.0, take tiles)
     tilemapNewLayer(map, "first")
     tilemapNewLayer(map, "second")
-    for i: Int in 3..<9 then tilemapNewLayer(map, "extra")
-    for i: Int in 0..<9 then layerPut(map.layers[i], .(0, 0), i)
+    for i in 3..<9 then tilemapNewLayer(map, "extra")
+    for i in 0..<9 then layerPut(map.layers[i], .(0, 0), i)
     map.layers[1].order = -1
     map.layers[2].order = -1
     tilemapSortLayers(map)

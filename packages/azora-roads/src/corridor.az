@@ -98,7 +98,7 @@ func blend(one: RoadShape, other: RoadShape, part: Double): RoadShape =
 func corridorAlong(net: LaneGraph&, lanes: Array<Int>&, spacing: Double = 3.0): Corridor {
     var points: Array<Vec3> = []
     var half: Double = 1000000.0
-    for i: Int in 0..<lanes.size {
+    for i in 0..<lanes.size {
         let line = net.lanes[lanes[i]].line.&
         // Two side by side have one middle: the first gives one half of it and the second the other.
         fin first = if i > 0 && net.beside(lanes[i - 1], lanes[i]) then line.length * 0.5 else 0.0
@@ -203,7 +203,7 @@ test "over a junction one middle goes over into the next, without a jump" {
     assert absValue(road.line.pointAt(90.0).x) < 0.1 panic "before it: ${road.line.pointAt(90.0).x}"
     assert absValue(road.line.pointAt(110.0).x - 1.75) < 0.1 panic "beyond it: ${road.line.pointAt(110.0).x}"
     assert absValue(road.half - 3.5) < 0.000001 panic "as narrow as the narrower: ${road.half}"
-    for i: Int in 0..<(road.line.x.size - 1) {
+    for i in 0..<(road.line.x.size - 1) {
         fin over = absValue(road.line.x[i + 1] - road.line.x[i])
         assert over < 0.9 panic "${over} m sideways within ${road.line.spacing} m"
     }
@@ -218,7 +218,7 @@ test "changing to the lane beside leaves the middle where it is" {
     net.lanes[1].left = 0
     fin road = corridorAlong(net, [0, 1])
     assert absValue(road.line.length - 90.0) < 0.01 panic "once, not twice: ${road.line.length}"
-    for i: Int in 0..<road.line.x.size then assert absValue(road.line.x[i]) < 0.000001 panic "in the middle"
+    for i in 0..<road.line.x.size then assert absValue(road.line.x[i]) < 0.000001 panic "in the middle"
     assert absValue(road.half - 5.7) < 0.000001 panic "of all three lanes"
 }
 

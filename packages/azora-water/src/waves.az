@@ -136,7 +136,7 @@ func waterGpuRow(world: World!, device: Long): Int {
     }
     programs.still = waveTexture(device, waveHalf4, 1, false)
     fin zero = azAlloc(16)
-    for i: Int in 0..<4 then azPoke32(zero, (i * 4) as Long, 0)
+    for i in 0..<4 then azPoke32(zero, (i * 4) as Long, 0)
     gfxUploadRegion(programs.still, 0, 0, 0, 1, 1, 1, 0, zero, 8)
     azFree(zero)
     fin row = storageLength<WaterGpu>(cache)
@@ -223,7 +223,7 @@ func uploadSeaTiles(sim: SeaGpu!, sea: Sea&) {
     for c: Int in 0..<sea.tiles.size {
         fin tile = sea.tiles[c].&
         if tile.size != n then continue
-        for i: Int in 0..<(n * n * 4) then azPokeF32(bytes, (i * 4) as Long, tile.amplitudes[i])
+        for i in 0..<(n * n * 4) then azPokeF32(bytes, (i * 4) as Long, tile.amplitudes[i])
         gfxUploadRegion(sim.cascades[c].h0, 0, 0, 0, n as Long, n as Long, 1, 0,
             bytes, (n * 16) as Long)
     }

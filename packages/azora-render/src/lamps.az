@@ -186,7 +186,7 @@ impl Lamps {
 /** The scene's [LampSettings], or what they are without any. */
 func lampSettings(world: World!): LampSettings {
     let all = ensureStorage<LampSettings>(world)
-    for i: Int in 0..<storageLength<LampSettings>(all)
+    for i in 0..<storageLength<LampSettings>(all)
         then if world.isAlive(storageEntityAt<LampSettings>(all, i)) then return all.values[i].clone()
     return .()
 }
@@ -204,7 +204,7 @@ func lampsOf(world: World!, cache: SceneMeshCache!, clip: Mat4&, eye: Vec3&, mos
     var found: Array<Lamp> = []
     var least: Array<Double> = []
     var cone = lampCone(180.0, 0.0)
-    for i: Int in 0..<storageLength<Light3d>(lights) {
+    for i in 0..<storageLength<Light3d>(lights) {
         if lights.values[i].kind == .Directional then continue
         fin entity = storageEntityAt<Light3d>(lights, i)
         if !world.isAlive(entity) then continue
@@ -230,12 +230,12 @@ func lampsOf(world: World!, cache: SceneMeshCache!, clip: Mat4&, eye: Vec3&, mos
     }
     fin order = nearestFirst(least)
     var lamps: Array<Lamp> = []
-    for i: Int in 0..<min(order.size, most) then lamps.add(found[order[i]].clone())
+    for i in 0..<min(order.size, most) then lamps.add(found[order[i]].clone())
     if order.size <= most then return take lamps
     // The last eighth of them, by how far they are above the first one left out.
     fin cut = found[order[most]].weight
     fin whole = max(lamps[most - 1 - most / 8].weight - cut, 0.000001)
-    for i: Int in most - most / 8 - 1..<most {
+    for i in most - most / 8 - 1..<most {
         fin share = min((lamps[i].weight - cut) / whole, 1.0)
         lamps[i].red *= share
         lamps[i].green *= share
@@ -304,7 +304,7 @@ impl App {
         fin step = clamp(self.clk.delta, 0.0, 0.1) / lampEasing
         var moving: Array<Int> = []
         var waiting: Array<Int> = []
-        for i: Int in 0..<state.lamps.size {
+        for i in 0..<state.lamps.size {
             fin lamp = state.lamps[i].&
             if !lamp.stops || most == 0 {
                 state.views.add(-1)
@@ -362,7 +362,7 @@ impl App {
         azPokeF32(into, 116, kept.side as Double)
         azPokeF32(into, 120, lampNear)
         azPokeF32(into, 124, 0.05)
-        for i: Int in 0..<state.lamps.size {
+        for i in 0..<state.lamps.size {
             fin lamp = state.lamps[i].&
             fin row = into + ((state.first + i * lampFloats * 4) as Long)
             azPokeF32(row, 0, lamp.x)
@@ -530,7 +530,7 @@ func closeLampSheet(app: App!, state: Lamps!) {
     gfxSetBuffer(encoder, gpu.lamps.memory.buffer, 0, 0)
     fin sizes = azAlloc(64)
     fin side = gpu.lamps.side
-    for i: Int in 0..<state.turns.size {
+    for i in 0..<state.turns.size {
         fin turn = state.turns[i].&
         fin place = gpu.lamps.memory.tail + (gpu.lamps.views[turn.view].place + turn.face) * gpu.lamps.pictureBytes
         azPokeF32(sizes, 0, (i % lampSheet * side) as Double)

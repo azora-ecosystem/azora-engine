@@ -211,7 +211,7 @@ func bringLand(world: World&, root: String, id: Int): Land {
 func lookAtLand(world: World!, name: String, place: Vec3&, reach: Double = 0.0, patient: Bool = false) {
     if !hasResource<LandEyes>(world) then insertResource(world, LandEyes())
     let watching = borrowResource<LandEyes>(world)
-    for i: Int in 0..<watching.eyes.size then if watching.eyes[i].name == name {
+    for i in 0..<watching.eyes.size then if watching.eyes[i].name == name {
         watching.eyes[i] = .(name, place.x, place.z, reach, patient)
         return
     }
@@ -428,7 +428,7 @@ impl Land {
             fin count = min(order.size, (mostCutters - busy) * cutterColumns)
             var gone: Array<Bool> = .[order.size]
             var columns: Array<Int> = []
-            for i: Int in 0..<count {
+            for i in 0..<count {
                 gone[order[i]] = true
                 columns.add(self.levels[level].stale[order[i]])
                 if columns.size < cutterColumns && i + 1 < count then continue
@@ -437,7 +437,7 @@ impl Land {
             }
             let one: LandLevel! = self.levels[level]
             var rest: Array<Int> = []
-            for i: Int in 0..<one.stale.size then if !gone[i] then rest.add(one.stale[i])
+            for i in 0..<one.stale.size then if !gone[i] then rest.add(one.stale[i])
             one.stale = take rest
         }
     }
@@ -499,7 +499,7 @@ impl Land {
 
     func !.place(job: CutJob!, coming: Bool) {
         if coming {
-            for i: Int in 0..<job.columns.size then job.place(i, self.task.region)
+            for i in 0..<job.columns.size then job.place(i, self.task.region)
             self.task.away--
             return
         }
@@ -507,7 +507,7 @@ impl Land {
         if !sameFrame(job.frame, self.frame) then return
         let one: LandLevel! = self.levels[job.level]
         fin wide = one.cut.blocksX()
-        for i: Int in 0..<job.columns.size {
+        for i in 0..<job.columns.size {
             fin column = job.columns[i]
             fin a = column % wide
             fin c = column / wide
@@ -632,7 +632,7 @@ impl Land {
         }
         fin first = self.task.next
         fin end = min(self.task.columns.size, first + work)
-        for i: Int in first..<end {
+        for i in first..<end {
             fin column = self.task.columns[i]
             fin wide = self.levels[level].sculpted.blocksX()
             gradeColumn(self.levels[level].sculpted, self.task.region, ground, self.frame, column % wide, column / wide,
@@ -649,7 +649,7 @@ impl Land {
         fin at = self.task.at
         fin field = self.levels[level].sculpted.&
         // What threads have of it is of a ground that changed.
-        for i: Int in 0..<self.cutting.size then if self.cutting[i].coming {
+        for i in 0..<self.cutting.size then if self.cutting[i].coming {
             let one: CutTask! = self.cutting[i]
             one.overtaken = true
         }
@@ -705,7 +705,7 @@ impl Land {
         fin count = min(order.size, work)
         var done: Array<Bool> = .[order.size]
         var cut = 0
-        for i: Int in 0..<count {
+        for i in 0..<count {
             if aways[order[i]] > 1.0e29 then break
             regradeColumn(one.cut, one.sculpted, ground, frame, one.stale[order[i]], level > 0)
             done[order[i]] = true
@@ -713,7 +713,7 @@ impl Land {
         }
         if cut == 0 then return 0
         var rest: Array<Int> = []
-        for i: Int in 0..<one.stale.size then if !done[i] then rest.add(one.stale[i])
+        for i in 0..<one.stale.size then if !done[i] then rest.add(one.stale[i])
         one.stale = take rest
         self.revision++
         return cut
@@ -766,11 +766,11 @@ func regionsIn(field: Field&, frame: LandFrame&, area: GroundArea&): Array<Int> 
 /** The places of [aways] from the least to the greatest. */
 func nearestFirst(aways: Array<Double>&): Array<Int> {
     var order: Array<Int> = []
-    for i: Int in 0..<aways.size then order.add(i)
+    for i in 0..<aways.size then order.add(i)
     // Shell's sort: nothing to allocate, and quick for the few thousand there may be.
     var gap = aways.size / 2
     while gap > 0 {
-        for i: Int in gap..<order.size {
+        for i in gap..<order.size {
             fin one = order[i]
             var at = i
             while at >= gap && aways[order[at - gap]] > aways[one] {
@@ -794,7 +794,7 @@ func landCell(world: World!, root: String, area: GroundArea&, stage: CellStage):
     }
     let lands = ensureStorage<Land>(world)
     fin eyes = landEyes(world)
-    for i: Int in 0..<storageLength<Land>(lands) {
+    for i in 0..<storageLength<Land>(lands) {
         fin land = lands.values[i].&
         if !land.over(area, land.watches(eyes)) then return false
         // What the square brought may have a cut still to be made.
@@ -897,7 +897,7 @@ func saveDrafts(world: World!, root: String, ids: Array<Int>&): Int {
     let lands = ensureStorage<Land>(world)
     let all = editResource<LandDrafts>(world)
     var saved = 0
-    for i: Int in 0..<all.drafts.size {
+    for i in 0..<all.drafts.size {
         let draft: LandDraft! = all.drafts[i]
         if !ids.contains(draft.file.id) || !draft.unsaved() then continue
         if !draft.save(root) then return -1
@@ -943,7 +943,7 @@ impl LandMemory {
 
     /** Changes places with the land; what has to be there for it is read first. */
     func !.swap(land: Land!, ground: Ground&) {
-        for i: Int in 0..<self.kept.size {
+        for i in 0..<self.kept.size {
             fin level = self.kept[i].level
             fin at = self.kept[i].at
             if level >= land.levels.size then continue
@@ -1090,7 +1090,7 @@ func sculptedHeight(world: World!, x: Double, z: Double): NaturalHeight {
     let sources = ensureStorage<PluginObject>(world)
     let lands = ensureStorage<Land>(world)
     var best: NaturalHeight = .()
-    for i: Int in 0..<storageLength<PluginObject>(sources) {
+    for i in 0..<storageLength<PluginObject>(sources) {
         fin entity = storageEntityAt<PluginObject>(sources, i)
         if landOf(sources, entity) == 0 || !visibleInWorld(world, entity) then continue
         fin at = storageIndexOf<Land>(lands, entity)
@@ -1157,7 +1157,7 @@ test scope {
     /** A flat land of [cells] each way with some hills and hollows along its middle, saved as land [id]. */
     func savedHills(id: Int, cells: Int): Land {
         var field = startingField(cells, 96, cells, 1.0, bottom: false)
-        for i: Int in 0..<24 {
+        for i in 0..<24 {
             fin x = ((i * cells) / 24 - cells / 2) as Double
             fin z = ((i * 37) % 120 - 60) as Double
             brushField(field, if i % 2 == 0 then "raise" else "dig", .(x, 0.0, z), 20.0, 4.0 + ((i % 5) as Double), 1.0,
@@ -1180,7 +1180,7 @@ test scope {
     /** A straight road along x through the world's ground, at height [y]. */
     func layTestRoad(world: World!, y: Double, z: Double) {
         var layer: GroundLayer = .("test")
-        for i: Int in 0..<200 then layer.strips.add(.((i * 10 - 1000) as Double, y, z, (i * 10 - 990) as Double, y, z,
+        for i in 0..<200 then layer.strips.add(.((i * 10 - 1000) as Double, y, z, (i * 10 - 990) as Double, y, z,
             0.0, 1.0, 5.0, 5.0))
         indexStrips(layer)
         indexTubes(layer)
@@ -1315,7 +1315,7 @@ test "what is cut beside the game is what is cut at once, whatever is done to th
     refreshLands(world, landRoot)
     assert landIn(world).staleColumns() == 0 && landIn(world).cutting.size == 0 panic "A new land is ready at once"
     var memory: LandMemory = .()
-    for i: Int in 0..<12 {
+    for i in 0..<12 {
         layTestRoad(world, 1.0 + (i as Double) * 0.5, (i as Double) * 9.0 - 40.0)
         refreshLands(world, landRoot)
         // Threads are at it now.
@@ -1375,7 +1375,7 @@ test "a stroke reaches every level and the cut, can be taken back, and is saved"
     var memory: LandMemory = .()
     var changed: Reach = .()
     let land = landIn(world)
-    for i: Int in 0..<20
+    for i in 0..<20
         then changed.include(land.stamp(memory, ground, "raise", .(-300.0, 0.0, 80.0), 24.0, 1.0, 1.0, 0.0,
         .(), .(0.0, 1.0, 0.0)))
     land.rest(changed, ground)
@@ -1411,7 +1411,7 @@ test "a draft is the land wherever it comes next, until it is saved" {
     refreshLands(world, landRoot)
     var memory: LandMemory = .()
     let land = landIn(world)
-    for i: Int in 0..<8
+    for i in 0..<8
         then land.stamp(memory, Ground(), "raise", .(300.0, 0.0, 300.0), 20.0, 1.0, 1.0, 0.0, .(), .(0.0, 1.0, 0.0))
     fin hill = land.shape().cast(300.0, 60.0, 300.0, 0.0, -1.0, 0.0, 100.0).point.y
     keepDraft(world, land.draft())
@@ -1452,7 +1452,7 @@ test "its natural height is there far from everybody, and does not know about ro
     refreshLands(world, landRoot)
     fin whole = openLand(landRoot, 8)
     layTestRoad(world, 30.0, 0.0)
-    for i: Int in 0..<60 {
+    for i in 0..<60 {
         fin x: Double = ((i * 37 % 2000) as Double) - 1000.0
         fin z: Double = ((i * 13 % 160) as Double) - 80.0
         fin here = sculptedHeight(world, x, z)
@@ -1472,7 +1472,7 @@ test "sheets are cut into the land as strips are" {
     lookAtLand(world, "eye", .(0.0, 0.0, 0.0))
     refreshLands(world, landRoot)
     var ground: Ground = .([GroundLayer("sheets")])
-    for i: Int in 0..<10 {
+    for i in 0..<10 {
         var sheet: GroundSheet = .([GroundStrip((i * 20 - 100) as Double, 2.0, 0.0, (i * 20 - 80) as Double, 2.0, 0.0,
             0.0, 1.0, 5.0, 5.0)])
         closeSheet(sheet)
@@ -1536,7 +1536,7 @@ test "a ray meets the same land at any level, and at once from inside" {
     lookAtLand(world, "eye", .(-900.0, 0.0, 0.0))
     refreshLands(world, landRoot)
     fin shape = landIn(world).shape()
-    for i: Int in 0..<200 {
+    for i in 0..<200 {
         fin x = (i * 9 - 900) as Double
         fin hit = shape.cast(x, 60.0, 11.0, 0.0, -1.0, 0.0, 200.0)
         assert hit.found && shape.sample(x, hit.point.y + 0.5, 11.0) > 0.0 &&

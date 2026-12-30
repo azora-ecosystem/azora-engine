@@ -70,7 +70,7 @@ func readKeys(text: String): Array<RigKey> {
         fin frame = strParseInt(parts[1]) catch -1
         if clip < 0 || frame < 0 || frame > 10000 then continue
         var values: Array<Double> = []
-        for i: Int in 2..<11 {
+        for i in 2..<11 {
             fin n = strParseReal(parts[i]) catch 1.0e12
             if absValue(n) <= 1.0e7 then values.add(n)
         }
@@ -106,7 +106,7 @@ func rigFrame(settings: LifeRig&, seconds: Double): Double {
 func sampleKeys(keys: Array<RigKey>&, clip: Int, frame: Double, mode: RigInterpolation, rest: Transform&): Transform {
     var left = -1
     var right = -1
-    for i: Int in 0..<keys.size {
+    for i in 0..<keys.size {
         if keys[i].clip != clip then continue
         fin at = keys[i].frame
         if (at as Double) <= frame && (left < 0 || keys[left].frame < at) then left = i
@@ -151,7 +151,7 @@ func poseRigs(world: World!, seconds: Double, preview: Bool = false, focus: Enti
     let tracks = ensureStorage<RigTrack>(world)
     let poses = ensureStorage<Transform>(world)
     let cache = ensureStorage<RigCache>(world)
-    for i: Int in 0..<storageLength<RigTrack>(tracks) {
+    for i in 0..<storageLength<RigTrack>(tracks) {
         if !tracks.values[i].enabled || tracks.values[i].keys == "" then continue
         fin node = storageEntityAt<RigTrack>(tracks,i)
         fin owner = rigOwner(world,node)

@@ -114,7 +114,7 @@ func settledBlock(block: Block): Block {
     }
     fin words = (block.at + blockHeader) as* Long^
     var print: Long = 0
-    for i: Int in 0..<blockSamples / 4 then print = (print ^ words[i] ^ (words[i] >>> 32)) * 1099511628211
+    for i in 0..<blockSamples / 4 then print = (print ^ words[i] ^ (words[i] >>> 32)) * 1099511628211
     let header = (block.at + 8) as* Long^
     header[0] = mixed(print, ((block.at + 4) as* Int^)[0] as Long)
     return take block
@@ -182,7 +182,7 @@ func newRegion(layers: Int): Region {
     header[1] = layers
     let table = regionTable(at)
     var print: Long = 1
-    for i: Int in 0..<size {
+    for i in 0..<size {
         table[i] = airBlock
         print += slotPrint(i, airBlock)
     }
@@ -197,7 +197,7 @@ func dropRegion(at: Long) {
     header[0] = header[0] - 1
     if header[0] > 0 then return
     fin table = regionTable(at)
-    for i: Int in 0..<regionSize(header[1]) then dropBlock(table[i])
+    for i in 0..<regionSize(header[1]) then dropBlock(table[i])
     azFree(at)
 }
 
@@ -209,7 +209,7 @@ impl Region {
         fin copy = newRegion(layers)
         fin from = regionTable(self.at)
         let into = regionTable(copy.at)
-        for i: Int in 0..<regionSize(layers) {
+        for i in 0..<regionSize(layers) {
             keepBlock(from[i])
             into[i] = from[i]
         }

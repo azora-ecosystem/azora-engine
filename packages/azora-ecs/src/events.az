@@ -79,7 +79,7 @@ impl Events<T> {
 
     /** Where, counting from the oldest kept, the events sent after [time] begin. */
     func &.since(time: Long): Int
-    scope return for i: Int in self.size>..0 { if self.sentAt(i) <= time then break i + 1 } else 0
+    scope return for i in self.size>..0 { if self.sentAt(i) <= time then break i + 1 } else 0
 
     /** Ends a frame: this frame's events are last frame's, and last frame's are gone. */
     func !.endFrame() {
@@ -161,7 +161,7 @@ test "an event outlives its own frame by one" {
 test "a reader that fell behind is told of what is left" {
     var events: Events<Int> = .()
     var asleep: EventReader = .()
-    for i: Int in 1..3 {
+    for i in 1..3 {
         events.send(i)
         if i < 3 then events.endFrame()
     }
@@ -172,7 +172,7 @@ test "a reader that fell behind is told of what is left" {
 test "a reader may pass over what it does not want" {
     var events: Events<Int> = .()
     var reader: EventReader = .()
-    for i: Int in 0..<40 then events.send(i)
+    for i in 0..<40 then events.send(i)
     reader.skip(events)
     events.send(99)
     assert reader.unread(events) == 1 && reader.read(events) == 99 panic "and sees what comes after"
@@ -180,7 +180,7 @@ test "a reader may pass over what it does not want" {
 
 test "the events sent after a moment are the last of them" {
     var events: Events<Int> = .()
-    for i: Int in 1..6 {
+    for i in 1..6 {
         events.now = i as Long
         events.send(i * 10)
         if i == 3 then events.endFrame()

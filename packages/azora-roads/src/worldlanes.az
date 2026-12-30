@@ -101,7 +101,7 @@ func writeLaneMap(world: World!, grid: CellGrid&, layer: String): Bool {
 
 /** The street that lane [number] is of, and whether the lane goes against its curve; -1 where it is across a node. */
 func streetOfLane(lanes: LaneGraph&, number: Int): (Int, Bool) {
-    for i: Int in 0..<lanes.network.streets.size {
+    for i in 0..<lanes.network.streets.size {
         fin street = lanes.network.streets[i].&
         for one in street.forward then if one == number then return (i, false)
         for one in street.backward then if one == number then return (i, true)
@@ -126,7 +126,7 @@ func lanesAlong(net: RoadNet&, lanes: LaneGraph&, route: MapRoute&, from: Int): 
     open[from] = true
     var goals: Array<Int> = []
     var before = -1
-    for i: Int in at..<route.streets.size {
+    for i in at..<route.streets.size {
         fin here = net.segmentAt.getOrDefault(route.streets[i], -1)
         if here < 0 || here >= lanes.network.streets.size then break
         fin ways = if route.backs[i] then lanes.network.streets[here].backward.&

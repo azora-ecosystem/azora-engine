@@ -150,7 +150,7 @@ func sameStrip(a: RoadStrip&, b: RoadStrip&): Bool {
 
 func sameStrips(a: Array<RoadStrip>&, b: Array<RoadStrip>&): Bool {
     if a.size != b.size then return false
-    for i: Int in 0..<a.size then if !sameStrip(a[i], b[i]) then return false
+    for i in 0..<a.size then if !sameStrip(a[i], b[i]) then return false
     return true
 }
 
@@ -169,7 +169,7 @@ func turnedLine(line: RoadLine): RoadLine = when line {
 /** [strips] seen by somebody who comes the other way. */
 func turnedStrips(strips: Array<RoadStrip>&): Array<RoadStrip> {
     var turned: Array<RoadStrip> = []
-    for i: Int in 0..<strips.size {
+    for i in 0..<strips.size {
         var strip = strips[strips.size - 1 - i].clone()
         strip.way = turnedWay(strip.way)
         // The line on its right border was on that of its neighbour.
@@ -253,7 +253,7 @@ func stripFromSerial(value: SerialValue&): RoadStrip ?! SerializationError {
 /** [value] for the standard serializer. */
 func roadTypeToSerial(value: RoadType&): SerialValue ?! SerializationError {
     var strips: ArrayList<SerialValue> = .()
-    for i: Int in 0..<value.strips.size then strips.add(try stripToSerial(value.strips[i]))
+    for i in 0..<value.strips.size then strips.add(try stripToSerial(value.strips[i]))
     var fields: ArrayList<SerialField> = .()
     fields.add(textField("format", roadFormat))
     fields.add(try realField("version", roadVersion as Double))
@@ -275,7 +275,7 @@ func roadTypeFromSerial(value: SerialValue&): RoadType ?! SerializationError {
     type.speed = clamp(try realIn(value, "speed", type.speed), 0.0, 200.0)
     type.fall = clamp(try realIn(value, "fall", type.fall), 0.0, 0.1)
     when try serialField(value, "strips") {
-        .Array(items) { for i: Int in 0..<items.size then type.strips.add(try stripFromSerial(items[i])) }
+        .Array(items) { for i in 0..<items.size then type.strips.add(try stripFromSerial(items[i])) }
         else return .UnexpectedType
     }
     return take type

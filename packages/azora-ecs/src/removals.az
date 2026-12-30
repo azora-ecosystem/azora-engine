@@ -66,7 +66,7 @@ impl Removals<T> {
     prop &.isEmpty: Bool = self.size == 0
 
     func !.forEach(body: inline (Entity) -> Unit)
-    scope for i: Int in self.from..<self.store.removed.size then body(self.store.removed[i])
+    scope for i in self.from..<self.store.removed.size then body(self.store.removed[i])
 }
 
 /** The entity at an index, in the order they lost it. */
@@ -80,7 +80,7 @@ impl SystemParam for Removals<T> {
 
 func<T> removedSince(store: Storage<T>!, time: Long): Removals<T> {
     store.watched = true
-    fin from = for i: Int in store.removedAt.size>..0 { if store.removedAt[i] <= time then break i + 1 } else 0
+    fin from = for i in store.removedAt.size>..0 { if store.removedAt[i] <= time then break i + 1 } else 0
     return Removals(store, from)
 }
 

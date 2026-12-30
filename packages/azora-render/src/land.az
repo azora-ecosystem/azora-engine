@@ -161,7 +161,7 @@ impl LandMeshes {
             column.error = higher(column.error, nodeError(field, a, b, c))
         }
         column.fresh = column.made && column.nodes.size == column.rows.size
-        if column.fresh then for i: Int in 0..<column.rows.size
+        if column.fresh then for i in 0..<column.rows.size
             then if column.nodes[i].row != column.rows[i] || column.nodes[i].print != column.prints[i]
                 then column.fresh = false
         return at
@@ -173,7 +173,7 @@ impl LandMeshes {
         fin field = land.levels[column.level].cut.&
         var built = 0
         var nodes: Array<LandNode> = []
-        for i: Int in 0..<column.rows.size {
+        for i in 0..<column.rows.size {
             var old = 0
             while old < column.nodes.size && column.nodes[old].row != column.rows[i] then old++
             if old < column.nodes.size && column.nodes[old].print == column.prints[i] {
@@ -353,7 +353,7 @@ func prepareLands(app: App!, world: World!) {
     let views = borrowResource<LandViews>(world)
     if views.frame != app.framesRun {
         // Views that ended a frame ago.
-        for i: Int in views.count..<views.before then leaveLand(world, "view ${i}")
+        for i in views.count..<views.before then leaveLand(world, "view ${i}")
         views.before = views.count
         views.frame = app.framesRun
         views.count = 0
@@ -369,7 +369,7 @@ func prepareLands(app: App!, world: World!) {
         fin entity = storageEntityAt<LandMeshes>(meshes, i)
         if storageHas<Land>(lands, entity) then i++ else storageRemove<LandMeshes>(meshes, entity)
     }
-    for i: Int in 0..<storageLength<Land>(lands) {
+    for i in 0..<storageLength<Land>(lands) {
         fin entity = storageEntityAt<Land>(lands, i)
         if !lands.values[i].exists || !visibleInWorld(world, entity) then continue
         if !storageHas<LandMeshes>(meshes, entity) then storageInsert<LandMeshes>(meshes, entity, .())
@@ -384,7 +384,7 @@ func prepareLands(app: App!, world: World!) {
 func drawChosenLands(app: App!, world: World!): Int {
     let meshes = ensureStorage<LandMeshes>(world)
     var drawn = 0
-    for i: Int in 0..<storageLength<LandMeshes>(meshes) {
+    for i in 0..<storageLength<LandMeshes>(meshes) {
         fin entity = storageEntityAt<LandMeshes>(meshes, i)
         if !world.isAlive(entity) || !visibleInWorld(world, entity) then continue
         fin model = worldMatrix(world, entity)
@@ -400,7 +400,7 @@ func landsDrawn(world: World!): Long {
     let meshes = ensureStorage<LandMeshes>(world)
     var print: Fingerprint = .()
     print.add(ensureStorage<Visibility>(world).revision)
-    for i: Int in 0..<storageLength<LandMeshes>(meshes) {
+    for i in 0..<storageLength<LandMeshes>(meshes) {
         fin model = worldMatrix(world, storageEntityAt<LandMeshes>(meshes, i))
         for value in [model.m03, model.m13, model.m23, model.m00, model.m02] then print.addReal(value)
         for k in meshes.values[i].chosen {
@@ -416,7 +416,7 @@ func landsDrawn(world: World!): Long {
 func landsPrint(world: World!, at: Vec3&, reach: Double): Long {
     let meshes = ensureStorage<LandMeshes>(world)
     var print: Fingerprint = .()
-    for i: Int in 0..<storageLength<LandMeshes>(meshes) {
+    for i in 0..<storageLength<LandMeshes>(meshes) {
         fin entity = storageEntityAt<LandMeshes>(meshes, i)
         if !world.isAlive(entity) || !visibleInWorld(world, entity) then continue
         fin model = worldMatrix(world, entity)
@@ -456,7 +456,7 @@ func drawLands(app: App!, world: World!) {
 func drawLandPlants(app: App!, world: World!) {
     let lands = ensureStorage<Land>(world)
     fin spread = viewSpread(app)
-    for i: Int in 0..<storageLength<Land>(lands) {
+    for i in 0..<storageLength<Land>(lands) {
         fin entity = storageEntityAt<Land>(lands, i)
         if !lands.values[i].exists || !visibleInWorld(world, entity) then continue
         fin land = lands.values[i].&
@@ -469,7 +469,7 @@ test scope {
 
     func testLand(): Land {
         var field = startingField(600, 96, 600, 1.0, bottom: false)
-        for i: Int in 0..<12
+        for i in 0..<12
             then brushField(field, if i % 2 == 0 then "raise" else "dig", .((i * 40 - 220) as Double, 0.0, 10.0),
             26.0, 6.0, 1.0, 0.0, .(), .(0.0, 1.0, 0.0))
         return landFrom(1, "Hills", testRoot, take field)
@@ -522,7 +522,7 @@ test "after a stroke the old triangles stay until the new are made" {
     fin view: LandView = .(100.0, 8.0, 10.0, 900.0)
     meshes.prepare(land, view, 0)
     var memory: LandMemory = .()
-    for i: Int in 0..<3
+    for i in 0..<3
         then land.stamp(memory, .(), "raise", .(100.0, 0.0, 10.0), 90.0, 1.0, 1.0, 0.0, .(), .(0.0, 1.0, 0.0))
     var frames = 0
     while (meshes.wanted.size > 0 || frames == 0) && frames < 100 {
@@ -533,14 +533,14 @@ test "after a stroke the old triangles stay until the new are made" {
     assert frames > 1 && frames < 100 panic "It took ${frames} frames"
     for at in meshes.chosen {
         fin column = meshes.columns[at].&
-        for i: Int in 0..<column.nodes.size then assert column.nodes[i].print ==
+        for i in 0..<column.nodes.size then assert column.nodes[i].print ==
             nodePrint(land.levels[column.level].cut, column.a, column.rows[i], column.c) panic "Old triangles are left"
     }
 }
 
 test "a land that is still on its way has no holes" {
     var field = startingField(3000, 64, 3000, 1.0, bottom: false)
-    for i: Int in 0..<20
+    for i in 0..<20
         then brushField(field, "raise", .((i * 140 - 1400) as Double, 0.0, 0.0), 24.0, 9.0, 1.0, 0.0, .(),
         .(0.0, 1.0, 0.0))
     var saved = landFrom(2, "Large", testRoot, take field)
@@ -551,7 +551,7 @@ test "a land that is still on its way has no holes" {
     var meshes: LandMeshes = .()
     meshes.prepare(land, .(-1400.0, 20.0, 0.0, 900.0), 0)
     assert covers(meshes, land) panic "At first"
-    for i: Int in 0..<120 {
+    for i in 0..<120 {
         fin x = (i * 23 - 1400) as Double
         land.stream([LandEye("eye", x, 0.0)], .(), 6)
         meshes.prepare(land, .(x, 20.0, 0.0, 900.0), 0)

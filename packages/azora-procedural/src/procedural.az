@@ -91,7 +91,7 @@ func planWorld(recipe: WorldRecipe&): WorldPlan {
 func placeTowns(recipe: WorldRecipe&, plan: WorldPlan!) {
     var random = rng(recipe.seed, 1)
     fin total = recipe.cities + recipe.towns + recipe.villages
-    for i: Int in 0..<total {
+    for i in 0..<total {
         fin kind = if i < recipe.cities then 2 else if i < recipe.cities + recipe.towns then 1 else 0
         fin radius = when kind {
             2 then random.between(1100.0, 1500.0)
@@ -185,7 +185,7 @@ func planNetwork(recipe: WorldRecipe&, plan: WorldPlan!) {
     plan.roadLand = roadLandOf(plan.streets)
     for road in plan.streets.roads {
         var points: Array<Vec3> = []
-        for i: Int in 0..<road.points.size then points.add(Vec3(road.points[i].x, road.heights[i], road.points[i].z))
+        for i in 0..<road.points.size then points.add(Vec3(road.points[i].x, road.heights[i], road.points[i].z))
         plan.roads.add(WorldRoad(take points, if road.wide then 0 else 1))
     }
     for t: Int in 0..<plan.towns.size {
@@ -239,7 +239,7 @@ func roadBetween(recipe: WorldRecipe&, plan: WorldPlan&, a: Int, b: Int, kind: I
     var xs: Array<Double> = []
     var zs: Array<Double> = []
     fin swing = worldClamp(length * 0.06, 80.0, 900.0)
-    for i: Int in 0..steps {
+    for i in 0..steps {
         fin t = (i as Double) / (steps as Double)
         // The meander fades at both ends, so the road enters a settlement straight.
         fin taper = smoothRange(0.0, 0.12, t) * smoothRange(0.0, 0.12, 1.0 - t)
@@ -254,7 +254,7 @@ func roadBetween(recipe: WorldRecipe&, plan: WorldPlan&, a: Int, b: Int, kind: I
     smooth[0] = from.height
     smooth[smooth.size - 1] = to.height
     limitGrade(smooth, spacing, 0.07)
-    for i: Int in 0..<xs.size then road.points.add(Vec3(xs[i], smooth[i], zs[i]))
+    for i in 0..<xs.size then road.points.add(Vec3(xs[i], smooth[i], zs[i]))
     return take road
 }
 
@@ -287,7 +287,7 @@ func layOutTown(recipe: WorldRecipe&, plan: WorldPlan!, index: Int) {
             fin half = sqrt(half2)
             var street: WorldRoad = .(kind: 2)
             fin count = (half * 2.0 / 30.0) as Int + 1
-            for i: Int in 0..count {
+            for i in 0..count {
                 fin along = -half + 2.0 * half * (i as Double) / (count as Double)
                 street.points.add(Vec3(town.x + offX * offset + dirX * along, town.height, town.z + offZ * offset + dirZ * along))
             }
@@ -351,7 +351,7 @@ func lineStreet(recipe: WorldRecipe&, plan: WorldPlan!, town: WorldTown&, dirX: 
 func nearHighway(plan: WorldPlan&, x: Double, z: Double, reach: Double): Bool {
     for road in plan.roads {
         if road.kind == 2 then continue
-        for i: Int in 0..<road.points.size - 1 {
+        for i in 0..<road.points.size - 1 {
             fin a = road.points[i].&
             fin b = road.points[i + 1].&
             if absValue(a.x - x) > 400.0 && absValue(a.z - z) > 400.0 then continue
@@ -364,7 +364,7 @@ func nearHighway(plan: WorldPlan&, x: Double, z: Double, reach: Double): Bool {
 // todo. support in language
 /*scope return root:for road in plan.roads {
     if road.kind == 2 then continue // or continue:root
-    for i: Int in 0..<road.points.size - 1 {
+    for i in 0..<road.points.size - 1 {
         fin a = road.points[i].&
         fin b = road.points[i + 1].&
         if absValue(a.x - x) > 400.0 && absValue(a.z - z) > 400.0 then continue
@@ -482,7 +482,7 @@ func writeHeightImage(path: String, image: TerrainImage&): Bool {
     fin size = (headerBytes.size as Long) + count * 2
     fin bytes = azAlloc(size)
     if bytes == 0 then return false
-    for i: Int in 0..<headerBytes.size then azPoke8(bytes, i as Long, (headerBytes[i] as Int))
+    for i in 0..<headerBytes.size then azPoke8(bytes, i as Long, (headerBytes[i] as Int))
     fin start = headerBytes.size as Long
     for i: Long in 0..<count {
         fin value = (worldClamp(azPeekF64(image.samples, i * 8) + 0.5, 0.0, 1.0) * 65535.0 + 0.5) as Int
@@ -516,7 +516,7 @@ func cellScene(recipe: WorldRecipe&, plan: WorldPlan&, column: Int, row: Int, ro
     // Road pieces: the runs of segments whose middles lie in this cell.
     if !recipe.network then for road in plan.roads {
         var start = -1
-        for i: Int in 0..<road.points.size {
+        for i in 0..<road.points.size {
             fin inside = i < road.points.size - 1 && segmentInCell(road.points[i], road.points[i + 1], left, top, size)
             if inside && start < 0 then start = i
             if !inside && start >= 0 {
@@ -554,7 +554,7 @@ func roadPiece(scene: StringBuilder!, count: Int!, road: WorldRoad&, first: Int,
         "\"Transform\": {\"translation\": ${vecText(origin.x, origin.y, origin.z)}, \"rotation\": [0, 0, 0], \"scale\": [1, 1, 1]}, " +
         "\"SplineRoad\": {\"enabled\": true, \"closed\": false, ${roadKind(road.kind)}, \"crossfall\": 2, \"friction\": 1.2, \"markings\": true, \"isBridge\": false}, " +
         "\"FusionMaterial\": {\"asset\": \"Materials/asphalt.az\"}")
-    for i: Int in first..last {
+    for i in first..last {
         fin p = road.points[i].&
         sceneRecord(scene, count, entity, "\"Transform\": {\"translation\": ${vecText(p.x - origin.x, p.y - origin.y, p.z - origin.z)}, \"rotation\": [0, 0, 0], \"scale\": [1, 1, 1]}, " +
             "\"RoadPoint\": {\"order\": ${i - first}}")
@@ -623,7 +623,7 @@ func generateWorldOverview(recipe: WorldRecipe&, plan: WorldPlan&, path: String,
     fin rows = worldRows(recipe) * perCell + 1
     fin step = recipe.cellSize / (perCell as Double)
     var land: LandGrid = .(cellLeft(recipe, 0), cellTop(recipe, 0), step, columns, rows)
-    for j: Int in 0..<rows then for i: Int in 0..<columns
+    for j: Int in 0..<rows then for i in 0..<columns
         then land.heights.add(worldHeight(recipe, plan, land.left + step * (i as Double), land.top + step * (j as Double)))
     if recipe.network {
         var streets = allStreetsAlone(plan.streets, root)
@@ -631,7 +631,7 @@ func generateWorldOverview(recipe: WorldRecipe&, plan: WorldPlan&, path: String,
     }
     fin bytes = azAlloc((columns as Long) * (rows as Long) * 8)
     if bytes == 0 then return false
-    for i: Int in 0..<land.heights.size
+    for i in 0..<land.heights.size
         then azPokeF64(bytes, (i as Long) * 8, worldClamp((land.heights[i] - middle) / recipe.heightRange, -0.5, 0.5))
     fin image: TerrainImage = .(columns, rows, bytes)
     fin written = writeHeightImage(path, image)

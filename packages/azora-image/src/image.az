@@ -138,7 +138,7 @@ func decodeBmp(blob: Blob): Image {
 func readBmpPalette(blob: Blob, offset: Int, count: Int): Long {
     fin palette = azAlloc((count * rgbaStride) as Long)
     if palette == 0 then return 0
-    for i: Int in 0..<count {
+    for i in 0..<count {
         fin src = offset + i * 4
         fin dst = (i * rgbaStride) as Long
         azPoke8(palette, dst, blob.u8(src + 2))
@@ -202,7 +202,7 @@ impl Image {
     func &.applyPalette() {
         if !self.isPalettized() then return
         fin count = self.width * self.height
-        for i: Int in 0..<count {
+        for i in 0..<count {
             var index = azPeek8(self.indices, i as Long) & 0xFF
             if index >= self.paletteCount then index = 0
             fin src = (index * rgbaStride) as Long

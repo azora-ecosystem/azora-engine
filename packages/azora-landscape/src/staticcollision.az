@@ -91,7 +91,7 @@ func prepareSolidCollision(world: World!, root: String, focus: Vec3&, limit: Int
     let meshes = ensureStorage<CollisionMesh>(world)
     let placements = ensureStorage<CollisionPlacement>(world)
     var loaded = 0
-    for i: Int in 0..<storageLength<Collision>(components) {
+    for i in 0..<storageLength<Collision>(components) {
         fin config = components.values[i].&
         if !config.enabled || config.shape != .TriangleMesh || config.pavement || config.asset == "" then continue
         fin entity = storageEntityAt<Collision>(components, i)
@@ -257,7 +257,7 @@ func sweepSceneCollision(world: World!, from: Vec3&, motion: Vec3&, radius: Doub
     let meshes = ensureStorage<CollisionMesh>(world)
     let settings = ensureStorage<Collision>(world)
     var result: IndexedCollisionHit = .()
-    for i: Int in 0..<storageLength<CollisionMesh>(meshes) {
+    for i in 0..<storageLength<CollisionMesh>(meshes) {
         fin entity = storageEntityAt<CollisionMesh>(meshes, i)
         fin slot = storageIndexOf<Collision>(settings, entity)
         if slot < 0 || !settings.values[slot].enabled then continue

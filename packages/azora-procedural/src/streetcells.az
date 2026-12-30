@@ -58,18 +58,18 @@ func streetsAlone(plan: StreetPlan&, wanted: Array<Bool>&, root: String): World 
     var alone: World = .()
     openRoadTypes(alone, root)
     var there: Array<Bool> = .[plan.nodes.size]
-    for i: Int in 0..<plan.links.size then if wanted[i] {
+    for i in 0..<plan.links.size then if wanted[i] {
         there[plan.links[i].start] = true
         there[plan.links[i].end] = true
     }
-    for i: Int in 0..<plan.nodes.size then if there[i] {
+    for i in 0..<plan.nodes.size then if there[i] {
         fin entity = alone.spawn()
         storageInsert<Transform>(ensureStorage<Transform>(alone), entity, .(translation: plan.nodes[i].place.clone()))
         storageInsert<RoadNode>(ensureStorage<RoadNode>(alone), entity, .(plan.nodes[i].key))
         storageInsert<Name>(ensureStorage<Name>(alone), entity, .("Road Node"))
         if plan.nodes[i].round then storageInsert<Roundabout>(ensureStorage<Roundabout>(alone), entity, .())
     }
-    for i: Int in 0..<plan.links.size then if wanted[i] {
+    for i in 0..<plan.links.size then if wanted[i] {
         fin link = plan.links[i].&
         fin entity = alone.spawn()
         storageInsert<Transform>(ensureStorage<Transform>(alone), entity, .())
@@ -85,7 +85,7 @@ func streetsAlone(plan: StreetPlan&, wanted: Array<Bool>&, root: String): World 
 /** All streets of [plan], solved, in a world of their own. */
 func allStreetsAlone(plan: StreetPlan&, root: String): World {
     var all: Array<Bool> = .[plan.links.size]
-    for i: Int in 0..<all.size then all[i] = true
+    for i in 0..<all.size then all[i] = true
     return streetsAlone(plan, all, root)
 }
 
@@ -105,7 +105,7 @@ impl LandGrid {
             if street.typeRow < 0 || street.length <= 0.0 then continue
             fin aside = widths[street.typeRow] * 0.5
             fin count = max((street.length / min(self.step * 0.1, 12.0)) as Int, 2)
-            for i: Int in 0..count {
+            for i in 0..count {
                 fin along = street.length * (i as Double) / (count as Double)
                 fin part = street.curve.partAt(street.measure, along)
                 fin at = street.curve.pointAt(part)
@@ -125,7 +125,7 @@ func streetsOfCell(plan: StreetPlan&, grid: CellGrid&, root: String, column: Int
     fin top = grid.size * (row as Double) - grid.into.m23
     var near: Array<Bool> = .[plan.links.size]
     var around: Array<Bool> = .[plan.nodes.size]
-    for i: Int in 0..<plan.links.size {
+    for i in 0..<plan.links.size {
         fin (low, high) = plan.boxOfLink(i)
         near[i] = low.x < left + grid.size + streetReach && high.x > left - streetReach &&
             low.z < top + grid.size + streetReach && high.z > top - streetReach
@@ -134,14 +134,14 @@ func streetsOfCell(plan: StreetPlan&, grid: CellGrid&, root: String, column: Int
         around[plan.links[i].end] = true
     }
     // With all else that meets there, or the nodes would be solved as others.
-    for i: Int in 0..<plan.links.size
+    for i in 0..<plan.links.size
         then if around[plan.links[i].start] || around[plan.links[i].end] then near[i] = true
     var alone = streetsAlone(plan, near, root)
     var texts: Array<String> = []
     if !hasResource<RoadNet>(alone) then return take texts
-    for i: Int in 0..<plan.nodes.size then if around[i]
+    for i in 0..<plan.nodes.size then if around[i]
         then addIfThere(texts, grid, roadRecord(alone, plan.nodes[i].key, true), column, row)
-    for i: Int in 0..<plan.links.size then if near[i]
+    for i in 0..<plan.links.size then if near[i]
         then addIfThere(texts, grid, roadRecord(alone, plan.links[i].key, false), column, row)
     return take texts
 }

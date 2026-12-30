@@ -158,7 +158,7 @@ impl LaneMap {
     /** The street nearest to [at] and where on it, driven the way that is nearest to [way]. */
     func &.nearest(at: PlanPoint, way: PlanPoint = PlanPoint()): MapPlace {
         var best: MapPlace = .(distance: 1.0e30)
-        for i: Int in 0..<self.streets.size {
+        for i in 0..<self.streets.size {
             fin curve = self.streets[i].curve.&
             // No street leaves the box around the points of its curve.
             fin asideX = max(max(min(min(curve.start.x, curve.first.x), min(curve.second.x, curve.end.x)) - at.x,
@@ -196,7 +196,7 @@ impl LaneMap {
         fin rest = if from.back then from.along else start.length - from.along
         // When one comes into each street, and out of which; -1 for the one where one is.
         var search: WaySearch = .(.[self.streets.size * 2])
-        for i: Int in 0..<self.streets.size * 2 {
+        for i in 0..<self.streets.size * 2 {
             search.comes.add(1.0e30)
             search.before.add(-1)
         }
@@ -227,7 +227,7 @@ impl LaneMap {
             on = search.before[on]
         }
         var route: MapRoute = .([start.key], [from.back], rest, least)
-        for i: Int in 1..back.size {
+        for i in 1..back.size {
             fin way = back[back.size - i]
             route.streets.add(self.streets[way / 2].key)
             route.backs.add(way % 2 == 1)
@@ -255,7 +255,7 @@ impl LaneMap {
 func streetMap(net: RoadNet&, lanes: LaneGraph&): LaneMap {
     var map: LaneMap = .()
     var rows: Array<Int> = []
-    for i: Int in 0..<net.segments.size {
+    for i in 0..<net.segments.size {
         fin one = net.segments[i].&
         fin there = one.holders.size > 0 && one.first.known && one.last.known && i < lanes.network.streets.size
         rows.add(if there then map.streets.size else -1)
@@ -267,7 +267,7 @@ func streetMap(net: RoadNet&, lanes: LaneGraph&): LaneMap {
         map.streets.add(MapStreet(one.key, one.curve.clone(), one.length, speed, has.forwardLast.size,
             has.backwardLast.size))
     }
-    for i: Int in 0..<min(net.nodes.size, lanes.network.nodes.size) {
+    for i in 0..<min(net.nodes.size, lanes.network.nodes.size) {
         fin node = net.nodes[i].&
         for way in lanes.network.nodes[i].ways {
             fin from = node.arms[way.from]
@@ -334,7 +334,7 @@ func mapText(map: LaneMap&): String {
 func realsIn(value: SerialValue&, name: String): Array<Double> ?! SerializationError {
     var row: Array<Double> = []
     when try serialField(value, name) {
-        .Array(items) { for i: Int in 0..<items.size then row.add(try serialAsReal(items[i])) }
+        .Array(items) { for i in 0..<items.size then row.add(try serialAsReal(items[i])) }
         else return .UnexpectedType
     }
     return take row
@@ -356,7 +356,7 @@ func mapFromSerial(value: SerialValue&): LaneMap ?! SerializationError {
     var map: LaneMap = .()
     when try serialField(value, "streets") {
         .Array(items) {
-            for i: Int in 0..<items.size {
+            for i in 0..<items.size {
                 fin at = try realsIn(items[i], "curve")
                 fin lanes = try realsIn(items[i], "lanes")
                 if at.size != 8 || lanes.size != 2 then return .UnexpectedType
@@ -390,7 +390,7 @@ test scope {
 
     func testStreets(route: MapRoute&): String {
         var text = ""
-        for i: Int in 0..<route.streets.size then text += " ${route.streets[i]}" + (if route.backs[i] then "-" else "")
+        for i in 0..<route.streets.size then text += " ${route.streets[i]}" + (if route.backs[i] then "-" else "")
         return text
     }
 }
@@ -426,7 +426,7 @@ test "a map is the same once it was written and read" {
     fin text = mapText(map)
     fin again = mapFrom(text)
     assert mapText(again) == text && again.streets.size == map.streets.size panic "${text}"
-    for i: Int in 0..<map.streets.size {
+    for i in 0..<map.streets.size {
         fin a = map.streets[i].&
         fin b = again.streets[i].&
         assert a.key == b.key && absValue(a.length - b.length) < 0.3 && a.forward == b.forward &&

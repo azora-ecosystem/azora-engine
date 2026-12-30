@@ -114,7 +114,7 @@ func fusionClamp(value: Double, low: Double, high: Double): Double = when {
 
 impl FusionGraph {
     func &.indexOfNode(id: Int): Int {
-        for i: Int in 0..<self.nodes.size {
+        for i in 0..<self.nodes.size {
             if self.nodes[i].id == id then return i
         }
         return -1
@@ -185,7 +185,7 @@ func newFusionGraph(): FusionGraph {
 }
 
 func fusionMember(fields: List<SerialField>&, key: String): Int {
-    for i: Int in 0..<fields.size {
+    for i in 0..<fields.size {
         if fields[i].name == key then return i
     }
     return -1
@@ -349,7 +349,7 @@ func fusionRelativePath(path: String): Bool {
 
 /** The node of [document] with id [id], or -1. */
 func fusionNodeAt(document: FusionGraph&, id: Int): Int {
-    for i: Int in 0..<document.nodes.size then if document.nodes[i].id == id then return i
+    for i in 0..<document.nodes.size then if document.nodes[i].id == id then return i
     return -1
 }
 
@@ -382,7 +382,7 @@ pack FusionWeights derives Clone {
 }
 
 func FusionWeights!.add(id: Int, share: Double) {
-    for i: Int in 0..<self.ids.size {
+    for i in 0..<self.ids.size {
         if self.ids[i] == id {
             self.shares[i] += share
             return
@@ -400,7 +400,7 @@ func FusionWeights!.add(id: Int, share: Double) {
 func fusionWeightsAt(document: FusionGraph&, point: Vec3&, normal: Vec3&): FusionWeights {
     var weights: FusionWeights = .()
     var output = -1
-    for i: Int in 0..<document.nodes.size then if document.nodes[i].kind == "output" then output = document.nodes[i].a
+    for i in 0..<document.nodes.size then if document.nodes[i].kind == "output" then output = document.nodes[i].a
     if output > 0 then addFusionWeights(document, output, 1.0, point, normal, weights, 0)
     return take weights
 }
@@ -427,7 +427,7 @@ func fusionDominantAt(document: FusionGraph&, point: Vec3&, normal: Vec3&): Int 
     fin weights = fusionWeightsAt(document, point, normal)
     var best = -1
     var most: Double = 0.0
-    for i: Int in 0..<weights.ids.size {
+    for i in 0..<weights.ids.size {
         if weights.shares[i] > most {
             most = weights.shares[i]
             best = weights.ids[i]

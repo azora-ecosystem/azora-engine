@@ -562,7 +562,7 @@ func gpuShutdown(gpu: AzGpu!) {
 }
 
 func pokeIdentity(buf: Long) {
-    for i: Int in 0..<16 {
+    for i in 0..<16 {
         var v: Double = 0.0
         if i == 0 || i == 5 || i == 10 || i == 15 then v = 1.0
         azPokeF32(buf, (i * 4) as Long, v)
@@ -611,7 +611,7 @@ func releaseTerrains(gpu: AzGpu!) {
 
 impl AzGpu {
     func !.terrainIndex(path: String): Int {
-        for i: Int in 0..<self.terrains.size {
+        for i in 0..<self.terrains.size {
             if self.terrains[i].path == path && self.terrains[i].gradedEntity < 0 then return i
         }
         if self.terrainIndices.buffers.size == 0 then self.terrainIndices = buildTerrainIndices(self.device)
@@ -620,7 +620,7 @@ impl AzGpu {
 
     /** Keeps displaying the preview while a detailed tile is built a few chunks per frame. */
     func !.terrainIndexIncremental(path: String, frame: Int): Int {
-        for i: Int in 0..<self.terrains.size {
+        for i in 0..<self.terrains.size {
             if self.terrains[i].path == path && self.terrains[i].gradedEntity < 0 then return i
         }
         if self.terrainUploadFrame == frame then return -1
@@ -644,7 +644,7 @@ impl AzGpu {
     func !.keepTerrain(mesh: TerrainMesh): Int {
         var kept = take mesh
         kept.lastUsed = self.terrainFrame
-        for i: Int in 0..<self.terrains.size {
+        for i in 0..<self.terrains.size {
             if self.terrains[i].path == "" && self.terrains[i].chunks.size == 0 {
                 self.terrains[i] = take kept
                 return i
@@ -660,7 +660,7 @@ impl AzGpu {
      * slots stay, empty, for the next tile.
      */
     func !.releaseUnusedTerrains(frames: Int) {
-        for i: Int in 0..<self.terrains.size {
+        for i in 0..<self.terrains.size {
             if self.terrains[i].path != "" && self.terrains[i].lastUsed < self.terrainFrame - frames {
                 releaseTerrainMesh(self.terrains[i])
                 self.terrains[i] = TerrainMesh()
@@ -989,7 +989,7 @@ func drawMotion(gpu: AzGpu!): Bool {
     pokeMat4(uniforms, 0, gpu.scenePass.jittered)
     pokeMat4(uniforms, 64, gpu.scenePass.viewProj)
     pokeMat4(uniforms, 128, gpu.scenePass.previous)
-    for i: Int in 0..<count {
+    for i in 0..<count {
         fin record = gpu.motionCurrent + (i as Long) * motionRecord
         fin before = gpu.motionPrevious + (i as Long) * motionRecord
         // The same mesh at the same place in the draw order was this object last frame.
@@ -1001,7 +1001,7 @@ func drawMotion(gpu: AzGpu!): Bool {
         gfxSetVertexBytes(encoder, uniforms, 320, 1)
         gfxDraw(encoder, 3, 0, azPeek64(record, 8))
     }
-    for i: Int in 0..<gpu.motionKnownCount {
+    for i in 0..<gpu.motionKnownCount {
         fin record = gpu.motionKnown + (i as Long) * (motionRecord + 64)
         azCopy(uniforms + 192, record + 16, 128)
         gfxSetVertexBuffer(encoder, azPeek64(record, 0), 0, 0)

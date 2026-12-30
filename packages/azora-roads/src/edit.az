@@ -140,21 +140,21 @@ impl RoadDraft {
     /** Makes [world] like [sketch]; what was shown before and is not in it any more is as it was. */
     func !.show(world: World!, sketch: RoadSketch&) {
         // Before anything is changed, or what is noted would not be how it was.
-        for i: Int in 0..<sketch.nodes.size then if sketch.nodeChanged(i) {
+        for i in 0..<sketch.nodes.size then if sketch.nodeChanged(i) {
             self.remember(world, sketch.nodes[i].key, true)
             self.rememberAround(world, sketch.nodes[i].key)
         }
-        for i: Int in 0..<sketch.streets.size then if sketch.streetChanged(i) {
+        for i in 0..<sketch.streets.size then if sketch.streetChanged(i) {
             self.remember(world, sketch.streets[i].key, false)
             for end in [sketch.streets[i].start, sketch.streets[i].end]
                 then self.rememberAround(world, sketch.nodes[end].key)
         }
         var now: Array<Int> = []
-        for i: Int in 0..<sketch.nodes.size then if sketch.nodeChanged(i) {
+        for i in 0..<sketch.nodes.size then if sketch.nodeChanged(i) {
             now.add(self.remember(world, sketch.nodes[i].key, true))
             self.showNode(world, sketch.nodes[i], now[now.size - 1])
         }
-        for i: Int in 0..<sketch.streets.size then if sketch.streetChanged(i) {
+        for i in 0..<sketch.streets.size then if sketch.streetChanged(i) {
             now.add(self.remember(world, sketch.streets[i].key, false))
             self.showStreet(world, sketch, i, now[now.size - 1])
         }
@@ -204,7 +204,7 @@ impl RoadDraft {
         if holders.size > 0 then return holders
         var aside: Array<Entity> = []
         let all = ensureStorage<SetAside>(world)
-        for i: Int in 0..<storageLength<SetAside>(all) {
+        for i in 0..<storageLength<SetAside>(all) {
             if all.values[i].row != row then continue
             aside.add(storageEntityAt<SetAside>(all, i))
         }
@@ -300,7 +300,7 @@ func editByHand(world: World!, entity: Entity, before: String): RoadEdit {
 
 /** Notes what [keysOf] answered with, and all that can change with it. */
 func RoadDraft!.rememberKeys(world: World!, keys: Array<String>&, node: Bool) {
-    for i: Int in 0..<keys.size {
+    for i in 0..<keys.size {
         if i == 0 then self.remember(world, keys[i], node)
         if i > 0 || node then self.rememberAround(world, keys[i])
     }
@@ -348,7 +348,7 @@ func putAt(world: World!, entity: Entity, place: Vec3&) {
 /** The entity the streets of the scene stand under; a new one if there is none. */
 func roadGroup(world: World!): Entity {
     let groups = ensureStorage<RoadGroup>(world)
-    for i: Int in 0..<storageLength<RoadGroup>(groups)
+    for i in 0..<storageLength<RoadGroup>(groups)
         then if world.isAlive(storageEntityAt<RoadGroup>(groups, i)) then return storageEntityAt<RoadGroup>(groups, i)
     fin group = world.spawn()
     storageInsert<Name>(ensureStorage<Name>(world), group, .("Roads"))
@@ -370,7 +370,7 @@ func clearRoadGroup(world: World!) {
 /** Makes [world] have [to] where it has [from]: the two sides of a [RoadEdit], either way. */
 func putRoads(world: World!, from: Array<RoadRecord>&, to: Array<RoadRecord>&) {
     planRoads(world)
-    for i: Int in 0..<to.size {
+    for i in 0..<to.size {
         if to[i].cells then continue
         var holders = holdersOf(world, to[i].key, to[i].node)
         if to[i].text == "" {
@@ -398,7 +398,7 @@ func putInCells(world: World!, from: Array<RoadRecord>&, to: Array<RoadRecord>&)
     var places: Array<CellPlace> = []
     var loose: Array<Entity> = []
     var after: Array<Array<CellPlace>> = []
-    for i: Int in 0..<to.size {
+    for i in 0..<to.size {
         after.add(if to[i].cells then cellsOf(grid, to[i]) else [])
         if !to[i].cells then continue
         for place in cellsOf(grid, from[i]) then addPlace(places, place)
@@ -418,7 +418,7 @@ func putInCells(world: World!, from: Array<RoadRecord>&, to: Array<RoadRecord>&)
             println("azora-engine: ${cellFile(layer, place)} cannot be read, so it stays as it is and misses an edit")
             continue
         }
-        for i: Int in 0..<to.size then if to[i].cells
+        for i in 0..<to.size then if to[i].cells
             then putRecord(records, to[i].key, to[i].node, if hasPlace(after[i], place) then texts[i] else "")
         for one in others then if hasPlace(after[one.row], place) && !hasRecord(records, one.street.key)
             then putRecord(records, one.street.key, false, one.street.text)
@@ -508,7 +508,7 @@ func cellsOf(grid: CellGrid&, record: RoadRecord&): Array<CellPlace> {
     fin measure = measured(curve)
     fin steps = clamp(ceil(measure.length / besideStreet) as Int, 1, 1000)
     var before = curve.start
-    for i: Int in 1..steps {
+    for i in 1..steps {
         fin at = curve.pointAt(curve.partAt(measure, measure.length * (i as Double) / (steps as Double)))
         fin low = grid.under(min(before.x, at.x) - besideStreet, 0.0, min(before.z, at.z) - besideStreet)
         fin high = grid.under(max(before.x, at.x) + besideStreet, 0.0, max(before.z, at.z) + besideStreet)
@@ -549,11 +549,11 @@ func streetsBeside(world: World!, to: Array<RoadRecord>&): Array<StreetBeside> {
     var found: Array<StreetBeside> = []
     if !hasResource<RoadNet>(world) then return take found
     var keys: HashMap<String, Int> = .()
-    for i: Int in 0..<to.size then if !to[i].node then keys.put(to[i].key, i)
+    for i in 0..<to.size then if !to[i].node then keys.put(to[i].key, i)
     var rows: Array<Int> = []
     var streets: Array<String> = []
     fin net = borrowResource<RoadNet>(world)
-    for i: Int in 0..<to.size {
+    for i in 0..<to.size {
         if !to[i].node || !to[i].cells || to[i].text == "" then continue
         fin at = net.nodeAt.getOrDefault(to[i].key, -1)
         if at < 0 then continue
@@ -587,7 +587,7 @@ func squareRecords(text: String): Array<SquareRecord> ?! SerializationError {
     fin scene = try decodeSerialValue(text, options)
     when try serialField(scene, "entities") {
         .Array(entities) {
-            for i: Int in 0..<entities.size {
+            for i in 0..<entities.size {
                 fin components = try serialField(entities[i], "components")
                 fin node = hasField(components, "RoadNode")
                 fin road = try serialField(components, if node then "RoadNode" else "RoadSegment")
@@ -660,7 +660,7 @@ test scope {
         var text = ""
         while lines.size > 0 {
             var least = 0
-            for i: Int in 1..<lines.size then if lines[i] < lines[least] then least = i
+            for i in 1..<lines.size then if lines[i] < lines[least] then least = i
             text += lines.removeAt(least) + "\n"
         }
         return text
@@ -737,7 +737,7 @@ test "what is shown and taken back leaves nothing behind, and what is kept can b
         putRoads(world, edits[i].after, edits[i].before)
         assert testState(world) == states[i] panic "Edit ${i} undone is not what was before it"
     }
-    for i: Int in 0..<edits.size {
+    for i in 0..<edits.size {
         putRoads(world, edits[i].before, edits[i].after)
         assert testState(world) == states[i + 1] panic "Edit ${i} done again is not what it was"
     }

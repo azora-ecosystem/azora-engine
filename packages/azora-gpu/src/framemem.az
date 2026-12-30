@@ -46,7 +46,7 @@ impl FrameMemory {
         if self.buffer == 0 || bytes > self.bytes || kept > self.kept
             then if !self.make(device, queue, max(bytes, self.bytes), max(kept, self.kept), max(self.frames.size, 5))
                 then return -1
-        for i: Int in 0..<self.frames.size {
+        for i in 0..<self.frames.size {
             // A frame before the last one asked: another run of frames has begun.
             if self.frames[i] >= 0 && frame >= self.frames[i] && frame - self.frames[i] < framesOnTheWay then continue
             self.frames[i] = frame
@@ -94,7 +94,7 @@ impl FrameMemory {
         self.bytes = size
         self.kept = kept
         self.frames = .[regions]
-        for i: Int in 0..<regions then self.frames[i] = -1
+        for i in 0..<regions then self.frames[i] = -1
         return true
     }
 

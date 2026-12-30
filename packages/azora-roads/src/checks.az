@@ -82,14 +82,14 @@ func checkStreets(world: World!, sketch: RoadSketch&): Array<StreetCheck> {
     // How much of a street its two nodes take: of street i that is 2 i and 2 i + 1.
     var cuts: Array<Double> = .[sketch.streets.size * 2]
     var meets: Array<Bool> = .[sketch.nodes.size]
-    for i: Int in 0..<sketch.nodes.size then meets[i] = !sketch.nodes[i].gone && sketch.nodeChanged(i)
-    for i: Int in 0..<sketch.streets.size then if sketch.streetChanged(i) {
+    for i in 0..<sketch.nodes.size then meets[i] = !sketch.nodes[i].gone && sketch.nodeChanged(i)
+    for i in 0..<sketch.streets.size then if sketch.streetChanged(i) {
         meets[sketch.streets[i].start] = true
         meets[sketch.streets[i].end] = true
     }
-    for i: Int in 0..<meets.size
+    for i in 0..<meets.size
         then if meets[i] && !sketch.nodes[i].gone then checkNode(world, sketch, i, cuts, checks)
-    for i: Int in 0..<sketch.streets.size {
+    for i in 0..<sketch.streets.size {
         if sketch.streets[i].gone || !sketch.streetChanged(i) then continue
         checkShape(sketch, i, checks)
         checkOthers(sketch, i, cuts[i * 2], cuts[i * 2 + 1], checks)

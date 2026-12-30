@@ -82,7 +82,7 @@ func chunkHoles(holes: TerrainHoles&, column: Int, row: Int): Int {
     fin top = row / holes.spacing
     var bits = 0
     for j: Int in 0..<side {
-        for i: Int in 0..<side {
+        for i in 0..<side {
             fin x = first + i
             fin index = (top + j) * holes.columns + x
             if x < holes.columns && index < holes.hidden.size && holes.hidden[index] then bits += 1 << (j * side + i)
@@ -106,7 +106,7 @@ func holedLevelLimit(spacing: Int): Int = when spacing {
  */
 func holedTerrainIndices(indices: TerrainIndices!, device: Long, level: Int, mask: Int, bits: Int, spacing: Int): Int {
     fin key = ((level * 16 + mask) * 4 + spacing / 8) * 65536 + bits
-    for i: Int in 0..<indices.holedKeys.size then if indices.holedKeys[i] == key then return i
+    for i in 0..<indices.holedKeys.size then if indices.holedKeys[i] == key then return i
     fin step = 1 << level
     fin cells = terrainChunkCells / step
     fin side = terrainChunkCells / spacing
@@ -257,7 +257,7 @@ func buildTerrainChunkBatch(device: Long, mesh: TerrainMesh!, limit: Int, paved:
             fin step = 1 << level
             if level > 0 {
                 for j: Int in 0..<terrainChunkSide {
-                    for i: Int in 0..<terrainChunkSide {
+                    for i in 0..<terrainChunkSide {
                         fin drawn = levelHeight(image, chunk, step, i, j)
                         fin grid = chunkHeight(image, chunk, i, j)
                         fin gap = absValue(grid - drawn)

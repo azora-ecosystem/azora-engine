@@ -151,7 +151,7 @@ func parseModule(blob: Blob): TrackerModule {
 
     // Pattern order table, clamped to what the file declares.
     var order: Array<Int> = .[xmMaxOrder]
-    for i: Int in 0..<xmMaxOrder {
+    for i in 0..<xmMaxOrder {
         order[i] = if i < songLength then blob.u8(80 + i) else 0
     }
 
@@ -324,7 +324,7 @@ func decodeSampleData(blob: Blob, at: Int, byteLength: Int, sixteenBit: Bool): L
     if buffer == 0 then return 0
 
     var running = 0
-    for i: Int in 0..<frames {
+    for i in 0..<frames {
         if sixteenBit then running = wrap16(running + blob.i16(at + i * 2)) else running = wrap16(running + blob.i8(at + i) * 256)
         azPoke8(buffer, (i * 2) as Long, running % 256)
         azPoke8(buffer, (i * 2 + 1) as Long, (running / 256) % 256)

@@ -136,7 +136,7 @@ func decalsOf(world: World!, app: App!, eye: Vec3&, settings: DecalSettings&, mo
     var product = mat4Identity()
     fin clip = copyMat4(app.gpu.view)
     var found: Array<SeenDecal> = []
-    for i: Int in 0..<storageLength<Decal>(decals) {
+    for i in 0..<storageLength<Decal>(decals) {
         fin decal = decals.values[i].&
         if decal.kind != .Projected || decal.opacity <= 0.0 || decal.material == "" then continue
         fin entity = storageEntityAt<Decal>(decals, i)
@@ -194,7 +194,7 @@ func drawProjected(app: App!, world: World!, state: DecalsDrawn!, settings: Deca
     state.cells.begin(whole, eye, viewForward(whole))
     var layers: Array<Int> = []
     var shown: Array<Int> = []
-    for i: Int in 0..<seen.size {
+    for i in 0..<seen.size {
         fin layer = state.materials.layerOf(app.gpu.device, app.gpu.queue, app.gpu.fusion.root,
             decals.values[seen[i].row].material, app.framesRun, decalTexels(settings),
             clamp(settings.materials, 1, 256))
@@ -206,7 +206,7 @@ func drawProjected(app: App!, world: World!, state: DecalsDrawn!, settings: Deca
     if shown.size == 0 then return
     // Where a list is full, the lowest of them are left out.
     var ranked: Array<Int> = []
-    for i: Int in 0..<shown.size then ranked.add(shown.size - 1 - i)
+    for i in 0..<shown.size then ranked.add(shown.size - 1 - i)
     state.cells.finish(settings.perCell, decalEntries, ranked)
     if state.cells.used == 0 then return
     fin first = state.cells.bytes
@@ -225,7 +225,7 @@ func drawProjected(app: App!, world: World!, state: DecalsDrawn!, settings: Deca
     azPokeF32(block + first as Long, 52, back.m31)
     azPokeF32(block + first as Long, 56, back.m32)
     azPokeF32(block + first as Long, 60, back.m33)
-    for i: Int in 0..<shown.size {
+    for i in 0..<shown.size {
         fin one = seen[shown[i]].&
         writeDecal(block + (first + 64 + i * decalFloats * 4) as Long, decals.values[one.row],
             app.gpu.sceneMeshes.worlds[one.slot], layers[i], one.left)
@@ -264,7 +264,7 @@ func decalTexels(settings: DecalSettings&): Int {
 /** The upper three rows of [m], four floats each. */
 func pokeRows(into: Long, m: Mat4&) {
     fin all = [m.m00, m.m01, m.m02, m.m03, m.m10, m.m11, m.m12, m.m13, m.m20, m.m21, m.m22, m.m23]
-    for i: Int in 0..<12 then azPokeF32(into, (i * 4) as Long, all[i])
+    for i in 0..<12 then azPokeF32(into, (i * 4) as Long, all[i])
 }
 
 /** Writes a decal's seven rows, as `decals.az` reads them. */
@@ -298,7 +298,7 @@ func laidPrint(app: App!, world: World!): Long {
     var product = mat4Identity()
     var print: Fingerprint = .()
     var some = false
-    for i: Int in 0..<storageLength<Decal>(decals) {
+    for i in 0..<storageLength<Decal>(decals) {
         fin decal = decals.values[i].&
         if decal.kind != .Laid || decal.material == "" then continue
         fin entity = storageEntityAt<Decal>(decals, i)
@@ -329,7 +329,7 @@ func layDecals(app: App!, world: World!, settings: DecalSettings&): MarkMesh {
     let decals = ensureStorage<Decal>(world)
     var rows: Array<Int> = []
     var keys: Array<Double> = []
-    for i: Int in 0..<storageLength<Decal>(decals) {
+    for i in 0..<storageLength<Decal>(decals) {
         fin entity = storageEntityAt<Decal>(decals, i)
         if decals.values[i].kind != .Laid || decals.values[i].material == "" || !world.isAlive(entity) ||
             !visibleInWorld(world, entity) then continue
@@ -384,7 +384,7 @@ func drawLaid(app: App!, state: DecalsDrawn!, settings: DecalSettings&, marks: D
     fin count = min(marks.materials.size, 255)
     fin table = app.gpu.scratch + 1024
     var ready = false
-    for i: Int in 0..<count {
+    for i in 0..<count {
         fin layer = state.materials.layerOf(app.gpu.device, app.gpu.queue, app.gpu.fusion.root, marks.materials[i],
             app.framesRun, decalTexels(settings), clamp(settings.materials, 1, 256))
         azPokeF32(table, ((i + 1) * 4) as Long, layer as Double)

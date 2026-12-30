@@ -20,7 +20,7 @@ test "empty and single-key tracks sample safely" {
 test "generic keys grow and preserve insertion order at equal times" {
     var track = trackNew<Int>("frames", 0)
     assert trackIsEmpty(track) && !trackSpanAt(track, 1.0).valid panic "empty track"
-    for i: Int in 0..<8 {
+    for i in 0..<8 {
         trackKey(track, (7 - i) as Double, 7 - i, .Linear)
     }
     assert trackKey(track, 3.0, 33, .Step) == 4 panic "tie must follow existing key"
@@ -102,7 +102,7 @@ test "an empty timeline grows and retains nested event storage" {
     line.advance(0.25)
     line.stop()
     assert line.duration() == 0.0 panic "empty duration"
-    for i: Int in 0..<9 {
+    for i in 0..<9 {
         var clip = animationClip("clip", (i + 1) as Double, .Once)
         clipEvent(clip, 0.25, "start", i)
         assert line.add(playingPlayer(take clip)) == i panic "append index"
@@ -151,7 +151,7 @@ test "zero-time markers fire on a repeat boundary and ignore stalled clocks" {
 
 test "all easing modes clamp inputs and preserve endpoints" {
     fin modes: Array<Interpolation> = [.Step, .Linear, .EaseIn, .EaseOut, .EaseInOut, .Smooth]
-    for i: Int in 0..<modes.size {
+    for i in 0..<modes.size {
         assert easeFactor(-1.0, modes[i]) == 0.0 panic "lower bound"
         assert easeFactor(1.5, modes[i]) == 1.0 panic "upper bound"
         assert interpolateReal(5.0, 9.0, 1.0, modes[i]) == 9.0 panic "final value"

@@ -163,28 +163,28 @@ func ringLines(a: ArmTrack&, cutA: Double, b: ArmTrack&, cutB: Double, corner: C
     fin lastLong = absValue(lastTurn) * corner.radius
     fin change = borderChange(border, firstLong, ringLong, lastLong)
     fin steps = roundSteps(firstTurn, corner.radius)
-    for i: Int in 1..steps {
+    for i in 1..steps {
         fin part: Double = (i as Double) / (steps as Double)
         fin outward = turnedBy(leaving, firstTurn * part)
         besideEdge(grid, edge.first.middle.plus(outward, -corner.radius), outward, border,
             change.overAt(firstLong * part))
     }
     fin along = max(roundSteps(edge.turn, corner.ring), ceil(ringLong / cornerStep) as Int)
-    for i: Int in 1..along {
+    for i in 1..along {
         fin part: Double = (i as Double) / (along as Double)
         fin outward = turnedBy(edge.start, edge.turn * part)
         besideEdge(grid, corner.middle.plus(outward, corner.ring), outward, border,
             change.overAt(firstLong + ringLong * part))
     }
     fin rest = roundSteps(lastTurn, corner.radius)
-    for i: Int in 1..rest {
+    for i in 1..rest {
         fin part: Double = (i as Double) / (rest as Double)
         fin outward = turnedBy(end, lastTurn * part)
         besideEdge(grid, edge.second.middle.plus(outward, -corner.radius), outward, border,
             change.overAt(firstLong + ringLong + lastLong * part))
     }
     fin up = stationsOf(cutB, [joins])
-    for i: Int in 2..up.size {
+    for i in 2..up.size {
         fin back = up[up.size - i]
         besideEdge(grid, b.at(back, border.second), b.wayAt(back).right.scaled(-1.0), border, 1.0)
     }

@@ -39,11 +39,11 @@ inline fin tightestOnto: Double = 4.0
 /** The arms in the order in which whoever comes from arm [from] passes them; the last one is that arm again. */
 func passedArms(around: Array<Int>&, from: Int): Array<Int> {
     var at = 0
-    for i: Int in 0..<around.size then if around[i] == from then at = i
+    for i in 0..<around.size then if around[i] == from then at = i
     // On the right one goes round against the clock.
     fin next = if drivesOnTheRight() then around.size - 1 else 1
     var passed: Array<Int> = []
-    for i: Int in 1..around.size then passed.add(around[(at + i * next) % around.size])
+    for i in 1..around.size then passed.add(around[(at + i * next) % around.size])
     return take passed
 }
 
@@ -166,7 +166,7 @@ func lineRound(shape: NodeShape&, arms: Array<MovementArm>&, tracks: Array<ArmTr
     // Where it is too short to get there, it goes as far as it can at the same ease.
     fin room = min(long * 0.5 / moves, 1.0)
     fin steps = max(ceil(long / acrossStep) as Int, 1)
-    for i: Int in 1..steps {
+    for i in 1..steps {
         fin part: Double = (i as Double) / (steps as Double)
         fin straight = comesAt + (leavesAt - comesAt) * eased01(part)
         fin over = eased01(long * part / (moves * room)) * eased01(long * (1.0 - part) / (moves * room)) * room * room
@@ -175,7 +175,7 @@ func lineRound(shape: NodeShape&, arms: Array<MovementArm>&, tracks: Array<ArmTr
     addBend(points, off.middle, middle.minus(off.middle), b.wayAt(off.along).right.scaled(-side), off.radius)
     var rest: Array<PlanPoint> = []
     addLane(rest, b, off.along, to.room, goes)
-    for i: Int in 1..<rest.size then points.add(rest[i])
+    for i in 1..<rest.size then points.add(rest[i])
     return take points
 }
 
@@ -184,7 +184,7 @@ func addBend(points: Array<PlanPoint>!, middle: PlanPoint, from: PlanPoint, to: 
     fin start = from.unit
     fin turn = turnBetween(start, to.unit)
     fin steps = max(ceil(absValue(turn) * radius / acrossStep) as Int, 1)
-    for i: Int in 1..steps
+    for i in 1..steps
         then points.add(middle.plus(turnedBy(start, turn * (i as Double) / (steps as Double)), radius))
 }
 
@@ -205,12 +205,12 @@ func ringSweep(a: ArmTrack&, b: ArmTrack&, back: Bool, enters: PlanPoint, leaves
 test "whoever comes with one lane may go everywhere, and of two the one at the edge leads out first" {
     fin turns = testCross(1)
     var arms: Array<MovementArm> = []
-    for i: Int in 0..3 then arms.add(testMovementArm(1, 1))
+    for i in 0..3 then arms.add(testMovementArm(1, 1))
     fin around: Array<Int> = [0, 1, 2, 3]
     fin one = roundMovements(arms, turns, around, [])
     // From the north one passes west, south and east.
     assert testLeads(one, 0, 0) == " 3.0 2.0 1.0 0.0" panic testLeads(one, 0, 0)
-    for i: Int in 0..3 then arms[i] = testMovementArm(2, 2)
+    for i in 0..3 then arms[i] = testMovementArm(2, 2)
     fin two = roundMovements(arms, turns, around, [])
     assert testLeads(two, 0, 1) == " 3.1 2.1" panic testLeads(two, 0, 1)
     assert testLeads(two, 0, 0) == " 2.0 1.0 0.0" panic testLeads(two, 0, 0)

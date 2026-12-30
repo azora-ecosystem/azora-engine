@@ -87,7 +87,7 @@ impl MeshBatches {
     func !.arrange() {
         self.filled.clear()
         var first = 0
-        for i: Int in 0..<self.batches.size {
+        for i in 0..<self.batches.size {
             self.batches[i].first = first
             first += self.batches[i].count
             self.filled.add(0)
@@ -106,7 +106,7 @@ test "what is drawn alike is one batch, and every mesh has a row of its own" {
     var batches: MeshBatches = .()
     for round: Int in 0..<2 {
         batches.begin()
-        for i: Int in 0..<12 {
+        for i in 0..<12 {
             var look: MeshBatch = .(100 + (i % 2) as Long, 36, red: if i % 3 == 0 then 0.5 else 0.25)
             look.mirrored = i == 5
             batches.add(look, i * 10)
@@ -115,7 +115,7 @@ test "what is drawn alike is one batch, and every mesh has a row of its own" {
         assert batches.batches.size == 5 panic "${batches.batches.size} batches"
         batches.arrange()
         var taken: Array<Int> = .[12]
-        for i: Int in 0..<12 {
+        for i in 0..<12 {
             fin row = batches.rowOf(i)
             fin batch = batches.batches[batches.members[i]].&
             assert row >= batch.first && row < batch.first + batch.count panic "mesh ${i} is outside its batch"
@@ -123,6 +123,6 @@ test "what is drawn alike is one batch, and every mesh has a row of its own" {
                 "mesh ${i} is in another's"
             taken[row] += 1
         }
-        for i: Int in 0..<12 then assert taken[i] == 1 panic "row ${i} has ${taken[i]} meshes"
+        for i in 0..<12 then assert taken[i] == 1 panic "row ${i} has ${taken[i]} meshes"
     }
 }

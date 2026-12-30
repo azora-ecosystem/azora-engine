@@ -69,7 +69,7 @@ func readLandFile(text: String): LandFile {
         var level: Array<Long> = []
         fin count = field.regions.size
         if at + count > prints.size then return .()
-        for i: Int in at..<at + count then level.add(prints[i])
+        for i in at..<at + count then level.add(prints[i])
         land.prints.add(take level)
         at += count
         field = emptyLevel(field)
@@ -96,7 +96,7 @@ func readLandscape(text: String): Landscape {
     while run + 1 < runs.size && at < count {
         fin units = bandedUnits((runs[run] as Double) * 0.01 / field.cell) as Short
         fin end = min((at as Long) + runs[run + 1], count as Long) as Int
-        for i: Int in at..<end then into[i] = units
+        for i in at..<end then into[i] = units
         at = max(at, end)
         run += 2
     }
@@ -106,7 +106,7 @@ func readLandscape(text: String): Landscape {
 /** A field like [empty] with [samples]: all of its points, x first, then y, then z. */
 func fieldFrom(empty: Field&, samples: Short^): Field {
     var field = empty.clone()
-    for i: Int in 0..<field.regions.size then field.regions[i] = newRegion(field.blocksY())
+    for i in 0..<field.regions.size then field.regions[i] = newRegion(field.blocksY())
     for c: Int in 0..<field.blocksZ() then for b: Int in 0..<field.blocksY() then for a: Int in 0..<field.blocksX() {
         let block = newBlock()
         let data = blockData(block.at)
@@ -146,7 +146,7 @@ func scanNumbers(text: String): Array<Long> {
 // ── Reading AZON ────────────────────────────────────────────────────────
 
 func memberAt(fields: List<SerialField>&, name: String): Int {
-    for i: Int in 0..<fields.size {
+    for i in 0..<fields.size {
         if fields[i].name == name then return i
     }
     return -1
@@ -236,7 +236,7 @@ func openLandRegion(root: String, land: LandFile&, level: Int, at: Int): RegionR
     if print == 0 then return .(count: -1)
     // A level's height in cells is half of the one before it, rounded up.
     var cells = land.field.cellsY
-    for i: Int in 0..<level then cells = (cells + 1) / 2
+    for i in 0..<level then cells = (cells + 1) / 2
     return openRegion("${root}/${regionFile(land.id, print)}", spans(cells, blockCells))
 }
 
@@ -291,7 +291,7 @@ test "samples of every kind come back to the last bit" {
     for kind: Int in 0..<5 {
         let block = newBlock()
         let data = blockData(block.at)
-        for i: Int in 0..<blockSamples {
+        for i in 0..<blockSamples {
             fin x = i % 16
             fin y = (i / 16) % 16
             fin z = i / 256
@@ -307,7 +307,7 @@ test "samples of every kind come back to the last bit" {
         fin used = packBlock(data, bytes)
         fin back = newBlock()
         assert unpackBlock(bytes, used, blockData(back.at)) == used panic "Kind ${kind} is read in another length"
-        for i: Int in 0..<blockSamples then assert blockData(back.at)[i] == data[i] panic "Kind ${kind} differs at ${i}"
+        for i in 0..<blockSamples then assert blockData(back.at)[i] == data[i] panic "Kind ${kind} differs at ${i}"
         assert unpackBlock(bytes, used - 1, blockData(back.at)) == -1 ||
             used == 128 panic "Kind ${kind} is read past its end"
         if kind == 0 then assert used < 400 panic "A slope takes ${used} bytes"
@@ -316,7 +316,7 @@ test "samples of every kind come back to the last bit" {
 
 test "a land is read as it was saved, and only what changed is written" {
     var field = startingField(600, 96, 300, 1.0, bottom: false)
-    for i: Int in 0..<8 {
+    for i in 0..<8 {
         brushField(field, "raise", .(-200.0, 0.0, 20.0), 30.0, 1.0, 1.0, 0.0, .(), .(0.0, 1.0, 0.0))
         brushField(field, "cave", .(200.0, -8.0, -60.0), 6.0, 1.0, 1.0, 0.5, .(), .(0.0, 1.0, 0.0))
     }
@@ -329,7 +329,7 @@ test "a land is read as it was saved, and only what changed is written" {
     assert again.id == 1 && again.field.cellsX == 600 && again.field.cell == 1.0 panic "It is another land"
     fin wanted = prints(field)
     fin got = prints(again.field)
-    for i: Int in 0..<wanted.size then assert wanted[i] == got[i] panic "Region ${i} is another"
+    for i in 0..<wanted.size then assert wanted[i] == got[i] panic "Region ${i} is another"
     fin before = filesOf(first)
     brushField(field, "raise", .(200.0, 0.0, 60.0), 10.0, 1.0, 1.0, 0.0, .(), .(0.0, 1.0, 0.0))
     fin second = saveLand(testRoot, 1, "Vale", levelsOf(field), first)
@@ -359,13 +359,13 @@ test "a save that stops halfway leaves the land as it was last saved" {
     assert saveLand(testRoot, 2, "Dale", levels, saved).id == 0 panic "It says it is saved"
     assert !fileExists("${testRoot}/${regionFile(2, first)}") panic "What it wrote before it stopped is still there"
     fin got = prints(loadLandscapeVolume(testRoot, 2).field)
-    for i: Int in 0..<wanted.size then assert wanted[i] == got[i] panic "Region ${i} is not as it was saved"
+    for i in 0..<wanted.size then assert wanted[i] == got[i] panic "Region ${i} is not as it was saved"
     // Once there is room again, it is saved.
     removeFile("${blocked}/taken")
     removeFile(blocked)
     assert saveLand(testRoot, 2, "Dale", levels, saved).id == 2 panic "It cannot be saved again"
     fin now = prints(loadLandscapeVolume(testRoot, 2).field)
-    for i: Int in 0..<now.size then assert now[i] == regionPrint(levels[0].regions[i].at) panic "Region ${i} is another"
+    for i in 0..<now.size then assert now[i] == regionPrint(levels[0].regions[i].at) panic "Region ${i} is another"
 }
 
 test "a landscape of before is read, and a broken one is not" {

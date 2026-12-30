@@ -151,9 +151,9 @@ impl RoadSketch {
     func !.rollBack() {
         while self.nodes.size > self.nodesFirst then self.nodes.removeLast()
         while self.streets.size > self.streetsFirst then self.streets.removeLast()
-        for i: Int in 0..<self.nodesFirst
+        for i in 0..<self.nodesFirst
             then if self.nodesBefore.containsKey(i) then self.nodes[i] = self.nodesBefore.getOrDefault(i, .()).clone()
-        for i: Int in 0..<self.streetsFirst then if self.streetsBefore.containsKey(i)
+        for i in 0..<self.streetsFirst then if self.streetsBefore.containsKey(i)
             then self.streets[i] = self.streetsBefore.getOrDefault(i, .()).clone()
         self.nodesBefore = .()
         self.streetsBefore = .()
@@ -239,12 +239,12 @@ impl RoadSketch {
     }
 
     func &.nodeOf(key: String): Int {
-        for i: Int in 0..<self.nodes.size then if self.nodes[i].key == key && !self.nodes[i].gone then return i
+        for i in 0..<self.nodes.size then if self.nodes[i].key == key && !self.nodes[i].gone then return i
         return -1
     }
 
     func &.streetOf(key: String): Int {
-        for i: Int in 0..<self.streets.size then if self.streets[i].key == key && !self.streets[i].gone then return i
+        for i in 0..<self.streets.size then if self.streets[i].key == key && !self.streets[i].gone then return i
         return -1
     }
 
@@ -252,7 +252,7 @@ impl RoadSketch {
     func &.nodeAt(at: PlanPoint, reach: Double, apart: Int = -1): Int {
         var best = -1
         var nearest = reach
-        for i: Int in 0..<self.nodes.size {
+        for i in 0..<self.nodes.size {
             fin node = self.nodes[i].&
             if node.gone || !node.here || i == apart then continue
             fin away = at.distanceTo(.(node.place.x, node.place.z))
@@ -270,7 +270,7 @@ impl RoadSketch {
     func &.streetAt(at: PlanPoint, reach: Double, apart: Int = -1): SketchEnd {
         var best: SketchEnd = .()
         var nearest: Double = 1.0e30
-        for i: Int in 0..<self.streets.size {
+        for i in 0..<self.streets.size {
             fin street = self.streets[i].&
             if street.gone || (apart >= 0 && (street.start == apart || street.end == apart)) then continue
             fin most = max(reach, street.half)
@@ -722,7 +722,7 @@ func joined(a: RoadCurve&, b: RoadCurve&): JoinedCurve {
     fin curve: RoadCurve = .(a.start, a.start.plus(a.first.minus(a.start), 1.0 / part),
         b.end.plus(b.second.minus(b.end), 1.0 / (1.0 - part)), b.end)
     var away: Double = 0.0
-    for i: Int in 1..15 {
+    for i in 1..15 {
         fin at: Double = (i as Double) / 16.0
         fin there = if at < part then a.pointAt(at / part) else b.pointAt((at - part) / (1.0 - part))
         away = max(away, curve.pointAt(at).distanceTo(there))
@@ -806,8 +806,8 @@ exposed test scope {
     /** Streets from place to place, given by x and z, on no land at all. */
     func testSketch(world: World!, places: Array<Double>, streets: Array<Int>): RoadSketch {
         keepRoadType(world, "street", testStreet())
-        for i: Int in 0..<places.size / 2 then testNode(world, "n${i}", places[i * 2], 5.0, places[i * 2 + 1])
-        for i: Int in 0..<streets.size / 2 then testRoad(world, "s${i}", "n${streets[i * 2]}", "n${streets[i * 2 + 1]}")
+        for i in 0..<places.size / 2 then testNode(world, "n${i}", places[i * 2], 5.0, places[i * 2 + 1])
+        for i in 0..<streets.size / 2 then testRoad(world, "s${i}", "n${streets[i * 2]}", "n${streets[i * 2 + 1]}")
         return sketchOf(world)
     }
 

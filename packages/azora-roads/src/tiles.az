@@ -103,7 +103,7 @@ impl RoadTiles {
         if net.revision == self.seen then return
         while self.streets.size < net.segments.size then self.streets.add(PieceSlot())
         while self.nodes.size < net.nodes.size then self.nodes.add(PieceSlot())
-        for i: Int in 0..<net.segments.size {
+        for i in 0..<net.segments.size {
             fin segment = net.segments[i].&
             // How it ends depends on who else is at its nodes.
             fin start = if segment.startNode < 0 then 0 else net.nodes[segment.startNode].revision
@@ -112,7 +112,7 @@ impl RoadTiles {
             fin there = segment.holders.size > 0 && segment.solved
             self.change(i, true, if there then streetPieces(net, segment, types.known[segment.typeRow].type) else [])
         }
-        for i: Int in 0..<net.nodes.size {
+        for i in 0..<net.nodes.size {
             fin node = net.nodes[i].&
             if node.revision <= self.seen then continue
             self.change(i, false, if node.holders.size > 0 then [nodePiece(net, node, types)] else [])
@@ -151,7 +151,7 @@ impl RoadTiles {
             fin at = self.rowOf(key)
             let row: TileRow! = self.rows[at]
             fin id = piece.get.id
-            for i: Int in 0..<row.pieces.size then if row.pieces[i].get.id == id {
+            for i in 0..<row.pieces.size then if row.pieces[i].get.id == id {
                 row.pieces.removeAt(i)
                 break
             }
@@ -182,8 +182,8 @@ impl RoadTiles {
     func !.start() {
         fin workers = clamp(self.dirty.size / workerTiles, 1, mostWorkers)
         fin first = self.tasks.size
-        for i: Int in 0..<workers then self.tasks.add(TileTask(alloc^ TileJob(done: alloc^ 0)))
-        for i: Int in 0..<self.dirty.size {
+        for i in 0..<workers then self.tasks.add(TileTask(alloc^ TileJob(done: alloc^ 0)))
+        for i in 0..<self.dirty.size {
             let row: TileRow! = self.rows[self.dirty[i]]
             row.dirty = false
             let task: TileTask! = self.tasks[first + i % workers]
@@ -199,7 +199,7 @@ impl RoadTiles {
         self.revision++
         var tasks = take self.tasks
         self.tasks = []
-        for i: Int in 0..<tasks.size {
+        for i in 0..<tasks.size {
             let job: TileJob! = tasks[i].job[0]
             while job.made.size > 0 {
                 fin at = job.made.size - 1
@@ -390,7 +390,7 @@ exposed test scope {
         var world: World = .()
         keepRoadType(world, "street", testStreet())
         keepRoadType(world, "path", .("Path", "Paths", strips: [RoadStrip(.Sidewalk, 3.0, .Both, surface: .Gravel)]))
-        for i: Int in 0..<side then for k: Int in 0..<side {
+        for i in 0..<side then for k: Int in 0..<side {
             testNode(world, "${i}-${k}", (i * 70) as Double, 5.0 + ((i * k % 3) as Double), (k * 70) as Double)
             if i > 0 then testRoad(world, "x${i}-${k}", "${i - 1}-${k}", "${i}-${k}")
             if k > 0 then testRoad(world, "z${i}-${k}", "${i}-${k - 1}", "${i}-${k}")
@@ -405,7 +405,7 @@ test "after any number of edits the ground is that of a clean start" {
     assert testGround(world).size > 12 && testGround(world) == testGround(testAgain(world, false)) panic "as it begins"
     var dice: TestDice = .()
     var frame = 1
-    for i: Int in 0..<120 {
+    for i in 0..<120 {
         testEdit(world, dice, i)
         // Sometimes nobody waits for what is on its way.
         fin frames = dice.roll(4)

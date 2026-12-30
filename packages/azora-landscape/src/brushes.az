@@ -142,7 +142,7 @@ func makeBlocks(field: Field!, stamp: Stamp&, made: Array<MadeBlock>!, spreading
     defer { azFree(differs as* Long) }
     shareBlocks(field, stamp, made, spreading, differs)
     var any = false
-    for i: Int in 0..<made.size {
+    for i in 0..<made.size {
         if differs[i] == 0 then continue
         let one: MadeBlock! = made[i]
         field.setBlock(one.a, one.b, one.c, settledBlock(one.block.clone()))
@@ -168,7 +168,7 @@ func fillBlocks(field: Field&, stamp: Stamp&, made: Array<MadeBlock>&, spreading
     end: Int) {
     let around = azAlloc((rimmedSide * rimmedSide * rimmedSide * 2) as Long) as* Short^
     defer { azFree(around as* Long) }
-    for i: Int in first..<end {
+    for i in first..<end {
         fin a = made[i].a
         fin b = made[i].b
         fin c = made[i].c
@@ -421,7 +421,7 @@ func blockSide(at: Long): Int {
     if at <= earthBlock then return if at == airBlock then 1 else -1
     fin data = blockData(at)
     fin air = data[0] > 0
-    for i: Int in 1..<blockSamples then if (data[i] > 0) != air then return 0
+    for i in 1..<blockSamples then if (data[i] > 0) != air then return 0
     return if air then 1 else -1
 }
 
@@ -542,7 +542,7 @@ test "a copy shares its blocks until one of the two is changed" {
 
 test "a hill grows for as long as it is raised, and stays a hill" {
     var field = startingField(256, 160, 256, 1.0, bottom: false)
-    for i: Int in 0..<100 {
+    for i in 0..<100 {
         fin top = surfaceAbove(field, 0.0, 0.0)
         brushField(field, "raise", .(0.0, top, 0.0), 20.0, 0.5, 1.0, 0.0, .(), .(0.0, 1.0, 0.0))
     }
@@ -561,7 +561,7 @@ test "a stroke leaves no seam where blocks and regions meet" {
     // The same stroke in the middle of a block, and where four regions meet.
     var field = startingField(512, 64, 512, 1.0, bottom: false)
     for tool in ["raise", "smooth", "dig", "flatten"] {
-        for i: Int in 0..<6 {
+        for i in 0..<6 {
             brushField(field, tool, .(0.0, 0.0, 0.0), 9.0, 0.6, 0.7, 0.0, .(0.0, -1.0, 0.0), .(0.0, 1.0, 0.0))
             brushField(field, tool, .(-136.0, 0.0, -136.0), 9.0, 0.6, 0.7, 0.0, .(0.0, -1.0, 0.0), .(0.0, 1.0, 0.0))
         }
@@ -575,7 +575,7 @@ test "a stroke leaves no seam where blocks and regions meet" {
 
 test "a cave opens under ground that does not move" {
     var field = startingField(128, 96, 128, 0.5)
-    for i: Int in 0..<40 then brushField(field, "cave", .(0.0, -10.0, 0.0), 4.0, 0.2, 0.5, 0.6, .(), .(0.0, 1.0, 0.0))
+    for i in 0..<40 then brushField(field, "cave", .(0.0, -10.0, 0.0), 4.0, 0.2, 0.5, 0.6, .(), .(0.0, 1.0, 0.0))
     assert field.sample(0.0, -10.0, 0.0) > 1.0 panic "There is no cave"
     assert field.sample(0.0, -4.0, 0.0) < 0.0 panic "The cave has no roof"
     assert magnitude(surfaceAbove(field, 0.0, 0.0)) < 0.001 panic "The ground above it moved"
@@ -586,9 +586,9 @@ test "a cave opens under ground that does not move" {
 
 test "flattening ends on the plane" {
     var field = startingField(256, 128, 256, 1.0, bottom: false)
-    for i: Int in 0..<30 then brushField(field, "raise", .(0.0, 10.0, 0.0), 30.0, 1.0, 1.0, 0.0, .(), .(0.0, 1.0, 0.0))
+    for i in 0..<30 then brushField(field, "raise", .(0.0, 10.0, 0.0), 30.0, 1.0, 1.0, 0.0, .(), .(0.0, 1.0, 0.0))
     assert surfaceAbove(field, 0.0, 0.0) > 20.0 panic "There is no hill to flatten"
-    for i: Int in 0..<200
+    for i in 0..<200
         then brushField(field, "flatten", .(0.0, 10.0, 0.0), 40.0, 0.1, 0.3, 0.0, .(0.0, 4.0, 0.0), .(0.0, 1.0, 0.0))
     for x: Int in -10..10 {
         fin height = surfaceAbove(field, x as Double, 3.0)
@@ -598,10 +598,10 @@ test "flattening ends on the plane" {
 
 test "a hill raised high has no waves" {
     var field = startingField(140, 64, 140, 1.0, bottom: false)
-    for i: Int in 0..<4 then brushField(field, "raise", .(0.0, 0.0, 0.0), 50.0, 5.0, 1.0, 0.0, .(), .(0.0, 1.0, 0.0))
+    for i in 0..<4 then brushField(field, "raise", .(0.0, 0.0, 0.0), 50.0, 5.0, 1.0, 0.0, .(), .(0.0, 1.0, 0.0))
     var last: Double = 0.0
     var before: Double = 0.0
-    for i: Int in 0..<100 {
+    for i in 0..<100 {
         fin hit = field.raycast(5.0 + (i as Double) * 0.3, 60.0, 4.3 + (i as Double) * 0.17, 0.0, -1.0, 0.0, 100.0)
         fin bend = hit.point.y - 2.0 * last + before
         // Its own shape bends by up to 4 mm from one place to the next but one, and between the samples it is a
@@ -614,7 +614,7 @@ test "a hill raised high has no waves" {
 
 test "smoothing leaves level ground as it is" {
     var field = startingField(128, 64, 128, 1.0, bottom: false)
-    for i: Int in 0..<300 then brushField(field, "smooth", .(0.0, 0.0, 0.0), 20.0, 0.5, 0.5, 0.0, .(), .(0.0, 1.0, 0.0))
+    for i in 0..<300 then brushField(field, "smooth", .(0.0, 0.0, 0.0), 20.0, 0.5, 0.5, 0.0, .(), .(0.0, 1.0, 0.0))
     for x: Int in -20..20 then assert magnitude(surfaceAbove(field, x as Double, 0.4)) < 0.002 panic "Flat land bulged"
     assert field.value(64, 26, 64) == 1.0 panic "The distances next to it changed"
 }

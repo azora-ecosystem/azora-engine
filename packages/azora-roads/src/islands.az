@@ -57,14 +57,14 @@ func slipIsland(a: ArmTrack&, b: ArmTrack&, corner: CornerShape, first: Double, 
     fin toLaneB = corner.middle.minus(endB).unit
     addRound(grid, asides, endA, toLaneA, a.wayAt(alongA).right.scaled(-1.0))
     fin stepsA = max(ceil((alongA - tip.first) / cornerStep) as Int, 1)
-    for i: Int in 1..<stepsA {
+    for i in 1..<stepsA {
         fin along = alongA + (tip.first - alongA) * (i as Double) / (stepsA as Double)
         for aside in asides then grid.places.add(a.at(along, first + islandGap + aside))
         grid.parts.add(0.0)
     }
     addRound(grid, asides, nose, a.wayAt(tip.first).right.scaled(-1.0), b.wayAt(tip.second).right)
     fin stepsB = max(ceil((alongB - tip.second) / cornerStep) as Int, 1)
-    for i: Int in 1..<stepsB {
+    for i in 1..<stepsB {
         fin along = tip.second + (alongB - tip.second) * (i as Double) / (stepsB as Double)
         for aside in asides then grid.places.add(b.at(along, second - islandGap - aside))
         grid.parts.add(0.0)
@@ -75,7 +75,7 @@ func slipIsland(a: ArmTrack&, b: ArmTrack&, corner: CornerShape, first: Double, 
     fin end = toLaneA.scaled(-1.0)
     fin turn = atan2(start.cross(end), start.dot(end))
     fin steps = max(ceil(absValue(turn) * away / cornerStep) as Int, 4)
-    for i: Int in 1..<steps {
+    for i in 1..<steps {
         fin outward = turnedBy(start, turn * (i as Double) / (steps as Double))
         for aside in asides then grid.places.add(corner.middle.plus(outward, corner.radius + corner.slip + aside))
         grid.parts.add(0.0)
@@ -133,7 +133,7 @@ func splitterNose(track: ArmTrack&, cut: Double, feet: SplitterFeet, middle: Pla
     addArc(grid, last.middle, middle.minus(last.middle), to, splitterRound, -1.0, joins, joins, 1.0, 1.0)
     if last.curved then addArc(grid, right.middle, to.scaled(-1.0), sideB, right.radius, 1.0, joins, joins, 1.0, 1.0)
     fin back: LineGrid = besideArm(track, cut, last.along, feet.right, joins)
-    for i: Int in 2..back.stations {
+    for i in 2..back.stations {
         for line: Int in 0..<grid.lines then grid.places.add(back.at(back.stations - i, line))
         grid.parts.add(1.0)
     }
@@ -167,7 +167,7 @@ func splitterCorner(track: ArmTrack&, foot: Double, side: Double, entry: RingEnt
 func addBeside(grid: LineGrid!, track: ArmTrack&, cut: Double, along: Double, foot: Double, asides: Array<Double>&,
     part: Double) {
     fin steps = max(ceil((cut - along) / cornerStep) as Int, 1)
-    for i: Int in 0..steps {
+    for i in 0..steps {
         fin at = cut + (along - cut) * (i as Double) / (steps as Double)
         for aside in asides then grid.places.add(track.at(at, foot + aside))
         grid.parts.add(part)
@@ -192,7 +192,7 @@ func addArc(grid: LineGrid!, middle: PlanPoint, from: PlanPoint, to: PlanPoint, 
     fin start = from.unit
     fin turn = turnBetween(start, to.unit)
     fin steps = max(roundSteps(turn, radius), ceil(absValue(turn) * radius / cornerStep) as Int)
-    for i: Int in 1..steps {
+    for i in 1..steps {
         fin part: Double = (i as Double) / (steps as Double)
         fin over = eased01(part)
         fin outward = turnedBy(start, turn * part)
@@ -223,7 +223,7 @@ func circlesMeet(a: PlanPoint, first: Double, b: PlanPoint, second: Double, towa
 func roundIsland(middle: PlanPoint, radius: Double, asides: Array<Double>&): LineGrid {
     var grid: LineGrid = .(asides.size)
     fin steps = clamp(ceil(3.141592653589793 / acos(1.0 - min(roundOff / max(radius, 0.05), 0.5))) as Int, 12, 160)
-    for i: Int in 0..<steps {
+    for i in 0..<steps {
         fin outward = turnedBy(.(0.0, -1.0), -6.283185307179586 * (i as Double) / (steps as Double))
         for aside in asides then grid.places.add(middle.plus(outward, radius - aside))
         grid.parts.add(0.0)
@@ -256,7 +256,7 @@ func placeAway(track: ArmTrack&, beside: Double, near: Double, far: Double, midd
 func addRound(grid: LineGrid!, asides: Array<Double>&, middle: PlanPoint, from: PlanPoint, to: PlanPoint) {
     fin turn = atan2(from.cross(to), from.dot(to))
     fin steps = max(ceil(absValue(turn) / 0.35) as Int, 2)
-    for i: Int in 0..steps {
+    for i in 0..steps {
         fin outward = turnedBy(from, turn * (i as Double) / (steps as Double))
         for aside in asides then grid.places.add(middle.plus(outward, islandRound - aside))
         grid.parts.add(0.0)
@@ -266,7 +266,7 @@ func addRound(grid: LineGrid!, asides: Array<Double>&, middle: PlanPoint, from: 
 test scope {
     func testArea(grid: LineGrid&, line: Int): Double {
         var area: Double = 0.0
-        for i: Int in 1..<grid.stations then area += grid.at(i - 1, line).cross(grid.at(i, line)) * 0.5
+        for i in 1..<grid.stations then area += grid.at(i - 1, line).cross(grid.at(i, line)) * 0.5
         return -area
     }
 }
@@ -289,7 +289,7 @@ test "an island lies between the two roads and the lane, whatever the angle" {
                 "${testArea(grid, line)} square metres at ${degrees * 10} degrees"
             if line > 0 then assert testArea(grid, line) < testArea(grid, line - 1) panic "each within the one before"
         }
-        for i: Int in 0..<grid.stations {
+        for i in 0..<grid.stations {
             fin at = grid.at(i, 0)
             assert at.z > 3.5 + islandGap - 0.001 panic "over the edge of the one road by ${at.z}"
             assert at.dot(way.right) < -3.5 - islandGap + 0.001 panic "over that of the other by ${at.dot(way.right)}"
@@ -318,12 +318,12 @@ test "the end of a median at a ring keeps off both lanes and the ring, and each 
         var before: Double = 1.0e30
         for line: Int in 0..2 {
             var area = grid.at(last, line).cross(grid.at(0, line)) * 0.5
-            for i: Int in 1..last then area += grid.at(i - 1, line).cross(grid.at(i, line)) * 0.5
+            for i in 1..last then area += grid.at(i - 1, line).cross(grid.at(i, line)) * 0.5
             assert absValue(area) > 5.0 && absValue(area) < before panic "${area} square metres after ${before}"
             before = absValue(area)
         }
         var nearest: Double = 1.0e30
-        for i: Int in 0..last then nearest = min(nearest, grid.at(i, 0).length)
+        for i in 0..last then nearest = min(nearest, grid.at(i, 0).length)
         assert absValue(nearest - 16.0 - splitterGap) < 0.05 panic "${nearest} m from the middle"
     }
 }

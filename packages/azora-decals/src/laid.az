@@ -65,7 +65,7 @@ pack MarkLine derives Clone {
 func markLine(points: Array<Vec3>&): MarkLine {
     var line: MarkLine = .()
     var far: Double = 0.0
-    for i: Int in 0..<points.size {
+    for i in 0..<points.size {
         if i > 0 then far += Vec3(points[i].x - points[i - 1].x, 0.0, points[i].z - points[i - 1].z).length
         line.points.add(points[i].clone())
         line.lengths.add(far)
@@ -86,7 +86,7 @@ impl MarkLine {
     func &.placeOf(x: Double, z: Double): LinePlace {
         var best: LinePlace = .()
         var least: Double = 1.0e30
-        for i: Int in 0..<self.points.size - 1 {
+        for i in 0..<self.points.size - 1 {
             fin a = self.points[i].&
             fin b = self.points[i + 1].&
             fin long = self.lengths[i + 1] - self.lengths[i]
@@ -186,7 +186,7 @@ impl MarkMesh {
         }
         fin n = pavedNormal(t)
         fin which = self.materialOf(look.material)
-        for i: Int in 1..<left.size - 1 {
+        for i in 1..<left.size - 1 {
             self.add(left[0], n, look, which)
             self.add(left[i], n, look, which)
             self.add(left[i + 1], n, look, which)
@@ -194,7 +194,7 @@ impl MarkMesh {
     }
 
     func !.materialOf(path: String): Int {
-        for i: Int in 0..<self.materials.size then if self.materials[i] == path then return i
+        for i in 0..<self.materials.size then if self.materials[i] == path then return i
         self.materials.add(path)
         return self.materials.size - 1
     }
@@ -234,7 +234,7 @@ impl MarkMesh {
 /** What of a flat piece is on the inner side of one of the six sides of the mark. */
 func cutSide(corners: Array<MarkCorner>&, side: Int): Array<MarkCorner> {
     var kept: Array<MarkCorner> = []
-    for i: Int in 0..<corners.size {
+    for i in 0..<corners.size {
         fin a = corners[i].&
         fin b = corners[(i + 1) % corners.size].&
         fin da = insideOf(a, side)
@@ -262,7 +262,7 @@ test scope {
     /** A road 8 m wide in steps of [step] degrees around a circle of [radius], rising by [rise] m for each metre. */
     func bend(radius: Double, step: Double, count: Int, rise: Double): Array<PavedTriangle> {
         var made: Array<PavedTriangle> = []
-        for i: Int in 0..<count {
+        for i in 0..<count {
             fin a = bendPoint(radius - 4.0, step, i, radius, rise)
             fin b = bendPoint(radius + 4.0, step, i, radius, rise)
             fin c = bendPoint(radius - 4.0, step, i + 1, radius, rise)
@@ -280,14 +280,14 @@ test scope {
 
     func middle(radius: Double, step: Double, count: Int): MarkLine {
         var points: Array<Vec3> = []
-        for i: Int in 0..count then points.add(bendPoint(radius, step, i, radius, 0.0))
+        for i in 0..count then points.add(bendPoint(radius, step, i, radius, 0.0))
         return markLine(points)
     }
 
     /** The area of what is in a mesh, in square metres. */
     func areaOf(mesh: MarkMesh&): Double {
         var area: Double = 0.0
-        for i: Int in 0..<mesh.count / 3 {
+        for i in 0..<mesh.count / 3 {
             fin a = cornerAt(mesh, i * 3)
             fin b = cornerAt(mesh, i * 3 + 1).subtract(a)
             fin c = cornerAt(mesh, i * 3 + 2).subtract(a)
@@ -324,7 +324,7 @@ test "a line laid around a bend up a slope keeps its width, its length and the s
     fin wanted = 20.0 * 37.0 / 40.0 * 0.2 * sqrt(1.0 + steep * steep)
     fin area = areaOf(mesh)
     assert absValue(area - wanted) < wanted * 0.01 panic "${area} m2, not ${wanted}"
-    for i: Int in 0..<mesh.count {
+    for i in 0..<mesh.count {
         fin at = cornerAt(mesh, i)
         fin away = sqrt(at.x * at.x + at.z * at.z)
         // The road is made of straight pieces: at most 1.5 cm off the circle.

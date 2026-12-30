@@ -114,7 +114,7 @@ func fractureSurface(world: World!, hit: Impact3D&, settings: Fracture3D&, root:
     var cells: Array<FractureCell> = []
     let edits = ensureStorage<InstanceGeometry>(world)
     let asset: GeometryAsset! = edits.values[storageIndexOf<InstanceGeometry>(edits,hit.target)].asset
-    for i: Int in 0..<(asset.vertices.size/18) {
+    for i in 0..<(asset.vertices.size/18) {
         fin at = i*18
         fin a = meshPoint(model,vertexAt(asset.vertices,at))
         fin b = meshPoint(model,vertexAt(asset.vertices,at+6))
@@ -154,7 +154,7 @@ func dentSurface(world: World!, entity: Entity, hit: Impact3D&, settings: Crumpl
     let edit: InstanceGeometry! = edits.values[storageIndexOf<InstanceGeometry>(edits,entity)]
     if edit.rest.size == 0 then edit.rest = edit.asset.vertices.clone()
     var moved = 0
-    for i: Int in 0..<(edit.rest.size/18) {
+    for i in 0..<(edit.rest.size/18) {
         var changed = false
         for j: Int in 0..<3 {
             fin at = i*18+j*6
@@ -195,7 +195,7 @@ func applyMeshImpact(world: World!, body: Entity, hit: Impact3D&, root: String =
         fractureSurface(world,hit,settings,root)
     }
     let panels = ensureStorage<CrumpleZone3D>(world)
-    for i: Int in 0..<storageLength<CrumpleZone3D>(panels) {
+    for i in 0..<storageLength<CrumpleZone3D>(panels) {
         if hit.energy <= panels.values[i].thresholdJoules then continue
         fin entity = storageEntityAt<CrumpleZone3D>(panels,i)
         var owner = entity

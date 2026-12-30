@@ -308,7 +308,7 @@ impl NavBackStack<K> {
     scope return self._items[index]
 
     func &.indexOf(id: NavEntryId&): Int
-    scope return for i: Int in 0..<self._size {
+    scope return for i in 0..<self._size {
         if navEntryIdEqual(self._items[i].id, id) then break i
     } else -1
 
@@ -412,7 +412,7 @@ impl NavBackStack<K> {
     /** Creates an isolated staging copy for one transaction. */
     func &.beginMutation(): NavMutation<K> {
         var items: Array<NavStackItem<K>> = .[self.capacity]
-        for i: Int in 0..<self.count then items[i] = self.itemAt(i)
+        for i in 0..<self.count then items[i] = self.itemAt(i)
         return NavMutation<K>(items
             self.count, self._nextId, self.currentItem.id
             .None, 0, 0, false, 0
@@ -430,7 +430,7 @@ impl NavBackStack<K> {
         added: Int
         removed: Int
     ): NavChange {
-        for i: Int in 0..<size then self._items[i] = items[i]
+        for i in 0..<size then self._items[i] = items[i]
         self._size = size
         self._nextId = nextId
         return self._publish(direction, from, to, added, removed)
@@ -965,7 +965,7 @@ func<K> navSelectScene(
     var primary = -1
     var detail = -1
     var supporting = -1
-    for i: Int in 0..<baseCount {
+    for i in 0..<baseCount {
         when entries[i].metadata.pane {
             .Primary { primary = i }
             .Detail { detail = i }
@@ -1372,7 +1372,7 @@ impl NavBackDispatcher {
 
     func &.winnerIn(scopeId: Int): Int {
         var winner = -1
-        for i: Int in 0..<self.size {
+        for i in 0..<self.size {
             fin candidate = self.registrations[i]
             if candidate.scopeId == scopeId && candidate.active && candidate.handler.enabled() {
                 if winner < 0 {
@@ -1488,7 +1488,7 @@ impl NavResultChannel<T> {
     func !.take(receiver: NavEntryId&): T ?! NavError {
         if self.closed || !navEntryIdEqual(self.receiver, receiver) || self.count <= 0 then return .InvalidResult
         fin value = self.values[0]
-        for i: Int in 1..<self.count then self.values[i - 1] = self.values[i]
+        for i in 1..<self.count then self.values[i - 1] = self.values[i]
         self.count--
         if self.policy == .Once then self.closed = true
         self.revision++
@@ -1572,7 +1572,7 @@ impl NavBackStack<K> {
         if count < 1 then return .SnapshotMalformed
         if count > self.capacity then return .CapacityExceeded
         fin from = self.currentItem.id
-        for i: Int in 0..<count then self._items[i] = items[i]
+        for i in 0..<count then self._items[i] = items[i]
         fin removed = self._size
         self._size = count
         self._nextId = nextId
@@ -1591,7 +1591,7 @@ func<K> navRestore(
 
     var decoded: Array<NavStackItem<K>> = .[capacity]
     var maximum: Long = 0
-    for i: Int in 0..<snapshot.itemCount {
+    for i in 0..<snapshot.itemCount {
         fin saved = snapshot.items[i]
         if saved.id <= 0 || saved.generation <= 0 then return .SnapshotMalformed
         if saved.id > maximum then maximum = saved.id
@@ -1623,7 +1623,7 @@ impl NavUri {
         name: String
         fallback: String = ""
     ): String {
-        for i: Int in 0..<self.query.size {
+        for i in 0..<self.query.size {
             if self.query[i].name == name then return self.query[i].value
         }
         return fallback
@@ -1691,7 +1691,7 @@ in {
     assert roots.size == routeRoots.size panic "top-level roots and route roots must align"
 } scope {
     var stacks: Array<NavBackStack<K>> = ::fill(roots.size)
-    for i: Int in 0..<roots.size then stacks[i] = navBackStack<K>(routeRoots[i], capacityPerStack)
+    for i in 0..<roots.size then stacks[i] = navBackStack<K>(routeRoots[i], capacityPerStack)
     return .(roots, stacks, roots.size, 0, 0, 0, equals)
 }
 
@@ -1755,7 +1755,7 @@ pack NavInspection {
 func<K> navInspect(display: NavDisplay<K>&): NavInspection {
     var active = 0
     var suspended = 0
-    for i: Int in 0..<display.owners.size {
+    for i in 0..<display.owners.size {
         when display.owners.owners[i].lifecycle {
             .Active { active = active + 1 }
             .Suspended { suspended = suspended + 1 }

@@ -61,29 +61,29 @@ impl Rows {
 
     /** Leaves only those who are in [present]. */
     func !.keep(present: Presence&)
-    scope for i: Int in 0..<self.words.size then self.bits[i] &= present.wordAt(self.words[i])
+    scope for i in 0..<self.words.size then self.bits[i] &= present.wordAt(self.words[i])
 
     /** Leaves only those who are not in [present]. */
     func !.drop(present: Presence&)
-    scope for i: Int in 0..<self.words.size then self.bits[i] &= ~present.wordAt(self.words[i])
+    scope for i in 0..<self.words.size then self.bits[i] &= ~present.wordAt(self.words[i])
 
     /** Leaves out those whom [narrow], given these rows, leaves in. */
     func !.dropThose(narrow: inline (Rows!) -> Unit) {
         var those = self.copied()
         narrow(those)
-        for i: Int in 0..<self.words.size then self.bits[i] &= ~those.bits[i]
+        for i in 0..<self.words.size then self.bits[i] &= ~those.bits[i]
     }
 
     /** Adds those of [rows] whom [narrow], given [rows], leaves in. These rows were made of [rows]. */
     func !.addThose(rows: Rows&, narrow: inline (Rows!) -> Unit) {
         var those = rows.copied()
         narrow(those)
-        for i: Int in 0..<self.words.size then self.bits[i] |= those.bits[i]
+        for i in 0..<self.words.size then self.bits[i] |= those.bits[i]
     }
 
     /** Adds those of [rows] who are in [present]. These rows were made of [rows]. */
     func !.addCommon(rows: Rows&, present: Presence&)
-    scope for i: Int in 0..<self.words.size then self.bits[i] |= rows.bits[i] & present.wordAt(self.words[i])
+    scope for i in 0..<self.words.size then self.bits[i] |= rows.bits[i] & present.wordAt(self.words[i])
 
     /** These rows with nobody in them, for others to be added. */
     func &.nobody(): Rows {
@@ -101,7 +101,7 @@ impl Rows {
     }
 
     func &.has(id: Int): Bool {
-        for i: Int in 0..<self.words.size then
+        for i in 0..<self.words.size then
             if self.words[i] == id >> 6 then return (self.bits[i] & bitAt(id)) != 0
         return false
     }
@@ -110,14 +110,14 @@ impl Rows {
 test "rows are who is in both sets, and stay so as they shrink" {
     var some: Presence = .()
     var others: Presence = .()
-    for i: Int in 0..<1000 {
+    for i in 0..<1000 {
         if i % 2 == 0 then some.add(i)
         if i % 3 == 0 then others.add(i * 10)
     }
     var rows = Rows::common(some, others)
     assert rows.count == 34 && rows.has(990) && !rows.has(3) panic "found ${rows.count}"
     var fours: Presence = .()
-    for i: Int in 0..<1000 then if i % 4 == 0 then fours.add(i)
+    for i in 0..<1000 then if i % 4 == 0 then fours.add(i)
     var sum = rows.nobody()
     sum.addCommon(rows, fours)
     fin shared = sum.count

@@ -456,18 +456,18 @@ func mixBoatSound(output: AudioOutput!, world: World!, boat: Entity, paused: Boo
     fin distance = output.distanceTo(stern.x, stern.y, stern.z)
     fin doppler = output.dopplerRatio(stern.x, stern.y, stern.z, motion.velocity.x, motion.velocity.y, motion.velocity.z)
     fin count = if output.frames < audioCapacity then output.frames else audioCapacity
-    for i: Int in 0..<count then setSample(sound.buffer, i, 0.0)
+    for i in 0..<count then setSample(sound.buffer, i, 0.0)
     if motion.running > 0.01 {
         sound.voice.render(sound.buffer, count, realMaxOf(motion.rpm, 1.0) * doppler, motion.load, motion.load, false)
         // The engine's own loudness fades with it as it starts and stops.
-        for i: Int in 0..<count then setSample(sound.buffer, i, sample(sound.buffer, i) * motion.running)
+        for i in 0..<count then setSample(sound.buffer, i, sample(sound.buffer, i) * motion.running)
     }
     sound.wake.render(sound.buffer, count, motion.forwardSpeed, boatClamp(motion.wet * 1.4, 0.0, 1.0))
     // The lower unit's bevel gears (about 2:1, a dozen teeth) whine under load.
     fin whinePitch = realMaxOf(motion.rpm, 0.0) / 60.0 / 2.1 * 13.0 * doppler
     sound.air.tune(airCutoff(distance), 48000.0)
     fin fadeStep = 1.0 / (0.05 * 48000.0)
-    for i: Int in 0..<count {
+    for i in 0..<count {
         sound.whine += 2.0 * PI * whinePitch / 48000.0
         if sound.whine > 2.0 * PI then sound.whine -= 2.0 * PI
         var x = sample(sound.buffer, i) + sin(sound.whine) * 0.006 * motion.load * motion.running

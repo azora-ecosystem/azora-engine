@@ -140,7 +140,7 @@ func turnedAbout(pairs: Array<StripPair>&): Array<StripPair> {
 /** The last strip of [pairs] that [way] is driven on; -1 for none. With [first] the first one. */
 func drivenStrip(pairs: Array<StripPair>&, way: StripWay, first: Bool): Int {
     var found = -1
-    for i: Int in 0..<pairs.size then if pairs[i].last.use == .Lane && pairs[i].last.way == way {
+    for i in 0..<pairs.size then if pairs[i].last.use == .Lane && pairs[i].last.way == way {
         if first then return i
         found = i
     }
@@ -198,7 +198,7 @@ impl ApproachStrips {
      */
     func !.addLanes(at: Int, like: Int, count: Int, width: Double, way: StripWay, before: Bool, line: RoadLine) {
         fin between = self.lineBetween(line)
-        for i: Int in 0..<count {
+        for i in 0..<count {
             var lane = self.pairs[if before then like + i else like].last.clone()
             lane.width = width
             lane.way = way
@@ -213,7 +213,7 @@ impl ApproachStrips {
 
     /** A strip with such a [line] as the street has one; with one of its own measures if it has none. */
     func &.lineBetween(line: RoadLine): RoadStrip {
-        for i: Int in 0..<self.pairs.size - 1 {
+        for i in 0..<self.pairs.size - 1 {
             fin here = self.pairs[i].&
             fin next = self.pairs[i + 1].&
             if !here.begins || here.first.line != line then continue
@@ -230,7 +230,7 @@ impl ApproachStrips {
         fin goes = drivenStrip(self.pairs, .Forward, true)
         if comes < 0 || goes < 0 || goes <= comes then return 0.0
         var core = -1
-        for i: Int in comes + 1..<goes then if self.pairs[i].last.use == .Median then core = i
+        for i in comes + 1..<goes then if self.pairs[i].last.use == .Median then core = i
         if core >= 0 {
             fin before = self.pairs[core].last.width
             self.pairs[core].last.width = max(width, narrowestStrip)

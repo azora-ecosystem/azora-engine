@@ -141,7 +141,7 @@ func pass(route: Route&, car: TrafficCar&, passing: Overtaking!, skill: DriverSk
 /** The nearest before [car] that it would run into on its way, slower than it could go; its number or -1. */
 func inTheWay(car: TrafficCar&, passing: Overtaking&, near: Nearby&, plan: DrivePlan&, half: Double): Int {
     var first = -1
-    for i: Int in 0..<near.cars.size {
+    for i in 0..<near.cars.size {
         let other = near.cars[i].&
         if !near.minds(other) then continue
         fin closing = max(car.speed - other.speed, 0.0)
@@ -163,7 +163,7 @@ inline fin shut = 1000.0
  */
 func costOf(route: Route&, car: TrafficCar&, near: Nearby&, passed: Int, aside: Double, half: Double): Double {
     if aside < -route.left || aside > route.right then return shut
-    for i: Int in 0..<near.cars.size {
+    for i in 0..<near.cars.size {
         let other = near.cars[i].&
         if i == passed || !near.minds(other) || absValue(other.aside - aside) >= half + other.half then continue
         // Beside it by then, or before the one it passes and no faster.

@@ -101,7 +101,7 @@ impl VoicePlayback {
         self.samples = azSpeechPcm(self.job)
         self.rate = azSpeechRate(self.job)
         self.frames = azSpeechFrames(self.job)
-        for i: Int in 0..<azSpeechCount(self.job) {
+        for i in 0..<azSpeechCount(self.job) {
             fin phone = azCstring(azSpeechPhone(self.job,i),0)
             self.curve.add(VoiceSegment(azSpeechEnd(self.job,i),voiceTarget(phone)))
         }
@@ -115,7 +115,7 @@ impl VoicePlayback {
         fin pcm = Blob(self.samples,self.frames*2)
         fin stride = (self.rate as Double)/(output.rate as Double)
         fin gain = self.volume/32768.0
-        for i: Int in 0..<output.frames {
+        for i in 0..<output.frames {
             fin cursor = ((self.mixed+(i as Long)) as Double)*stride
             fin index = cursor as Int
             if index >= self.frames then break

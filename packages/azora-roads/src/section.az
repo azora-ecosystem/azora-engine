@@ -160,7 +160,7 @@ func pairedStrips(first: Array<RoadStrip>&, last: Array<RoadStrip>&): Array<Stri
  * those two is where it would be without it.
  */
 func levelMissing(pairs: Array<StripPair>!) {
-    for i: Int in 0..<pairs.size {
+    for i in 0..<pairs.size {
         if !pairs[i].begins {
             pairs[i].first.width = 0.0
             pairs[i].first.height = heightBeside(pairs, i, true)
@@ -196,7 +196,7 @@ func sectionOf(pairs: Array<StripPair>&, fallFirst: Double, fallLast: Double, le
     var x = -leftFirst
     var y = -leftLast
     section.point(x, y, pairs[0].first.height, pairs[0].last.height)
-    for i: Int in 0..<pairs.size {
+    for i in 0..<pairs.size {
         fin pair = pairs[i].&
         x += pair.first.width
         y += pair.last.width
@@ -250,7 +250,7 @@ impl CrossSection {
         fin risen = if last.steps then right.last.height > left.last.height else right.first.height > left.first.height
         fin higher = if risen then right.first.surface else left.first.surface
         fin face: RoadSurface = if higher == .Grass || higher == .Dirt || higher == .Gravel then higher else .Curbstone
-        for i: Int in 0..2 {
+        for i in 0..2 {
             self.point(first.aside[i], last.aside[i], first.raise[i], last.raise[i])
             if i < 2 then self.cover(face, true)
         }
@@ -268,7 +268,7 @@ func isDriven(strip: RoadStrip&): Bool = strip.use == .Lane || strip.use == .Par
 func carriageOf(strips: Array<RoadStrip>&): (Int, Int) {
     var first = -1
     var last = -1
-    for i: Int in 0..<strips.size then if isDriven(strips[i]) {
+    for i in 0..<strips.size then if isDriven(strips[i]) {
         if first < 0 then first = i
         last = i
     }
@@ -279,7 +279,7 @@ func carriageOf(strips: Array<RoadStrip>&): (Int, Int) {
 func borderStrips(strips: Array<RoadStrip>&): Array<RoadStrip> {
     fin last = carriageOf(strips).1
     var border: Array<RoadStrip> = []
-    for i: Int in last..<strips.size {
+    for i in last..<strips.size {
         var strip = strips[i].clone()
         // It is a border wherever it leads, and one side of the carriageway is like the other.
         strip.way = .None
@@ -309,7 +309,7 @@ func raisedStrips(strips: Array<RoadStrip>&): Array<RaisedStrips> {
     var found: Array<RaisedStrips> = []
     var from = -1
     var core = -1
-    for i: Int in first..last {
+    for i in first..last {
         if !isDriven(strips[i]) {
             if from < 0 then from = i
             if core < 0 || strips[i].width > strips[core].width then core = i
@@ -327,7 +327,7 @@ func raisedStrips(strips: Array<RoadStrip>&): Array<RaisedStrips> {
 /** The strips from one before [raised] up to its core, seen from the left; [strips] turned round from the right. */
 func noseStrips(strips: Array<RoadStrip>&, before: Int, core: Int): Array<RoadStrip> {
     var side: Array<RoadStrip> = []
-    for i: Int in before..core {
+    for i in before..core {
         var strip = strips[i].clone()
         strip.way = .None
         if i == before then strip.use = .Lane
@@ -339,7 +339,7 @@ func noseStrips(strips: Array<RoadStrip>&, before: Int, core: Int): Array<RoadSt
 /** [raised] with the strip before it and the one behind, as lanes: a median from foot to foot. */
 func medianStrips(strips: Array<RoadStrip>&, raised: RaisedStrips): Array<RoadStrip> {
     var row: Array<RoadStrip> = []
-    for i: Int in raised.first - 1..raised.last + 1 {
+    for i in raised.first - 1..raised.last + 1 {
         var strip = strips[i].clone()
         strip.way = .None
         if i < raised.first || i > raised.last then strip.use = .Lane
@@ -353,7 +353,7 @@ impl CrossSection {
     func !.dropFirst(count: Int) {
         fin first = self.asideFirst[count]
         fin last = self.asideLast[count]
-        for i: Int in count..<self.points {
+        for i in count..<self.points {
             self.asideFirst[i - count] = toMicrometre(self.asideFirst[i] - first)
             self.asideLast[i - count] = toMicrometre(self.asideLast[i] - last)
             self.raiseFirst[i - count] = self.raiseFirst[i]
@@ -368,7 +368,7 @@ impl CrossSection {
         for line in self.lines then if line.at >= count
             then kept.add(SectionLine(line.at - count, line.first.clone(), line.last.clone()))
         self.lines = take kept
-        for i: Int in 0..<self.begins.size {
+        for i in 0..<self.begins.size {
             self.begins[i] -= count
             self.ends[i] -= count
         }
@@ -420,7 +420,7 @@ func stepAt(x: Double, left: RoadStrip&, right: RoadStrip&): StepPoints {
 exposed test scope {
     /** That [section] goes from left to right without a step back, at both of its ends. */
     func testInOrder(section: CrossSection&) {
-        for i: Int in 1..<section.points {
+        for i in 1..<section.points {
             assert section.asideFirst[i] >= section.asideFirst[i - 1] - 0.0000001 panic
                 "point ${i} is back at ${section.asideFirst[i]} where it begins"
             assert section.asideLast[i] >= section.asideLast[i - 1] - 0.0000001 panic
@@ -433,7 +433,7 @@ exposed test scope {
     /** That where [section] begins, or ends, it is [alone] but for points that lie in one place. */
     func testSameEnd(section: CrossSection&, alone: CrossSection&, last: Bool) {
         var k = 0
-        for i: Int in 0..<section.points {
+        for i in 0..<section.points {
             fin aside = if last then section.asideLast[i] else section.asideFirst[i]
             fin raise = if last then section.raiseLast[i] else section.raiseFirst[i]
             fin here = testAway(alone, k, aside, raise) < 0.000001

@@ -75,7 +75,7 @@ pack AetherSky derives Clone {
 /** Converts the old day length to simulated seconds per second when a scene opens. */
 func migrateAtmosphereClocks(world: World!) {
     let skies = ensureStorage<AetherSky>(world)
-    for i: Int in 0..<storageLength<AetherSky>(skies) {
+    for i in 0..<storageLength<AetherSky>(skies) {
         let sky: AetherSky! = skies.values[i]
         if sky.dayMinutes <= 0.0 then continue
         if !sky.advanceTime {
@@ -145,7 +145,7 @@ pack AtmosphereConditions derives Clone {
 /** The scene's cloud layer: its first enabled, shown Volumetric Clouds, or none (switched off). */
 func sceneClouds(world: World!): AetherClouds {
     let layers = ensureStorage<AetherClouds>(world)
-    for i: Int in 0..<storageLength<AetherClouds>(layers) {
+    for i in 0..<storageLength<AetherClouds>(layers) {
         fin entity = storageEntityAt<AetherClouds>(layers, i)
         if layers.values[i].enabled && world.isAlive(entity) && visibleInWorld(world, entity) then return layers.values[i].clone()
     }
@@ -154,7 +154,7 @@ func sceneClouds(world: World!): AetherClouds {
 
 func atmosphereEntity(world: World!): Entity {
     let skies = ensureStorage<AetherSky>(world)
-    return for i: Int in 0..<storageLength<AetherSky>(skies) {
+    return for i in 0..<storageLength<AetherSky>(skies) {
         fin owner = storageEntityAt<AetherSky>(skies, i)
         if world.isAlive(owner) && skies.values[i].enabled && visibleInWorld(world, owner) then break owner
     } else Entity(-1, 0)

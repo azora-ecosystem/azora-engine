@@ -46,7 +46,7 @@ func fitCurve(line: Array<PlanPoint>&, way: PlanPoint, back: PlanPoint): RoadCur
 /** [line] without places that are nearer than [apart] to the one before; its ends stay. */
 func thinned(line: Array<PlanPoint>&, apart: Double): Array<PlanPoint> {
     var points: Array<PlanPoint> = []
-    for i: Int in 0..<line.size {
+    for i in 0..<line.size {
         if points.size > 0 && points[points.size - 1].distanceTo(line[i]) < max(apart, 0.001) {
             if i == line.size - 1 && points.size > 1 then points[points.size - 1] = line[i]
             continue
@@ -97,9 +97,9 @@ func wayInto(line: Array<PlanPoint>&, at: Int, step: Int): PlanPoint {
 /** How far along the line each of its places is, from 0 to 1. */
 func partsOf(line: Array<PlanPoint>&, first: Int, last: Int): Array<Double> {
     var parts: Array<Double> = [0.0 as Double]
-    for i: Int in first + 1..last then parts.add(parts[parts.size - 1] + line[i].distanceTo(line[i - 1]))
+    for i in first + 1..last then parts.add(parts[parts.size - 1] + line[i].distanceTo(line[i - 1]))
     fin whole = max(parts[parts.size - 1], 0.001)
-    for i: Int in 0..<parts.size then parts[i] /= whole
+    for i in 0..<parts.size then parts[i] /= whole
     return take parts
 }
 
@@ -114,7 +114,7 @@ func nearestCurve(line: Array<PlanPoint>&, first: Int, last: Int, parts: Array<D
     var farFar: Double = 0.0
     var own: Double = 0.0
     var far: Double = 0.0
-    for i: Int in 0..<parts.size {
+    for i in 0..<parts.size {
         fin t = parts[i]
         fin rest = 1.0 - t
         fin a = way.scaled(3.0 * rest * rest * t)
@@ -144,7 +144,7 @@ func nearestCurve(line: Array<PlanPoint>&, first: Int, last: Int, parts: Array<D
 func farthest(curve: RoadCurve&, line: Array<PlanPoint>&, first: Int, last: Int, parts: Array<Double>&): Int {
     var worst = first
     var most: Double = -1.0
-    for i: Int in first..last {
+    for i in first..last {
         fin away = curve.pointAt(parts[i - first]).distanceTo(line[i])
         if away <= most then continue
         most = away
@@ -155,7 +155,7 @@ func farthest(curve: RoadCurve&, line: Array<PlanPoint>&, first: Int, last: Int,
 
 /** Moves each of [parts] to where [curve] is nearer to its place: one step of Newton's method. */
 func moveParts(curve: RoadCurve&, line: Array<PlanPoint>&, first: Int, parts: Array<Double>!) {
-    for i: Int in 1..<parts.size - 1 {
+    for i in 1..<parts.size - 1 {
         fin t = parts[i]
         fin off = curve.pointAt(t).minus(line[first + i])
         fin pace = curve.paceAt(t)
@@ -181,7 +181,7 @@ test scope {
     /** A line that winds along x, with a tremble of [shake] metres. */
     func testLine(shake: Double): Array<PlanPoint> {
         var line: Array<PlanPoint> = []
-        for i: Int in 0..200 {
+        for i in 0..200 {
             fin x: Double = (i as Double) * 2.0
             fin off = shake * ((i * 7919 % 13) as Double / 6.0 - 1.0)
             line.add(.(x, 40.0 * sin(x / 60.0) + off))
@@ -199,7 +199,7 @@ test "a line that was drawn becomes few curves near it, which go on evenly into 
         assert curves[0].start.distanceTo(line[0]) < 0.001 &&
             curves[curves.size - 1].end.distanceTo(line[200]) < 0.001 panic
             "It does not begin or end where the line does"
-        for i: Int in 1..<curves.size {
+        for i in 1..<curves.size {
             fin before = curves[i - 1].wayAt(1.0)
             fin after = curves[i].wayAt(0.0)
             assert curves[i - 1].end.distanceTo(curves[i].start) < 0.001 && before.dot(after) > 0.9999 panic
@@ -218,7 +218,7 @@ test "a straight line is one straight curve, and a single place none" {
 test "one curve through places keeps the ways it is told" {
     fin arc = arcCurve(.(0.0, 0.0), .(1.0, 0.0), .(50.0, 50.0))
     var line: Array<PlanPoint> = []
-    for i: Int in 0..20 then line.add(arc.pointAt((i as Double) / 20.0))
+    for i in 0..20 then line.add(arc.pointAt((i as Double) / 20.0))
     fin curve = fitCurve(line, arc.wayAt(0.0), arc.wayAt(1.0).scaled(-1.0))
     assert testOff(line, [curve]) < 0.05 panic "It is ${testOff(line, [curve])} m beside the arc"
     assert curve.wayAt(0.0).dot(arc.wayAt(0.0)) > 0.99999 panic "It leaves another way"

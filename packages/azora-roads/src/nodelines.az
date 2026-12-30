@@ -51,7 +51,7 @@ func oneWay(arm: JunctionArm&, cut: ArmCut&): OneWay {
     var first = -1
     var last = -1
     var leaving = 0
-    for i: Int in 0..<arm.strips.size then if arm.strips[i].use == .Lane {
+    for i in 0..<arm.strips.size then if arm.strips[i].use == .Lane {
         if first < 0 then first = i
         last = i
         way.lanes++
@@ -74,7 +74,7 @@ func oneWay(arm: JunctionArm&, cut: ArmCut&): OneWay {
 func linesAround(plan: JunctionPlan&): Array<NodeLine> {
     var look: RoadStrip = .(line: .Dashed)
     for arm in plan.arms {
-        for i: Int in 1..<arm.strips.size then if arm.strips[i].use == .Lane && arm.strips[i - 1].use == .Lane &&
+        for i in 1..<arm.strips.size then if arm.strips[i].use == .Lane && arm.strips[i - 1].use == .Lane &&
             arm.strips[i].way == arm.strips[i - 1].way && arm.strips[i - 1].line == .Dashed
             then look = arm.strips[i - 1].clone()
     }
@@ -84,7 +84,7 @@ func linesAround(plan: JunctionPlan&): Array<NodeLine> {
         fin away = plan.round.radius - plan.round.width * (lane as Double) / (plan.round.lanes as Double)
         fin steps = max(ceil(6.283185307179586 * away) as Int, 12)
         var points: Array<PlanPoint> = []
-        for i: Int in 0..steps
+        for i in 0..steps
             then points.add(middle.plus(turnedBy(.(0.0, 1.0), -6.283185307179586 * (i as Double) / (steps as Double)),
                 away))
         lines.add(NodeLine(take points, look.clone()))
@@ -100,7 +100,7 @@ func linesThrough(plan: JunctionPlan&): Array<NodeLine> {
     var cuts: Array<ArmCut> = []
     var ways: Array<OneWay> = []
     var comes = 0
-    for i: Int in 0..<plan.arms.size {
+    for i in 0..<plan.arms.size {
         cuts.add(armCut(plan.arms[i]))
         ways.add(oneWay(plan.arms[i], cuts[i]))
         if ways[i].lanes == 0 then return take lines
@@ -110,10 +110,10 @@ func linesThrough(plan: JunctionPlan&): Array<NodeLine> {
     // One arm parts into the others, or they join into it.
     fin parts = comes == 1
     var one = 0
-    for i: Int in 0..<plan.around.size then if ways[plan.around[i]].leaves != parts then one = i
+    for i in 0..<plan.around.size then if ways[plan.around[i]].leaves != parts then one = i
     // The others from left to right, for whoever drives there.
     var many: Array<Int> = []
-    for i: Int in 1..<plan.around.size {
+    for i in 1..<plan.around.size {
         fin k = if parts then one + i else one + plan.around.size - i
         many.add(plan.around[k % plan.around.size])
     }
@@ -125,7 +125,7 @@ func linesThrough(plan: JunctionPlan&): Array<NodeLine> {
         offsets.add(max(min(before, ways[whole].lanes - ways[arm].lanes), 0))
         before += ways[arm].lanes
     }
-    for i: Int in 0..<many.size {
+    for i in 0..<many.size {
         fin arm = many[i]
         fin way = ways[arm].&
         fin goes = plan.arms[arm].way
@@ -155,7 +155,7 @@ test scope {
         fin way: PlanPoint = .(cos(angle), sin(angle))
         fin curve = straightCurve(.(), way.scaled(200.0))
         var strips: Array<RoadStrip> = [RoadStrip(.Shoulder, 1.0, line: .Solid)]
-        for i: Int in 0..<lanes then strips.add(RoadStrip(.Lane, 3.5, if leaves then .Forward else .Backward,
+        for i in 0..<lanes then strips.add(RoadStrip(.Lane, 3.5, if leaves then .Forward else .Backward,
             line: if i + 1 < lanes then .Dashed else .Solid))
         strips.add(RoadStrip(.Shoulder, 1.0))
         return JunctionArm(curve, measured(curve), length, take strips, (lanes as Double) * 1.75 + 1.0, 0.02,
@@ -184,7 +184,7 @@ test "the lines of a highway go on where a ramp leaves it, and part before its n
         if one.look.line == .Dashed then assert absValue(start.z + 1.75) < 0.001 && absValue(end.z) < 0.001 panic
             "the middle one from ${start.z} to ${end.z}"
         // None comes back on its way.
-        for i: Int in 1..<one.points.size then assert one.points[i].x > one.points[i - 1].x panic "it turns back"
+        for i in 1..<one.points.size then assert one.points[i].x > one.points[i - 1].x panic "it turns back"
     }
     // The edges of both begin on the border of the third lane.
     var nose = 0

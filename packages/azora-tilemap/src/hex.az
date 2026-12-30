@@ -502,7 +502,7 @@ test "axial and offset coordinates round-trip in every system" {
 
 test "hex distance counts steps and matches the neighbour table" {
     fin origin: HexAxial = .(0, 0)
-    for i: Int in 0..<6 {
+    for i in 0..<6 {
         assert origin.distance(hexNeighbor(origin, i)) == 1 panic "every one of the six neighbours must be exactly one step away"
         assert origin.distance(hexDiagonal(origin, i)) == 2 panic "a diagonal neighbour shares only a vertex and is two steps away"
     }
@@ -516,7 +516,7 @@ test "rings and spirals hold the counts the geometry demands" {
     assert hexSpiral(center, 2).count == 19 panic "a radius-2 spiral holds 1 + 3n(n+1) hexes"
 
     fin ring = hexRing(center, 2)
-    for i: Int in 0..<ring.count then assert center.distance(ring.at(i)) == 2 panic "every hex on a ring is the same distance out"
+    for i in 0..<ring.count then assert center.distance(ring.at(i)) == 2 panic "every hex on a ring is the same distance out"
 }
 
 test "a hex line is gapless and rotation is a sixfold symmetry" {
@@ -524,7 +524,7 @@ test "a hex line is gapless and rotation is a sixfold symmetry" {
     fin b: HexAxial = .(4, -1)
     fin path = hexLine(a, b)
     assert path.count == a.distance(b) + 1 panic "a line holds one hex per step plus the start"
-    for i: Int in 1..<path.count then assert path.at(i - 1).distance(path.at(i)) == 1 panic "a line must not skip a hex"
+    for i in 1..<path.count then assert path.at(i - 1).distance(path.at(i)) == 1 panic "a line must not skip a hex"
 
     fin turned = hexRotate(b, a, 6)
     assert turned.same(b) panic "six sixth-turns must return the original coordinate"

@@ -119,7 +119,7 @@ func standOnLands(world: World!, root: String, focus: Vec3&, radius: Double, pat
 func landRevisions(world: World!): Long {
     let lands = ensureStorage<Land>(world)
     var print: Long = 1
-    for i: Int in 0..<storageLength<Land>(lands) {
+    for i in 0..<storageLength<Land>(lands) {
         fin entity = storageEntityAt<Land>(lands, i)
         print = (print ^ (entity.id as Long)) * 1099511628211
         print = (print ^ lands.values[i].revision) * 1099511628211
@@ -269,7 +269,7 @@ func syncLandscapeColliders(world: World!, root: String, surfaces: Array<Collisi
 func syncLandShapes(world: World!, root: String, surfaces: Array<CollisionSurface>!) {
     let lands = ensureStorage<Land>(world)
     var ground = takeResource<Ground>(world)
-    for i: Int in 0..<surfaces.size {
+    for i in 0..<surfaces.size {
         fin entity = surfaces[i].owner
         if surfaces[i].pavement || !storageHas<Land>(lands, entity) then continue
         if storageGet<Land>(lands, entity).revision == surfaces[i].version then continue
@@ -292,7 +292,7 @@ func pavementInRange(world: World!, entity: Entity, focus: Vec3&, radius: Double
 
 func syncPavedMeshes(world: World!, root: String, surfaces: Array<CollisionSurface>!, focus: Vec3&, radius: Double) {
     let configs = ensureStorage<Collision>(world)
-    for i: Int in 0..<storageLength<Collision>(configs) {
+    for i in 0..<storageLength<Collision>(configs) {
         fin cfg = configs.values[i].&
         if !cfg.pavement || !cfg.enabled then continue
         fin entity = storageEntityAt<Collision>(configs, i)

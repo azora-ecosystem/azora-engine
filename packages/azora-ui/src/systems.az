@@ -262,7 +262,7 @@ impl Composition {
         fin along = (layout.direction == layoutRow) == horizontal
         fin count = self.childCount(node)
         var total: Double = 0.0
-        for i: Int in 0..<count {
+        for i in 0..<count {
             fin extent = self.intrinsicExtent(self.childAt(node, i), horizontal)
             if along then total += extent else if extent > total then total = extent
         }
@@ -283,7 +283,7 @@ impl Composition {
         var across: Double = 0.0
         var height: Double = 0.0
         var line: Double = 0.0
-        for i: Int in 0..<self.childCount(node) {
+        for i in 0..<self.childCount(node) {
             fin size = storageGetOrDefault<Size>(store(self), self.childAt(node, i), .(false, false, 0.0, 0.0, 0.0))
             fin wide = if size.width > 0.0 then size.width else inner
             if across > 0.0 && across + wide > inner {
@@ -317,7 +317,7 @@ impl Composition {
         if wheelDelta == 0.0 && keyDelta == 0.0 then return 0
 
         var moved: Int = 0
-        for i: Int in 0..<storageLength<Scroll>(store(self)) {
+        for i in 0..<storageLength<Scroll>(store(self)) {
             fin entity = storageEntityAt<Scroll>(store(self), i)
             if entity.isValid {
                 fin rect = storageGetOrDefault<Rect>(store(self), entity, .(0.0, 0.0, 0.0, 0.0))
@@ -370,7 +370,7 @@ impl Composition {
 
     func Composition!.tintGroup(group: Int, r: Double, g: Double, b: Double): Int {
         var touched: Int = 0
-        for i: Int in 0..<storageLength<TagI>(store(self)) {
+        for i in 0..<storageLength<TagI>(store(self)) {
             fin entity = storageEntityAt<TagI>(store(self), i)
             if entity.isValid {
                 fin tag = storageGetOrDefault<TagI>(store(self), entity, .(-1))
@@ -392,7 +392,7 @@ impl Composition {
      */
     func Composition!.hit(pointerX: Double, pointerY: Double): Int {
         var found: Int = 0
-        for i: Int in 0..<storageLength<Action>(store(self)) {
+        for i in 0..<storageLength<Action>(store(self)) {
             fin entity = storageEntityAt<Action>(store(self), i)
             if entity.isValid {
                 fin rect = storageGetOrDefault<Rect>(store(self), entity, .(0.0, 0.0, 0.0, 0.0))

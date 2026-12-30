@@ -100,8 +100,8 @@ func pierceTire(world: World!, vehicle: Entity, wheel: Int, seconds: Double = 1.
     if !world.has<TireAir>(vehicle) then world.insert(vehicle, TireAir())
     let tires = world.edit<TireAir>(vehicle)
     if tires.pierced(wheel) then return false
-    for i: Int in tires.air.size..wheel then tires.air.add(1.0)
-    for i: Int in tires.leaks.size..wheel then tires.leaks.add(0.0)
+    for i in tires.air.size..wheel then tires.air.add(1.0)
+    for i in tires.leaks.size..wheel then tires.leaks.add(0.0)
     tires.leaks[wheel] = 1.0 / max(seconds, 0.01)
     world.send(TirePierced(vehicle, wheel))
     return true
@@ -117,7 +117,7 @@ func mendTires(world: World!, vehicle: Entity) {
 func loseAir(world: World!, vehicle: Entity, seconds: Double) {
     if !world.has<TireAir>(vehicle) then return
     let tires = world.edit<TireAir>(vehicle)
-    for i: Int in 0..<tires.leaks.size then tires.air[i] = max(tires.air[i] - tires.leaks[i] * seconds, 0.0)
+    for i in 0..<tires.leaks.size then tires.air[i] = max(tires.air[i] - tires.leaks[i] * seconds, 0.0)
 }
 
 /** How much of the grip it has on full tyres [vehicle] has left, over all of its [wheels]. */
@@ -126,7 +126,7 @@ func gripLeft(world: World!, vehicle: Entity, wheels: Int): Double {
     if !world.has<TireAir>(vehicle) then return 1.0
     let tires = world.get<TireAir>(vehicle)
     var sum: Double = 0.0
-    for i: Int in 0..<wheels then sum += gripWith(tires.left(i))
+    for i in 0..<wheels then sum += gripWith(tires.left(i))
     return sum / (max(wheels, 1) as Double)
 }
 
@@ -135,10 +135,10 @@ test "an opened tyre is empty when it was said to be, and the others are not" {
     fin car = world.spawn()
     assert gripLeft(world, car, 4) == 1.0 && tireAirOf(world, car).whole panic "whole without one"
     assert pierceTire(world, car, 2, 0.5) && !pierceTire(world, car, 2, 0.5) panic "once"
-    for i: Int in 0..<15 then loseAir(world, car, 1.0 / 60.0)
+    for i in 0..<15 then loseAir(world, car, 1.0 / 60.0)
     let half = world.get<TireAir>(car)
     assert absValue(half.left(2) - 0.5) < 0.000001 && half.left(0) == 1.0 && half.left(3) == 1.0 panic "${half.left(2)}"
-    for i: Int in 0..<60 then loseAir(world, car, 1.0 / 60.0)
+    for i in 0..<60 then loseAir(world, car, 1.0 / 60.0)
     let flat = world.get<TireAir>(car)
     assert flat.left(2) == 0.0 && flat.pierced(2) && !flat.pierced(1) && !flat.whole panic "empty: ${flat.left(2)}"
     assert absValue(gripLeft(world, car, 4) - 0.875) < 0.000001 panic "one of four: ${gripLeft(world, car, 4)}"

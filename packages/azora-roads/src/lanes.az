@@ -192,7 +192,7 @@ impl LaneGraph {
         self.starts = .[laneCells + 1]
         var squares: Array<Int> = []
         for lane in self.lanes {
-            for i: Int in 0..<lane.line.x.size {
+            for i in 0..<lane.line.x.size {
                 fin square = squareAt(lane.line.x[i], lane.line.z[i])
                 squares.add(square)
                 self.starts[square + 1]++
@@ -205,7 +205,7 @@ impl LaneGraph {
         self.filedSample = .[squares.size]
         var filed = 0
         for number: Int in 0..<self.lanes.size {
-            for i: Int in 0..<self.lanes[number].line.x.size {
+            for i in 0..<self.lanes[number].line.x.size {
                 fin square = squares[filed]
                 self.filedLane[next[square]] = number
                 self.filedSample[next[square]] = i
@@ -230,7 +230,7 @@ impl LaneGraph {
             self.lanes[number] = take lane
         }
         if self.starts.size == 0 then return
-        for i: Int in 0..<self.lanes[number].line.x.size {
+        for i in 0..<self.lanes[number].line.x.size {
             fin square = squareAt(self.lanes[number].line.x[i], self.lanes[number].line.z[i])
             var at = self.lateAt.getOrDefault(square, -1)
             if at < 0 {
@@ -246,7 +246,7 @@ impl LaneGraph {
 
     /** Forgets where the samples of lane [number] are. */
     func !.unfile(number: Int) {
-        for i: Int in 0..<self.lanes[number].line.x.size {
+        for i in 0..<self.lanes[number].line.x.size {
             fin at = self.lateAt.getOrDefault(squareAt(self.lanes[number].line.x[i], self.lanes[number].line.z[i]), -1)
             if at < 0 then continue
             let filed: LaneSquare! = self.late[at]
@@ -275,14 +275,14 @@ impl LaneGraph {
         fin z = floor(point.z / laneCell) as Int
         for square: Int in 0..<9 {
             fin filed = laneSquare(x + square % 3 - 1, z + square / 3 - 1)
-            for i: Int in self.starts[filed]..<self.starts[filed + 1] {
+            for i in self.starts[filed]..<self.starts[filed + 1] {
                 fin number = self.filedLane[i]
                 if !self.loose[number] then self.considerLane(number, self.filedSample[i], point, way, best)
             }
             fin at = if self.late.size == 0 then -1 else self.lateAt.getOrDefault(filed, -1)
             if at < 0 then continue
             fin since = self.late[at].&
-            for i: Int in 0..<since.lanes.size
+            for i in 0..<since.lanes.size
                 then self.considerLane(since.lanes[i], since.samples[i], point, way, best)
         }
         return best
@@ -325,7 +325,7 @@ impl LaneGraph {
         var waiting: Array<Int> = [from]
         while waiting.size > 0 {
             var least = 0
-            for i: Int in 1..<waiting.size then if cost[waiting[i]] < cost[waiting[least]] then least = i
+            for i in 1..<waiting.size then if cost[waiting[i]] < cost[waiting[least]] then least = i
             fin here = waiting[least]
             waiting.remove(least)
             if closed[here] then continue
@@ -346,7 +346,7 @@ impl LaneGraph {
         var back: Array<Int> = [to]
         while before[back[back.size - 1]] >= 0 then back.add(before[back[back.size - 1]])
         var way: Array<Int> = []
-        for i: Int in 1..(back.size) then way.add(back[back.size - i])
+        for i in 1..(back.size) then way.add(back[back.size - i])
         return way
     }
 
@@ -372,7 +372,7 @@ impl LaneGraph {
      */
     func &.lineAlong(route: Array<Int>&, closed: Bool = false, spacing: Double = 3.0): TrackLine {
         var points: Array<Vec3> = []
-        for i: Int in 0..<route.size {
+        for i in 0..<route.size {
             let lane = self.lanes[route[i]].&
             fin came = i > 0 && self.beside(route[i - 1], route[i])
             fin leaves = i + 1 < route.size && self.beside(route[i], route[i + 1])
@@ -396,7 +396,7 @@ impl LaneGraph {
     /** Whether the lanes [numbers] are still who they were when [names] told. */
     func &.still(numbers: Array<Int>&, names: Array<Long>&): Bool {
         if numbers.size != names.size then return false
-        for i: Int in 0..<numbers.size
+        for i in 0..<numbers.size
             then if numbers[i] >= self.lanes.size || self.lanes[numbers[i]].identity != names[i] then return false
         return true
     }
@@ -443,7 +443,7 @@ test "the shortest route, with a change of lanes" {
     fin route = net.route(4, 3)
     fin asked = [4, 0, 2, 3]
     assert route.size == 4 panic "${route.size} lanes"
-    for i: Int in 0..<4 then assert route[i] == asked[i] panic "lane ${i} is ${route[i]}"
+    for i in 0..<4 then assert route[i] == asked[i] panic "lane ${i} is ${route[i]}"
     assert net.route(3, 0).size == 0 panic "no way back"
     fin line = net.lineAlong(route)
     assert absValue(line.pointAt(0.0).x - 3.5) < 0.01 panic "it begins on the lane beside"

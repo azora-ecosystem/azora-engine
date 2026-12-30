@@ -41,7 +41,7 @@ func decalRead(map: Texture2DArray, layer: UInt, uv: Float2, dx: Float2, dy: Flo
     fin along = (if a > b then dx else dy) / count
     fin lod = log2(max(max(longer / count, shorter), 1.0))
     var sum = Float4(0.0)
-    for i: Int in 0..<Int(count)
+    for i in 0..<Int(count)
         then sum += map.sampleLevel(decalSampler, uv + along * (Float(i) + 0.5 - count * 0.5), layer, lod)
     return sum / count
 }
@@ -127,7 +127,7 @@ func decalsFragment(input: DecalPoint, u: @Uniform(1) U3, photons: @ReadOnlyStor
     var dy = Float3(0.0)
     fin here = Float4(p, 1.0)
     fin first = Int(block[6].x)
-    for i: Int in 0..<count {
+    for i in 0..<count {
         fin k = first + cellThing(block, entry, i) * 7
         fin local = Float3(dot(block[k], here), dot(block[k + 1], here), dot(block[k + 2], here))
         if max(max(abs(local.x), abs(local.y)), abs(local.z)) > 0.5 then continue

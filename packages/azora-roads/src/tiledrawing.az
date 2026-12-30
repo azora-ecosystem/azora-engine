@@ -99,7 +99,7 @@ func prepareTiles(app: App!, world: World!): Bool {
     let tiles = editResource<RoadTiles>(world)
     if drawn.revision != tiles.revision {
         while drawn.tiles.size < tiles.rows.size then drawn.tiles.add(DrawnTile())
-        for i: Int in 0..<tiles.rows.size {
+        for i in 0..<tiles.rows.size {
             let row: TileRow! = tiles.rows[i]
             if row.revision == drawn.tiles[i].revision then continue
             drawn.tiles[i] = drawnTile(app.gpu.device, row)
@@ -148,7 +148,7 @@ func drawStreets(app: App!, world: World!) {
     fin drawn = borrowResource<DrawnRoads>(world)
     fin place = mat4Identity()
     var seen: Array<Int> = []
-    for i: Int in 0..<drawn.tiles.size then if shows(app, drawn.tiles[i]) then seen.add(i)
+    for i in 0..<drawn.tiles.size then if shows(app, drawn.tiles[i]) then seen.add(i)
     // One material after the other.
     for surface: Int in 0..<surfaceCount {
         fin asset = surfaceMaterial(surface)

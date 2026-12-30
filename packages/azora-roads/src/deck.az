@@ -81,7 +81,7 @@ inline fin slabLast: Int = 6
 func deckBetween(faces: Array<DeckFace>!, a: DeckCut&, b: DeckCut&) {
     fin near = deckRing(a)
     fin far = deckRing(b)
-    for i: Int in 0..<near.size - 1 then faces.add(DeckFace(near[i].clone(), far[i].clone(), far[i + 1].clone(),
+    for i in 0..<near.size - 1 then faces.add(DeckFace(near[i].clone(), far[i].clone(), far[i + 1].clone(),
         near[i + 1].clone(), i < slabFirst || i >= slabLast))
 }
 
@@ -106,7 +106,7 @@ func rimFaces(faces: Array<DeckFace>!, a: Vec3&, b: Vec3&) {
         raisedBy(a.add(aside), -deckDepth), raisedBy(a, -deckDepth)]
     fin far = [b.clone(), raisedBy(b, parapetHeight), raisedBy(b.add(aside), parapetHeight), b.add(aside),
         raisedBy(b.add(aside), -deckDepth), raisedBy(b, -deckDepth)]
-    for i: Int in 0..<near.size - 1
+    for i in 0..<near.size - 1
         then faces.add(DeckFace(near[i].clone(), far[i].clone(), far[i + 1].clone(), near[i + 1].clone(),
             i < slabFirst))
     // Its two ends, of the parapet alone.
@@ -121,7 +121,7 @@ func pillarAt(faces: Array<DeckFace>!, top: Vec3&, side: Vec3&, depth: Double) {
     // Against the clock, seen from above.
     fin around = [top.subtract(across).subtract(ahead), top.add(across).subtract(ahead), top.add(across).add(ahead),
         top.subtract(across).add(ahead)]
-    for i: Int in 0..3 {
+    for i in 0..3 {
         fin a = around[i].&
         fin b = around[(i + 1) % 4].&
         faces.add(DeckFace(raisedBy(a, -depth), raisedBy(b, -depth), b.clone(), a.clone()))

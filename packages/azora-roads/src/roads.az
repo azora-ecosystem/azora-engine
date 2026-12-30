@@ -118,7 +118,7 @@ func roadKnotTable(world: World!): RoadKnotTable {
     var owners: Array<Int> = []
     var table: RoadKnotTable = .()
     for r: Int in 0..(count) then table.starts.add(0)
-    for i: Int in 0..<storageLength<RoadPoint>(points) {
+    for i in 0..<storageLength<RoadPoint>(points) {
         fin point = storageEntityAt<RoadPoint>(points, i)
         fin road = if world.isAlive(point) then storageIndexOf<SplineRoad>(roads, world.getParent(point)) else -1
         owners.add(road)
@@ -127,14 +127,14 @@ func roadKnotTable(world: World!): RoadKnotTable {
     for r: Int in 0..<count then table.starts[r + 1] += table.starts[r]
     var next: Array<Int> = []
     for r: Int in 0..<count then next.add(table.starts[r])
-    for i: Int in 0..<table.starts[count] then table.knots.add(RoadKnot(0, Vec3(0.0, 0.0, 0.0)))
+    for i in 0..<table.starts[count] then table.knots.add(RoadKnot(0, Vec3(0.0, 0.0, 0.0)))
     var poses: Array<Mat4> = []
     var posed: Array<Bool> = []
     for r: Int in 0..<count {
         poses.add(mat4Identity())
         posed.add(false)
     }
-    for i: Int in 0..<owners.size {
+    for i in 0..<owners.size {
         fin road = owners[i]
         if road < 0 then continue
         if !posed[road] {
@@ -155,7 +155,7 @@ func roadKnotTable(world: World!): RoadKnotTable {
 /** Road [road]'s knots out of [table], in order (see [roadKnots]). */
 func roadKnotsOf(table: RoadKnotTable&, road: Int): Array<RoadKnot> {
     var knots: Array<RoadKnot> = []
-    for i: Int in table.starts[road]..<table.starts[road + 1] then knots.add(table.knots[i].clone())
+    for i in table.starts[road]..<table.starts[road + 1] then knots.add(table.knots[i].clone())
     sortRoadKnots(knots)
     return take knots
 }
@@ -494,7 +494,7 @@ func junctionApproaches(data: Array<PavedTriangle>!, site: RoadJunctionSite&, ra
     for arm: Int in 0..<arms {
         fin angle = ((arm-1) as Double)*1.5707963267948966
         if site.config.crosswalks {
-            for i: Int in 0..<count {
+            for i in 0..<count {
                 fin left = -width*0.5+((i as Double)+0.22)*stride
                 fin right = left+0.56*stride
                 roadQuad(data,approachPoint(site,angle,start,left,0.082),approachPoint(site,angle,end,left,0.082),
@@ -511,7 +511,7 @@ func junctionApproaches(data: Array<PavedTriangle>!, site: RoadJunctionSite&, ra
             fin y = 3.91-0.535*(lamp as Double)
             fin material = (if through then 6 else 9)+lamp
             signalBox(data,site,angle,z+0.31,x,y+0.217,y+0.258,0.27,0.16)
-            for i: Int in 0..<12 {
+            for i in 0..<12 {
                 fin a = (i as Double)*0.5235987755982988
                 fin b = a+0.5235987755982988
                 fin p = approachPoint(site,angle,z+0.236,x,y)
@@ -532,7 +532,7 @@ func junctionGeometry(triangles: Array<PavedTriangle>!, site: RoadJunctionSite&,
     fin ring = site.config.kind == 2
     if paint && !ring && (site.config.crosswalks || site.config.trafficLights) then junctionApproaches(triangles,site,radius)
     fin inner = if ring then junctionIsland(site,radius) else 0.0
-    for i: Int in 0..<64 {
+    for i in 0..<64 {
         fin outerA = if ring then junctionRing(site.center,radius,i) else junctionCorner(site,radius,i)
         fin outerB = if ring then junctionRing(site.center,radius,i+1) else junctionCorner(site,radius,i+1)
         fin innerA = junctionRing(site.center,inner,i)
@@ -584,8 +584,8 @@ func roadJunctionGrid(junctions: Array<RoadJunctionSite>&): RoadJunctionGrid {
     for b: Int in 0..<roadJunctionBuckets then grid.starts[b + 1] += grid.starts[b]
     var next: Array<Int> = []
     for b: Int in 0..<roadJunctionBuckets then next.add(grid.starts[b])
-    for i: Int in 0..<junctions.size then grid.sites.add(0)
-    for i: Int in 0..<junctions.size {
+    for i in 0..<junctions.size then grid.sites.add(0)
+    for i in 0..<junctions.size {
         grid.sites[next[buckets[i]]] = i
         next[buckets[i]] += 1
     }
@@ -750,7 +750,7 @@ func roadLayout(world: World!): Long {
     // Points are children: where they are, and where their road is, says all. Each
     // road's fold into a fingerprint of their own, in the order they are stored.
     var knots: Array<Long> = .[storageLength<SplineRoad>(roads)]
-    for i: Int in 0..<storageLength<RoadPoint>(points) {
+    for i in 0..<storageLength<RoadPoint>(points) {
         fin point = storageEntityAt<RoadPoint>(points, i)
         fin road = if world.isAlive(point) then storageIndexOf<SplineRoad>(roads, world.getParent(point)) else -1
         if road < 0 then continue
@@ -766,7 +766,7 @@ func roadLayout(world: World!): Long {
     }
     print.value = 0
     var found = false
-    for i: Int in 0..<storageLength<SplineRoad>(roads) {
+    for i in 0..<storageLength<SplineRoad>(roads) {
         fin entity = storageEntityAt<SplineRoad>(roads, i)
         fin road = roads.values[i].&
         if !road.enabled || !world.isAlive(entity) || !visibleInWorld(world, entity) then continue
@@ -792,7 +792,7 @@ func roadLayout(world: World!): Long {
         addPlacement(print, worldMatrix(world, entity))
         print.add(knots[i])
     }
-    for i: Int in 0..<storageLength<RoadJunction>(sites) {
+    for i in 0..<storageLength<RoadJunction>(sites) {
         fin entity = storageEntityAt<RoadJunction>(sites, i)
         fin site = sites.values[i].&
         if !site.enabled || !world.isAlive(entity) || !visibleInWorld(world, entity) then continue

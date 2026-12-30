@@ -204,7 +204,7 @@ test "a journey gives the lanes that lead there, says when it has arrived and wh
     fin line = borrowResource<Routes>(world).list[borrowResource<Routes>(world).numberOf(driver)].line.clone()
     assert line.nearest(.(245.0, 5.0, 280.0)).distance < 3.0 panic "its lanes do not lead there"
     assert world.get<Journey>(stuck).lost && !world.get<Journey>(stuck).arrived panic "there is no way to an island"
-    for i: Int in 0..60 {
+    for i in 0..60 {
         fin at = line.pointAt(line.length * (i as Double) / 60.0)
         world.edit<Transform3D>(driver).position = .(at.x, at.y, at.z)
         testJourneyStep(world)
@@ -221,7 +221,7 @@ test "who has no way asks again when he comes to another lane, has come on or th
     fin stuck = testTraveller(world, 20.0, 71.6, .(950.0, 0.0, 900.0))
     testJourneyStep(world)
     assert world.get<Journey>(stuck).lost panic "there is no way to an island"
-    for i: Int in 0..<5 then assert !testAsksAgain(world, stuck) panic "nothing is another, and it is planned again"
+    for i in 0..<5 then assert !testAsksAgain(world, stuck) panic "nothing is another, and it is planned again"
     world.edit<Transform3D>(stuck).position.x = 28.0
     assert !testAsksAgain(world, stuck) panic "a few metres on it is planned again"
     world.edit<Transform3D>(stuck).position.x = 28.0 + askAgain

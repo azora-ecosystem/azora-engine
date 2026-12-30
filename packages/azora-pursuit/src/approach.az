@@ -425,7 +425,7 @@ test "from afar straight across a field, then along the common line, and home wh
     assert way.route == car && way.line == "" && world.get<Chaser>(car).role == .Coming panic "on a way of its own"
     assert way.distance < 0.1 && !world.has<LaneFollower>(car) panic "from where it is"
     world.insert(car, transform3d(.(3.0, 0.5, -90.0)))
-    for i: Int in 0..<40 then testLead(world)
+    for i in 0..<40 then testLead(world)
     fin joined = world.get<RouteFollower>(car).clone()
     assert world.get<Chaser>(car).joined && joined.route == lineOf(world, runaway) panic "on the common line"
     endChase(world, runaway)
@@ -440,10 +440,10 @@ test "a lost quarry is looked for where the line ends, and a quarry that is gone
     fin runaway = testRunaway(world)
     fin car = testChaser(world, 3.0, -90.0)
     world.relate<Chases>(car, runaway)
-    for i: Int in 0..<3 then testLead(world)
+    for i in 0..<3 then testLead(world)
     world.edit<Quarry>(runaway).become(.Hidden)
     world.insert(car, transform3d(.(0.0, 0.5, -205.0)))
-    for i: Int in 0..<3 then testLead(world)
+    for i in 0..<3 then testLead(world)
     assert world.get<Chaser>(car).role == .Search panic "at the end of the line"
     fin first = world.get<RouteFollower>(car).clone()
     assert first.route == car && first.along >= 0.0 panic "somewhere around there"
@@ -465,7 +465,7 @@ test "towards a quarry whose street is not loaded it goes by the way through the
     insertResource(world, take map)
     fin way = wayBeyond(world, here, .(20.0, 5.0, 1.6), .(1.0, 0.0, 0.0), goal)
     assert way.size > 2 panic "${way.size} lanes"
-    for i: Int in 1..<way.size then assert here.lanes[way[i - 1]].next.contains(way[i]) panic "a jump at ${i}"
+    for i in 1..<way.size then assert here.lanes[way[i - 1]].next.contains(way[i]) panic "a jump at ${i}"
     // It is at the far edge of what is loaded, where the way goes on.
     fin line = here.lanes[way[way.size - 1]].line.&
     fin end = line.pointAt(line.length)

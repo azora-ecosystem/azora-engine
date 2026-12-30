@@ -179,7 +179,7 @@ impl Actions {
 
     /** Where the action [name] is among the others; -1 where there is none. */
     func &.indexOf(name: String): Int
-    scope return for i: Int in 0..<self.list.size { if self.list[i].name == name then break i } else -1
+    scope return for i in 0..<self.list.size { if self.list[i].name == name then break i } else -1
 
     /**
      * The action [name]. To ask for one nobody defined is a mistake in the
@@ -235,7 +235,7 @@ impl Actions {
     /** Closes [layer]. The game's own is always there to go back to. */
     func !.closeLayer(layer: InputLayer) {
         if layer == .Play then return
-        for i: Int in 0..<self.open.size {
+        for i in 0..<self.open.size {
             if self.open[i] == layer {
                 self.open.removeAt(i)
                 return
@@ -249,7 +249,7 @@ impl Actions {
      */
     func !.read(source: ActionSource&, focused: Bool = true) {
         fin heard = self.layer
-        for i: Int in 0..<self.list.size {
+        for i in 0..<self.list.size {
             let action: Action! = self.list[i]
             fin listening = focused && action.layer == heard
             var value = if listening then self.valueOf(self.list[i].bindings, source) else 0.0
@@ -284,7 +284,7 @@ impl Actions {
     /** Pairs of actions one press would mean both of, as `jump and use`. */
     func &.conflicts(): Array<String> {
         var found: Array<String> = []
-        for i: Int in 0..<self.list.size {
+        for i in 0..<self.list.size {
             for j: Int in i + 1..<self.list.size {
                 fin one = self.list[i].&
                 fin other = self.list[j].&

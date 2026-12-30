@@ -81,7 +81,7 @@ func trackLine(points: Array<Vec3>&, closed: Bool = false, spacing: Double = 3.0
     var kept: Array<Int> = []
     var reached: Array<Double> = []
     var length: Double = 0.0
-    for i: Int in 0..<points.size {
+    for i in 0..<points.size {
         fin gap: Double = if kept.size == 0 then 0.0 else points[i].distanceTo(points[kept[kept.size - 1]])
         if kept.size > 0 && gap < leastStep then continue
         length += gap
@@ -103,7 +103,7 @@ func trackLine(points: Array<Vec3>&, closed: Bool = false, spacing: Double = 3.0
     line.length = length
     line.spacing = length / (count as Double)
     var after = 1
-    for i: Int in 0..<(if line.closed then count else count + 1) {
+    for i in 0..<(if line.closed then count else count + 1) {
         fin along = min((i as Double) * line.spacing, length)
         while after < kept.size - 1 && reached[after] < along then after++
         fin from = points[kept[after - 1]].&
@@ -218,14 +218,14 @@ impl TrackLine {
     /** The same line [aside] metres to the right, as a lane beside another is. */
     func &.beside(aside: Double): TrackLine {
         var points: Array<Vec3> = []
-        for i: Int in 0..<self.x.size then points.add(self.pointBeside((i as Double) * self.spacing, aside))
+        for i in 0..<self.x.size then points.add(self.pointBeside((i as Double) * self.spacing, aside))
         return trackLine(points, self.closed, self.spacing)
     }
 
     /** The samples, for whoever makes another line of them. */
     func &.points(): Array<Vec3> {
         var points: Array<Vec3> = []
-        for i: Int in 0..<self.x.size then points.add(.(self.x[i], self.y[i], self.z[i]))
+        for i in 0..<self.x.size then points.add(.(self.x[i], self.y[i], self.z[i]))
         return points
     }
 
@@ -254,7 +254,7 @@ func bendsAlong(x: Array<Double>&, z: Array<Double>&, closed: Bool, spacing: Dou
     var bends: Array<Double> = []
     fin count = x.size
     fin reach = max(round(clamp(spacing * 3.0, 4.0, 8.0) / spacing) as Int, 1)
-    for i: Int in 0..<count {
+    for i in 0..<count {
         fin before = if closed then (i - reach + count * reach) % count else max(i - reach, 0)
         fin after = if closed then (i + reach) % count else min(i + reach, count - 1)
         fin inX = x[i] - x[before]
@@ -276,7 +276,7 @@ test scope {
     /** A circle of [radius] around the origin, as seen from above clockwise: a bend to the right all along. */
     func testCircle(radius: Double, spacing: Double = 3.0): TrackLine {
         var points: Array<Vec3> = []
-        for i: Int in 0..<90 {
+        for i in 0..<90 {
             fin turn: Double = (i as Double) * 0.0698131700797732
             points.add(.(radius * cos(turn), 0.0, radius * sin(turn)))
         }
@@ -298,7 +298,7 @@ test "a line is as long as its points are apart" {
 test "a circle turns the same all around" {
     fin line = testCircle(50.0)
     assert line.closed && absValue(line.length - 314.0) < 0.3 panic "once around: ${line.length}"
-    for i: Int in 0..<10 {
+    for i in 0..<10 {
         fin bend = line.bendAt((i as Double) * 31.4)
         assert absValue(bend - 0.02) < 0.001 panic "one over fifty: ${bend}"
     }

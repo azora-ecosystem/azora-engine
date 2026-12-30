@@ -397,7 +397,7 @@ func fillPlan(places: Array<PlanPoint>&, outlines: Array<Int>&, spacing: Double)
     for k: Int in 0..<outlines.size {
         fin first = outlines[k]
         fin end = if k + 1 < outlines.size then outlines[k + 1] else places.size
-        for i: Int in first..<end
+        for i in first..<end
             then if !work.fix(numbers[i], numbers[if i + 1 == end then first else i + 1]) then return take plan
     }
     var depth = work.depths()
@@ -417,7 +417,7 @@ func fillPlan(places: Array<PlanPoint>&, outlines: Array<Int>&, spacing: Double)
         for k: Int in 0..<outlines.size {
             fin first = outlines[k]
             fin end = if k + 1 < outlines.size then outlines[k + 1] else places.size
-            for i: Int in first..<end then if room &&
+            for i in first..<end then if room &&
                 awayFrom(p, places[i], places[if i + 1 == end then first else i + 1]) < spacing * 0.6 then room = false
         }
         if room then inner.add(p)
@@ -427,12 +427,12 @@ func fillPlan(places: Array<PlanPoint>&, outlines: Array<Int>&, spacing: Double)
     depth = work.depths()
     // The places in the order they were given: one that was given twice is there twice, and has no triangle once.
     var named: Array<Int> = []
-    for i: Int in 0..<work.places.size then named.add(-1)
-    for i: Int in 0..<places.size {
+    for i in 0..<work.places.size then named.add(-1)
+    for i in 0..<places.size {
         plan.places.add(places[i])
         if named[numbers[i]] < 0 then named[numbers[i]] = i
     }
-    for i: Int in 3..<work.places.size then if named[i] < 0 {
+    for i in 3..<work.places.size then if named[i] < 0 {
         named[i] = plan.places.size
         plan.places.add(work.places[i])
     }
@@ -500,7 +500,7 @@ func heightInside(outline: Array<PlanPoint>&, heights: Array<Double>&, at: PlanP
         var beforeX = outline[count - 1].x - at.x
         var beforeZ = outline[count - 1].z - at.z
         var side = wayX * beforeZ - wayZ * beforeX
-        for i: Int in 0..<count {
+        for i in 0..<count {
             fin nextX = outline[i].x - at.x
             fin nextZ = outline[i].z - at.z
             fin other = wayX * nextZ - wayZ * nextX
@@ -572,12 +572,12 @@ impl FilledPlan {
         fin count = self.places.size
         var sum: Double = 0.0
         for height in heights then sum += height
-        for i: Int in self.given..<count then self.heights.add(sum / (heights.size as Double))
+        for i in self.given..<count then self.heights.add(sum / (heights.size as Double))
         if self.given == count then return
         // Who is around whom, and how much they count: with these weights a slope stays a slope.
         var first: Array<Int> = .[count + 1]
         for corner in self.corners then first[corner + 1] += 2
-        for i: Int in 0..<count then first[i + 1] += first[i]
+        for i in 0..<count then first[i + 1] += first[i]
         var filed = first.clone()
         var near: Array<Int> = .[first[count]]
         var weigh: Array<Double> = .[first[count]]
@@ -597,7 +597,7 @@ impl FilledPlan {
         }
         // How much higher than those around it a place is on something that bows so.
         var above: Array<Double> = .[count]
-        for i: Int in self.given..<count {
+        for i in self.given..<count {
             var weights: Double = 0.0
             var squares: Double = 0.0
             for k: Int in first[i]..<first[i + 1] {
@@ -607,7 +607,7 @@ impl FilledPlan {
             }
             if weights > 0.0 then above[i] = bow * 0.5 * squares / weights
         }
-        for round: Int in 0..<evenRounds then for i: Int in self.given..<count {
+        for round: Int in 0..<evenRounds then for i in self.given..<count {
             var weights: Double = 0.0
             var wanted: Double = 0.0
             for k: Int in first[i]..<first[i + 1] {
@@ -623,7 +623,7 @@ impl FilledPlan {
     /** The way out of the surface at each place, up: the mean over the triangles there, by their size. */
     func &.normals(): Array<Vec3> {
         var normals: Array<Vec3> = []
-        for i: Int in 0..<self.places.size then normals.add(.(0.0, 0.0, 0.0))
+        for i in 0..<self.places.size then normals.add(.(0.0, 0.0, 0.0))
         for t: Int in 0..<self.corners.size / 3 {
             fin a = self.corners[t * 3]
             fin b = self.corners[t * 3 + 1]
@@ -635,7 +635,7 @@ impl FilledPlan {
             fin n = v.cross(u)
             for corner in [a, b, c] then normals[corner] = normals[corner] + n
         }
-        for i: Int in 0..<normals.size {
+        for i in 0..<normals.size {
             fin long = normals[i].length
             normals[i] = if long < 0.000000000001 then .(0.0, 1.0, 0.0) else normals[i] * (1.0 / long)
         }
@@ -654,7 +654,7 @@ impl FilledPlan {
 /** The area within an outline, above zero if it goes with the clock. */
 func outlineArea(outline: Array<PlanPoint>&): Double {
     var sum: Double = 0.0
-    for i: Int in 0..<outline.size then sum += outline[i].cross(outline[(i + 1) % outline.size]) * 0.5
+    for i in 0..<outline.size then sum += outline[i].cross(outline[(i + 1) % outline.size]) * 0.5
     return sum
 }
 
@@ -696,7 +696,7 @@ test "an outline with a hole is filled to its edges, and nothing else is" {
     var places: Array<PlanPoint> = []
     // A cross with many places in one line, as the ends of streets have them.
     fin arm: Array<Double> = [-5.0, 20.0, -2.0, 20.0, 0.0, 20.0, 2.0, 20.0, 5.0, 20.0, 5.0, 5.0]
-    for turn: Int in 0..3 then for i: Int in 0..5 {
+    for turn: Int in 0..3 then for i in 0..5 {
         fin x = arm[(5 - i) * 2]
         fin z = arm[(5 - i) * 2 + 1]
         places.add(when turn {
@@ -708,7 +708,7 @@ test "an outline with a hole is filled to its edges, and nothing else is" {
     }
     fin around = places.size
     fin whole = outlineArea(places)
-    for i: Int in 0..<24 then places.add(testAround(3.0, i, 24))
+    for i in 0..<24 then places.add(testAround(3.0, i, 24))
     fin outlines: Array<Int> = [0, around]
     var plan = fillPlan(places, outlines, 2.5)
     assert plan.whole && plan.places.size > places.size + 10 panic "${plan.places.size} places"
@@ -719,7 +719,7 @@ test "an outline with a hole is filled to its edges, and nothing else is" {
     var heights: Array<Double> = []
     for p in places then heights.add(3.0 + p.x * 0.05 - p.z * 0.02)
     plan.raise(heights)
-    for i: Int in 0..<plan.places.size {
+    for i in 0..<plan.places.size {
         fin off = plan.heights[i] - 3.0 - plan.places[i].x * 0.05 + plan.places[i].z * 0.02
         assert absValue(off) < 0.0005 panic "${off} m off the slope"
     }
@@ -730,7 +730,7 @@ test "outlines of any form are filled, and one that runs over itself is not" {
     for round: Int in 0..<60 {
         var places: Array<PlanPoint> = []
         fin count = 5 + round
-        for i: Int in 0..<count {
+        for i in 0..<count {
             seed = (seed * 1103515245 + 12345) % 2147483648
             fin far: Double = 6.0 + (((seed / 65536) % 1000) as Double) * 0.03
             places.add(testAround(far, i, count))
@@ -747,13 +747,13 @@ test "outlines of any form are filled, and one that runs over itself is not" {
 test "heights inside are between those around them, and so there is no hollow" {
     var places: Array<PlanPoint> = []
     var heights: Array<Double> = []
-    for i: Int in 0..<40 {
+    for i in 0..<40 {
         places.add(testAround(14.0, i, 40))
         heights.add(0.1 * sin((i as Double) * 0.62831853))
     }
     var plan = fillPlan(places, [0], 2.5)
     plan.raise(heights)
-    for i: Int in plan.given..<plan.places.size {
+    for i in plan.given..<plan.places.size {
         var lower = false
         for t: Int in 0..<plan.corners.size / 3 then for k: Int in 0..2 then if plan.corners[t * 3 + k] == i
             then for other: Int in 1..2
@@ -767,7 +767,7 @@ test "where two streets open into each other it is no higher than they are narro
     var places: Array<PlanPoint> = []
     var heights: Array<Double> = []
     // Eight metres wide and sixty long, across each other; the places of one arm, and the same for the next one.
-    for arm: Int in 0..3 then for i: Int in 0..14 {
+    for arm: Int in 0..3 then for i in 0..14 {
         fin along: Double = 4.0 + 26.0 * (if i < 6 then i as Double / 6.0 else if i > 8 then (14 - i) as Double / 6.0
             else 1.0)
         fin aside: Double = if i < 6 then -4.0 else if i > 8 then 4.0 else ((i - 7) as Double) * 4.0
@@ -781,7 +781,7 @@ test "where two streets open into each other it is no higher than they are narro
     assert plan.whole panic "a cross"
     plan.raise(heights, 0.002)
     var most: Double = 0.0
-    for i: Int in plan.given..<plan.places.size {
+    for i in plan.given..<plan.places.size {
         fin off = absValue(plan.heights[i] - heightInside(places, heights, plan.places[i], 0.002, -9.0))
         most = max(most, off)
     }
@@ -793,7 +793,7 @@ test "how high a place is inside is known without the triangles" {
         // Ellipses from round to three times as long as wide, with a rim that goes up and down.
         var places: Array<PlanPoint> = []
         var heights: Array<Double> = []
-        for i: Int in 0..<40 {
+        for i in 0..<40 {
             fin on = testAround(8.0, i, 40)
             places.add(.(on.x * (wide as Double), on.z))
             heights.add(0.1 * sin((i as Double) * 0.31415927))
@@ -801,7 +801,7 @@ test "how high a place is inside is known without the triangles" {
         var plan = fillPlan(places, [0], 1.5)
         plan.raise(heights, 0.002)
         var highest: Double = 0.0
-        for i: Int in plan.given..<plan.places.size {
+        for i in plan.given..<plan.places.size {
             fin off = plan.heights[i] - heightInside(places, heights, plan.places[i], 0.002, -9.0)
             assert absValue(off) < 0.012 panic "${off} m off at ${plan.places[i].x}, ${plan.places[i].z}, ${wide} wide"
             highest = max(highest, plan.heights[i])

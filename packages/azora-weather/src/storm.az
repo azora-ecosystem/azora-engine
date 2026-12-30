@@ -112,7 +112,7 @@ func stormPipeline(device: Long): Long {
 func aetherStorm(device: Long, rate: Double): AetherStorm {
     var storm: AetherStorm = .()
     storm.strikes = sampleBuffer(strikeSlots * strikeFields)
-    for i: Int in 0..<strikeSlots * strikeFields then setSample(storm.strikes, i, 0.0)
+    for i in 0..<strikeSlots * strikeFields then setSample(storm.strikes, i, 0.0)
     storm.envelopes = sampleBuffer(strikeSlots * thunderBins)
     storm.bus = sampleBuffer(24000 * 2)
     storm.block = azAlloc(128)
@@ -247,7 +247,7 @@ func strike(storm: AetherStorm!, now: Double, ex: Double, ez: Double, base: Doub
     setField(storm, slot, 12, count as Double)
     // The thunder: every segment's shock wave arriving at its own distance.
     var nearest: Double = 1000000000.0
-    for i: Int in 0..<count {
+    for i in 0..<count {
         fin at = gfxContents(storm.segments) + ((slot * boltSegments + i) as Long) * segmentBytes
         fin mx = (peekFloat32(at, 0) + peekFloat32(at, 16)) * 0.5 - ex
         fin my = (peekFloat32(at, 4) + peekFloat32(at, 20)) * 0.5 - eyeY
@@ -257,7 +257,7 @@ func strike(storm: AetherStorm!, now: Double, ex: Double, ez: Double, base: Doub
     }
     fin bins = storm.envelopes + ((slot * thunderBins) as Long) * 8
     for b: Int in 0..<thunderBins then azPokeF64(bins, (b as Long) * 8, 0.0)
-    for i: Int in 0..<count {
+    for i in 0..<count {
         fin at = gfxContents(storm.segments) + ((slot * boltSegments + i) as Long) * segmentBytes
         fin ax = peekFloat32(at, 0)
         fin ay = peekFloat32(at, 4)
@@ -338,7 +338,7 @@ func stepStorm(storm: AetherStorm!, now: Double, dt: Double, perMinute: Double, 
 /** Adds the thunder of every strike that has arrived into [mix] (stereo, interleaved), [frames] long, echoed by the valley. */
 func mixThunder(storm: AetherStorm!, mix: Long, frames: Int, rate: Double, volume: Double) {
     if frames <= 0 || frames > 24000 then return
-    for i: Int in 0..<frames * 2 then setSample(storm.bus, i, 0.0)
+    for i in 0..<frames * 2 then setSample(storm.bus, i, 0.0)
     var any = false
     for s: Int in 0..<strikeSlots {
         if field(storm, s, 0) > 0.5 && field(storm, s, 14) > 0.5 && field(storm, s, 16) <= field(storm, s, 17) {
@@ -385,7 +385,7 @@ func mixThunder(storm: AetherStorm!, mix: Long, frames: Int, rate: Double, volum
     }
     if !any then return
     storm.echo.process(storm.bus, frames, 0.35)
-    for i: Int in 0..<frames * 2 then addSample(mix, i, sample(storm.bus, i))
+    for i in 0..<frames * 2 then addSample(mix, i, sample(storm.bus, i))
 }
 
 /** A ground strike now, a kilometre or two ahead of the eye: for trying the storm (the demo's L key). */

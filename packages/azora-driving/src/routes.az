@@ -187,7 +187,7 @@ impl Route {
 impl Routes {
     /** The number of the route of [owner], or -1. */
     func &.numberOf(owner: Entity, backwards: Bool = false): Int {
-        for i: Int in 0..<self.list.size
+        for i in 0..<self.list.size
         then if self.list[i].owner == owner && self.list[i].backwards == backwards then return i
         return -1
     }
@@ -209,7 +209,7 @@ func makeRoute(
 ): Route {
     if backwards {
         var points: Array<Vec3> = []
-        for i: Int in 1..(line.x.size) {
+        for i in 1..(line.x.size) {
             fin at = line.x.size - i
             points.add(.(line.x[at], line.y[at], line.z[at]))
         }
@@ -339,7 +339,7 @@ func lanesChanged(lanes: LaneGraph&): Array<Bool> {
 /** How many of the lanes [ahead] are still there before the first that is gone; -1 where none of them [changed]. */
 func lanesLeft(ahead: Array<Int>&, lanes: LaneGraph&, changed: Array<Bool>&): Int {
     var touched = false
-    for i: Int in 0..<ahead.size {
+    for i in 0..<ahead.size {
         fin number = ahead[i]
         if number < 0 || !changed[number] then continue
         touched = true
@@ -356,7 +356,7 @@ func gatherRoutes(world: World!, followers: @query [RouteFollower&]) {
     // Taken out of the world while they are brought up to date from it.
     var routes = takeRoutes(world)
     fin count = routes.list.size
-    for i: Int in 1..(count) {
+    for i in 1..(count) {
         fin last = count - i
         if !world.isAlive(routes.list[last].owner) then routes.list.remove(last)
     }
@@ -462,7 +462,7 @@ func laneLimits(net: LaneGraph&, lanes: Array<Int>&, line: TrackLine&, gravity: 
     if !known then return take limits
     var on = 0
     var end = net.lanes[lanes[0]].line.length
-    for i: Int in 0..<line.x.size {
+    for i in 0..<line.x.size {
         // Where it changes over between two side by side it is a little shorter, which matters to nobody.
         while on + 1 < lanes.size && (i as Double) * line.spacing > end {
             on++
@@ -532,7 +532,7 @@ test scope {
 
     /** Road Points under [owner], each an X and a Z. */
     func testKnots(world: World!, owner: Entity, points: Array<Double>) {
-        for i: Int in 0..<(points.size / 2) {
+        for i in 0..<(points.size / 2) {
             fin knot = world.spawn()
             world.insert(knot, Transform(translation: .(points[i * 2], 0.0, points[i * 2 + 1])))
             world.insert(knot, RoadPoint(i))
@@ -598,7 +598,7 @@ test "whoever goes along lanes always has some before them" {
     assert world.get<RouteFollower>(around).distance < 1.0 panic "on the lane that goes its way"
     fin last = borrowResource<Routes>(world).numberOf(ends)
     assert last >= 0 && borrowResource<Routes>(world).list[last].line.length < 151.0 panic "as far as the road goes"
-    for i: Int in 0..<3 then testRouteStep(world)
+    for i in 0..<3 then testRouteStep(world)
     assert borrowResource<Routes>(world).list.size == 2 panic "each has one route"
 }
 
@@ -631,14 +631,14 @@ test "who drives in a network of streets keeps to their speed, and finds a way o
     assert now.size > 2 && now[0] == lanes[0] panic "it starts over from another street"
     for lane in now then assert !routes.lanes.lanes[lane].line.empty && routes.lanes.lanes[lane].owner != gone panic
         "it means to drive where there is no street"
-    for i: Int in 1..<now.size then assert routes.lanes.lanes[now[i - 1]].next.contains(now[i]) panic "a jump at ${i}"
+    for i in 1..<now.size then assert routes.lanes.lanes[now[i - 1]].next.contains(now[i]) panic "a jump at ${i}"
 }
 
 test "over a crest it goes as fast as leaves the car on the road" {
     // A road that rises and falls by one in ten, over a crest with a radius of 160 m.
     fin over = trackLine([.(0.0, 0.0, -100.0), .(0.0, 0.0, 0.0), .(0.0, 0.0, 100.0)], spacing: 2.0)
     var line = over.clone()
-    for i: Int in 0..<line.y.size {
+    for i in 0..<line.y.size {
         fin away = absValue((i as Double) * line.spacing - line.length * 0.5)
         line.y[i] = if away < 16.0 then 10.0 - away * away / 320.0 else 10.0 - 0.8 - (away - 16.0) * 0.1
     }
@@ -647,6 +647,6 @@ test "over a crest it goes as fast as leaves the car on the road" {
     // v * v / 160 is four tenths of 10.
     assert absValue(fastest - sqrt(640.0)) < 0.3 panic "${fastest} m/s"
     assert crestSpeed(line, 4, 10.0) == 200.0 panic "nothing holds it on a slope"
-    for i: Int in 0..<line.y.size then line.y[i] = -line.y[i]
+    for i in 0..<line.y.size then line.y[i] = -line.y[i]
     assert crestSpeed(line, middle, 10.0) == 200.0 panic "nor in a dip"
 }

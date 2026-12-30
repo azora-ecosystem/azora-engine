@@ -278,7 +278,7 @@ func<T> trackInsert(track: Track<T>!, key: Keyframe<T>): Int {
     if track.count >= track.keys.size {
         fin room = if track.keys.size * 2 > 4 then track.keys.size * 2 else 4
         var grown: Array<Keyframe<T>> = .[room]
-        for i: Int in 0..<track.count then grown[i] = track.keys[i]
+        for i in 0..<track.count then grown[i] = track.keys[i]
         track.keys = take grown
     }
 
@@ -288,16 +288,10 @@ func<T> trackInsert(track: Track<T>!, key: Keyframe<T>): Int {
         if track.keys[scan].time > key.time {
             at = scan
             scan = track.count
-        } else {
-            scan++
-        }
+        } else scan++
     }
 
-    var move = track.count
-    while move > at {
-        track.keys[move] = track.keys[move - 1]
-        move--
-    }
+    for move in track.count..>at then track.keys[move] = track.keys[move - 1]
     track.keys[at] = key
     track.count++
     return at
@@ -391,7 +385,7 @@ func realTrackKey(track: RealTrack!, time: Double, value: Double, mode: Interpol
     if track.count >= track.keys.size {
         fin room = if track.keys.size * 2 > 4 then track.keys.size * 2 else 4
         var grown: Array<RealKeyframe> = .[room]
-        for i: Int in 0..<track.count then grown[i] = track.keys[i]
+        for i in 0..<track.count then grown[i] = track.keys[i]
         track.keys = take grown
     }
 
@@ -474,7 +468,7 @@ func clipEvent(clip: AnimationClip!, time: Double, name: String, payload: Int): 
     if clip.eventCount >= clip.events.size {
         fin room = if clip.events.size * 2 > 4 then clip.events.size * 2 else 4
         var grown: Array<AnimationEvent> = .[room]
-        for i: Int in 0..<clip.eventCount then grown[i] = clip.events[i]
+        for i in 0..<clip.eventCount then grown[i] = clip.events[i]
         clip.events = take grown
     }
 
@@ -652,7 +646,7 @@ func playerEvent(player: AnimationPlayer&): EventFire {
     fin phase = animWrap(player.previous, period)
     var first = -1
     var best = delta
-    for i: Int in 0..<clip.eventCount {
+    for i in 0..<clip.eventCount {
         fin time = clip.events[i].time
         if time >= 0.0 && time <= clip.duration {
             var distance = time - player.previous
@@ -703,7 +697,7 @@ impl Timeline {
         if self.count >= self.players.size {
             fin room = if self.players.size * 2 > 4 then self.players.size * 2 else 4
             var grown: Array<AnimationPlayer> = .[room]
-            for i: Int in 0..<self.count then grown[i] = take self.players[i]
+            for i in 0..<self.count then grown[i] = take self.players[i]
             self.players = take grown
         }
         self.players[self.count] = take player

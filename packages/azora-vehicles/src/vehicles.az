@@ -751,7 +751,7 @@ func setVehicleKind(world: World!, entity: Entity, kind: VehicleKind) {
     fin train = drivetrainSpec(vehicle.motorcycle,config.sport)
     fin moving = storageGetOrDefault<Velocity3D>(ensureStorage(world),entity,velocity3d(.(0.0,0.0,0.0))).linear.dot(vehicleForward(vehicle.yaw))
     fin rolling = if moving > 0.5 then moving/config.wheelRadius else 0.0
-    for i: Int in 0..<vehicle.wheels.size then vehicle.wheels[i].omega = rolling
+    for i in 0..<vehicle.wheels.size then vehicle.wheels[i].omega = rolling
     vehicle.gear = cruisingGear(train,rolling)
     vehicle.rpm = realMaxOf(rolling*overallRatio(train,vehicle.gear)*9.549296585513721,train.idleRpm)
     vehicle.shifting = 0.0
@@ -851,7 +851,7 @@ func mountVehicleBody(world: World!, entity: Entity, body: Entity, tire: String,
 
 /** Let gravity and the dampers take up the spawn clearance before rendering. */
 func settleVehicle(world: World!, entity: Entity, ground: Array<CollisionSurface>&, gravity: Gravity3D&) {
-    for i: Int in 0..<48 {
+    for i in 0..<48 {
         simulateVehicle(world,entity,ground,DriveInput(brake: true, footBrake: 1.0),gravity,1.0/60.0)
     }
 }
@@ -1499,14 +1499,14 @@ func renderVehicleSound(world: World!, vehicle: Entity, frames: Int, paused: Boo
     let sound: VehicleSound! = sounds.values[index]
     fin count = if frames < audioCapacity then frames else audioCapacity
     fin rate: Double = 48000.0
-    for i: Int in 0..<count then setSample(sound.buffer, i, 0.0)
+    for i in 0..<count then setSample(sound.buffer, i, 0.0)
     sound.voice.render(sound.buffer, count, rpm * doppler, load, throttle, limiter)
     // A replaced engine fades out under the new one, which fades in as it goes.
     if sound.handover > 0.0 {
-        for i: Int in 0..<count then setSample(sound.scratch, i, 0.0)
+        for i in 0..<count then setSample(sound.scratch, i, 0.0)
         sound.outgoing.render(sound.scratch, count, sound.outgoingRpm * doppler, 0.0, 0.0, false)
         fin step = 1.0 / (handoverSeconds * 48000.0)
-        for i: Int in 0..<count {
+        for i in 0..<count {
             fin old = realMaxOf(sound.handover - step * (i as Double), 0.0)
             setSample(sound.buffer, i, sample(sound.buffer, i) * (1.0 - old) + sample(sound.scratch, i) * old)
         }
@@ -1527,7 +1527,7 @@ func renderVehicleSound(world: World!, vehicle: Entity, frames: Int, paused: Boo
     fin whinePitch = speed / (2.0 * PI * config.wheelRadius) * train.finalDrive * 20.0 * doppler
     sound.air.tune(cutoff, rate)
     fin fadeStep = 1.0 / (0.05 * rate)
-    for i: Int in 0..<count {
+    for i in 0..<count {
         fin rumble = sound.road.next()
         var x = sample(sound.buffer, i) + sound.roadFilter.process(rumble) * roadGain + sound.windFilter.process(rumble) * windGain
         sound.whine += 2.0 * PI * whinePitch / rate
