@@ -1,0 +1,232 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * Driving to a place, however far it is and whether or not the world is there yet.
+ *
+ * ```azora
+ * world.insert(taxi, RouteFollower(cutsCorners: false))
+ * world.insert(taxi, LaneFollower())
+ * world.insert(taxi, Journey(to: .(4200.0, 0.0, -900.0)))
+ * ```
+ *
+ * A [Journey] is planned over the streets of the whole world, its `LaneMap`. Of that way the [LaneFollower] beside it
+ * gets the lanes that are loaded, and more as more of the world comes. Whoever got off the way has it planned anew from
+ * where he is, and whoever has arrived drives on as before.
+ *
+ * @since 0.1.0
+ */
+module engine.driving.journey
+
+import std.serializer::SerialIgnore
+import std.traits::Clone
+import engine.core
+import engine.driving.routes
+import engine.ecs
+import engine.math
+import engine.math.quat
+import engine.physics.d3
+import engine.roads.curve
+import engine.roads.lanes
+import engine.roads.network
+import engine.roads.worldlanes
+import engine.scene
+
+/** Who found no way, or none of its lanes, asks again when he has come on by so much, in metres. */
+inline fin askAgain: Double = 25.0
+
+/** What a way was looked for with: where one was, on which lane, and which lanes and which map there were. */
+pack JourneyStart derives Clone {
+    var place: PlanPoint = .()
+    var lane: Int = -1
+    var lanes: Int = -1
+    var map: Long = -1
+}
+
+impl JourneyStart {
+    /** Whether looking again as [now] would find nothing else. */
+    func &.stillHolds(now: JourneyStart&): Bool = self.lane == now.lane && self.lanes == now.lanes &&
+        self.map == now.map && self.place.distanceTo(now.place) < askAgain
+}
+
+/** Has a [LaneFollower] drive to a place. */
+@Experimental(since: "0.1")
+@Component
+@Inspectable(title: "Journey", icon: "map-pin", category: "Driving", order: 44)
+pack Journey derives Clone {
+    /** Where to: the street nearest to it. */
+    var to: Vec3 = .(0.0, 0.0, 0.0)
+    /** So near to where its street passes that place one has arrived, in metres. */
+    @Range(min: 3.0, max: 100.0, step: 1.0)
+    var near: Double = 15.0
+    /** Whether it has arrived there, and whether there is no way. */
+    @SerialIgnore
+    var arrived: Bool = false
+    @SerialIgnore
+    var lost: Bool = false
+    /** The way over the streets, what [to] was when it was planned, and where on its last street that is. */
+    @SerialIgnore
+    var route: MapRoute = .()
+    @SerialIgnore
+    var planned: Vec3 = .(0.0, 0.0, 0.0)
+    @SerialIgnore
+    var goal: PlanPoint = .()
+    /** What it was planned with last. */
+    @SerialIgnore
+    var start: JourneyStart = .()
+}
+
+/** Gives everybody on a journey the lanes that lead there, before the routes along them are made. */
+@System(phase: .PreUpdate, inSet: "PlanJourneys", runBefore: "GatherRoutes")
+func planJourneys(world: World!, travellers: @query [Journey&, LaneFollower&, RouteFollower&, Transform3D&]) {
+    fin drivers = travellers.entities()
+    if drivers.size == 0 then return
+    var routes = takeRoutes(world)
+    keepLanes(world, routes)
+    for driver in drivers then goOnJourney(world, routes, driver)
+    insertResource(world, take routes)
+}
+
+func goOnJourney(world: World!, routes: Routes&, driver: Entity) {
+    if !hasResource<RoadNet>(world) then return
+    fin body = world.get<Transform3D>(driver).&
+    fin forward = quatEuler(body.rotation.x, body.rotation.y, body.rotation.z).rotate(.(0.0, 0.0, -1.0))
+    fin here: PlanPoint = .(body.position.x, body.position.z)
+    fin place: Vec3 = .(body.position.x, body.position.y, body.position.z)
+    var journey = world.get<Journey>(driver).clone()
+    fin same = journey.to.distanceTo(journey.planned) < 0.01
+    if same && journey.route.streets.size > 0 {
+        if journey.arrived then return
+        if here.distanceTo(journey.goal) < journey.near {
+            world.edit<Journey>(driver).arrived = true
+            return
+        }
+    } else {
+        journey.route = .()
+        journey.arrived = false
+    }
+    fin ahead = world.get<LaneFollower>(driver).lanes.clone()
+    fin follower = world.get<RouteFollower>(driver).clone()
+    // Enough is before it, or there is no more of the world yet.
+    if journey.route.streets.size > 0 && follower.along >= 0.0 && ahead.size > 0 {
+        fin number = routes.numberOf(driver)
+        if number >= 0 && routes.list[number].line.length - follower.along > laneShort then return
+        if routes.lanes.lanes[ahead[ahead.size - 1]].next.size == 0 then return
+    }
+    fin on = laneUnder(routes.lanes, ahead, place, forward)
+    if on < 0 then return
+    var lanes = lanesAlong(borrowResource<RoadNet>(world), routes.lanes, journey.route, on)
+    if lanes.size == 0 {
+        fin start: JourneyStart = .(here, on, routes.lanes.revision, laneMap(world, routes.lanes).stamp)
+        if same && journey.start.stillHolds(start) then return
+        journey.start = start.clone()
+        planJourney(world, routes.lanes, journey, here, .(forward.x, forward.z))
+        lanes = lanesAlong(borrowResource<RoadNet>(world), routes.lanes, journey.route, on)
+    }
+    // Not more than one sees: the line along them is made anew as one comes on.
+    var length: Double = 0.0
+    var kept = 0
+    while kept < lanes.size && length < laneSight {
+        length += routes.lanes.lanes[lanes[kept]].line.length
+        kept++
+    }
+    while lanes.size > kept then lanes.removeAt(lanes.size - 1)
+    world.insert(driver, take journey)
+    if lanes.size == 0 || lanes == ahead then return
+    world.edit<LaneFollower>(driver).lanes = take lanes
+    world.edit<RouteFollower>(driver).along = -1.0
+}
+
+/** Plans [journey] from [here], for who looks along [way]. */
+func planJourney(world: World!, lanes: LaneGraph&, journey: Journey!, here: PlanPoint, way: PlanPoint) {
+    fin map = laneMap(world, lanes).&
+    fin goal = map.nearest(.(journey.to.x, journey.to.z))
+    journey.planned = journey.to.clone()
+    journey.route = map.plan(map.nearest(here, way), goal)
+    journey.lost = journey.route.streets.size == 0
+    if goal.street < 0 then return
+    fin curve = map.streets[goal.street].curve.&
+    journey.goal = curve.pointAt(curve.partAt(measured(curve), goal.along))
+}
+
+test scope {
+    import engine.roads.tiles
+
+    func testTraveller(world: World!, x: Double, z: Double, to: Vec3): Entity {
+        fin driver = world.spawn()
+        world.insert(driver, transform3d(.(x, 5.0, z)))
+        world.edit<Transform3D>(driver).rotation = .(0.0, -90.0, 0.0)
+        world.insert(driver, RouteFollower(cutsCorners: false))
+        world.insert(driver, LaneFollower(seed: 3))
+        world.insert(driver, Journey(to: take to))
+        return driver
+    }
+
+    func testJourneyStep(world: World!) {
+        planJourneys(world, QueryOf<Journey&, LaneFollower&, RouteFollower&, Transform3D&>::provide(world))
+        gatherRoutes(world, QueryOf<RouteFollower&>::provide(world))
+        placeFollowers(world, QueryOf<RouteFollower!, Transform3D&>::provide(world))
+    }
+
+    /** Whether [driver] plans his journey in the next frame: whoever does writes down exactly where to. */
+    func testAsksAgain(world: World!, driver: Entity): Bool {
+        fin to = world.get<Journey>(driver).to.x
+        world.edit<Journey>(driver).planned.x = to + 0.005
+        testJourneyStep(world)
+        return world.get<Journey>(driver).planned.x == to
+    }
+}
+
+test "a journey gives the lanes that lead there, says when it has arrived and when there is no way" {
+    var world = testGrid(5)
+    testNode(world, "far", 900.0, 5.0, 900.0)
+    testNode(world, "farther", 990.0, 5.0, 900.0)
+    testRoad(world, "lonely", "far", "farther", "street")
+    fin driver = testTraveller(world, 20.0, 1.6, .(245.0, 0.0, 280.0))
+    fin stuck = testTraveller(world, 20.0, 71.6, .(950.0, 0.0, 900.0))
+    testJourneyStep(world)
+    fin journey = world.get<Journey>(driver).clone()
+    assert !journey.arrived && !journey.lost && absValue(journey.route.length - 505.0) < 3.0 panic
+        "${journey.route.length} m"
+    fin line = borrowResource<Routes>(world).list[borrowResource<Routes>(world).numberOf(driver)].line.clone()
+    assert line.nearest(.(245.0, 5.0, 280.0)).distance < 3.0 panic "its lanes do not lead there"
+    assert world.get<Journey>(stuck).lost && !world.get<Journey>(stuck).arrived panic "there is no way to an island"
+    for i: Int in 0..60 {
+        fin at = line.pointAt(line.length * (i as Double) / 60.0)
+        world.edit<Transform3D>(driver).position = .(at.x, at.y, at.z)
+        testJourneyStep(world)
+        assert world.get<RouteFollower>(driver).distance < 1.0 panic "off its lanes at ${i}"
+    }
+    assert world.get<Journey>(driver).arrived panic "it never arrives"
+}
+
+test "who has no way asks again when he comes to another lane, has come on or the streets are others, not every frame" {
+    var world = testGrid(5)
+    testNode(world, "far", 900.0, 5.0, 900.0)
+    testNode(world, "farther", 990.0, 5.0, 900.0)
+    testRoad(world, "lonely", "far", "farther", "street")
+    fin stuck = testTraveller(world, 20.0, 71.6, .(950.0, 0.0, 900.0))
+    testJourneyStep(world)
+    assert world.get<Journey>(stuck).lost panic "there is no way to an island"
+    for i: Int in 0..<5 then assert !testAsksAgain(world, stuck) panic "nothing is another, and it is planned again"
+    world.edit<Transform3D>(stuck).position.x = 28.0
+    assert !testAsksAgain(world, stuck) panic "a few metres on it is planned again"
+    world.edit<Transform3D>(stuck).position.x = 28.0 + askAgain
+    assert testAsksAgain(world, stuck) && !testAsksAgain(world, stuck) panic "farther on it is not planned again, once"
+    testRoad(world, "bridge", "4-4", "far", "street")
+    testJourneyStep(world)
+    assert !world.get<Journey>(stuck).lost panic "a street leads there now, and it is not found"
+}

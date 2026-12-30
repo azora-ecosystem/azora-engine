@@ -396,10 +396,10 @@ func followLanes(world: World!, routes: Routes!, driver: Entity) {
     }
     fin body = world.get<Transform3D>(driver).&
     fin forward = quatEuler(body.rotation.x, body.rotation.y, body.rotation.z).rotate(.(0.0, 0.0, -1.0))
-    fin here = routes.lanes.nearest(body.position, forward)
+    fin here = laneUnder(routes.lanes, ahead.lanes, body.position, forward)
     // What is behind is dropped: the lanes begin with the one the car is on.
-    while ahead.lanes.size > 1 && ahead.lanes[0] != here.lane then ahead.lanes.remove(0)
-    if ahead.lanes.size == 0 || (here.lane >= 0 && ahead.lanes[0] != here.lane) then ahead.lanes = [here.lane]
+    while ahead.lanes.size > 1 && ahead.lanes[0] != here then ahead.lanes.remove(0)
+    if ahead.lanes.size == 0 || (here >= 0 && ahead.lanes[0] != here) then ahead.lanes = [here]
     if ahead.lanes[0] < 0 {
         ahead.lanes = []
         world.insert(driver, take ahead)
@@ -418,6 +418,26 @@ func followLanes(world: World!, routes: Routes!, driver: Entity) {
     let edited = world.edit<RouteFollower>(driver)
     edited.route = driver
     edited.along = -1.0
+}
+
+/** Somebody no farther than this from one of the lanes he means to drive, in metres, is on it. */
+inline fin ownLane: Double = 2.5
+
+/**
+ * The lane that somebody at [place] who looks along [forward] is on: one of [own] if he is on one of those, since where
+ * streets part several lanes begin in one place, and else the nearest; -1 for none.
+ */
+func laneUnder(net: LaneGraph&, own: Array<Int>&, place: Vec3&, forward: Vec3&): Int {
+    var best = -1
+    var least = ownLane
+    for lane in own {
+        if lane < 0 || lane >= net.lanes.size || net.lanes[lane].line.empty then continue
+        fin near = net.lanes[lane].line.nearest(place)
+        if near.distance >= least then continue
+        least = near.distance
+        best = lane
+    }
+    return if best >= 0 then best else net.nearest(place, forward).lane
 }
 
 /** How well tyres hold on the worst of [lanes]. */
@@ -477,7 +497,11 @@ func goOn(net: LaneGraph&, ahead: LaneFollower!) {
         let last = net.lanes[ahead.lanes[ahead.lanes.size - 1]].&
         if length >= laneSight || last.next.size == 0 || last.line.closed then break
         fin mixed = (ahead.seed * 73856093) ^ ((ahead.turns + 1) * 19349663)
-        fin next = last.next[(mixed % 9973 + 9973) % last.next.size]
+        // Nobody turns back who can go on.
+        var ways: Array<Int> = []
+        for lane in last.next then if !net.lanes[lane].leadsBack then ways.add(lane)
+        if ways.size == 0 then ways = last.next.clone()
+        fin next = ways[(mixed % 9973 + 9973) % ways.size]
         ahead.turns++
         ahead.lanes.add(next)
         length += net.lanes[next].line.length

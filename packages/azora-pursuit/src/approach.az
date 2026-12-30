@@ -47,8 +47,11 @@ import engine.pursuit.chase
 import engine.pursuit.chaselines
 import engine.roads.corridor
 import engine.roads.lanebuild
+import engine.roads.curve::PlanPoint
 import engine.roads.lanes
+import engine.roads.network
 import engine.roads.trackline
+import engine.roads.worldlanes
 import engine.scene
 
 /** How often, in seconds, a chaser thinks over its way. */
@@ -220,7 +223,8 @@ func layWay(world: World!, routes: Routes!, chaser: Entity, quarry: Entity, goal
     fin good = now.route == chaser && has >= 0 && now.along >= 0.0 && now.distance < 12.0
     fin leads = good && to >= 0 && world.get<Chaser>(chaser).heads == to
     if leads && routes.list[has].line.length - now.along > 30.0 then return
-    fin lanes = shorterWay(routes.lanes, place, facing, to)
+    fin beyond = wayBeyond(world, routes.lanes, place, facing, goal)
+    fin lanes: Array<Int> = if beyond.size > 0 then beyond.clone() else shorterWay(routes.lanes, place, facing, to)
     var way = if lanes.size > 0 then wayAlong(world, routes.lanes, lanes, chaser) else straightTo(world, chaser, goal)
     let follower = world.edit<RouteFollower>(chaser)
     follower.route = chaser
@@ -263,6 +267,34 @@ func wayFrom(net: LaneGraph&, from: LanePlace&, to: Int): (Array<Int>, Double) {
     fin lanes: Array<Int> = if near then net.route(from.lane, to) else []
     for lane in lanes then length += net.lanes[lane].line.length
     return (lanes.clone(), if lanes.size > 0 then length else 1000000000.0)
+}
+
+/**
+ * What is loaded of the way from [place] to [goal] over the streets of the whole world, where the street there is not
+ * loaded; empty where it is, or nothing leads there.
+ */
+func wayBeyond(world: World!, net: LaneGraph&, place: Vec3&, facing: Vec3&, goal: Vec3&): Array<Int> {
+    if !hasFarStreets(world) || !hasResource<RoadNet>(world) then return []
+    fin map = laneMap(world, net).&
+    fin there = map.nearest(.(goal.x, goal.z))
+    if there.street < 0 || there.distance > searchFar then return []
+    fin roads = borrowResource<RoadNet>(world)
+    if roads.segmentAt.containsKey(map.streets[there.street].key) then return []
+    var best: Array<Int> = []
+    var least: Double = 1000000000.0
+    for turned in [false, true] {
+        fin side: Double = if turned then -1.0 else 1.0
+        fin on = net.nearest(place, facing.scale(side))
+        if on.lane < 0 || on.place.distance > 15.0 then continue
+        fin route = map.plan(map.nearest(.(place.x, place.z), .(facing.x * side, facing.z * side)), there)
+        fin length = route.length + (if turned then turnWorth else 0.0)
+        if route.streets.size == 0 || length >= least then continue
+        fin lanes = lanesAlong(roads, net, route, on.lane)
+        if lanes.size == 0 then continue
+        least = length
+        best = lanes.clone()
+    }
+    return take best
 }
 
 /** How far to the right of the lane the middle of its road is, on the first road of [lanes]. */
@@ -337,6 +369,7 @@ func turnAround(world: World!, chasers: @query [OnDuty&, Nearby&, DrivePlan!]) {
 }
 
 test scope {
+    import engine.roads.tiles
     /** A chaser at ([x], [z]) that looks along -Z, and a driver. */
     func testChaser(world: World!, x: Double, z: Double): Entity {
         fin car = world.spawn()
@@ -417,4 +450,26 @@ test "a lost quarry is looked for where the line ends, and a quarry that is gone
     world.despawn(runaway)
     testLead(world)
     assert world.get<Chaser>(car).role == .None && !world.has<OnDuty>(car) panic "nobody to look for"
+}
+
+test "towards a quarry whose street is not loaded it goes by the way through the whole world" {
+    var all = testGrid(5)
+    fin lanes = buildLaneGraph(all)
+    var map = streetMap(borrowResource<RoadNet>(all), lanes)
+    map.given = true
+    // The corner of that world where the chaser is.
+    var world = testGrid(3)
+    fin here = buildLaneGraph(world)
+    fin goal: Vec3 = .(245.0, 0.0, 280.0)
+    assert wayBeyond(world, here, .(20.0, 5.0, 1.6), .(1.0, 0.0, 0.0), goal).size == 0 panic "nobody knows of more"
+    insertResource(world, take map)
+    fin way = wayBeyond(world, here, .(20.0, 5.0, 1.6), .(1.0, 0.0, 0.0), goal)
+    assert way.size > 2 panic "${way.size} lanes"
+    for i: Int in 1..<way.size then assert here.lanes[way[i - 1]].next.contains(way[i]) panic "a jump at ${i}"
+    // It is at the far edge of what is loaded, where the way goes on.
+    fin line = here.lanes[way[way.size - 1]].line.&
+    fin end = line.pointAt(line.length)
+    assert max(end.x, end.z) > 125.0 panic "it ends at ${end.x}, ${end.z}"
+    assert wayBeyond(world, here, .(20.0, 5.0, 1.6), .(1.0, 0.0, 0.0), .(70.0, 0.0, 100.0)).size == 0 panic
+        "what is loaded needs no map"
 }

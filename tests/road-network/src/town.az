@@ -26,6 +26,8 @@ import engine.landscape.brushes
 import engine.landscape.field
 import engine.math
 import engine.roads.network
+import engine.roads.settingchanges
+import engine.roads.settings
 import engine.roads.solve
 import engine.roads.types
 import engine.scene
@@ -114,13 +116,37 @@ func town(world: World!, dice: Dice!) {
     }
 }
 
-/** Changes something of the streets: moves, adds, removes, retypes or bends. */
+/** Makes a roundabout of [node], which may have no room for it, or an ordinary node again. */
+func turnRound(world: World!, node: Entity, dice: Dice!) {
+    var wants = wantsOf(world, node)
+    wants.isRound = !wants.isRound
+    wants.round = .(if dice.roll(2) == 0 then -1.0 else 9.0 + (dice.roll(12) as Double), dice.roll(3))
+    putWants(world, node, wants)
+}
+
+/** Sets something for [street] at the node it begins at, beside what is set there. */
+func setSomething(world: World!, street: RoadSegment&, dice: Dice!) {
+    let nodes = ensureStorage<RoadNode>(world)
+    for i: Int in 0..<storageLength<RoadNode>(nodes) then if nodes.values[i].key == street.start {
+        fin node = storageEntityAt<RoadNode>(nodes, i)
+        var wants = wantsOf(world, node)
+        var settings = settingsFrom(wants.settings)
+        settings.putArm(ArmSetting(armName(street.key, false), waiting: dice.roll(3), length: 12.0 + dice.off(6.0),
+            median: 1.0 + (dice.roll(3) as Double), builtOut: dice.roll(2) == 0))
+        wants.settings = settingsText(settings)
+        wants.radius = if dice.roll(3) == 0 then -1.0 else 3.0 + (dice.roll(10) as Double)
+        putWants(world, node, wants)
+        return
+    }
+}
+
+/** Changes something of the streets: moves, adds, removes, retypes, bends, or sets something where they meet. */
 func change(world: World!, dice: Dice!, made: Int) {
     let nodes = ensureStorage<RoadNode>(world)
     let streets = ensureStorage<RoadSegment>(world)
     fin node = storageEntityAt<RoadNode>(nodes, dice.roll(storageLength<RoadNode>(nodes)))
     fin row = dice.roll(max(storageLength<RoadSegment>(streets), 1))
-    fin what = dice.roll(6)
+    fin what = dice.roll(8)
     if what <= 1 || storageLength<RoadSegment>(streets) < 6 {
         fin at = storageGet<Transform>(ensureStorage<Transform>(world), node).translation.clone()
         storageInsert<Transform>(ensureStorage<Transform>(world), node,
@@ -131,6 +157,11 @@ func change(world: World!, dice: Dice!, made: Int) {
             nodes.values[storageIndexOf<RoadNode>(nodes, other)].key, kinds[dice.roll(kinds.size)])
     } else if what == 3 {
         world.despawn(storageEntityAt<RoadSegment>(streets, row))
+    } else if what == 6 {
+        turnRound(world, node, dice)
+    } else if what == 7 {
+        fin one = streets.values[row].clone()
+        setSomething(world, one, dice)
     } else {
         var one = streets.values[row].clone()
         if what == 4 then one.type = "Roads/${kinds[dice.roll(kinds.size)]}.azon"
@@ -157,6 +188,7 @@ func again(world: World!, solved: Bool): World {
         fin at = storageGet<Transform>(ensureStorage<Transform>(world), storageEntityAt<RoadNode>(nodes, i)).clone()
         storageInsert<Transform>(ensureStorage<Transform>(other), one, take at)
         storageInsert<RoadNode>(ensureStorage<RoadNode>(other), one, nodes.values[i].clone())
+        putWants(other, one, wantsOf(world, storageEntityAt<RoadNode>(nodes, i)))
     }
     return take other
 }

@@ -1,0 +1,124 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * How the streets of a [RoadSketch] meet, before any of it is in the world: solved as [RoadNet] solves it, so what is
+ * said of a node while it is drawn is what will be there.
+ */
+module engine.roads.sketchnodes
+
+import std.traits::Clone
+import engine.ecs
+import engine.roads.network
+import engine.roads.planning
+import engine.roads.settings
+import engine.roads.sketch
+import engine.roads.solve
+import engine.roads.types
+
+/** A street that begins, or with [last] ends, at a node: its place in [RoadSketch.streets]. */
+pack SketchArm derives Clone {
+    var street: Int = -1
+    var last: Bool = false
+    /** See [RoadArm.free]. */
+    var free: Bool = false
+}
+
+/** What becomes of a node: its arms, in the order the shape has them, and that. */
+pack SketchMeeting derives Clone {
+    var arms: Array<SketchArm> = []
+    /** What they are called in the settings of the node. */
+    var names: Array<String> = []
+    /** Whether those who come by each of them can turn off to the left, and how wide the lanes are they come by. */
+    var left: Array<Bool> = []
+    var lanes: Array<Double> = []
+    var shape: NodeShape = .()
+}
+
+/** The arms of node [i], in the order of their keys. */
+func RoadSketch&.armsOf(i: Int): Array<SketchArm> {
+    var arms: Array<SketchArm> = []
+    var ids: Array<Long> = []
+    for street in self.arms(i) then for last in [false, true] {
+        if (if last then self.streets[street].end else self.streets[street].start) != i then continue
+        fin id = keyPrint(self.streets[street].key)
+        var place = arms.size
+        while place > 0 && ids[place - 1] > id then place--
+        arms.insert(place, SketchArm(street, last))
+        ids.insert(place, id)
+    }
+    return take arms
+}
+
+/**
+ * How the streets at node [i] of [sketch] are to meet. Without [ends] nobody looks at the nodes at their other ends,
+ * which matters only for how much this one takes of them, and not for whether it takes anything.
+ */
+func meetingAt(world: World!, sketch: RoadSketch&, i: Int, ends: Bool = true): SketchMeeting {
+    var meeting: SketchMeeting = .(sketch.armsOf(i))
+    var arms: Array<RoadArm> = []
+    for k: Int in 0..<meeting.arms.size {
+        fin arm = meeting.arms[k].clone()
+        fin street = sketch.streets[arm.street].&
+        // Asked first, because a type that nobody used yet is only then in the list.
+        fin row = roadTypeRow(world, street.type)
+        fin type = roadTypes(world).known[row].type.&
+        fin rise = sketch.nodes[street.end].place.y - sketch.nodes[street.start].place.y
+        fin far = if arm.last then street.start else street.end
+        fin free = ends && far != i && sketch.arms(far).size <= 2 &&
+            meetingAt(world, sketch, far, false).shape.takesNothing
+        meeting.arms[k].free = free
+        arms.add(if arm.last then RoadArm(street.curve.turned, street.measure.turned(), turnedStrips(type.strips),
+                type.fall, type.speed, -rise, free)
+            else RoadArm(street.curve.clone(), street.measure.clone(), type.strips.clone(), type.fall, type.speed,
+                rise, free))
+        meeting.names.add(armName(street.key, arm.last))
+    }
+    fin turns = turnsOf(arms)
+    for k: Int in 0..<arms.size {
+        meeting.left.add(turnsLeft(arms, turns, k))
+        meeting.lanes.add(arms[k].laneWidth(.Backward))
+    }
+    meeting.shape = solvedNode(arms, turns, meeting.names, sketch.nodes[i].wants)
+    return take meeting
+}
+
+test scope {
+    import engine.roads.parts
+}
+
+test "what is said of a node while it is drawn is what will be there" {
+    var world = testCrossing(300.0, -200.0)
+    planRoads(world)
+    fin middle = borrowResource<RoadNet>(world).nodeAt.getOrDefault("m", -1)
+    fin entity = borrowResource<RoadNet>(world).nodes[middle].holders[0]
+    storageInsert<Roundabout>(ensureStorage<Roundabout>(world), entity, .(radius: 13.0))
+    planRoads(world)
+    fin sketch = sketchOf(world)
+    var round = 0
+    fin count = borrowResource<RoadNet>(world).nodes.size
+    for i: Int in 0..<count {
+        fin key = borrowResource<RoadNet>(world).nodes[i].key
+        fin shape = meetingAt(world, sketch, sketch.nodeOf(key)).shape
+        fin there = borrowResource<RoadNet>(world).nodes[i].shape.&
+        assert shape.arms.size == there.arms.size && shape.fault == there.fault && shape.reach == there.reach panic
+            "${key} reaches ${shape.reach} m, not ${there.reach}"
+        for k: Int in 0..<shape.arms.size
+            then assert shape.arms[k].cut == there.arms[k].cut panic "arm ${k} of ${key}"
+        if shape.round.radius > 0.0 then round++
+    }
+    assert round == 1 && count == 6 panic "${round} roundabouts, ${count} nodes"
+}

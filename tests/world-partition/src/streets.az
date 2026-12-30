@@ -1,0 +1,198 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/** The streets of generated worlds: those of the network, and the pieces of recipes that do not say so. */
+module streets
+
+import std.io::println
+import std.math
+import engine.core
+import engine.ecs
+import engine.io
+import engine.math
+import engine.procedural
+import engine.procedural.streetcells
+import engine.roads
+import engine.roads.curve
+import engine.roads.lanemap
+import engine.roads.lanes
+import engine.roads.network
+import engine.roads.networklanes
+import engine.roads.solve
+import engine.roads.types
+import engine.scene
+import engine.scene.terrain
+import engine.world.partition
+
+fin root: String = ".azora-build/streets"
+
+func smallRecipe(network: Bool): WorldRecipe = .(seed: 7, width: 9000.0, length: 9000.0, cellSize: 1000.0, cities: 0,
+    towns: 2, villages: 5, network: network)
+
+/**
+ * A recipe that says nothing of a network gives what it gave before there was one, letter for letter, and under the
+ * same name. The two numbers are from the generator as it was then.
+ */
+func sameAsEver() {
+    fin recipe = smallRecipe(false)
+    fin plan = planWorld(recipe)
+    var print: Fingerprint = .()
+    for row: Int in 0..<worldRows(recipe) then for column: Int in 0..<worldColumns(recipe)
+        then print.addText(cellScene(recipe, plan, column, row))
+    assert print.value == 4840937847046845395 && worldCacheName(recipe) == "world136474966396525396" panic
+        "the world of an old recipe is another: ${print.value}, ${worldCacheName(recipe)}"
+    println("the world of a recipe from before there were networks is what it was")
+}
+
+/** The types of the streets, below [root], as a project has them. */
+func bringTypes() {
+    makeFolders("${root}/Roads")
+    for path in madeRoadTypes() {
+        fin text = typeText("../../materials/roads/${path}")
+        assert text != "" && writeTextFile("${root}/${path}", text) panic "no type at ${path}"
+    }
+}
+
+/** Forgets what an earlier run made of [recipe]: this one is to make all of it. */
+func forgetMade(recipe: WorldRecipe&) {
+    for row: Int in 0..<worldRows(recipe) then for column: Int in 0..<worldColumns(recipe)
+        then removeFile("${root}/${cellScenePath("cells", recipe, column, row)}")
+    removeFile("${root}/${streetMapPath("cells", recipe)}")
+}
+
+/** What is known of street [i] in all numbers that matter for where its pavement is. */
+func stateOf(net: RoadNet&, i: Int): String {
+    fin one = net.segments[i].&
+    var print: Fingerprint = .()
+    for value in one.first.numbers() then print.addReal(settled(value))
+    for value in one.last.numbers() then print.addReal(settled(value))
+    for value in one.heights.heights then print.addReal(settled(value))
+    return "${one.solved} ${print.value}"
+}
+
+/** How far the land of [recipe], as [land] has it, is above the middle of the streets of [net] where that is worst. */
+func mostOver(net: RoadNet&, recipe: WorldRecipe&, land: TerrainImage): Double {
+    defer { azFree(land.samples) }
+    fin wide = (worldColumns(recipe) as Double) * recipe.cellSize
+    fin long = (worldRows(recipe) as Double) * recipe.cellSize
+    fin middle = recipe.baseHeight + recipe.heightRange * 0.5
+    var most: Double = -1000.0
+    for one in net.segments then for i: Int in 0..40 {
+        fin along = one.length * (i as Double) / 40.0
+        fin at = one.curve.pointAt(one.curve.partAt(one.measure, along))
+        fin height = middle + recipe.heightRange * sampleTerrain(land, (at.x - cellLeft(recipe, 0)) / wide - 0.5,
+            (at.z - cellTop(recipe, 0)) / long - 0.5)
+        most = max(most, height - one.heights.heightAt(along))
+    }
+    return most
+}
+
+/**
+ * Of several made worlds: all streets hang together, none crosses another without a node, all of it can be built, no
+ * street climbs too steeply, and the land is nowhere above one.
+ */
+func networksAreWhole() {
+    for seed: Int in 1..4 {
+        var recipe = smallRecipe(true)
+        recipe.seed = seed * 31
+        fin plan = planWorld(recipe)
+        fin streets = plan.streets.&
+        for i: Int in 0..<streets.nodes.size then assert streets.connected(i, 0) panic
+            "world ${seed}: ${streets.nodes[i].key} cannot be reached"
+        var world = allStreetsAlone(streets, root)
+        fin net = borrowResource<RoadNet>(world)
+        for node in net.nodes then assert node.shape.fault == .None panic "world ${seed}: ${node.key} cannot be built"
+        for a: Int in 0..<net.segments.size {
+            fin one = net.segments[a].&
+            fin climb = absValue(one.last.y - one.first.y) / one.length
+            assert climb < 0.15 panic "world ${seed}: ${one.key} rises by ${climb} for each metre"
+            for b: Int in 0..<a {
+                fin other = net.segments[b].&
+                if one.start == other.start || one.start == other.end || one.end == other.start || one.end == other.end
+                    then continue
+                assert crossings(one.curve, other.curve).size == 0 panic
+                    "world ${seed}: ${one.key} crosses ${other.key} without a node"
+            }
+        }
+        assert generateWorldOverview(recipe, plan, "${root}/land.pgm", root) panic "no land"
+        fin highest = mostOver(net, recipe, readTerrainImage("${root}/land.pgm"))
+        assert highest < 0.0 panic "world ${seed}: the land is ${highest} m above a street"
+    }
+    println("the streets of made worlds hang together, and lie on their land")
+}
+
+/** Streams a world around several places: its streets are those of the whole world wherever it is loaded. */
+func streetsComeWithCells() {
+    bringTypes()
+    fin recipe = smallRecipe(true)
+    forgetMade(recipe)
+    fin plan = planWorld(recipe)
+    var all: Array<Bool> = .[plan.streets.links.size]
+    for i: Int in 0..<all.size then all[i] = true
+    var whole = streetsAlone(plan.streets, all, root)
+    fin wholeNet = borrowResource<RoadNet>(whole)
+    var meeting = 0
+    var round = 0
+    for node in wholeNet.nodes {
+        assert node.shape.fault == .None panic "${node.key} cannot be built: ${node.shape.fault}"
+        if node.arms.size > 2 then meeting++
+        if node.shape.round.radius > 0.0 then round++
+    }
+    var towns = 0
+    for one in plan.towns then if one.kind == 1 then towns++
+    assert wholeNet.segments.size > 100 && meeting > 60 && towns > 0 && round == towns panic
+        "${meeting} crossings, ${round} of them round"
+
+    var world: World = .()
+    openRoadTypes(world, root)
+    fin owner = world.spawn()
+    world.insert(owner, recipe.clone())
+    world.insert(owner, WorldPartition(loadRadius: 700.0, unloadRadius: 1100.0, folder: "cells", overview: false))
+    var seen = 0
+    fin town = plan.towns[0].clone()
+    fin other = plan.towns[1].clone()
+    for step: Int in 0..6 {
+        fin part = (step as Double) / 6.0
+        fin at: Vec3 = .(town.x + (other.x - town.x) * part, 0.0, town.z + (other.z - town.z) * part)
+        streamWorld(world, root, at)
+        planRoads(world)
+        assert storageLength<SplineRoad>(ensureStorage<SplineRoad>(world)) == 0 panic "pieces of the old kind"
+        fin net = borrowResource<RoadNet>(world)
+        for i: Int in 0..<net.segments.size {
+            if net.segments[i].holders.size == 0 then continue
+            fin k = wholeNet.segmentAt.getOrDefault(net.segments[i].key, -1)
+            assert k >= 0 panic "a street that is not of this world"
+            // Near the edge of what is loaded a street may lead to a node that is not there; it is as with that.
+            assert stateOf(net, i) == stateOf(wholeNet, k) panic "at step ${step} ${net.segments[i].key} is another"
+            seen++
+        }
+    }
+    assert seen > 300 panic "${seen} streets"
+
+    // From the one town to the other, over cells that were not there when it was planned.
+    fin map = borrowResource<LaneMap>(world)
+    assert map.given && map.streets.size == wholeNet.segments.size panic "the map has ${map.streets.size} streets"
+    fin way = map.plan(map.nearest(.(town.x, town.z)), map.nearest(.(other.x, other.z)))
+    assert way.streets.size > 5 && way.length > 1000.0 panic "no way from the one town to the other"
+    // Among the streets of a grid many ways take as long, so it is that which has to be the same.
+    fin read = madeStreetMap(plan.streets, root, "${root}/${streetMapPath("cells", recipe)}")
+    fin again = read.plan(read.nearest(.(town.x, town.z)), read.nearest(.(other.x, other.z)))
+    assert absValue(again.secs - way.secs) < 0.5 panic "${again.secs} s by the map that was written, not ${way.secs} s"
+    world.edit<WorldPartition>(owner).enabled = false
+    streamWorld(world, root, .(town.x, 0.0, town.z))
+    assert !hasResource<LaneMap>(world) panic "a map of a world that is gone"
+    println("a generated world has one street network, whichever cells are loaded")
+}

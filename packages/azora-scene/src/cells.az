@@ -163,3 +163,16 @@ annot @CellStore for (.Func)
 func openCells(world: World!, places: Array<CellPlace>&) {
     inline for S in reflect<*>.withAnnot<CellStore> { S(world, places) }
 }
+
+/**
+ * Marks a function that is told when squares of a layer are written to their files, for what somebody keeps beside
+ * them: `func keepList(world: World!, grid: CellGrid&, layer: String): Bool`. It answers whether that could be written.
+ */
+annot @CellsWritten for (.Func)
+
+/** Tells every `@CellsWritten` of the program; whether all of them could write what they have to. */
+func tellWritten(world: World!, grid: CellGrid&, layer: String): Bool {
+    var all = true
+    inline for P in reflect<*>.withAnnot<CellsWritten> { if !P(world, grid, layer) then all = false }
+    return all
+}

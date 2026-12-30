@@ -8,7 +8,8 @@ only land new work is built on, in place of the heightfield this plan first prop
 [plan of 24 November](WATER_ROADS_VEGETATION_PLAN_2026_11_24.md) and answers the open items of the
 [road roadmap](0.1/roads/README.md). Steps of the stages done:
 [stage 0](ROADS_STAGE_0_GROUND_2026_12_24.md), [stage 1](ROADS_STAGE_1_LANDSCAPE_2026_12_24.md),
-[stage 2](ROADS_STAGE_2_DECALS_LIGHTS_2026_12_26.md), [stage 3](ROADS_STAGE_3_NETWORK_2026_12_28.md).
+[stage 2](ROADS_STAGE_2_DECALS_LIGHTS_2026_12_26.md), [stage 3](ROADS_STAGE_3_NETWORK_2026_12_28.md),
+[stage 4](ROADS_STAGE_4_INTERSECTIONS_2026_12_29.md).
 
 ## Goal
 
@@ -353,9 +354,11 @@ the same. From stage 3 on, so is a world loaded cell by cell, in several orders,
   parallel, snapping, height, undo; the cross-section editor. Saved and loaded by cell, drawn across cells. The main
   thread still does more than 2 ms in a frame after an edit (3.5 in the middle, 7.2 at most). *Usable: draw any
   street.*
-- [ ] **4. Intersections.** The solver, corners, islands, turn lanes, tapers, merges, roundabouts, movements, the lane
-  connection editor. Intersections on the edge of a cell; the lanes of the whole world; generated worlds make the network.
-  *Usable: a street network that is driven by the traffic of today.*
+- [x] **4. Intersections** (2026-12-30, [evidence](ROADS_STAGE_4_INTERSECTIONS_2026_12_29.md#evidence)). The solver,
+  corners, islands, turn lanes, tapers, merges, roundabouts, movements, the lane connection editor. Intersections on the
+  edge of a cell; the lanes of the whole world; generated worlds make the network. The main thread does more in a frame
+  after an edit than before: 4.6 ms in the middle, 9.8 at most, where 2 are wanted. *Usable: a street network that is
+  driven by the traffic of today.*
 - [ ] **5. Following the land.** Heights, cut, fill, walls, pins, the profile editor. *Usable: sculpt under a road and
   watch it follow.*
 - [ ] **6. Bridges and tunnels.** Structures, portals, openings, headroom. *Usable: over a valley and through a mountain.*

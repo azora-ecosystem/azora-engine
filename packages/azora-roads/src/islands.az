@@ -1,0 +1,329 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+/**
+ * Islands within a node: the one between a road and a lane that leads round its corner, and the one in the middle of a
+ * roundabout. Each is a few closed lines, one within the other, as a curb has them. Where a median comes to a
+ * roundabout it ends in an island too, which gets wider towards the ring: see [splitterNose].
+ */
+module engine.roads.islands
+
+import std.math
+import std.traits::{Copy, Clone}
+import engine.math
+import engine.roads.corners
+import engine.roads.curve
+import engine.roads.fill::samePoint
+import engine.roads.ringcorner
+
+/** An island is so far off the lane beside it, and its corners are so round, in metres. */
+inline fin islandGap: Double = 0.4
+inline fin islandRound: Double = 0.75
+
+/**
+ * The lines around the island that is left between arm [a], arm [b] and the lane around [corner], each as far within
+ * its edge as [asides] say, and less than [islandRound]; against the clock, seen from above, and closed. [first] and
+ * [second] are the edges of the carriageway as a [CornerBorder] has them. None where there is no room for an island.
+ */
+func slipIsland(a: ArmTrack&, b: ArmTrack&, corner: CornerShape, first: Double, second: Double,
+    asides: Array<Double>&): LineGrid {
+    var grid: LineGrid = .(asides.size)
+    fin besideA = first + islandGap + islandRound
+    fin besideB = second - islandGap - islandRound
+    fin tip = meeting(a, besideA, b, besideB)
+    fin touch = meeting(a, first + corner.radius, b, second - corner.radius)
+    fin away = corner.radius + corner.slip + islandRound
+    if !tip.found || !touch.found || a.at(tip.first, besideA).distanceTo(corner.middle) < away + islandRound
+        then return take grid
+    fin alongA = placeAway(a, besideA, tip.first, touch.first, corner.middle, away)
+    fin alongB = placeAway(b, besideB, tip.second, touch.second, corner.middle, away)
+    // Each corner of it is round about one of these.
+    fin endA = a.at(alongA, besideA)
+    fin nose = a.at(tip.first, besideA)
+    fin endB = b.at(alongB, besideB)
+    fin toLaneA = corner.middle.minus(endA).unit
+    fin toLaneB = corner.middle.minus(endB).unit
+    addRound(grid, asides, endA, toLaneA, a.wayAt(alongA).right.scaled(-1.0))
+    fin stepsA = max(ceil((alongA - tip.first) / cornerStep) as Int, 1)
+    for i: Int in 1..<stepsA {
+        fin along = alongA + (tip.first - alongA) * (i as Double) / (stepsA as Double)
+        for aside in asides then grid.places.add(a.at(along, first + islandGap + aside))
+        grid.parts.add(0.0)
+    }
+    addRound(grid, asides, nose, a.wayAt(tip.first).right.scaled(-1.0), b.wayAt(tip.second).right)
+    fin stepsB = max(ceil((alongB - tip.second) / cornerStep) as Int, 1)
+    for i: Int in 1..<stepsB {
+        fin along = tip.second + (alongB - tip.second) * (i as Double) / (stepsB as Double)
+        for aside in asides then grid.places.add(b.at(along, second - islandGap - aside))
+        grid.parts.add(0.0)
+    }
+    addRound(grid, asides, endB, b.wayAt(alongB).right, toLaneB)
+    // Back beside the lane.
+    fin start = toLaneB.scaled(-1.0)
+    fin end = toLaneA.scaled(-1.0)
+    fin turn = atan2(start.cross(end), start.dot(end))
+    fin steps = max(ceil(absValue(turn) * away / cornerStep) as Int, 4)
+    for i: Int in 1..<steps {
+        fin outward = turnedBy(start, turn * (i as Double) / (steps as Double))
+        for aside in asides then grid.places.add(corner.middle.plus(outward, corner.radius + corner.slip + aside))
+        grid.parts.add(0.0)
+    }
+    closeGrid(grid)
+    return take grid
+}
+
+/** The end of a median at a ring is so far off that, and its corners there are so round, in metres. */
+inline fin splitterGap: Double = 0.8
+inline fin splitterRound: Double = 0.6
+
+/** The two feet of a median that ends at a ring, and the curves that lead cars past it. */
+pack SplitterFeet derives (Copy, Clone) {
+    /** How far to the right of the arm each foot is. */
+    var left: Double = 0.0
+    var right: Double = 0.0
+    /** How wide the carriageway is beside it. */
+    var besideLeft: Double = 0.0
+    var besideRight: Double = 0.0
+    /** The radius of the edge on either side, from the street onto the ring. */
+    var radiusLeft: Double = 0.0
+    var radiusRight: Double = 0.0
+}
+
+/**
+ * The end of a median of [track], which its node takes [cut] metres of, at a ring [ring] metres around [middle]: from
+ * the left foot along the curve of whoever enters, past the ring, and along the curve of whoever leaves to the right
+ * foot. Each line is as far within that as [leaves] say on the left and [joins] on the right, less than
+ * [splitterRound]. None where the median ends too near to the ring for it.
+ */
+func splitterNose(track: ArmTrack&, cut: Double, feet: SplitterFeet, middle: PlanPoint, ring: Double,
+    leaves: Array<Double>&, joins: Array<Double>&): LineGrid {
+    var grid: LineGrid = .(leaves.size)
+    fin left = ringEntry(track, feet.left, -1.0, feet.radiusLeft + feet.besideLeft, middle, ring - feet.besideLeft)
+    fin right = ringEntry(track, feet.right, 1.0, feet.radiusRight + feet.besideRight, middle, ring - feet.besideRight)
+    fin away = ring + splitterGap + splitterRound
+    fin first = splitterCorner(track, feet.left, 1.0, left, middle, away)
+    fin last = splitterCorner(track, feet.right, -1.0, right, middle, away)
+    if first.along < 0.0 || last.along < 0.0 || first.along > cut || last.along > cut then return take grid
+    if last.middle.minus(first.middle).dot(track.wayAt(first.along).right) < 0.05 then return take grid
+    addBeside(grid, track, cut, first.along, feet.left, leaves, 0.0)
+    fin sideA = track.wayAt(first.along).right
+    var from = sideA.scaled(-1.0)
+    if first.curved {
+        from = left.middle.minus(first.middle)
+        addArc(grid, left.middle, sideA, from.scaled(-1.0), left.radius, 1.0, leaves, leaves, 0.0, 0.0)
+    }
+    addArc(grid, first.middle, from, middle.minus(first.middle), splitterRound, -1.0, leaves, leaves, 0.0, 0.0)
+    addArc(grid, middle, first.middle.minus(middle), last.middle.minus(middle), ring + splitterGap, 1.0, leaves, joins,
+        0.0, 1.0)
+    fin sideB = track.wayAt(last.along).right.scaled(-1.0)
+    var to = sideB.scaled(-1.0)
+    if last.curved then to = right.middle.minus(last.middle)
+    addArc(grid, last.middle, middle.minus(last.middle), to, splitterRound, -1.0, joins, joins, 1.0, 1.0)
+    if last.curved then addArc(grid, right.middle, to.scaled(-1.0), sideB, right.radius, 1.0, joins, joins, 1.0, 1.0)
+    fin back: LineGrid = besideArm(track, cut, last.along, feet.right, joins)
+    for i: Int in 2..back.stations {
+        for line: Int in 0..<grid.lines then grid.places.add(back.at(back.stations - i, line))
+        grid.parts.add(1.0)
+    }
+    return take grid
+}
+
+/** A corner of the end of a median: round about [middle], and beside the street until [along] metres from the node. */
+pack SplitterCorner derives (Copy, Clone) {
+    var along: Double = -1.0
+    var middle: PlanPoint = .()
+    /** Whether the edge follows the [RingEntry] beside it from there to the corner. */
+    var curved: Bool = false
+}
+
+/**
+ * The corner that lies [away] from the [middle] of the ring, [side] of a [foot] of the median: to its right with 1.
+ * Where the curve onto the ring begins before that, the edge goes along it.
+ */
+func splitterCorner(track: ArmTrack&, foot: Double, side: Double, entry: RingEntry, middle: PlanPoint,
+    away: Double): SplitterCorner {
+    fin aside = foot + side * splitterRound
+    fin along = farthestAt(track, aside, middle, away)
+    if along < 0.0 then return .()
+    if entry.along <= along then return .(along, track.at(along, aside))
+    fin met = circlesMeet(entry.middle, entry.radius + splitterRound, middle, away,
+        track.wayAt(entry.along).right.scaled(side))
+    return if met.found then .(entry.along, met.place, true) else .()
+}
+
+/** Adds the lines beside [track] from [cut] metres on towards the node until [along], from its [foot] to the right. */
+func addBeside(grid: LineGrid!, track: ArmTrack&, cut: Double, along: Double, foot: Double, asides: Array<Double>&,
+    part: Double) {
+    fin steps = max(ceil((cut - along) / cornerStep) as Int, 1)
+    for i: Int in 0..steps {
+        fin at = cut + (along - cut) * (i as Double) / (steps as Double)
+        for aside in asides then grid.places.add(track.at(at, foot + aside))
+        grid.parts.add(part)
+    }
+}
+
+/** The same to the left of its [foot]. */
+func besideArm(track: ArmTrack&, cut: Double, along: Double, foot: Double, asides: Array<Double>&): LineGrid {
+    var other: Array<Double> = []
+    for aside in asides then other.add(-aside)
+    var grid: LineGrid = .(asides.size)
+    addBeside(grid, track, cut, along, foot, other, 1.0)
+    return take grid
+}
+
+/**
+ * Adds an arc about [middle] from one way to another, without its first place, which is there already. A line that is
+ * so far within the island as [first] and [last] say has a radius greater by that with [grows] 1, less by it with -1.
+ */
+func addArc(grid: LineGrid!, middle: PlanPoint, from: PlanPoint, to: PlanPoint, radius: Double, grows: Double,
+    first: Array<Double>&, last: Array<Double>&, begins: Double, ends: Double) {
+    fin start = from.unit
+    fin turn = turnBetween(start, to.unit)
+    fin steps = max(roundSteps(turn, radius), ceil(absValue(turn) * radius / cornerStep) as Int)
+    for i: Int in 1..steps {
+        fin part: Double = (i as Double) / (steps as Double)
+        fin over = eased01(part)
+        fin outward = turnedBy(start, turn * part)
+        for line: Int in 0..<grid.lines then grid.places.add(middle.plus(outward,
+            radius + grows * (first[line] + (last[line] - first[line]) * over)))
+        grid.parts.add(begins + (ends - begins) * over)
+    }
+}
+
+/** Where two circles meet. */
+pack CircleMeeting derives (Copy, Clone) {
+    var place: PlanPoint = .()
+    var found: Bool = false
+}
+
+/** Of the two places that are [first] metres from [a] and [second] from [b] the one that lies farther [towards]. */
+func circlesMeet(a: PlanPoint, first: Double, b: PlanPoint, second: Double, towards: PlanPoint): CircleMeeting {
+    fin apart = a.distanceTo(b)
+    if apart < samePoint || apart > first + second || apart < absValue(first - second) then return .()
+    fin way = b.minus(a).unit
+    fin along = (apart * apart + first * first - second * second) / (2.0 * apart)
+    fin aside = sqrt(max(first * first - along * along, 0.0))
+    fin side: Double = if way.right.dot(towards) >= 0.0 then 1.0 else -1.0
+    return .(a.plus(way, along).plus(way.right, side * aside), true)
+}
+
+/** The lines around an island [radius] metres from [middle], as [slipIsland] has them. */
+func roundIsland(middle: PlanPoint, radius: Double, asides: Array<Double>&): LineGrid {
+    var grid: LineGrid = .(asides.size)
+    fin steps = clamp(ceil(3.141592653589793 / acos(1.0 - min(roundOff / max(radius, 0.05), 0.5))) as Int, 12, 160)
+    for i: Int in 0..<steps {
+        fin outward = turnedBy(.(0.0, -1.0), -6.283185307179586 * (i as Double) / (steps as Double))
+        for aside in asides then grid.places.add(middle.plus(outward, radius - aside))
+        grid.parts.add(0.0)
+    }
+    closeGrid(grid)
+    return take grid
+}
+
+/** Has [grid] end where it began. */
+func closeGrid(grid: LineGrid!) {
+    for line: Int in 0..<grid.lines {
+        fin first = grid.places[line]
+        grid.places.add(first)
+    }
+    grid.parts.add(0.0)
+}
+
+/** How far along [track] what is [beside] it is [away] metres from [middle]: between [near] the node and [far]. */
+func placeAway(track: ArmTrack&, beside: Double, near: Double, far: Double, middle: PlanPoint, away: Double): Double {
+    var low = near
+    var high = far
+    for halving: Int in 0..<40 {
+        fin half = (low + high) * 0.5
+        if track.at(half, beside).distanceTo(middle) > away then low = half else high = half
+    }
+    return (low + high) * 0.5
+}
+
+/** Adds a corner about [middle], from where [from] points to where [to] does. */
+func addRound(grid: LineGrid!, asides: Array<Double>&, middle: PlanPoint, from: PlanPoint, to: PlanPoint) {
+    fin turn = atan2(from.cross(to), from.dot(to))
+    fin steps = max(ceil(absValue(turn) / 0.35) as Int, 2)
+    for i: Int in 0..steps {
+        fin outward = turnedBy(from, turn * (i as Double) / (steps as Double))
+        for aside in asides then grid.places.add(middle.plus(outward, islandRound - aside))
+        grid.parts.add(0.0)
+    }
+}
+
+test scope {
+    func testArea(grid: LineGrid&, line: Int): Double {
+        var area: Double = 0.0
+        for i: Int in 1..<grid.stations then area += grid.at(i - 1, line).cross(grid.at(i, line)) * 0.5
+        return -area
+    }
+}
+
+test "an island lies between the two roads and the lane, whatever the angle" {
+    for degrees: Int in 6..13 {
+        fin angle: Double = (degrees as Double) * 0.17453292519943295
+        fin a = trackOf(straightCurve(.(), .(90.0, 0.0)), measured(straightCurve(.(), .(90.0, 0.0))), 90.0)
+        fin way: PlanPoint = .(cos(angle), sin(angle))
+        fin leads = straightCurve(.(), way.scaled(90.0))
+        fin b = trackOf(leads, measured(leads), 90.0)
+        fin half = sin(angle * 0.5)
+        var corner: CornerShape = .(0, 1, radius: 9.0 / (1.0 / half - 1.0), slip: 4.5)
+        fin touch = meeting(a, 3.5 + corner.radius, b, -3.5 - corner.radius)
+        corner.middle = a.at(touch.first, 3.5 + corner.radius)
+        fin grid = slipIsland(a, b, corner, 3.5, -3.5, [0.0, 0.15, 0.4])
+        assert grid.stations > 12 panic "none at ${degrees * 10} degrees"
+        for line: Int in 0..2 {
+            assert testArea(grid, line) > (if line == 0 then 4.0 else testArea(grid, 0) * 0.3) panic
+                "${testArea(grid, line)} square metres at ${degrees * 10} degrees"
+            if line > 0 then assert testArea(grid, line) < testArea(grid, line - 1) panic "each within the one before"
+        }
+        for i: Int in 0..<grid.stations {
+            fin at = grid.at(i, 0)
+            assert at.z > 3.5 + islandGap - 0.001 panic "over the edge of the one road by ${at.z}"
+            assert at.dot(way.right) < -3.5 - islandGap + 0.001 panic "over that of the other by ${at.dot(way.right)}"
+            assert at.distanceTo(corner.middle) > corner.radius + 4.5 - 0.001 panic "into the lane"
+        }
+    }
+    // The lines around a ring island are circles.
+    assert absValue(testArea(roundIsland(.(3.0, 4.0), 10.0, [0.0]), 0) - 313.7) < 1.0 panic "a round one"
+}
+
+test "the end of a median at a ring keeps off both lanes and the ring, and each line lies within the one before" {
+    for bend: Int in 0..4 {
+        fin way: PlanPoint = .(1.0, 0.0)
+        fin curve = if bend == 2 then straightCurve(.(), .(90.0, 0.0))
+            else arcCurve(.(), way, .(90.0, ((bend - 2) * 14) as Double))
+        fin track = trackOf(curve, measured(curve), 90.0)
+        fin feet: SplitterFeet = .(-0.9, 0.9, 3.8, 3.8, 12.0, 14.0)
+        fin asides: Array<Double> = [0.0, 0.15, 0.32]
+        fin grid = splitterNose(track, 30.0, feet, .(), 16.0, asides, asides)
+        assert grid.stations > 20 panic "none, bent by ${bend - 2}"
+        fin last = grid.stations - 1
+        for line: Int in 0..2 {
+            assert grid.at(0, line).distanceTo(track.at(30.0, asides[line] - 0.9)) < 0.001 panic "its left foot"
+            assert grid.at(last, line).distanceTo(track.at(30.0, 0.9 - asides[line])) < 0.001 panic "its right foot"
+        }
+        var before: Double = 1.0e30
+        for line: Int in 0..2 {
+            var area = grid.at(last, line).cross(grid.at(0, line)) * 0.5
+            for i: Int in 1..last then area += grid.at(i - 1, line).cross(grid.at(i, line)) * 0.5
+            assert absValue(area) > 5.0 && absValue(area) < before panic "${area} square metres after ${before}"
+            before = absValue(area)
+        }
+        var nearest: Double = 1.0e30
+        for i: Int in 0..last then nearest = min(nearest, grid.at(i, 0).length)
+        assert absValue(nearest - 16.0 - splitterGap) < 0.05 panic "${nearest} m from the middle"
+    }
+}

@@ -1,0 +1,273 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+/**
+ * Streets as their node sees them, and what the corners between them are made of.
+ *
+ * An [ArmTrack] is a street that leads away from its node, with everything that runs beside it at a distance to its
+ * right. A [CornerShape] lies between the right side of one arm and the left side of the next one, with the clock, and
+ * a [CornerBorder] is what goes round it. What they become is a [LineGrid]: see `engine.roads.corners`.
+ */
+module engine.roads.armtracks
+
+import std.math
+import std.traits::{Copy, Clone}
+import engine.math
+import engine.roads.curve
+
+/** How far apart the places of an [ArmTrack] are, in metres. */
+inline fin trackStep: Double = 1.0
+
+/** From how much of a turn on, in radians, two arms have no corner between them, and from how much on it is free. */
+inline fin sideFrom: Double = 2.6179938779914944
+inline fin aroundFrom: Double = 3.6651914291880923
+
+/** How far a circle may be off its corners, in metres, and how far apart places along a corner are at most. */
+inline fin roundOff: Double = 0.012
+inline fin cornerStep: Double = 3.0
+
+/** An arm from its node on, as far as a node can take of it. */
+pack ArmTrack derives Clone {
+    var places: Array<PlanPoint> = []
+    /** Away from the node. */
+    var ways: Array<PlanPoint> = []
+    var step: Double = trackStep
+    /** Whether it does not bend: then what two lines have in common is known at once. */
+    var straight: Bool = false
+}
+
+/** [curve] from its start on, for [long] metres. */
+func trackOf(curve: RoadCurve&, measure: CurveMeasure&, long: Double): ArmTrack {
+    fin steps = clamp(ceil(long / trackStep) as Int, 2, 200)
+    var track: ArmTrack = .(step: long / (steps as Double))
+    fin first = curve.wayAt(0.0)
+    track.straight = true
+    for i: Int in 0..steps {
+        fin part = curve.partAt(measure, track.step * (i as Double))
+        track.places.add(curve.pointAt(part))
+        track.ways.add(curve.wayAt(part))
+        if absValue(track.ways[i].cross(first)) > 0.000001 || track.ways[i].dot(first) < 0.0 then track.straight = false
+    }
+    return take track
+}
+
+impl ArmTrack {
+    prop &.length: Double = self.step * ((self.places.size - 1) as Double)
+
+    /** The place [along] metres from the node and [aside] metres to the right; straight on beyond both ends. */
+    func &.at(along: Double, aside: Double): PlanPoint {
+        fin last = self.places.size - 1
+        if along <= 0.0 || self.straight
+            then return self.places[0].plus(self.ways[0], along).plus(self.ways[0].right, aside)
+        fin at = along / self.step
+        if at >= last as Double {
+            fin beyond = along - self.length
+            return self.places[last].plus(self.ways[last], beyond).plus(self.ways[last].right, aside)
+        }
+        fin i = min(at as Int, last - 1)
+        fin part = at - (i as Double)
+        fin way = self.wayAt(along)
+        // Along the bow between two places, and not the string.
+        fin rest = 1.0 - part
+        return self.places[i].scaled((1.0 + 2.0 * part) * rest * rest)
+            .plus(self.ways[i], self.step * part * rest * rest)
+            .plus(self.places[i + 1], part * part * (3.0 - 2.0 * part))
+            .plus(self.ways[i + 1], -self.step * part * part * rest).plus(way.right, aside)
+    }
+
+    func &.wayAt(along: Double): PlanPoint {
+        fin last = self.ways.size - 1
+        fin at = clamp(along / self.step, 0.0, last as Double)
+        fin i = min(at as Int, last - 1)
+        return if self.straight then self.ways[0] else between(self.ways[i], self.ways[i + 1], at - (i as Double)).unit
+    }
+}
+
+/** Where a line beside one arm meets one beside another: how far along each of them; not [found] for nowhere. */
+pack ArmMeeting derives (Copy, Clone) {
+    var first: Double = 0.0
+    var second: Double = 0.0
+    var found: Bool = false
+}
+
+/** So far behind its node a street is thought to go on straight, in metres. */
+inline fin behindNode: Double = 30.0
+
+/**
+ * Where the line [beside] metres right of [a] crosses that [other] metres right of [b], farthest from the node. Both
+ * are thought to go on straight for [behind] metres beyond it.
+ */
+func meeting(a: ArmTrack&, beside: Double, b: ArmTrack&, other: Double, behind: Double = behindNode): ArmMeeting {
+    if a.straight && b.straight {
+        fin det = a.ways[0].cross(b.ways[0])
+        if absValue(det) < 0.000001 then return .()
+        fin off = b.at(0.0, other).minus(a.at(0.0, beside))
+        return .(off.cross(b.ways[0]) / det, off.cross(a.ways[0]) / det, true)
+    }
+    fin one = besideTrack(a, beside, behind)
+    fin two = besideTrack(b, other, behind)
+    var best: ArmMeeting = .(-1.0e30, -1.0e30)
+    for i: Int in 1..<one.size {
+        fin p = one[i - 1]
+        fin way = one[i].minus(p)
+        for k: Int in 1..<two.size {
+            fin r = two[k - 1]
+            fin over = two[k].minus(r)
+            fin det = way.cross(over)
+            if absValue(det) < 0.0000001 then continue
+            fin off = r.minus(p)
+            fin u = off.cross(over) / det
+            fin v = off.cross(way) / det
+            if u < 0.0 || v < 0.0 || u > 1.0 || v > 1.0 then continue
+            fin s = if i == 1 then (u - 1.0) * behind else ((i - 2) as Double + u) * a.step
+            fin t = if k == 1 then (v - 1.0) * behind else ((k - 2) as Double + v) * b.step
+            if s + t > best.first + best.second then best = .(s, t, true)
+        }
+    }
+    // From the strings to the lines themselves.
+    for round: Int in 0..<3 {
+        if !best.found then break
+        fin over = b.wayAt(best.second)
+        fin way = a.wayAt(best.first)
+        fin det = way.cross(over)
+        if absValue(det) < 0.0000001 then break
+        fin off = b.at(best.second, other).minus(a.at(best.first, beside))
+        best.first += off.cross(over) / det
+        best.second += off.cross(way) / det
+    }
+    return best
+}
+
+/** The places [aside] of [track], with one [behind] metres before them. */
+func besideTrack(track: ArmTrack&, aside: Double, behind: Double): Array<PlanPoint> {
+    var line: Array<PlanPoint> = [track.at(-behind, aside)]
+    for i: Int in 0..<track.places.size then line.add(track.places[i].plus(track.ways[i].right, aside))
+    return take line
+}
+
+/** The way an arm leads off is looked at so far from the node, in metres. */
+inline fin kindLook: Double = 12.0
+
+/** How much one turns with the clock from [a] to [b], from 0 to a whole turn, as they lead away [along] metres on. */
+func turnFrom(a: ArmTrack&, b: ArmTrack&, along: Double): Double {
+    fin one = a.at(along, 0.0).minus(a.places[0])
+    fin two = b.at(along, 0.0).minus(b.places[0])
+    fin turn = atan2(one.cross(two), one.dot(two))
+    return if turn < 0.0 then turn + 6.283185307179586 else turn
+}
+
+// ── Corners ─────────────────────────────────────────────────────────────
+
+enum CornerKind: Int { Round(0) Side(1) Around(2) Ring(3) }
+
+/** How the border goes from one arm to the next with the clock. */
+pack CornerShape derives (Copy, Clone) {
+    /** The arms, in the order the node has them. */
+    var from: Int = 0
+    var to: Int = 0
+    var kind: CornerKind = .Round
+    /** Of the edge of the carriageway, in metres. */
+    var radius: Double = 0.0
+    /** Around where a round one goes: beside the carriageway, so far from its edge. Of a ring: the middle of that. */
+    var middle: PlanPoint = .()
+    /** How wide a lane of its own is that leads round the corner, with an island beside it; 0 for none. */
+    var slip: Double = 0.0
+    /** What the island has nearest to the node: its corner there is round about this. */
+    var nose: PlanPoint = .()
+    /** From the middle of a roundabout to its outer edge; both curves between that and the streets have [radius]. */
+    var ring: Double = 0.0
+}
+
+/** What runs beside a corner: metres from the edge of the carriageway, away from it, where it begins and ends. */
+pack CornerBorder derives Clone {
+    /** How far right of the first arm the edge of its carriageway is, and how far right of the second one is its. */
+    var first: Double = 0.0
+    var second: Double = 0.0
+    var leaves: Array<Double> = [0.0]
+    var joins: Array<Double> = [0.0]
+}
+
+/** [way] turned by [angle] with the clock, seen from above. */
+func turnedBy(way: PlanPoint, angle: Double): PlanPoint =
+    .(way.x * cos(angle) - way.z * sin(angle), way.x * sin(angle) + way.z * cos(angle))
+
+/** Slowly at first and in the end. */
+func eased01(part: Double): Double {
+    fin t = clamp(part, 0.0, 1.0)
+    return t * t * (3.0 - 2.0 * t)
+}
+
+/**
+ * The radius of one line of a round corner. From line to line it gets less by what the strip between them has at both
+ * ends: with more, or with less than nothing, a line would cross the one before it where a strip begins or ends.
+ */
+func lineRadius(corner: CornerShape, border: CornerBorder&, line: Int): Double {
+    var less: Double = 0.0
+    for i: Int in 1..line
+        then less += max(min(border.leaves[i] - border.leaves[i - 1], border.joins[i] - border.joins[i - 1]), 0.0)
+    return max(corner.radius - less, 0.0)
+}
+
+/** Lines side by side: [lines] places at each of its stations, from the carriageway outwards. */
+pack LineGrid derives Clone {
+    var lines: Int = 0
+    var places: Array<PlanPoint> = []
+    /** For each station how far the one border has become the other, from 0 to 1. */
+    var parts: Array<Double> = []
+}
+
+impl LineGrid {
+    prop &.stations: Int = self.parts.size
+    func &.at(station: Int, line: Int): PlanPoint = self.places[station * self.lines + line]
+
+    /** The places of one line, from one station to another. */
+    func &.line(line: Int, from: Int, to: Int): Array<PlanPoint> {
+        var places: Array<PlanPoint> = []
+        for station: Int in from..to then places.add(self.at(station, line))
+        return take places
+    }
+}
+
+/** [end], or one of [others] or [cut] that is nearly the same: what lies between two such would only be a sliver. */
+func beside(end: Double, cut: Double, others: Array<Double>&): Double {
+    if absValue(end - cut) < leastStation then return cut
+    for other in others then if absValue(end - other) < leastStation then return other
+    return end
+}
+
+/** Two stations are not nearer to each other than this, in metres. */
+inline fin leastStation: Double = 0.002
+
+/** Where a corner has stations along an arm, from its end at [cut] to the nearest of [ends]: at each of them too. */
+func stationsOf(cut: Double, ends: Array<Double>&): Array<Double> {
+    var nearest = cut
+    for end in ends then nearest = min(nearest, end)
+    var stations: Array<Double> = [cut]
+    for end in ends then if !stations.contains(end) then stations.add(end)
+    fin steps = ceil((cut - nearest) / cornerStep) as Int
+    for i: Int in 1..<max(steps, 1) {
+        fin along = cut + (nearest - cut) * (i as Double) / (steps as Double)
+        var free = true
+        for one in stations then if absValue(one - along) < cornerStep * 0.25 then free = false
+        if free then stations.add(along)
+    }
+    var sorted: Array<Double> = []
+    for one in stations {
+        var at = sorted.size
+        while at > 0 && sorted[at - 1] < one then at--
+        sorted.insert(at, one)
+    }
+    return take sorted
+}

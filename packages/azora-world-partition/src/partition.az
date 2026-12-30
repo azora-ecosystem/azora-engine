@@ -19,6 +19,8 @@ import engine.landscape.collision
 import engine.game
 import engine.gpu.draw
 import engine.procedural
+import engine.procedural.streetcells
+import engine.roads.lanemap
 import engine.world.partition.cooked
 
 // Cells contain the objects placed on the land. The landscape has its own
@@ -132,6 +134,7 @@ func streamWorld(world: World!, root: String, center: Vec3&, limit: Int = -1, ru
     }
     if !owner.isValid {
         despawnStreamed(world)
+        forgetStreetMap(world)
         return 0
     }
     let recipes = ensureStorage<WorldRecipe>(world)
@@ -183,6 +186,12 @@ func streamWorld(world: World!, root: String, center: Vec3&, limit: Int = -1, ru
         state.draftsSeen = 0
         state.recipe = if state.authored then settings.folder else worldCacheName(recipe)
         if !state.authored then state.plan = planWorld(recipe)
+        // One that was taken elsewhere has its streets there, and the map of the recipe does not.
+        if !state.authored && recipe.network && isRecipeFrame(cellFrame(world, owner, recipe), recipe) {
+            fin map = "${root}/${streetMapPath(settings.folder, recipe)}"
+            makeFolders("${root}/${settings.folder}")
+            insertResource(world, madeStreetMap(state.plan.streets, root, map))
+        }
         state.planned = true
     }
     // Generated terrain is resident for the life of the recipe. When the
@@ -204,9 +213,7 @@ func streamWorld(world: World!, root: String, center: Vec3&, limit: Int = -1, ru
     if state.authored {
         let grid = editResource<CellGrid>(world)
         grid.into = cellFrame(world, owner, recipe)
-        fin made = mat4Identity()
-        grid.inPlace = grid.into.m00 == made.m00 && grid.into.m11 == made.m11 && grid.into.m22 == made.m22 &&
-            grid.into.m03 == -cellLeft(recipe, 0) && grid.into.m13 == 0.0 && grid.into.m23 == -cellTop(recipe, 0)
+        grid.inPlace = isRecipeFrame(grid.into, recipe)
         takeDrafts(world, state, owner, columns)
     }
     if state.settled && state.lastX == here.x && state.lastZ == here.z && state.eyesSeen == eyesNow &&
@@ -279,6 +286,13 @@ func cellFrame(world: World!, owner: Entity, recipe: WorldRecipe&): Mat4 {
     into.m03 = into.m03 - cellLeft(recipe, 0)
     into.m23 = into.m23 - cellTop(recipe, 0)
     return into
+}
+
+/** Whether [into], as [cellFrame] answers, is that of cells which are where their recipe has them. */
+func isRecipeFrame(into: Mat4&, recipe: WorldRecipe&): Bool {
+    fin made = mat4Identity()
+    return into.m00 == made.m00 && into.m11 == made.m11 && into.m22 == made.m22 && into.m03 == -cellLeft(recipe, 0) &&
+        into.m13 == 0.0 && into.m23 == -cellTop(recipe, 0)
 }
 
 /** Whether cell ([column], [row]) is held by one of [eyes], or within its reach and [margin] beyond it. */
@@ -450,11 +464,17 @@ func despawnStreamed(world: World!) {
     for entity in gone then if world.isAlive(entity) then world.despawn(entity)
 }
 
+/** Has the map of the streets of a generated world go with that. */
+func forgetStreetMap(world: World!) {
+    if hasResource<LaneMap>(world) && borrowResource<LaneMap>(world).given then takeResource<LaneMap>(world)
+}
+
 /** Despawns every cell and the generated landscape [owner]'s partition brought in, and forgets its plan. */
 func unloadPartition(world: World!, owner: Entity) {
     let states = ensureStorage<PartitionState>(world)
     fin at = storageIndexOf<PartitionState>(states, owner)
     if at < 0 then return
+    forgetStreetMap(world)
     let recipes = ensureStorage<WorldRecipe>(world)
     fin planned = world.isAlive(owner) && storageHas<WorldRecipe>(recipes, owner)
     for cell in states.values[at].cells {
@@ -580,7 +600,7 @@ func loadPartitionTerrain(world: World!, root: String, recipe: WorldRecipe&, sta
     fin cached = file.ok()
     file.release()
     if !cached then makeFolders("${root}/${state.folder}")
-    if !cached && !generateWorldOverview(recipe, state.plan, path) then return Entity::invalid
+    if !cached && !generateWorldOverview(recipe, state.plan, path, root) then return Entity::invalid
     fin width = (worldColumns(recipe) as Double) * recipe.cellSize
     fin length = (worldRows(recipe) as Double) * recipe.cellSize
     fin entity = world.spawn()

@@ -1,0 +1,182 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * The streets of a made world as its cells have them: solved, and each in every cell it has to do with.
+ *
+ * A cell is made when somebody comes near, and without the others. So what its streets are solved from is always the
+ * same: all that is within reach of it, and all that has a node in common with that.
+ */
+module engine.procedural.streetcells
+
+import std.math
+import std.string
+import engine.core
+import engine.ecs
+import engine.io
+import engine.math
+import engine.math.mat
+import engine.procedural.land
+import engine.procedural.roadland
+import engine.procedural.streets
+import engine.roads.curve
+import engine.roads.edit
+import engine.roads.lanes
+import engine.roads.network
+import engine.roads.networklanes
+import engine.roads.types
+import engine.roads.worldlanes
+import engine.scene
+import engine.scene.cells
+
+/** Farther than this from a cell, in metres, no node has any pavement in it, nor a street any land to cut. */
+inline fin streetReach: Double = 300.0
+
+/** The cells of the world of [recipe], from the corner of the first one. */
+func recipeGrid(recipe: WorldRecipe&, columns: Int, rows: Int): CellGrid {
+    var into = mat4Identity()
+    into.m03 = recipe.width * 0.5
+    into.m23 = recipe.length * 0.5
+    return .(into: into, size: recipe.cellSize, columns: columns, rows: rows)
+}
+
+/** A world of nothing but the streets of [plan] that [wanted] says, and their nodes; types are read below [root]. */
+func streetsAlone(plan: StreetPlan&, wanted: Array<Bool>&, root: String): World {
+    var alone: World = .()
+    openRoadTypes(alone, root)
+    var there: Array<Bool> = .[plan.nodes.size]
+    for i: Int in 0..<plan.links.size then if wanted[i] {
+        there[plan.links[i].start] = true
+        there[plan.links[i].end] = true
+    }
+    for i: Int in 0..<plan.nodes.size then if there[i] {
+        fin entity = alone.spawn()
+        storageInsert<Transform>(ensureStorage<Transform>(alone), entity, .(translation: plan.nodes[i].place.clone()))
+        storageInsert<RoadNode>(ensureStorage<RoadNode>(alone), entity, .(plan.nodes[i].key))
+        storageInsert<Name>(ensureStorage<Name>(alone), entity, .("Road Node"))
+        if plan.nodes[i].round then storageInsert<Roundabout>(ensureStorage<Roundabout>(alone), entity, .())
+    }
+    for i: Int in 0..<plan.links.size then if wanted[i] {
+        fin link = plan.links[i].&
+        fin entity = alone.spawn()
+        storageInsert<Transform>(ensureStorage<Transform>(alone), entity, .())
+        storageInsert<Name>(ensureStorage<Name>(alone), entity, .(roadTypeAt(alone, link.type).name))
+        storageInsert<RoadSegment>(ensureStorage<RoadSegment>(alone), entity, .(link.key, plan.nodes[link.start].key,
+            plan.nodes[link.end].key, link.type, .(link.startHandle.x, 0.0, link.startHandle.z),
+            .(link.endHandle.x, 0.0, link.endHandle.z)))
+    }
+    planRoads(alone)
+    return take alone
+}
+
+/** All streets of [plan], solved, in a world of their own. */
+func allStreetsAlone(plan: StreetPlan&, root: String): World {
+    var all: Array<Bool> = .[plan.links.size]
+    for i: Int in 0..<all.size then all[i] = true
+    return streetsAlone(plan, all, root)
+}
+
+/** Pavement is wider by so much, in metres, within the first of these from where a street begins or ends. */
+inline fin meetingReach: Double = 25.0
+inline fin meetingWider: Double = 8.0
+
+impl LandGrid {
+    /** Lowers it, by the least that does, until no street of [streets] is below it anywhere. */
+    func !.cutFor(streets: World!) {
+        if !hasResource<RoadNet>(streets) then return
+        var widths: Array<Double> = []
+        for one in roadTypes(streets).known then widths.add(one.type.width)
+        fin net = borrowResource<RoadNet>(streets)
+        // What was lowered enough for one street stays low enough, whatever is lowered after it.
+        for street in net.segments {
+            if street.typeRow < 0 || street.length <= 0.0 then continue
+            fin aside = widths[street.typeRow] * 0.5
+            fin count = max((street.length / min(self.step * 0.1, 12.0)) as Int, 2)
+            for i: Int in 0..count {
+                fin along = street.length * (i as Double) / (count as Double)
+                fin part = street.curve.partAt(street.measure, along)
+                fin at = street.curve.pointAt(part)
+                fin right = street.curve.wayAt(part).right
+                fin most = street.heights.heightAt(along) - streetLift
+                fin meets = along < meetingReach || along > street.length - meetingReach
+                fin wide = if meets then aside + meetingWider else aside
+                for side: Int in -1..1 then self.keepBelow(at.plus(right, wide * (side as Double)), most)
+            }
+        }
+    }
+}
+
+/** The components of all in cell ([column], [row]) of [grid], nodes and streets, solved, as a scene has them. */
+func streetsOfCell(plan: StreetPlan&, grid: CellGrid&, root: String, column: Int, row: Int): Array<String> {
+    fin left = grid.size * (column as Double) - grid.into.m03
+    fin top = grid.size * (row as Double) - grid.into.m23
+    var near: Array<Bool> = .[plan.links.size]
+    var around: Array<Bool> = .[plan.nodes.size]
+    for i: Int in 0..<plan.links.size {
+        fin (low, high) = plan.boxOfLink(i)
+        near[i] = low.x < left + grid.size + streetReach && high.x > left - streetReach &&
+            low.z < top + grid.size + streetReach && high.z > top - streetReach
+        if !near[i] then continue
+        around[plan.links[i].start] = true
+        around[plan.links[i].end] = true
+    }
+    // With all else that meets there, or the nodes would be solved as others.
+    for i: Int in 0..<plan.links.size
+        then if around[plan.links[i].start] || around[plan.links[i].end] then near[i] = true
+    var alone = streetsAlone(plan, near, root)
+    var texts: Array<String> = []
+    if !hasResource<RoadNet>(alone) then return take texts
+    for i: Int in 0..<plan.nodes.size then if around[i]
+        then addIfThere(texts, grid, roadRecord(alone, plan.nodes[i].key, true), column, row)
+    for i: Int in 0..<plan.links.size then if near[i]
+        then addIfThere(texts, grid, roadRecord(alone, plan.links[i].key, false), column, row)
+    return take texts
+}
+
+func addIfThere(texts: Array<String>!, grid: CellGrid&, record: RoadRecord, column: Int, row: Int) {
+    for place in cellsOf(grid, record) then if place.column == column && place.row == row {
+        texts.add(record.text)
+        return
+    }
+}
+
+impl StreetPlan {
+    /** The box around street [i], with its handles. */
+    func &.boxOfLink(i: Int): (PlanPoint, PlanPoint) {
+        fin link = self.links[i].&
+        fin start = self.placeOf(link.start)
+        fin end = self.placeOf(link.end)
+        return boxOf([start, start.plus(link.startHandle), end.plus(link.endHandle), end])
+    }
+}
+
+/**
+ * The map of all streets of [plan], from the file at [path] or made and written there. Whoever walks through the world
+ * plans his way over it: see `engine.roads.worldlanes`.
+ */
+func madeStreetMap(plan: StreetPlan&, root: String, path: String): LaneMap {
+    var map = mapFrom(typeText(path))
+    if map.streets.size == 0 {
+        var alone = allStreetsAlone(plan, root)
+        if !hasResource<RoadNet>(alone) then return .()
+        var lanes: LaneGraph = .()
+        updateLaneGraph(alone, lanes)
+        map = streetMap(borrowResource<RoadNet>(alone), lanes)
+        writeTextFile(path, mapText(map))
+    }
+    map.given = true
+    return take map
+}

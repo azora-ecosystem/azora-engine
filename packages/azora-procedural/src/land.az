@@ -1,0 +1,148 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/** What the worlds of a recipe stand on: the recipe itself, its settlements, and the land around them. */
+module engine.procedural.land
+
+import std.math
+import std.traits::Clone
+import engine.core
+import engine.ecs
+import engine.math
+import engine.procedural.noise
+import engine.scene
+
+/** The recipe of a procedural world, kept on the entity that holds its World Partition. */
+@Component
+@Inspectable(title: "World Recipe", serializedName: "WorldRecipe", icon: "map", category: "World", order: 50)
+pack WorldRecipe derives Clone {
+    var seed: Int = 2026
+    /** The world's extent east-west and north-south, in metres. */
+    @Range(min: 2000.0, max: 400000.0, step: 1000.0)
+    var width: Double = 116000.0
+    @Range(min: 2000.0, max: 400000.0, step: 1000.0)
+    var length: Double = 108000.0
+    /** A streamed cell's side, in metres. */
+    @Range(min: 500.0, max: 8000.0, step: 100.0)
+    var cellSize: Double = 2000.0
+    /** Kept for compatibility with recipes saved before terrain became independent of content cells. */
+    var cellSamples: Int = 257
+    /** The height of the lowest valleys, and the span a tile's 16-bit heights cover. */
+    var baseHeight: Double = 0.0
+    var heightRange: Double = 3600.0
+    @Range(min: 0.0, max: 5000.0, step: 50.0)
+    var mountainHeight: Double = 2300.0
+    @Range(min: 0.0, max: 800.0, step: 10.0)
+    var hillHeight: Double = 160.0
+    @Range(min: 0.0, max: 60.0, step: 1.0)
+    var cities: Int = 4
+    @Range(min: 0.0, max: 120.0, step: 1.0)
+    var towns: Int = 14
+    @Range(min: 0.0, max: 400.0, step: 1.0)
+    var villages: Int = 46
+    /** Street spacing in a city; towns and villages space theirs wider. */
+    @Range(min: 50.0, max: 300.0, step: 5.0)
+    var blockSize: Double = 105.0
+    /** Forest groves per square kilometre of countryside. */
+    @Range(min: 0.0, max: 4.0, step: 0.05)
+    var forest: Double = 0.9
+    /**
+     * Whether its roads are streets of the network, with intersections, instead of pieces of the older Spline Roads. A
+     * recipe that says nothing of it, as those from before there were any do not, gives the world it always gave.
+     */
+    var network: Bool = false
+}
+
+/** A settlement: 0 village, 1 town, 2 city. */
+pack WorldTown derives Clone {
+    var x: Double = 0.0
+    var z: Double = 0.0
+    var radius: Double = 300.0
+    var height: Double = 0.0
+    var kind: Int = 0
+    /** The street grid's turn, radians. */
+    var angle: Double = 0.0
+}
+
+func worldClamp(x: Double, low: Double, high: Double): Double = if x < low then low else if x > high then high else x
+
+
+/**
+ * The land before roads and settlements: rolling hills in the middle, and
+ * mountains that rise toward the edges and in a few ranges inside.
+ */
+func worldBaseHeight(recipe: WorldRecipe&, x: Double, z: Double): Double {
+    fin u = x / (recipe.width * 0.5)
+    fin v = z / (recipe.length * 0.5)
+    fin r = sqrt(u * u + v * v)
+    fin s = recipe.seed
+    fin hills = fbm(s, x / 2400.0, z / 2400.0, 5) * recipe.hillHeight
+    fin rolling = fbm(s + 11, x / 9000.0, z / 9000.0, 3) * recipe.hillHeight * 1.7
+    fin border = smoothRange(0.6, 0.97, r)
+    fin inner = smoothRange(0.55, 0.85, fbm(s + 23, x / 16000.0, z / 16000.0, 2) * 0.5 + 0.5) * 0.3
+    fin mass = clampUnit(border + inner)
+    fin peaks = ridged(s + 5, x / 5200.0, z / 5200.0, 6)
+    fin mountains = mass * recipe.mountainHeight * (0.3 + 0.7 * peaks)
+    return recipe.baseHeight + 140.0 + hills + rolling + mountains
+}
+
+/** [height] as the land of [recipe] can have it: what it is drawn from begins and ends somewhere. */
+func drawnHeight(recipe: WorldRecipe&, height: Double): Double =
+    worldClamp(height, recipe.baseHeight, recipe.baseHeight + recipe.heightRange)
+
+/** The land with every settlement's ground levelled around it. */
+func landHeight(recipe: WorldRecipe&, towns: Array<WorldTown>&, x: Double, z: Double): Double {
+    var height = worldBaseHeight(recipe, x, z)
+    for town in towns {
+        fin dx = x - town.x
+        fin dz = z - town.z
+        fin reach = town.radius * 1.6
+        if absValue(dx) > reach || absValue(dz) > reach then continue
+        fin d = sqrt(dx * dx + dz * dz)
+        fin level = 1.0 - smoothRange(town.radius * 1.05, reach, d)
+        height += (town.height - height) * level
+    }
+    return height
+}
+
+/** [heights] averaged over [reach] points each side. */
+func smoothedHeights(heights: Array<Double>&, reach: Int): Array<Double> {
+    var result: Array<Double> = []
+    for i: Int in 0..<heights.size {
+        var sum: Double = 0.0
+        var count: Double = 0.0
+        for j: Int in (i - reach)..(i + reach) {
+            if j < 0 || j >= heights.size then continue
+            sum += heights[j]
+            count += 1.0
+        }
+        result.add(sum / count)
+    }
+    return take result
+}
+
+/** Keeps every rise between points [spacing] apart under [grade], both ways, the ends held. */
+func limitGrade(heights: Array<Double>!, spacing: Double, grade: Double) {
+    fin step = spacing * grade
+    for i: Int in 1..<heights.size - 1 {
+        heights[i] = worldClamp(heights[i], heights[i - 1] - step, heights[i - 1] + step)
+    }
+    var i = heights.size - 2
+    while i > 0 {
+        heights[i] = worldClamp(heights[i], heights[i + 1] - step, heights[i + 1] + step)
+        i--
+    }
+}

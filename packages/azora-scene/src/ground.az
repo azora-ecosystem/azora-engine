@@ -113,6 +113,8 @@ pack GroundStrip derives Clone {
     var ahead: GroundWall = .()
     /** What [bed] is where the land is drawn as finely as it was made: there less keeps it under the surface. */
     var fineBed: Double = 0.35
+    /** How much its surface rises for each metre to its right, from edge to edge. */
+    var tilt: Double = 0.0
 }
 
 /** A round place on the land, level, with an open middle where `inner` is not zero. */
@@ -673,7 +675,7 @@ func stripPrint(strip: GroundStrip&): Long {
     var print: Fingerprint = .()
     for value in [strip.x0, strip.y0, strip.z0, strip.x1, strip.y1, strip.z1, strip.rightX, strip.rightZ, strip.left,
         strip.right, strip.fall, strip.blend, strip.bed, strip.fineBed, strip.slope, strip.behind.x, strip.behind.z,
-        strip.behind.dx, strip.behind.dz, strip.ahead.x, strip.ahead.z, strip.ahead.dx, strip.ahead.dz]
+        strip.behind.dx, strip.behind.dz, strip.ahead.x, strip.ahead.z, strip.ahead.dx, strip.ahead.dz, strip.tilt]
         then print.addReal(value)
     return print.value
 }
@@ -805,7 +807,8 @@ func gradeForStrip(result: GroundGrade!, x: Double, z: Double, strip: GroundStri
     fin t = terrainClamp(((x - strip.x0) * vx + (z - strip.z0) * vz) / length, 0.0, 1.0)
     fin dx = x - (strip.x0 + t * vx)
     fin dz = z - (strip.z0 + t * vz)
-    fin side = if dx * strip.rightX + dz * strip.rightZ >= 0.0 then strip.right else strip.left
+    fin toRight = dx * strip.rightX + dz * strip.rightZ >= 0.0
+    fin side = if toRight then strip.right else strip.left
     fin away = sqrt(dx * dx + dz * dz)
     if away <= side + clearance then result.covered = true
     if away >= side + clearance + strip.blend then return
@@ -813,7 +816,8 @@ func gradeForStrip(result: GroundGrade!, x: Double, z: Double, strip: GroundStri
     fin weight = 1.0 - q * q * (3.0 - 2.0 * q)
     if weight < result.weight || (weight == result.weight && away >= result.distance) then return
     fin surface = strip.y0 + t * (strip.y1 - strip.y0)
-    result.target = surface - (if away < side then away else side) * strip.fall - strip.bed
+    result.target = surface - (if away < side then away else side) *
+        (if toRight then strip.fall - strip.tilt else strip.fall + strip.tilt) - strip.bed
     result.weight = weight
     result.distance = away
 }

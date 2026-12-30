@@ -86,12 +86,38 @@ pack Lane derives Clone {
     /** How fast it is meant to be driven, in metres a second, and how well tyres hold; 0 where only [owner] knows. */
     var speed: Double = 0.0
     var grip: Double = 0.0
+    /** Whether it leads back into the street it comes from; who has a choice takes another. */
+    var leadsBack: Bool = false
 }
 
-/** The lanes of a street that go along it and those that come back, by number, from the leftmost each. */
+/** The lanes of a street that go along it and those that come back, by number. */
 pack StreetLanes derives Clone {
     var forward: Array<Int> = []
     var backward: Array<Int> = []
+    /** Of each, from the leftmost: those that begin where the street begins, and those that end where it ends. */
+    var forwardFirst: Array<Int> = []
+    var forwardLast: Array<Int> = []
+    var backwardFirst: Array<Int> = []
+    var backwardLast: Array<Int> = []
+}
+
+/** A way of driving across a node: from a lane of one arm into a lane of another, both counted from the leftmost. */
+pack Movement derives (Copy, Clone) {
+    var from: Int = -1
+    var fromLane: Int = 0
+    var to: Int = -1
+    var toLane: Int = 0
+    /** To the right is more than 0, in radians. */
+    var turn: Double = 0.0
+}
+
+/** The ways across a node. */
+pack NodeLanes derives Clone {
+    /** The lanes there are for them, by number. */
+    var lanes: Array<Int> = []
+    var ways: Array<Movement> = []
+    /** For each way its lane; -1 where the one lane ends as the other begins. */
+    var laneOf: Array<Int> = []
 }
 
 /** What a [LaneGraph] remembers of the network its lanes are of; kept by `engine.roads.networklanes`. */
@@ -100,7 +126,7 @@ pack LaneSources derives Clone {
     var seen: Int = 0
     /** For each street and each node its lanes. */
     var streets: Array<StreetLanes> = []
-    var nodes: Array<Array<Int>> = []
+    var nodes: Array<NodeLanes> = []
     /** Numbers of lanes that are no more. */
     var free: Array<Int> = []
     /** By the last change: lanes that go another way now, and numbers whose lane is gone. */
@@ -275,8 +301,19 @@ impl LaneGraph {
      * The shortest way from lane [from] to lane [to], both included, changing to
      * a lane beside where that helps. Empty where no way leads there.
      */
-    func &.route(from: Int, to: Int): Array<Int> {
-        if from < 0 || to < 0 || from >= self.lanes.size || to >= self.lanes.size then return []
+    func &.route(from: Int, to: Int): Array<Int> = self.routeOver(from, [to], [])
+
+    /** As [route], to the nearest of the lanes [goals] and only over those that are [open]; empty for all of them. */
+    func &.routeOver(from: Int, goals: Array<Int>&, open: Array<Bool>&): Array<Int> {
+        if from < 0 || from >= self.lanes.size then return []
+        var wanted: Array<Bool> = .[self.lanes.size]
+        var some = false
+        for goal in goals then if goal >= 0 && goal < self.lanes.size {
+            wanted[goal] = true
+            some = true
+        }
+        if !some then return []
+        var to = -1
         var cost: Array<Double> = []
         var before: Array<Int> = []
         var closed: Array<Bool> = .[self.lanes.size]
@@ -293,15 +330,19 @@ impl LaneGraph {
             waiting.remove(least)
             if closed[here] then continue
             closed[here] = true
-            if here == to then break
+            if wanted[here] {
+                to = here
+                break
+            }
             let lane = self.lanes[here].&
             fin beyond = cost[here] + lane.line.length
-            for next in lane.next then self.reach(next, here, beyond, cost, before, waiting)
+            for next in lane.next then if open.size == 0 || open[next]
+                then self.reach(next, here, beyond, cost, before, waiting)
             fin beside = cost[here] + laneChangeCost
-            if lane.left >= 0 then self.reach(lane.left, here, beside, cost, before, waiting)
-            if lane.right >= 0 then self.reach(lane.right, here, beside, cost, before, waiting)
+            for next in [lane.left, lane.right] then if next >= 0 && (open.size == 0 || open[next])
+                then self.reach(next, here, beside, cost, before, waiting)
         }
-        if !closed[to] then return []
+        if to < 0 then return []
         var back: Array<Int> = [to]
         while before[back[back.size - 1]] >= 0 then back.add(before[back[back.size - 1]])
         var way: Array<Int> = []

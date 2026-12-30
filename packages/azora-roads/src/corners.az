@@ -1,0 +1,537 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * The corners of a node, in the plan: how the border of one street goes round into that of the next.
+ *
+ * A corner lies between the right side of one arm and the left side of the next one, with the
+ * clock. It is a circle that touches both ([CornerKind.Round]), a smooth line where the two are nearly one street
+ * ([CornerKind.Side]), or it goes around the node itself where more than half of it is free ([CornerKind.Around]). At a
+ * roundabout it goes along the ring ([CornerKind.Ring]): see `engine.roads.ringcorner`.
+ *
+ * All that runs beside the carriageway goes round with it, each line with a circle of its own: see [cornerLines].
+ */
+module engine.roads.corners
+
+import std.math
+import std.traits::{Copy, Clone}
+import engine.math
+exposed import engine.roads.armtracks
+import engine.roads.curve
+import engine.roads.fill
+import engine.roads.ringcorner
+
+// ── Corners ─────────────────────────────────────────────────────────────
+
+/** How far from the node one line of a corner leaves the first arm, and joins the second. */
+func cornerReach(a: ArmTrack&, b: ArmTrack&, corner: CornerShape, border: CornerBorder&, line: Int): ArmMeeting {
+    fin radius = lineRadius(corner, border, line)
+    return meeting(a, border.first + border.leaves[line] + radius, b, border.second - border.joins[line] - radius)
+}
+
+/** How much of both arms [corner] takes at least; not found where a circle touches the two nowhere. */
+func cornerNeeds(a: ArmTrack&, b: ArmTrack&, corner: CornerShape, border: CornerBorder&): ArmMeeting {
+    fin outer = border.leaves.size - 1
+    if corner.kind == .Round {
+        var needs = cornerReach(a, b, corner, border, 0)
+        for line: Int in 1..outer {
+            if !needs.found then break
+            if border.leaves[line] == border.leaves[line - 1] && border.joins[line] == border.joins[line - 1]
+                then continue
+            fin reach = cornerReach(a, b, corner, border, line)
+            needs = .(max(needs.first, reach.first), max(needs.second, reach.second), reach.found)
+        }
+        return needs
+    }
+    if corner.kind == .Around then return .(0.0, 0.0, true)
+    if corner.kind == .Ring then return ringNeeds(a, b, corner, border)
+    // One line fades into the other: it takes room to go aside, and to turn on the inner side of a bend.
+    fin aside = max(absValue(border.first + border.second),
+        absValue(border.first + border.leaves[outer] + border.second - border.joins[outer]))
+    fin wide = max(border.first + border.leaves[outer], border.joins[outer] - border.second)
+    fin bend = (3.141592653589793 - turnFrom(a, b, kindLook)) * 0.5
+    fin need = max(aside * asidePace, if bend > 0.0 then wide * tan(bend) * 2.4 else 0.0)
+    // And so much that what is beside the edge can turn with it, there and back as the edge goes aside.
+    fin beside = max(border.leaves[outer] - border.leaves[0], border.joins[outer] - border.joins[0]) + sideRadius
+    fin sideways = sqrt(6.0 * absValue(border.first + border.second) * beside) * 0.5
+    fin room = max(need, sideways + beside * tan(min(absValue(bend), 1.0)))
+    return .(room, room, true)
+}
+
+/** At a node a border goes one metre aside on so many along each arm, at least. */
+inline fin asidePace: Double = 1.5
+
+/** What lies between arm [a] and the next one with the clock, [b]. */
+func kindBetween(a: ArmTrack&, b: ArmTrack&): CornerKind {
+    fin free = turnFrom(a, b, kindLook)
+    return if free < sideFrom then .Round else if free < aroundFrom then .Side else .Around
+}
+
+/** What a square metre of a triangle that is turned over costs, against a square metre of the way across a band. */
+inline fin turnedOver: Double = 1000000.0
+
+/** What one is worth that has no area though its corners are apart: the edges it has would not be those beside it. */
+inline fin flatStep: Double = 40.0
+
+/** What a triangle costs, but for the way across. */
+func stepCost(a: PlanPoint&, b: PlanPoint&, c: PlanPoint&): Double {
+    fin over = (b.x - a.x) * (c.z - a.z) - (b.z - a.z) * (c.x - a.x)
+    if over > 0.0000005 then return over * turnedOver
+    if over < -0.0000005 then return 0.0
+    fin apart = a.distanceTo(b) > samePoint && b.distanceTo(c) > samePoint && c.distanceTo(a) > samePoint
+    return if apart then flatStep else 0.0
+}
+
+/**
+ * Triangles over the band between two lines that run side by side: three corners each, below the count of [inner] on
+ * that line, and from there on on [outer], which lies to the left of it. Each takes a step on one of the two. Of all
+ * the ways to go along both the one is taken whose steps are shortest across, and that turns no triangle over where
+ * there is one: one line may stand still, or bend towards the other, while the other goes on. Where no such way is,
+ * because one line bends so far into the band that its places see only each other, the band is filled as any outline.
+ */
+func bandBetween(inner: Array<PlanPoint>&, outer: Array<PlanPoint>&): Array<Int> {
+    fin wide = outer.size
+    // What it costs from step i of the one and k of the other on, and whether the next step is on the inner one.
+    var cost: Array<Double> = .[inner.size * wide]
+    var inside: Array<Bool> = .[inner.size * wide]
+    for back: Int in 1..inner.size {
+        fin i = inner.size - back
+        for behind: Int in 1..wide {
+            fin k = wide - behind
+            if i + 1 == inner.size && k + 1 == wide then continue
+            fin acrossX = outer[k].x - inner[i].x
+            fin acrossZ = outer[k].z - inner[i].z
+            fin across = acrossX * acrossX + acrossZ * acrossZ
+            var here: Double = 1.0e30
+            if i + 1 < inner.size {
+                here = cost[(i + 1) * wide + k] + across + stepCost(inner[i], inner[i + 1], outer[k])
+                inside[i * wide + k] = true
+            }
+            if k + 1 < wide {
+                fin there = cost[i * wide + k + 1] + across + stepCost(inner[i], outer[k + 1], outer[k])
+                if there < here {
+                    here = there
+                    inside[i * wide + k] = false
+                }
+            }
+            cost[i * wide + k] = here
+        }
+    }
+    var corners: Array<Int> = []
+    var i = 0
+    var k = 0
+    var over: Double = 0.0
+    while i + 1 < inner.size || k + 1 < wide {
+        fin third = if inside[i * wide + k] then inner[i + 1] else outer[k + 1]
+        over += max(third.minus(inner[i]).cross(outer[k].minus(inner[i])), 0.0)
+        fin next = if inside[i * wide + k] then i + 1 else inner.size + k + 1
+        for corner in [i, next, inner.size + k] then corners.add(corner)
+        if inside[i * wide + k] then i++ else k++
+    }
+    if over > 0.0001 {
+        fin filled = bandFilled(inner, outer)
+        if filled.size > 0 then return filled
+    }
+    return take corners
+}
+
+/** [bandBetween] by the outline around the band; none where the two meet on the way, for then it is no outline. */
+func bandFilled(inner: Array<PlanPoint>&, outer: Array<PlanPoint>&): Array<Int> {
+    var places: Array<PlanPoint> = []
+    var names: Array<Int> = []
+    for step: Int in 0..<inner.size + outer.size {
+        fin inside = step < inner.size
+        fin k = if inside then step else outer.size - 1 - (step - inner.size)
+        fin place = if inside then inner[k] else outer[k]
+        if places.size > 0 && (places[places.size - 1].distanceTo(place) < samePoint ||
+            places[0].distanceTo(place) < samePoint) then continue
+        places.add(place)
+        names.add(if inside then k else inner.size + k)
+    }
+    // Against the clock: turned round for the filling, and back.
+    var turned: Array<PlanPoint> = []
+    for back: Int in 1..places.size then turned.add(places[places.size - back])
+    fin plan = fillPlan(turned, [0], 1.0e6)
+    if !plan.whole then return []
+    var corners: Array<Int> = []
+    for t: Int in 0..<plan.corners.size / 3
+        then for k in [0, 2, 1] then corners.add(names[places.size - 1 - plan.corners[t * 3 + k]])
+    return take corners
+}
+
+/** The lines of [corner] from where arm [a] ends, [cutA] from the node, to where [b] begins, [cutB] from it. */
+func cornerLines(a: ArmTrack&, cutA: Double, b: ArmTrack&, cutB: Double, corner: CornerShape,
+    border: CornerBorder&): LineGrid =
+    when corner.kind {
+        .Round then roundLines(a, cutA, b, cutB, corner, border)
+        .Side then sideLines(a, cutA, b, cutB, border)
+        .Around then aroundLines(a, cutA, b, cutB, border)
+        .Ring then ringLines(a, cutA, b, cutB, corner, border)
+    }
+
+func roundLines(a: ArmTrack&, cutA: Double, b: ArmTrack&, cutB: Double, corner: CornerShape,
+    border: CornerBorder&): LineGrid {
+    fin lines = border.leaves.size
+    var grid: LineGrid = .(lines)
+    var leave: Array<Double> = []
+    var join: Array<Double> = []
+    for line: Int in 0..<lines {
+        fin reach = cornerReach(a, b, corner, border, line)
+        leave.add(beside(if reach.found then min(reach.first, cutA) else cutA, cutA, leave))
+        join.add(beside(if reach.found then min(reach.second, cutB) else cutB, cutB, join))
+    }
+    fin down = stationsOf(cutA, leave)
+    for along in down {
+        grid.parts.add(0.0)
+        for line: Int in 0..<lines
+            then grid.places.add(a.at(max(along, leave[line]), border.first + border.leaves[line]))
+    }
+    // Round the circle of every line, from where it leaves the one to where it joins the other.
+    fin start = a.wayAt(leave[0]).right
+    fin end = b.wayAt(join[0]).right.scaled(-1.0)
+    fin turn = atan2(start.cross(end), start.dot(end))
+    // Along it one turns away from the arm, against the clock.
+    fin sweep = absValue(turn)
+    fin steps = clamp(ceil(sweep / (2.0 * acos(1.0 - min(roundOff / max(corner.radius, 0.05), 0.5)))) as Int, 2, 48)
+    for i: Int in 1..<steps {
+        fin part: Double = (i as Double) / (steps as Double)
+        fin angle = turn * part
+        fin outward = turnedBy(start, angle)
+        grid.parts.add(eased01(part))
+        for line: Int in 0..<lines {
+            fin radius = lineRadius(corner, border, line)
+            fin from = a.at(leave[line], border.first + border.leaves[line] + radius)
+            fin to = b.at(join[line], border.second - border.joins[line] - radius)
+            grid.places.add(between(from, to, part).plus(outward, -radius))
+        }
+    }
+    fin up = stationsOf(cutB, join)
+    for i: Int in 1..up.size {
+        fin along = up[up.size - i]
+        grid.parts.add(1.0)
+        for line: Int in 0..<lines
+            then grid.places.add(b.at(max(along, join[line]), border.second - border.joins[line]))
+    }
+    return take grid
+}
+
+/** A side that goes over into one that leaves is looked at so far beyond the node, in metres. */
+inline fin farBehind: Double = 150.0
+
+/** So much room at least a side has to turn into the next one, on both of them, in metres; and so much it is given. */
+inline fin leastEase: Double = 1.0
+inline fin sideEase: Double = 12.0
+
+/** What is beside a side goes round with this radius at least, in metres. */
+inline fin sideRadius: Double = 6.0
+
+/** A line that goes on from one arm into another: straight on, then [curve], and along the other one. */
+pack JoinedLine derives Clone {
+    /** Where it leaves the first arm and where it is on the second, in metres from the node. */
+    var leaves: Double = 0.0
+    var joins: Double = 0.0
+    var curve: RoadCurve = .()
+    /** Whether it goes along the arms, up to where the two lines meet, or is one curve from end to end. */
+    var meets: Bool = false
+}
+
+/**
+ * The line [first] metres to the right of [a], until [cutA] metres before the node, on into the one [second] metres to
+ * the right of [b]. It goes on beside [a], past the node if need be, until the other line comes, and that one leads
+ * from there: the lane before a ramp goes into the ramp. Where they do not meet it is a curve from end to end, and
+ * where there is no room to turn so gently that what is [wide] metres beside it can turn with it.
+ */
+func joinedLine(a: ArmTrack&, cutA: Double, first: Double, b: ArmTrack&, cutB: Double, second: Double,
+    wide: Double = 0.0): JoinedLine {
+    fin met = meeting(a, first, b, second, farBehind)
+    fin ease = if met.found then min(cutA - met.first, cutB - met.second) else 0.0
+    var line: JoinedLine = .(cutA, cutB)
+    if ease > leastEase {
+        fin comes = a.wayAt(met.first + ease).scaled(-1.0)
+        fin goes = b.wayAt(met.second + ease)
+        fin turn = min(absValue(atan2(comes.cross(goes), comes.dot(goes))), 3.0)
+        line.meets = ease > (wide + sideRadius) * tan(turn * 0.5)
+    }
+    if line.meets {
+        line.leaves = met.first + ease
+        line.joins = met.second + ease
+    }
+    line.curve = joiningCurve(a.at(line.leaves, first), a.wayAt(line.leaves).scaled(-1.0), b.at(line.joins, second),
+        b.wayAt(line.joins))
+    return line
+}
+
+/**
+ * From the lines beside one arm to those beside another which goes on about as it does. The edge of the carriageway is
+ * joined, and the others go beside it, each on its way from how far out it is on the one arm to how far on the other.
+ */
+func sideLines(a: ArmTrack&, cutA: Double, b: ArmTrack&, cutB: Double, border: CornerBorder&): LineGrid {
+    var grid: LineGrid = .(border.leaves.size)
+    fin outer = border.leaves.size - 1
+    fin edge = joinedLine(a, cutA, border.first + border.leaves[0], b, cutB, border.second - border.joins[0],
+        max(border.leaves[outer] - border.leaves[0], border.joins[outer] - border.joins[0]))
+    fin down = stationsOf(cutA, [beside(edge.leaves, cutA, [])])
+    fin up = stationsOf(cutB, [beside(edge.joins, cutB, [])])
+    fin steps = clamp(ceil(edge.curve.start.distanceTo(edge.curve.end) / cornerStep) as Int, 6, 80)
+    for along in down {
+        grid.parts.add(0.0)
+        for line: Int in 0..<grid.lines then grid.places.add(a.at(along, border.first + border.leaves[line]))
+    }
+    for i: Int in 1..<steps {
+        fin part: Double = (i as Double) / (steps as Double)
+        fin faded = eased01(part)
+        grid.parts.add(faded)
+        fin at = edge.curve.pointAt(part)
+        fin outward = edge.curve.wayAt(part).right.scaled(-1.0)
+        for line: Int in 0..<grid.lines {
+            fin leaves = border.leaves[line] - border.leaves[0]
+            grid.places.add(at.plus(outward, leaves + (border.joins[line] - border.joins[0] - leaves) * faded))
+        }
+    }
+    for i: Int in 1..up.size {
+        grid.parts.add(1.0)
+        for line: Int in 0..<grid.lines then grid.places.add(b.at(up[up.size - i], border.second - border.joins[line]))
+    }
+    return take grid
+}
+
+/**
+ * The way of a lane that goes on from [a], [first] metres to the right of its middle, into [b], [last] metres to the
+ * right of that, both seen from the node. With a corner on either hand it goes over within the part of the node where
+ * there is [room] for it, from 0 to 1; with room everywhere it goes as the side of the road beside it does.
+ */
+func laneThrough(
+    a: ArmTrack&
+    cutA: Double
+    first: Double
+    b: ArmTrack&
+    cutB: Double
+    last: Double
+    room: Double
+): Array<PlanPoint> {
+    var points: Array<PlanPoint> = []
+    fin steps = max(ceil((cutA + cutB) / laneStep) as Int, 4)
+    if room >= 1.0 {
+        fin line = joinedLine(a, cutA, first, b, cutB, last)
+        fin before = cutA - line.leaves
+        fin round = line.curve.start.distanceTo(line.curve.end)
+        fin whole = before + round + cutB - line.joins
+        for i: Int in 0..steps {
+            fin along = whole * (i as Double) / (steps as Double)
+            points.add(if along < before then a.at(cutA - along, first)
+                else if along > before + round then b.at(line.joins + along - before - round, last)
+                else line.curve.pointAt((along - before) / max(round, 0.001)))
+        }
+        return take points
+    }
+    for i: Int in 0..steps {
+        fin along = cutA - (cutA + cutB) * (i as Double) / (steps as Double)
+        points.add(between(a.at(along, first), b.at(-along, last), fadeAt(along, cutA * room, cutB * room)))
+    }
+    return take points
+}
+
+/** How far apart the points of a lane across a node are, in metres. */
+inline fin laneStep: Double = 1.5
+
+/** How much of the second of two arms there is, [along] metres from the node on the first and [cutA] before its end. */
+func fadeAt(along: Double, cutA: Double, cutB: Double): Double {
+    // As long as both have, around the node.
+    fin reach = max(min(cutA, cutB), 0.01)
+    return eased01(0.5 - along / (reach * 2.0))
+}
+
+/** Around the node, from the right side of one arm to the left side of the other. */
+func aroundLines(a: ArmTrack&, cutA: Double, b: ArmTrack&, cutB: Double, border: CornerBorder&): LineGrid {
+    fin lines = border.leaves.size
+    var grid: LineGrid = .(lines)
+    for along in stationsOf(cutA, [0.0]) {
+        grid.parts.add(0.0)
+        for line: Int in 0..<lines then grid.places.add(a.at(along, border.first + border.leaves[line]))
+    }
+    fin start = a.ways[0].right
+    fin end = b.ways[0].right.scaled(-1.0)
+    var turn = atan2(start.cross(end), start.dot(end))
+    if turn < 0.0 then turn += 6.283185307179586
+    fin widest = max(border.first, -border.second) + max(border.leaves[lines - 1], border.joins[lines - 1])
+    fin steps = clamp(ceil(turn / (2.0 * acos(1.0 - min(roundOff / max(widest, 0.05), 0.5)))) as Int, 2, 64)
+    for i: Int in 1..<steps {
+        fin part: Double = (i as Double) / (steps as Double)
+        fin angle = turn * part
+        fin outward = turnedBy(start, angle)
+        fin faded = eased01(part)
+        grid.parts.add(faded)
+        for line: Int in 0..<lines {
+            fin from = border.first + border.leaves[line]
+            fin to = border.joins[line] - border.second
+            grid.places.add(a.places[0].plus(outward, from + (to - from) * faded))
+        }
+    }
+    fin up = stationsOf(cutB, [0.0])
+    for i: Int in 1..up.size {
+        grid.parts.add(1.0)
+        for line: Int in 0..<lines
+            then grid.places.add(b.at(up[up.size - i], border.second - border.joins[line]))
+    }
+    return take grid
+}
+
+test scope {
+    /** An arm of 60 m that leaves the middle of the plan towards [turn], in degrees with the clock from the east. */
+    func testTrack(turn: Double, bend: Double = 0.0): ArmTrack {
+        fin way: PlanPoint = .(cos(turn * 0.017453292519943295), sin(turn * 0.017453292519943295))
+        fin curve = if bend == 0.0 then straightCurve(.(), way.scaled(60.0))
+            else arcCurve(.(), way, way.scaled(60.0).plus(way.right, bend))
+        return trackOf(curve, measured(curve), 60.0)
+    }
+
+    /** That the lines of [grid] never cross: the bands between them cover what lies between them, once. */
+    func testInRow(grid: LineGrid&, what: String) {
+        for line: Int in 1..<grid.lines {
+            var places = grid.line(line - 1, 0, grid.stations - 1)
+            fin outer = grid.line(line, 0, grid.stations - 1)
+            fin band = bandBetween(places, outer)
+            var around = places.clone()
+            for back: Int in 1..outer.size then around.add(outer[outer.size - back])
+            for place in outer then places.add(place)
+            var covered: Double = 0.0
+            for t: Int in 0..<band.size / 3 {
+                fin a = places[band[t * 3]]
+                fin area = places[band[t * 3 + 1]].minus(a).cross(places[band[t * 3 + 2]].minus(a)) * 0.5
+                // Less than a hair along a stretch of 3 m.
+                assert area < 0.0005 panic "${what}: line ${line} is turned over by ${area} at ${a.x}, ${a.z}"
+                covered -= area
+            }
+            var whole: Double = 0.0
+            for i: Int in 0..<around.size then whole -= around[i].cross(around[(i + 1) % around.size]) * 0.5
+            assert absValue(covered - whole) < 0.001 panic "${what}: ${covered} of ${whole} square metres"
+        }
+    }
+
+    /** The sharpest bend of a line of [grid] between two stretches, in radians. */
+    func testSharpest(grid: LineGrid&, line: Int): Double {
+        var most: Double = 0.0
+        var before: PlanPoint = .()
+        for station: Int in 1..<grid.stations {
+            fin way = grid.at(station, line).minus(grid.at(station - 1, line))
+            if way.length < 0.001 then continue
+            if before.length > 0.0 then most = max(most, absValue(atan2(before.cross(way), before.dot(way))))
+            before = way
+        }
+        return most
+    }
+}
+
+test "a corner touches both streets, with the radius it was given" {
+    fin a = testTrack(90.0)
+    fin b = testTrack(180.0)
+    fin border: CornerBorder = .(3.5, -3.5, [0.0, 0.15, 2.0], [0.0, 0.15, 2.0])
+    fin corner: CornerShape = .(0, 1, .Round, 6.0)
+    fin reach = cornerReach(a, b, corner, border, 0)
+    assert reach.found && absValue(reach.first - 9.5) < 0.0001 && absValue(reach.second - 9.5) < 0.0001 panic
+        "${reach.first} and ${reach.second} m from the node"
+    fin grid = cornerLines(a, 12.0, b, 12.0, corner, border)
+    testInRow(grid, "a right angle")
+    fin middle: PlanPoint = .(-9.5, 9.5)
+    for station: Int in 0..<grid.stations {
+        fin p = grid.at(station, 0)
+        fin beyond = p.x < -9.5001 || p.z > 9.5001
+        if !beyond then assert absValue(p.distanceTo(middle) - 6.0) < 0.001 panic "${p.x}, ${p.z} is not on the circle"
+        else assert absValue(p.x + 3.5) < 0.001 || absValue(p.z - 3.5) < 0.001 panic "${p.x}, ${p.z} is on no edge"
+    }
+    assert testSharpest(grid, 0) < 0.2 && testSharpest(grid, 2) < 0.2 panic "both are round"
+}
+
+test "whatever meets, the lines beside a corner never cross" {
+    fin widths: Array<Array<Double>> = [[0.0, 0.15, 2.0, 4.0], [0.0, 0.0, 0.0, 0.0], [0.0, 0.3, 0.3, 5.0]]
+    for turn: Int in 1..35 then for one: Int in 0..2 then for other: Int in 0..2 then for bend: Int in -1..1 {
+        fin angle = (turn as Double) * 10.0
+        fin a = testTrack(0.0, (bend as Double) * 12.0)
+        fin b = testTrack(angle)
+        fin border: CornerBorder = .(3.0 + (one as Double) * 2.0, -3.0 - (other as Double) * 1.5, widths[one].clone(),
+            widths[other].clone())
+        fin free = turnFrom(a, b, kindLook)
+        for radius in [0.4, 3.0, 9.0] {
+            fin corner: CornerShape = .(0, 1, kindBetween(a, b), radius * min(tan(min(free, 1.5707) * 0.5), 1.0))
+            fin needs = cornerNeeds(a, b, corner, border)
+            // Bent towards each other they may not part within 60 m.
+            assert needs.found || bend != 0 panic "they do not meet at ${angle}"
+            if !needs.found then continue
+            fin cutA = max(4.0, needs.first + 0.5)
+            fin cutB = max(4.0, needs.second + 0.5)
+            if max(cutA, cutB) > 60.0 then continue
+            testInRow(cornerLines(a, cutA, b, cutB, corner, border), "${angle} degrees, ${one} ${other}, bent ${bend}")
+        }
+    }
+}
+
+test "beside a street that goes on the border does too" {
+    fin border: CornerBorder = .(3.5, -3.5, [0.0, 2.0], [0.0, 2.0])
+    fin straight = cornerLines(testTrack(0.0), 10.0, testTrack(180.0), 6.0, .(0, 1, .Side), border)
+    for place in straight.places
+        then assert absValue(absValue(place.z - 4.5) - 1.0) < 0.000001 panic "it is straight, not at ${place.z}"
+    fin wider = cornerLines(testTrack(0.0), 12.0, testTrack(170.0), 12.0, .(0, 1, .Side),
+        .(3.5, -7.0, [0.0, 2.0], [0.0, 3.0]))
+    assert testSharpest(wider, 0) < 0.15 && testSharpest(wider, 1) < 0.15 panic "a taper without a kink"
+    fin end = cornerLines(testTrack(0.0), 8.0, testTrack(340.0), 8.0, .(0, 1, .Around), border)
+    testInRow(end, "around the end")
+    assert testSharpest(end, 1) < 0.2 panic "round the back of the node"
+}
+
+test "the side of a road goes straight into a ramp, without coming back to the road first" {
+    // The highway comes from the west with a lane for the ramp, which leaves to the right.
+    fin road = testTrack(180.0)
+    fin ramp = testTrack(8.0, 4.0)
+    for turned: Int in 0..1 {
+        fin grid = if turned == 0 then sideLines(road, 30.0, ramp, 40.0, .(-7.9, 2.75, [0.0], [0.0]))
+            else sideLines(ramp, 40.0, road, 30.0, .(2.75, -7.9, [0.0], [0.0]))
+        var last = grid.at(if turned == 0 then 0 else grid.stations - 1, 0).z
+        for i: Int in 1..<grid.stations {
+            fin z = grid.at(if turned == 0 then i else grid.stations - 1 - i, 0).z
+            assert z > last - 0.02 panic "it comes back from ${last} to ${z}"
+            last = z
+        }
+    }
+}
+
+test "a corner of a roundabout goes from the one street along the ring into the other, line beside line" {
+    var narrow = 0
+    for degrees: Int in 3..34 {
+        fin a = testTrack(0.0)
+        fin b = testTrack((degrees * 10) as Double, 6.0)
+        fin border: CornerBorder = .(3.5, -4.0, [0.0, 0.15, 2.15, 4.0], [0.0, 0.15, 3.0, 3.0])
+        fin corner: CornerShape = .(0, 1, .Ring, 9.0, .(), ring: 14.0)
+        fin needs = ringNeeds(a, b, corner, border)
+        if !needs.found {
+            narrow++
+            continue
+        }
+        fin cutA = needs.first + 1.0
+        fin cutB = needs.second + 1.0
+        fin grid = cornerLines(a, cutA, b, cutB, corner, border)
+        testInRow(grid, "${degrees * 10} degrees")
+        fin last = grid.stations - 1
+        for line: Int in 0..3 {
+            assert grid.at(0, line).distanceTo(a.at(cutA, 3.5 + border.leaves[line])) < 0.001 panic "where it leaves"
+            assert grid.at(last, line).distanceTo(b.at(cutB, -4.0 - border.joins[line])) < 0.001 panic "where it joins"
+        }
+        var nearest: Double = 1.0e30
+        for station: Int in 0..last then nearest = min(nearest, grid.at(station, 0).length)
+        assert absValue(nearest - 14.0) < 0.001 panic "${degrees * 10} degrees: ${nearest} m from the middle"
+        assert testSharpest(grid, 0) < 0.3 panic "${degrees * 10} degrees: a kink, ${testSharpest(grid, 0)}"
+    }
+    assert narrow > 1 && narrow < 8 panic "${narrow} are too narrow to come to the ring"
+}

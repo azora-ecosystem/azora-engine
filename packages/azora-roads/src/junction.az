@@ -1,0 +1,711 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * The pavement where streets meet, and what is around it.
+ *
+ * A [JunctionPlan] is all there is to know about it: the ends of the streets, which are the very points that the
+ * streets end in, and the corners between them. [buildJunction] makes a [JunctionSkin] of that: the border of each
+ * street goes round the corner into that of the next, medians end in a nose, and what is left in the middle is filled
+ * in one go, between edges that are there already. So nothing has to be closed afterwards.
+ *
+ * It lies in the plane that its node leans in, as the streets do where they end. What they are higher or lower there
+ * goes over from the one into the other along a corner, and inside heights are evened out: the middle is never lower
+ * than all that is around it, and water runs to the corners.
+ */
+module engine.roads.junction
+
+import std.container.map
+import std.math
+import std.traits::{Copy, Clone}
+import engine.io
+import engine.math
+import engine.scene.ground
+import engine.roads.approaches
+import engine.roads.corners
+import engine.roads.curve
+import engine.roads.fill
+import engine.roads.islands
+import engine.roads.junctionland
+exposed import engine.roads.junctionparts
+import engine.roads.movements::armsBetween
+import engine.roads.parts::Roundabout
+import engine.roads.rounds
+import engine.roads.section
+import engine.roads.solve
+import engine.roads.types
+
+/** How far apart places inside a junction are, in metres. */
+inline fin fillSpacing: Double = 3.5
+
+/** How much more a junction leans for each metre from its middle to its edge, so that no water stands in it. */
+inline fin middleBow: Double = 0.002
+
+func buildJunction(plan: JunctionPlan&): JunctionSkin {
+    var skin: JunctionSkin = .()
+    var cuts: Array<ArmCut> = []
+    for arm in plan.arms then cuts.add(armCut(arm))
+    var outline: RaisedOutline = .()
+    for k: Int in 0..<plan.around.size {
+        fin arm = plan.arms[plan.around[k]].&
+        fin cut = cuts[plan.around[k]].&
+        acrossArm(skin, outline, plan, plan.around[k], cut)
+        for point in cut.points then skin.rim.add(levelRim(cut, point))
+        fin corner = plan.corners[k]
+        fin next = cuts[corner.to].&
+        fin lines = linesOf(plan, corner, cut, next)
+        skin.cover(lines)
+        fin outer = lines.grid.lines - 1
+        for station: Int in 0..<lines.grid.stations {
+            outline.add(lines.at(station, 0))
+            fin edge = lines.at(station, outer)
+            if station > 0 {
+                fin before = lines.at(station - 1, outer)
+                if !nearlyOne(before, edge) {
+                    skin.edges.add(before.clone())
+                    skin.edges.add(edge.clone())
+                    skin.edgeSurfaces.add(if outer > 0 then lines.surfaces[outer - 1] else plan.surface)
+                }
+                if station < lines.grid.stations - 1 then skin.rim.add(edge.clone())
+            }
+        }
+        underCorner(skin, plan, corner, cut, next, lines)
+    }
+    outline.close()
+    underArms(skin, plan, cuts)
+    underMiddle(skin, plan, outline)
+    var parts: Array<RaisedOutline> = []
+    if skin.gaps.size == 2 then parts = besideThrough(skin, plan, cuts, outline)
+    else parts.add(outline.clone())
+    var beside: Array<Int> = []
+    if parts.size == 2 then beside = armsBetween(plan.corners, plan.through[0], plan.through[1])
+    var whole = true
+    for part: Int in 0..<parts.size {
+        var around = parts[part].clone()
+        var holes: Array<Int> = [0]
+        for corner in plan.corners then if corner.slip > 0.0 && (parts.size == 1 ||
+            (corner.from == plan.through[0] || beside.contains(corner.from)) == (part == 0)) {
+            fin a = cuts[corner.from].&
+            fin b = cuts[corner.to].&
+            fin section = islandSection(plan.arms[corner.from], plan.arms[corner.to], .Paving)
+            fin grid = slipIsland(a.track, b.track, corner, a.section.asideFirst[a.rightEdge],
+                b.section.asideFirst[b.leftEdge], section.asideFirst)
+            var feet: Array<Double> = []
+            for station: Int in 0..<grid.stations then feet.add(heightInside(parts[part].places, parts[part].heights,
+                grid.at(station, 0), middleBow, parts[part].heights[0]))
+            layIsland(skin, around, holes, feet, section, grid, .Paving)
+        }
+        if plan.round.radius > 0.0 then layRing(skin, plan, around, holes)
+        fillMiddle(skin, plan, around, holes)
+        whole = whole && skin.whole
+    }
+    skin.whole = whole
+    return take skin
+}
+
+/** [point] of the end of a street, on the straight line between its two edges. */
+func levelRim(cut: ArmCut&, point: Vec3&): Vec3 {
+    fin first = cut.points[0].&
+    fin last = cut.points[cut.points.size - 1].&
+    fin wide = max(PlanPoint(last.x - first.x, last.z - first.z).length, 0.001)
+    fin part = PlanPoint(point.x - first.x, point.z - first.z).length / wide
+    return .(point.x, first.y + (last.y - first.y) * part, point.z)
+}
+
+/** The end of arm [number] from the left edge of its carriageway to the right one, around the noses of its medians. */
+func acrossArm(skin: JunctionSkin!, outline: RaisedOutline!, plan: JunctionPlan&, number: Int, cut: ArmCut&) {
+    fin arm = plan.arms[number].&
+    var at = cut.leftEdge
+    for raised in raisedStrips(arm.strips) {
+        fin foot = cut.section.begins[raised.first - 1]
+        while at < foot {
+            outline.add(cut.points[at])
+            at++
+        }
+        if plan.through.contains(number) {
+            // The median goes on: whatever is around the middle of the node is here on its other side.
+            outline.add(cut.points[foot])
+            skin.gaps.add(outline.places.size)
+            at = cut.section.ends[raised.last]
+            continue
+        }
+        var nose = splitterOf(plan, number, cut, raised)
+        fin splits = nose.grid.stations > 0
+        if !splits then nose = noseOf(plan, arm, cut, raised)
+        skin.cover(nose)
+        fin inner = nose.grid.lines - 1
+        for station: Int in 0..<nose.grid.stations then outline.add(nose.at(station, 0))
+        fin surface = arm.strips[raised.core].surface
+        if splits {
+            var core: RaisedOutline = .()
+            for station: Int in 0..<nose.grid.stations then core.add(nose.at(station, inner))
+            core.close()
+            skin.fill(core, [0], surface)
+            at = cut.section.ends[raised.last]
+            continue
+        }
+        // The core is level enough to be one fan.
+        fin up: Vec3 = .(0.0, 1.0, 0.0)
+        for station: Int in 2..<nose.grid.stations then skin.triangle(surface, .(nose.at(0, inner), up.clone()),
+            .(nose.at(station - 1, inner), up.clone()), .(nose.at(station, inner), up.clone()))
+        at = cut.section.ends[raised.last]
+    }
+    while at <= cut.rightEdge {
+        outline.add(cut.points[at])
+        at++
+    }
+}
+
+/** The strips of the end of a median, from its left side to its right one, up to where its core begins. */
+func noseSection(arm: JunctionArm&, raised: RaisedStrips): CrossSection {
+    fin turned = turnedStrips(arm.strips)
+    fin count = arm.strips.size
+    var section = borderSection(noseStrips(arm.strips, raised.first - 1, raised.core),
+        noseStrips(turned, count - 2 - raised.last, count - 1 - raised.core))
+    // Up to where the core begins on either side.
+    section.keepFirst(section.ends[section.ends.size - 2] + 1)
+    return take section
+}
+
+/** The end of the only median of arm [number] at the ring of a roundabout; without stations where it is another. */
+func splitterOf(plan: JunctionPlan&, number: Int, cut: ArmCut&, raised: RaisedStrips): RaisedLines {
+    fin arm = plan.arms[number].&
+    fin section = noseSection(arm, raised)
+    var lines: RaisedLines = .(.(section.points), surfaces: section.surfaces.clone(), faces: section.faces.clone())
+    if plan.round.radius <= 0.0 || raisedStrips(arm.strips).size != 1 then return take lines
+    var feet: SplitterFeet = .(cut.section.asideFirst[cut.section.begins[raised.first - 1]],
+        cut.section.asideFirst[cut.section.ends[raised.last]])
+    feet.besideLeft = feet.left - cut.section.asideFirst[cut.leftEdge]
+    feet.besideRight = cut.section.asideFirst[cut.rightEdge] - feet.right
+    for corner in plan.corners {
+        if corner.to == number then feet.radiusLeft = corner.radius
+        if corner.from == number then feet.radiusRight = corner.radius
+    }
+    lines.grid = splitterNose(cut.track, arm.cut, feet, .(plan.middle.x, plan.middle.z), plan.round.radius,
+        section.asideFirst, section.asideLast)
+    fin last = lines.grid.stations - 1
+    if last < 1 then return take lines
+    for station: Int in 0..last then for line: Int in 0..<section.points
+        then lines.heights.add(plan.level(lines.grid.at(station, line)) +
+            section.height(line, lines.grid.parts[station], 0.0))
+    for line: Int in 0..<section.points {
+        lines.end(0, 1, line, nearestPoint(cut, lines.at(0, line)))
+        lines.end(last, -1, line, nearestPoint(cut, lines.at(last, line)))
+    }
+    lines.tidy()
+    lines.goOver(plan, endOff(plan, arm), endOff(plan, arm))
+    return take lines
+}
+
+/** The end of a median: from its left side around to its right one. */
+func noseOf(plan: JunctionPlan&, arm: JunctionArm&, cut: ArmCut&, raised: RaisedStrips): RaisedLines {
+    fin leftFoot = cut.section.begins[raised.first - 1]
+    fin rightFoot = cut.section.ends[raised.last]
+    fin section = noseSection(arm, raised)
+    fin from = cut.section.asideFirst[leftFoot]
+    fin to = cut.section.asideFirst[rightFoot]
+    fin half = (to - from) * 0.5
+    var deep = min(half, arm.cut * nosePart)
+    // It stays out of a ring.
+    if plan.round.radius > 0.0 then deep = clamp(arm.cut - plan.round.radius - splitterGap, 0.0, deep)
+    fin steps = clamp(ceil(3.141592653589793 / (2.0 * acos(1.0 - min(roundOff / max(half, 0.05), 0.5)))) as Int, 6, 32)
+    var lines: RaisedLines = .(.(section.points), surfaces: section.surfaces.clone(), faces: section.faces.clone())
+    fin right = arm.way.right
+    for i: Int in 0..steps {
+        fin part: Double = (i as Double) / (steps as Double)
+        fin turn = 3.141592653589793 * part
+        lines.grid.parts.add(part)
+        for line: Int in 0..<section.points {
+            fin near = from + section.asideFirst[line]
+            fin far = to - section.asideLast[line]
+            fin aside = (near + far) * 0.5 - (far - near) * 0.5 * cos(turn)
+            fin into = max(deep - section.aside(line, part), 0.0) * sin(turn)
+            fin place = arm.place.plus(right, aside).plus(arm.way, -into)
+            lines.grid.places.add(place)
+            lines.heights.add(plan.level(place) + section.height(line, part, 0.0))
+        }
+    }
+    for line: Int in 0..<section.points {
+        lines.put(0, line, nearestPoint(cut, lines.at(0, line)))
+        lines.put(steps, line, nearestPoint(cut, lines.at(steps, line)))
+    }
+    lines.tidy()
+    lines.goOver(plan)
+    return take lines
+}
+
+/** The point of the end of a street that [at] is meant to be. */
+func nearestPoint(cut: ArmCut&, at: Vec3&): Vec3 {
+    var best = 0
+    var nearest: Double = 1.0e30
+    for i: Int in 0..<cut.points.size {
+        // By where it is; how high it is only tells apart what is right above another one.
+        fin off = absValue(cut.points[i].x - at.x) + absValue(cut.points[i].z - at.z) +
+            absValue(cut.points[i].y - at.y) * 0.001
+        if off >= nearest then continue
+        nearest = off
+        best = i
+    }
+    return cut.points[best].clone()
+}
+
+/** What runs beside [corner], with its heights. */
+func linesOf(plan: JunctionPlan&, corner: CornerShape, a: ArmCut&, b: ArmCut&): RaisedLines {
+    fin one = plan.arms[corner.from].&
+    fin other = plan.arms[corner.to].&
+    fin section = borderSection(borderStrips(one.strips), borderStrips(turnedStrips(other.strips)))
+    fin border: CornerBorder = .(a.section.asideFirst[a.rightEdge], b.section.asideFirst[b.leftEdge],
+        section.asideFirst.clone(), section.asideLast.clone())
+    var lines: RaisedLines = .(cornerLines(a.track, one.cut, b.track, other.cut, corner, border),
+        surfaces: section.surfaces.clone(), faces: section.faces.clone())
+    fin last = lines.grid.stations - 1
+    for station: Int in 0..last then for line: Int in 0..<section.points
+        then lines.heights.add(plan.level(lines.grid.at(station, line)) +
+            section.height(line, lines.grid.parts[station], 0.0))
+    for line: Int in 0..<section.points {
+        lines.end(0, 1, line, nearestPoint(a, lines.at(0, line)))
+        lines.end(last, -1, line, nearestPoint(b, lines.at(last, line)))
+    }
+    lines.tidy()
+    if plan.round.radius > 0.0 then lines.goOver(plan, endOff(plan, one), endOff(plan, other)) else lines.goOver(plan)
+    return take lines
+}
+
+/**
+ * Lays the median that goes through the node, and answers with what is around the middle on either side of it: first on
+ * the right of the first arm that has it, as seen from the node.
+ */
+func besideThrough(skin: JunctionSkin!, plan: JunctionPlan&, cuts: Array<ArmCut>&,
+    outline: RaisedOutline&): Array<RaisedOutline> {
+    // The first one is that which comes first in the outline.
+    var turned = false
+    for i in plan.around {
+        if i == plan.through[0] then break
+        if i == plan.through[1] then turned = true
+    }
+    fin first = plan.through[if turned then 1 else 0]
+    fin last = plan.through[if turned then 0 else 1]
+    fin lines = throughLines(plan, first, last, cuts)
+    skin.cover(lines)
+    fin stations = lines.grid.stations
+    var right: RaisedOutline = .()
+    for i: Int in skin.gaps[0]..<skin.gaps[1] {
+        right.places.add(outline.places[i])
+        right.heights.add(outline.heights[i])
+    }
+    for back: Int in 2..<stations then right.add(lines.at(stations - back, lines.grid.lines - 1))
+    right.close()
+    var left: RaisedOutline = .()
+    for i: Int in 0..<outline.places.size {
+        fin k = (skin.gaps[1] + i) % outline.places.size
+        if k == skin.gaps[0] then break
+        left.places.add(outline.places[k])
+        left.heights.add(outline.heights[k])
+    }
+    for station: Int in 1..<stations - 1 then left.add(lines.at(station, 0))
+    left.close()
+    return if turned then [left.clone(), right.clone()] else [right.clone(), left.clone()]
+}
+
+/** The median of arm [first] that goes on through the node as that of arm [last], from its left foot to its right. */
+func throughLines(plan: JunctionPlan&, first: Int, last: Int, cuts: Array<ArmCut>&): RaisedLines {
+    fin one = plan.arms[first].&
+    fin other = plan.arms[last].&
+    fin a = cuts[first].&
+    fin b = cuts[last].&
+    fin raised = raisedStrips(one.strips)[0]
+    fin back = turnedStrips(other.strips)
+    fin on = raisedStrips(back)[0]
+    var section = borderSection(medianStrips(one.strips, raised), medianStrips(back, on))
+    section.keepFirst(section.ends[section.ends.size - 2] + 1)
+    fin fromA = a.section.asideFirst[a.section.begins[raised.first - 1]]
+    fin far = raisedStrips(other.strips)[0]
+    fin fromB = b.section.asideFirst[b.section.ends[far.last]]
+    fin middleA = fromA + section.asideFirst[section.points - 1] * 0.5
+    fin middleB = fromB - section.asideLast[section.points - 1] * 0.5
+    fin start = one.place.plus(one.way.right, middleA)
+    fin end = other.place.plus(other.way.right, middleB)
+    fin pull = start.distanceTo(end) / 3.0
+    fin curve: RoadCurve = .(start, start.plus(one.way, -pull), end.plus(other.way, -pull), end)
+    fin stations = max(ceil(start.distanceTo(end) / cornerStep) as Int, 4)
+    var lines: RaisedLines = .(.(section.points), surfaces: section.surfaces.clone(), faces: section.faces.clone())
+    for i: Int in 0..stations {
+        fin part: Double = (i as Double) / (stations as Double)
+        fin left = curve.wayAt(part).right.scaled(-1.0)
+        fin at = curve.pointAt(part)
+        fin half = partly(section.asideFirst[section.points - 1], section.asideLast[section.points - 1], part) * 0.5
+        lines.grid.parts.add(part)
+        for line: Int in 0..<section.points {
+            fin place = at.plus(left, section.aside(line, part) - half)
+            lines.grid.places.add(place)
+            lines.heights.add(plan.level(place) + section.height(line, part, 0.0))
+        }
+    }
+    for line: Int in 0..<section.points {
+        lines.end(0, 1, line, nearestPoint(a, lines.at(0, line)))
+        lines.end(stations, -1, line, nearestPoint(b, lines.at(stations, line)))
+    }
+    lines.tidy()
+    lines.goOver(plan)
+    return take lines
+}
+
+/** The curb of an island, as high as that of [one] street or the [other], and [core] behind it. */
+func islandSection(one: JunctionArm&, other: JunctionArm&, core: RoadSurface): CrossSection {
+    var curb: RoadStrip = .(.Curb, islandCurb, height: 0.0, surface: .Curbstone)
+    for strips in [one.strips.clone(), other.strips.clone()] then for strip in strips
+        then if strip.use == .Curb && strip.height > curb.height then curb = strip.clone()
+    if curb.height == 0.0 then curb.height = islandHeight
+    fin behind: RoadStrip = .(.Median, islandCurb, height: curb.height, surface: core)
+    fin lane: RoadStrip = .(.Lane, 3.0)
+    var section = borderSection([lane.clone(), curb.clone(), behind.clone()], [lane.clone(), curb.clone(),
+        behind.clone()])
+    // Up to where the core begins; that is one surface.
+    section.keepFirst(section.begins[section.begins.size - 2] + 1)
+    return take section
+}
+
+/**
+ * Lays an island whose closed lines are [grid], one for each point of [section], and has [outline] go around it as
+ * well: a hole of the middle begins at each of [holes]. Its [feet] say how high it stands at each place, and within
+ * its curb is a [core] that rises by [bow] more for each metre.
+ */
+func layIsland(skin: JunctionSkin!, outline: RaisedOutline!, holes: Array<Int>!, feet: Array<Double>&,
+    section: CrossSection&, grid: LineGrid&, core: RoadSurface, bow: Double = middleBow) {
+    if grid.stations < 4 then return
+    var lines: RaisedLines = .(grid.clone(), surfaces: section.surfaces.clone(), faces: section.faces.clone())
+    fin last = lines.grid.stations - 1
+    for station: Int in 0..last then for line: Int in 0..<lines.grid.lines
+        then lines.heights.add(feet[station % last] + section.raiseFirst[line])
+    holes.add(outline.places.size)
+    for station: Int in 0..<last {
+        fin foot = lines.at(station, 0)
+        outline.places.add(.(foot.x, foot.z))
+        outline.heights.add(foot.y)
+    }
+    skin.cover(lines)
+    var within: RaisedOutline = .()
+    fin inner = lines.grid.lines - 1
+    for station: Int in 0..<last then within.add(lines.at(station, inner))
+    within.close()
+    skin.fill(within, [0], core, bow)
+}
+
+/** The edge that long cars roll over is so high at a ring, in metres, and so wide. */
+inline fin apronHeight: Double = 0.04
+inline fin apronEdge: Double = 0.2
+
+/** An island in a ring is a mound, so much higher in its middle for each metre from there to its edge, and at most. */
+inline fin ringMound: Double = 0.06
+inline fin highestMound: Double = 0.8
+
+/** What leans outwards by so much more for each metre rises to the height of the mound of [round]. */
+func moundBow(round: RoundShape): Double {
+    fin wide = max(round.inner - (if round.apron < round.inner - apronEdge then round.apron else 0.0), 0.5)
+    return 2.0 * min(wide * ringMound, highestMound) / (wide * wide)
+}
+
+/**
+ * Lays the island in the middle of a roundabout: first an apron that long cars roll over, and within that a curb with
+ * grass behind it. All of a small one is an apron, a bump that anybody can drive over who has to.
+ */
+func layRing(skin: JunctionSkin!, plan: JunctionPlan&, outline: RaisedOutline!, holes: Array<Int>!) {
+    fin lane: RoadStrip = .(.Lane, 3.0)
+    var strips: Array<RoadStrip> = [lane.clone()]
+    fin whole = plan.round.apron >= plan.round.inner - apronEdge
+    fin low: Double = if plan.round.apron > 0.0 then apronHeight else 0.0
+    if low > 0.0 then strips.add(RoadStrip(.Curb, apronEdge, height: low, surface: .Curbstone))
+    if low > 0.0 && !whole
+        then strips.add(RoadStrip(.Shoulder, max(plan.round.apron - apronEdge, 0.1), height: low, surface: .Paving))
+    if !whole then strips.add(RoadStrip(.Curb, islandCurb, height: low + islandHeight, surface: .Curbstone))
+    fin core: RoadSurface = if whole || !plan.round.green then .Paving else .Grass
+    strips.add(RoadStrip(.Median, 1.0, height: if whole then low else low + islandHeight, surface: core))
+    var section = borderSection(strips, strips)
+    section.keepFirst(section.begins[section.begins.size - 2] + 1)
+    fin grid = roundIsland(.(plan.middle.x, plan.middle.z), plan.round.inner, section.asideFirst)
+    // It lies in the plane of the node, so the ring falls to its outer edge and water runs off there.
+    var feet: Array<Double> = []
+    for station: Int in 0..<grid.stations then feet.add(plan.level(grid.at(station, 0)))
+    layIsland(skin, outline, holes, feet, section, grid, core, moundBow(plan.round))
+}
+
+/** Fills what is between the ends of the streets and the corners, but for the islands: see [layIsland]. */
+func fillMiddle(skin: JunctionSkin!, plan: JunctionPlan&, outline: RaisedOutline&, holes: Array<Int>&) {
+    if outline.places.size < 3 then return
+    skin.whole = skin.fill(outline, holes, plan.surface)
+    if skin.whole then return
+    // Something of it lies over itself. From the middle there is always a way to everything around it.
+    fin up: Vec3 = .(0.0, 1.0, 0.0)
+    fin count = if holes.size > 1 then holes[1] else outline.places.size
+    for i: Int in 0..<count {
+        fin k = (i + 1) % count
+        fin a: Vec3 = .(outline.places[i].x, outline.heights[i], outline.places[i].z)
+        fin b: Vec3 = .(outline.places[k].x, outline.heights[k], outline.places[k].z)
+        skin.triangle(plan.surface, .(plan.middle.clone(), up.clone()), .(take b, up.clone()), .(take a, up.clone()))
+    }
+}
+
+/** Fills what is between the outline and its holes with [surface]; not whole where it runs over itself. */
+func JunctionSkin!.fill(outline: RaisedOutline&, holes: Array<Int>&, surface: RoadSurface,
+    bow: Double = middleBow): Bool {
+    var filled = fillPlan(outline.places, holes, fillSpacing)
+    if !filled.whole then return false
+    filled.raise(outline.heights, bow)
+    fin normals = filled.normals()
+    var points: Array<SkinPoint> = []
+    for i: Int in 0..<filled.places.size then points.add(SkinPoint(.(filled.places[i].x, filled.heights[i],
+        filled.places[i].z), normals[i].clone()))
+    for t: Int in 0..<filled.corners.size / 3 then self.triangle(surface, points[filled.corners[t * 3]].clone(),
+        points[filled.corners[t * 3 + 2]].clone(), points[filled.corners[t * 3 + 1]].clone())
+    return true
+}
+
+exposed test scope {
+    /** That the land is cut under the middle of every triangle of [skin]. */
+    func testUnder(skin: JunctionSkin&, what: String) {
+        for t: Int in 0..<skin.points.size / 3 {
+            fin at = skin.points[t * 3].at.add(skin.points[t * 3 + 1].at).add(skin.points[t * 3 + 2].at)
+                .scale(1.0 / 3.0)
+            var near: Double = 1.0e30
+            for strip in skin.strips {
+                var under: Array<Double> = []
+                addUnder(under, strip, at.z)
+                if under.size > 0 && at.x >= under[0] && at.x <= under[1] then near = 0.0
+                // From the edge of a strip the land may rise by half of what one goes.
+                fin long = sqrt((strip.x1 - strip.x0) * (strip.x1 - strip.x0) + (strip.z1 - strip.z0) *
+                    (strip.z1 - strip.z0))
+                if long < 0.001 then continue
+                fin along = ((at.x - strip.x0) * (strip.x1 - strip.x0) + (at.z - strip.z0) *
+                    (strip.z1 - strip.z0)) / long
+                fin aside = (at.x - strip.x0) * strip.rightX + (at.z - strip.z0) * strip.rightZ
+                near = min(near, max(max(max(-along, along - long), max(-strip.left - aside, aside - strip.right)),
+                    0.0))
+            }
+            // To the outer edge of a border the land comes up.
+            assert near < (if skin.surfaces[t] == .Asphalt then 0.15 else 0.45) panic
+                "${what}: ${near} m from what is cut at ${at.x}, ${at.z}"
+        }
+    }
+
+    /** [arms] at a node 10 m high, as [solveNode] has them meet, with the land rising by [lean]. */
+    func testPlan(arms: Array<RoadArm>&, shape: NodeShape&, lean: PlanPoint = PlanPoint(),
+        round: RoundShape = RoundShape()): JunctionPlan {
+        var plan: JunctionPlan = .(.(0.0, 10.0, 0.0), lean, around: shape.around.clone(),
+            corners: shape.corners.clone(), through: shape.through.clone(), round: round)
+        for i: Int in 0..<arms.size {
+            fin arm = arms[i].&
+            fin there = approachStrips(arm.strips, shape.arms[i].approach)
+            fin at = shape.arms[i].place
+            plan.arms.add(JunctionArm(arm.curve, arm.measure.clone(), shape.arms[i].cut,
+                there.atNode(), there.leftLast, arm.fall, at, shape.arms[i].way, plan.level(at),
+                lean.dot(shape.arms[i].way.right)))
+        }
+        return take plan
+    }
+
+    /** That [skin] is one surface: it has no hole, nothing of it lies twice, and it ends where the land begins. */
+    func testWhole(skin: JunctionSkin&, plan: JunctionPlan&, what: String) {
+        assert skin.whole panic "${what}: the middle runs over itself"
+        var sides: HashMap<Long, Int> = .()
+        var area: Double = 0.0
+        for t: Int in 0..<skin.surfaces.size {
+            fin a = skin.points[t * 3].at.&
+            fin b = skin.points[t * 3 + 1].at.&
+            fin c = skin.points[t * 3 + 2].at.&
+            fin over = ((c.x - a.x) * (b.z - a.z) - (b.x - a.x) * (c.z - a.z)) * 0.5
+            assert over > -0.0005 panic "${what}: turned over by ${over} at ${a.x}, ${a.z}"
+            area += over
+            for k: Int in 0..2 {
+                fin n = skin.points[t * 3 + k].normal.y
+                assert n > 0.05 panic "${what}: a normal of ${n}"
+                fin key = testSide(skin.points[t * 3 + k].at, skin.points[t * 3 + (k + 1) % 3].at)
+                sides.put(key, 1)
+            }
+        }
+        // Its outline: the ends of the streets, and the outer edges of the corners.
+        var ends: HashMap<Long, Int> = .()
+        for i: Int in 0..<skin.edges.size / 2
+            then ends.put(testSide(skin.edges[i * 2], skin.edges[i * 2 + 1]), 1)
+        for arm in plan.arms {
+            fin cut = armCut(arm)
+            for i: Int in 1..<cut.points.size then ends.put(testSide(cut.points[i - 1], cut.points[i]), 1)
+        }
+        for t: Int in 0..<skin.surfaces.size then for k: Int in 0..2 {
+            fin a = skin.points[t * 3 + k].at.&
+            fin b = skin.points[t * 3 + (k + 1) % 3].at.&
+            if nearlyOne(a, b) || sides.containsKey(testSide(b, a)) then continue
+            assert ends.containsKey(testSide(b, a)) || ends.containsKey(testSide(a, b)) panic
+                "${what}: a gap from ${a.x}, ${a.y}, ${a.z} to ${b.x}, ${b.y}, ${b.z}"
+        }
+        var rim: Double = 0.0
+        for i: Int in 0..<skin.rim.size {
+            fin a = skin.rim[i].&
+            fin b = skin.rim[(i + 1) % skin.rim.size].&
+            rim += (a.x * b.z - a.z * b.x) * 0.5
+        }
+        assert absValue(area - rim) < 0.01 panic "${what}: ${area} square metres of ${rim}"
+    }
+
+    func testSide(a: Vec3&, b: Vec3&): Long {
+        var print: Fingerprint = .()
+        for value in [a.x, a.y, a.z, b.x, b.y, b.z] then print.addReal(value)
+        return print.value
+    }
+
+    /** The steepest of what is driven on, in metres for each metre. */
+    func testSteepest(skin: JunctionSkin&): Double {
+        var most: Double = 0.0
+        for t: Int in 0..<skin.surfaces.size {
+            if skin.surfaces[t] != .Asphalt then continue
+            fin a = skin.points[t * 3].at.&
+            fin n = skin.points[t * 3 + 1].at.subtract(a).cross(skin.points[t * 3 + 2].at.subtract(a))
+            if n.y < 0.01 then continue
+            most = max(most, sqrt(n.x * n.x + n.z * n.z) / n.y)
+        }
+        return most
+    }
+
+    /** What streets are tried with: with curbs and without, with a median, a path, and a wide road. */
+    func testKinds(): Array<Array<RoadStrip>> {
+        fin plain: Array<RoadStrip> = [RoadStrip(.Shoulder, 0.8, surface: .Gravel), RoadStrip(.Lane, 3.0, .Backward),
+            RoadStrip(.Lane, 3.0, .Forward), RoadStrip(.Shoulder, 0.8, surface: .Gravel)]
+        fin path: Array<RoadStrip> = [RoadStrip(.Sidewalk, 2.4, .Both, surface: .Gravel)]
+        fin oneWay: Array<RoadStrip> = [RoadStrip(.Curb, 0.15, height: 0.15, surface: .Curbstone),
+            RoadStrip(.Lane, 3.75, .Forward), RoadStrip(.Curb, 0.15, height: 0.15, surface: .Curbstone),
+            RoadStrip(.Sidewalk, 1.6, height: 0.15, surface: .Paving)]
+        return [testStreet().strips.clone(), plain.clone(), testAvenue(), path.clone(), oneWay.clone()]
+    }
+}
+
+test "a crossroads is one surface, with curbs around its corners" {
+    fin street = testStreet()
+    fin arms = [testArm(street, 0.0, 1.0), testArm(street, 1.0, 0.0), testArm(street, 0.0, -1.0),
+        testArm(street, -1.0, 0.0)]
+    fin plan = testPlan(arms, solveNode(arms))
+    fin skin = buildJunction(plan)
+    testWhole(skin, plan, "a crossroads")
+    assert testSteepest(skin) < 0.045 panic "it is ${testSteepest(skin)} steep"
+    // Inside nothing is lower than at the corners, where the water goes.
+    var lowest: Double = 1.0e9
+    var inside: Double = 1.0e9
+    for t: Int in 0..<skin.surfaces.size then for k: Int in 0..2 {
+        fin at = skin.points[t * 3 + k].at.&
+        if skin.surfaces[t] != .Asphalt then continue
+        if absValue(at.x) < 2.0 && absValue(at.z) < 2.0 then inside = min(inside, at.y)
+        lowest = min(lowest, at.y)
+    }
+    assert inside > lowest + 0.015 panic "${inside} m in the middle, ${lowest} at the edge"
+    assert skin.strips.size > 40 panic "${skin.strips.size} strips of land"
+}
+
+test "whatever meets is one surface: every angle, with curbs and without, wide and narrow, on a slope" {
+    fin kinds = testKinds()
+    var built = 0
+    for one: Int in 1..34 then for two: Int in one + 2..34 {
+        fin a: Double = (one as Double) * 0.17453292519943295
+        fin b: Double = (two as Double) * 0.17453292519943295
+        var arms: Array<RoadArm> = []
+        for i: Int in 0..2 {
+            fin turn: Double = if i == 0 then 0.0 else if i == 1 then a else b
+            fin kind = [one + two, two, one * 2 + 1][i] % kinds.size
+            fin type: RoadType = .("Any", strips: kinds[kind].clone())
+            arms.add(testArm(type, cos(turn), sin(turn), 150.0))
+        }
+        fin shape = solveNode(arms)
+        if shape.fault != .None then continue
+        built++
+        fin plan = testPlan(arms, shape, .(0.05, -0.03))
+        fin skin = buildJunction(plan)
+        testWhole(skin, plan, "0, ${one * 10} and ${two * 10} degrees")
+        testUnder(skin, "0, ${one * 10} and ${two * 10} degrees")
+        // A path to the edge of an avenue is the steepest: that edge is lowest.
+        assert testSteepest(skin) < 0.17 panic "${one * 10}, ${two * 10}: ${testSteepest(skin)} steep"
+    }
+    assert built > 400 panic "only ${built} could be built"
+}
+
+test "a lane round a corner has an island beside it, a median goes on through a node, and both leave one surface" {
+    fin kinds = testKinds()
+    var islands = 0
+    var medians = 0
+    for one: Int in 5..15 then for two: Int in one + 5..31 {
+        // From the first arm to the last one the avenue goes on, straight or in a bend.
+        fin bend: Double = (((one + two) % 7 - 3) as Double) * 0.1
+        var arms: Array<RoadArm> = []
+        for i: Int in 0..3 {
+            fin turn: Double = if i == 0 then 0.0 else if i == 1 then (one as Double) * 0.17453292519943295
+                else if i == 2 then 3.141592653589793 + bend else (two as Double) * 0.17453292519943295
+            if i == 3 && absValue(turn - 3.141592653589793 - bend) < 0.6 then continue
+            fin kind = [2, one % kinds.size, 2, two % kinds.size][i]
+            fin type: RoadType = .("Any", strips: kinds[kind].clone())
+            arms.add(testArm(type, cos(turn), sin(turn), 150.0))
+        }
+        fin what = "${one * 10} and ${two * 10} degrees"
+        var wishes: NodeWishes = .(through: if two % 2 == 0 then [0, 2] else [])
+        for from: Int in 0..<arms.size then wishes.corners.add(CornerWish(from, (from + 1) % arms.size, slip: 4.5))
+        fin shape = solveNode(arms, wishes)
+        if shape.fault != .None then continue
+        fin plan = testPlan(arms, shape, .(0.02, -0.01))
+        fin skin = buildJunction(plan)
+        testWhole(skin, plan, what)
+        testUnder(skin, what)
+        for corner in shape.corners then if corner.slip > 0.0 then islands++
+        if two % 2 == 0 {
+            assert shape.through.size == 2 panic "${what}: the median is open"
+            medians++
+        }
+    }
+    assert islands > 150 && medians > 60 panic "only ${islands} islands and ${medians} medians"
+}
+
+test "a roundabout is one surface: a bump or an island, any number of streets, with splitters, on a slope" {
+    fin kinds = testKinds()
+    fin sizes: Array<Double> = [-1.0, 9.0, 13.0, 18.0, 27.0]
+    var made = 0
+    var splitters = 0
+    var bumps = 0
+    for number: Int in 0..<150 {
+        fin count = 1 + number % 6
+        var arms: Array<RoadArm> = []
+        var turn: Double = (number as Double) * 0.37
+        for i: Int in 0..<count {
+            fin type: RoadType = .("Any", strips: kinds[(number * 5 + i * 3) % kinds.size].clone())
+            arms.add(testArm(type, cos(turn), sin(turn), 150.0))
+            // Between two of them from a narrow corner to a wide one.
+            turn += 6.283185307179586 / (count as Double) * (0.62 + 0.76 * (((number + i * 7) % 5) as Double) / 4.0)
+        }
+        fin wanted: Roundabout = .(sizes[number % sizes.size], number % 4, green: number % 3 != 0)
+        fin shape = solveRound(arms, .(), wanted)
+        if shape.fault != .None then continue
+        fin what = "number ${number}, ${count} streets, ${shape.round.radius} m"
+        fin plan = testPlan(arms, shape, .(0.02, -0.01), shape.round)
+        fin skin = buildJunction(plan)
+        testWhole(skin, plan, what)
+        testUnder(skin, what)
+        made++
+        var top: Double = -1.0
+        for point in skin.points then if PlanPoint(point.at.x, point.at.z).length < shape.round.inner
+            then top = max(top, point.at.y - plan.level(.(point.at.x, point.at.z)))
+        assert top > apronHeight && top < highestMound + 0.2 panic "${what}: its island is ${top} m high"
+        if shape.round.apron >= shape.round.inner - apronEdge then bumps++
+        for i: Int in 0..<count {
+            fin cut = armCut(plan.arms[i])
+            for raised in raisedStrips(plan.arms[i].strips)
+                then if splitterOf(plan, i, cut, raised).grid.stations > 0 then splitters++
+        }
+    }
+    assert made > 110 && splitters > 200 && bumps > 5 panic "${made} made, ${splitters} splitters, ${bumps} bumps"
+}

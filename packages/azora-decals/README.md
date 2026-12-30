@@ -63,5 +63,5 @@ drawMarks(app, world, drawn)                       // from a RenderOpaque system
 ## What it does not do
 
 - Laid decals lie on paving, not on landscapes or meshes. Use a projected one there.
-- Decals need textures with layers. The Vulkan driver has none yet, and a scene with decals is drawn without them there. The browser has none of this. `mobilePerformance` leaves them out too.
+- Decals need textures with layers. The Vulkan driver has none yet, and a scene with decals is drawn without them there. In the browser laid marks are drawn; projected decals have not been tried there. `mobilePerformance` leaves them out too.
 - A decal has no glow of its own.

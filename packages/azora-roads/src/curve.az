@@ -189,6 +189,23 @@ impl RoadCurve {
     }
 }
 
+/** [value] as a file keeps it: a multiple of a millionth, and then of [part]. */
+func settled(value: Double, part: Double = 0.001): Double {
+    // Rounded twice, a number is the same one after it was written and read.
+    fin fine = nearestWhole(value * 1000000.0) / 1000000.0
+    return nearestWhole(fine / part) / (1.0 / part)
+}
+
+/** [value] without its decimals, also where it is more than an `Int` holds: a place in millionths of a metre is. */
+func nearestWhole(value: Double): Double {
+    fin whole = ((absValue(value) + 0.5) as Long) as Double
+    return if value < 0.0 then -whole else whole
+}
+
+/** A way one metre long, to a millionth. */
+func settledWay(way: PlanPoint): PlanPoint = .(settled(way.x, 0.000001), settled(way.z, 0.000001))
+func settledPlace(at: PlanPoint): PlanPoint = .(settled(at.x), settled(at.z))
+
 /** How far along a curve its parts are. */
 pack CurveMeasure derives Clone {
     /** Metres from the start to every part, evenly spaced from 0 to 1. */
@@ -233,7 +250,10 @@ impl RoadCurve {
         for i: Int in 0..<3 {
             fin pace = self.speedAt(part)
             if pace < 0.0001 then break
-            part = clamp(part + (distance - measure.along[low] - self.lengthOf(from, part)) / pace, from, to)
+            fin next = clamp(part + (distance - measure.along[low] - self.lengthOf(from, part)) / pace, from, to)
+            // Found: another round would say the same.
+            if next == part then break
+            part = next
         }
         return part
     }
@@ -251,7 +271,7 @@ impl CurveMeasure {
     prop &.length: Double = self.along[self.along.size - 1]
 
     /** That of the same curve from its other end. */
-    prop &.turned: CurveMeasure {
+    func &.turned(): CurveMeasure {
         var other: CurveMeasure = .()
         for i: Int in 1..self.along.size then other.along.add(self.length - self.along[self.along.size - i])
         return take other

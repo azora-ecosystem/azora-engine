@@ -1,0 +1,348 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * What a street has more, or less, over its last metres before a node than elsewhere.
+ *
+ * A lane to wait in before one turns, a median that makes room for it, the island before a roundabout, a lane to speed
+ * up on behind a ramp, a curb that is built out where cars park otherwise: all of these are an [Approach], another
+ * section of the same street. It begins where the node ends, is so for [Approach.length] metres, and goes over into the
+ * street as it is within [Approach.taper].
+ *
+ * Everything here sees the street from its node: whoever comes to the node is on the left, whoever leaves on the right
+ * (where one drives on the right), and to the left of those who come is their own right.
+ */
+module engine.roads.approaches
+
+import std.math
+import std.traits::{Copy, Clone}
+import engine.math
+import engine.roads.curve
+import engine.roads.section
+import engine.roads.types
+
+pack Approach derives (Copy, Clone) {
+    /** Lanes more for those who come: beside the middle of the road, and at its edge. */
+    var inner: Int = 0
+    var outer: Int = 0
+    /** Lanes more for those who leave, at the edge. */
+    var leaving: Int = 0
+    /** How wide each of these lanes is, in metres. */
+    var lane: Double = 3.0
+    /** How wide the median is there, without its curbs; below 0 as it is elsewhere. */
+    var median: Double = -1.0
+    /** Whether the sidewalk takes the place of parked cars. */
+    var builtOut: Bool = false
+    /** So many metres before the node it is so, and over so many before that it becomes so. */
+    var length: Double = 0.0
+    var taper: Double = 0.0
+}
+
+/** An approach that has to be shorter than it is meant to be is none if less than this part of it is left. */
+inline fin leastApproach: Double = 0.4
+
+/** How high an island is that no curb of the street tells the height of, in metres. */
+inline fin islandHeight: Double = 0.12
+inline fin islandCurb: Double = 0.15
+
+impl Approach {
+    /** Whether the street is there as it is elsewhere. */
+    prop &.plain: Bool = self.length + self.taper < 0.01 ||
+        (self.inner + self.outer + self.leaving == 0 && self.median < 0.0 && !self.builtOut)
+
+    /** Its numbers in a row, for a file; none for a plain one. */
+    func &.numbers(): Array<Double> = if self.plain then [] else [self.inner as Double, self.outer as Double,
+        self.leaving as Double, self.lane, self.median, if self.builtOut then 1.0 else 0.0, self.length, self.taper]
+}
+
+/** [approach] on a street that has [room] metres for it: shorter, or a plain one where that is no use to anybody. */
+func fittedApproach(approach: Approach, room: Double): Approach {
+    fin long = approach.length + approach.taper
+    if approach.plain || long <= room then return approach
+    if room < long * leastApproach then return .()
+    var fitted = approach
+    fitted.length = settled(approach.length * room / long)
+    fitted.taper = settled(approach.taper * room / long)
+    return fitted
+}
+
+/** What [Approach.numbers] says, from the one at [first] on. */
+func approachFrom(numbers: Array<Double>&, first: Int): Approach {
+    if numbers.size < first + 8 then return .()
+    return .(round(numbers[first]) as Int, round(numbers[first + 1]) as Int, round(numbers[first + 2]) as Int,
+        settled(numbers[first + 3]), settled(numbers[first + 4]), numbers[first + 5] > 0.5,
+        settled(numbers[first + 6]), settled(numbers[first + 7]))
+}
+
+/** A street on its way from what it is ([StripPair.first]) to what it is at its node ([StripPair.last]). */
+pack ApproachStrips derives Clone {
+    var pairs: Array<StripPair> = []
+    /** So many metres are left of the middle of the street in either. */
+    var leftFirst: Double = 0.0
+    var leftLast: Double = 0.0
+}
+
+impl ApproachStrips {
+    /** The strips at the node. */
+    func &.atNode(): Array<RoadStrip> {
+        var strips: Array<RoadStrip> = []
+        for pair in self.pairs then if pair.ends then strips.add(pair.last.clone())
+        return take strips
+    }
+}
+
+/** [pairs] as somebody sees them who comes along the street the other way. */
+func turnedRound(pairs: Array<StripPair>&): Array<StripPair> {
+    var firsts: Array<RoadStrip> = []
+    var lasts: Array<RoadStrip> = []
+    for pair in pairs {
+        if pair.begins then firsts.add(pair.first.clone())
+        if pair.ends then lasts.add(pair.last.clone())
+    }
+    // Lines go with whole rows of strips: one is on the other border then.
+    fin before = turnedStrips(firsts)
+    fin after = turnedStrips(lasts)
+    var turned: Array<StripPair> = []
+    var i = 0
+    var k = 0
+    for back: Int in 1..pairs.size {
+        fin pair = pairs[pairs.size - back].&
+        fin one = if pair.begins then before[i].clone() else after[k].clone()
+        fin other = if pair.ends then after[k].clone() else before[i].clone()
+        turned.add(StripPair(one.clone(), other.clone(), pair.begins, pair.ends))
+        if pair.begins then i++
+        if pair.ends then k++
+    }
+    levelMissing(turned)
+    return take turned
+}
+
+/** [pairs] from their end to their beginning, in the same order of strips. */
+func turnedAbout(pairs: Array<StripPair>&): Array<StripPair> {
+    var turned: Array<StripPair> = []
+    for pair in pairs then turned.add(StripPair(pair.last.clone(), pair.first.clone(), pair.ends, pair.begins))
+    return take turned
+}
+
+/** The last strip of [pairs] that [way] is driven on; -1 for none. With [first] the first one. */
+func drivenStrip(pairs: Array<StripPair>&, way: StripWay, first: Bool): Int {
+    var found = -1
+    for i: Int in 0..<pairs.size then if pairs[i].last.use == .Lane && pairs[i].last.way == way {
+        if first then return i
+        found = i
+    }
+    return found
+}
+
+/** [strips], seen from the node, with [approach]. */
+func approachStrips(strips: Array<RoadStrip>&, approach: Approach): ApproachStrips {
+    var made: ApproachStrips = .(leftFirst: widthOf(strips) * 0.5, leftLast: widthOf(strips) * 0.5)
+    for strip in strips then made.pairs.add(StripPair(strip.clone(), strip.clone()))
+    if approach.plain then return take made
+    if approach.builtOut then made.buildOut()
+    var grown: Double = 0.0
+    if approach.median >= 0.0 then grown = made.setMedian(approach.median)
+    if approach.inner > 0 {
+        fin at = drivenStrip(made.pairs, .Backward, false)
+        if at >= 0 {
+            made.addLanes(at + 1, at, approach.inner, approach.lane, .Backward, false, .Solid)
+            grown += approach.lane * (approach.inner as Double)
+        }
+    }
+    // What the middle takes or gives is that of both sides: so whoever goes straight on finds the lane ahead in line
+    // where the street across the node has the same.
+    made.leftLast += grown * 0.5
+    if approach.outer > 0 {
+        fin at = drivenStrip(made.pairs, .Backward, true)
+        if at >= 0 {
+            made.addLanes(at, at, approach.outer, approach.lane, .Backward, true, .Dashed)
+            made.leftLast += approach.lane * (approach.outer as Double)
+        }
+    }
+    if approach.leaving > 0 {
+        fin at = drivenStrip(made.pairs, .Forward, false)
+        if at >= 0 then made.addLanes(at + 1, at, approach.leaving, approach.lane, .Forward, false, .Dashed)
+    }
+    levelMissing(made.pairs)
+    return take made
+}
+
+/** [strip] with the line that [like] has on its right. */
+func lined(strip: RoadStrip&, like: RoadStrip&): RoadStrip {
+    var made = strip.clone()
+    made.line = like.line
+    made.lineWidth = like.lineWidth
+    made.paint = like.paint
+    made.dash = like.dash
+    made.gap = like.gap
+    return take made
+}
+
+impl ApproachStrips {
+    /**
+     * Puts [count] lanes in at [at] that are like the one at [like]; [before] that one, or after it. Between them is a
+     * line: solid where one waits, and dashed where one changes over from the one to the other.
+     */
+    func !.addLanes(at: Int, like: Int, count: Int, width: Double, way: StripWay, before: Bool, line: RoadLine) {
+        fin between = self.lineBetween(line)
+        for i: Int in 0..<count {
+            var lane = self.pairs[if before then like + i else like].last.clone()
+            lane.width = width
+            lane.way = way
+            if before then lane = lined(lane, between)
+            else {
+                // The new one has the line that was on the border, and between the two is one more.
+                self.pairs[like].last = lined(self.pairs[like].last, between)
+            }
+            self.pairs.insert(at, StripPair(lane.clone(), lane.clone(), begins: false))
+        }
+    }
+
+    /** A strip with such a [line] as the street has one; with one of its own measures if it has none. */
+    func &.lineBetween(line: RoadLine): RoadStrip {
+        for i: Int in 0..<self.pairs.size - 1 {
+            fin here = self.pairs[i].&
+            fin next = self.pairs[i + 1].&
+            if !here.begins || here.first.line != line then continue
+            // Dashes between lanes that go one way; those in the middle of a road may have measures of their own.
+            if line != .Dashed || (next.begins && next.first.use == .Lane && next.first.way == here.first.way)
+                then return here.first.clone()
+        }
+        return RoadStrip(.Lane, line: line)
+    }
+
+    /** Has the median between the two directions be [width] wide, or makes one; by how much the road is wider. */
+    func !.setMedian(width: Double): Double {
+        fin comes = drivenStrip(self.pairs, .Backward, false)
+        fin goes = drivenStrip(self.pairs, .Forward, true)
+        if comes < 0 || goes < 0 || goes <= comes then return 0.0
+        var core = -1
+        for i: Int in comes + 1..<goes then if self.pairs[i].last.use == .Median then core = i
+        if core >= 0 {
+            fin before = self.pairs[core].last.width
+            self.pairs[core].last.width = max(width, narrowestStrip)
+            return self.pairs[core].last.width - before
+        }
+        if goes != comes + 1 || width < narrowestStrip then return 0.0
+        var height = islandHeight
+        for pair in self.pairs then if pair.first.use == .Curb then height = pair.first.height
+        // The line in the middle ends where the island begins.
+        self.pairs[comes].first.line = .None
+        self.pairs[comes].last.line = .None
+        fin curb: RoadStrip = .(.Curb, islandCurb, height: height, surface: .Curbstone)
+        fin middle: RoadStrip = .(.Median, width, height: height, surface: .Paving)
+        self.pairs.insert(goes, StripPair(curb.clone(), curb.clone(), begins: false))
+        self.pairs.insert(goes, StripPair(middle.clone(), middle.clone(), begins: false))
+        self.pairs.insert(goes, StripPair(curb.clone(), curb.clone(), begins: false))
+        return width + islandCurb * 2.0
+    }
+
+    /** Gives the room of parked cars at the edges to the sidewalk behind them. */
+    func !.buildOut() {
+        for side: Int in 0..1 {
+            fin step = if side == 0 then 1 else -1
+            var walk = -1
+            var i = if side == 0 then 0 else self.pairs.size - 1
+            while i >= 0 && i < self.pairs.size && self.pairs[i].last.use != .Lane && self.pairs[i].last.use != .Bike {
+                if self.pairs[i].last.use == .Sidewalk || self.pairs[i].last.use == .Verge then walk = i
+                if self.pairs[i].last.use == .Parking && walk >= 0 && self.pairs[i].ends {
+                    self.pairs[walk].last.width += self.pairs[i].last.width
+                    self.pairs[i].ends = false
+                }
+                i += step
+            }
+        }
+    }
+}
+
+exposed test scope {
+    /** The types that the tests are about: two lanes each way around a median, and parked cars at the edges. */
+    func testAvenue(): Array<RoadStrip> {
+        fin curb: RoadStrip = .(.Curb, 0.15, height: 0.15, surface: .Curbstone)
+        fin walk: RoadStrip = .(.Sidewalk, 2.0, height: 0.15, surface: .Paving)
+        return [walk.clone(), curb.clone(), RoadStrip(.Parking, 2.2), RoadStrip(.Lane, 3.25, .Backward, line: .Dashed),
+            RoadStrip(.Lane, 3.25, .Backward), curb.clone(), RoadStrip(.Median, 4.0, height: 0.15, surface: .Grass),
+            curb.clone(), RoadStrip(.Lane, 3.25, .Forward, line: .Dashed), RoadStrip(.Lane, 3.25, .Forward),
+            RoadStrip(.Parking, 2.2), curb.clone(), walk.clone()]
+    }
+
+    func testCount(strips: Array<RoadStrip>&, use: StripUse, way: StripWay): Int {
+        var count = 0
+        for strip in strips then if strip.use == use && strip.way == way then count++
+        return count
+    }
+
+    func testApproach(strips: Array<RoadStrip>&, approach: Approach): CrossSection {
+        fin made = approachStrips(strips, approach)
+        fin section = sectionOf(made.pairs, 0.02, 0.02, made.leftFirst, made.leftLast)
+        testInOrder(section)
+        testSameEnd(section, crossSection(strips, 0.02), false)
+        testSameEnd(section, crossSection(made.atNode(), 0.02, made.leftLast), true)
+        return section
+    }
+}
+
+test "a lane to turn left takes its room from the median, and moves nobody else" {
+    fin avenue = testAvenue()
+    fin approach: Approach = .(1, lane: 3.0, median: 1.0, length: 30.0, taper: 20.0)
+    fin made = approachStrips(avenue, approach)
+    assert testCount(made.atNode(), .Lane, .Backward) == 3 && testCount(made.atNode(), .Lane, .Forward) == 2 panic
+        "one lane more for those who come"
+    assert absValue(widthOf(made.atNode()) - widthOf(avenue)) < 0.0001 && made.leftFirst == made.leftLast panic
+        "the median had the room"
+    fin section = testApproach(avenue, approach)
+    assert section.asideFirst[0] == section.asideLast[0] panic "the edges stay where they are"
+    // With no median to take it from the road gets wider on both sides.
+    fin street = testStreet()
+    fin wider = approachStrips(street.strips, .(1, lane: 3.0, length: 30.0, taper: 20.0))
+    assert absValue(wider.leftLast - wider.leftFirst - 1.5) < 0.0001 panic "half of it to the left"
+    testApproach(street.strips, .(1, 1, 1, 3.0, length: 30.0, taper: 20.0))
+}
+
+test "an island parts a street, and a curb is built out before parked cars" {
+    fin street = testStreet()
+    fin made = approachStrips(street.strips, .(median: 1.5, length: 5.0, taper: 15.0))
+    assert raisedStrips(made.atNode()).size == 1 panic "an island between the two lanes"
+    fin parted = testApproach(street.strips, .(median: 1.5, length: 5.0, taper: 15.0))
+    assert crossSection(street.strips, 0.02).lines.size == 1 && parted.lines.size == 0 panic
+        "the line in the middle of the street goes on along the island"
+    fin avenue = testAvenue()
+    fin built = approachStrips(avenue, .(builtOut: true, length: 6.0, taper: 3.0))
+    fin same = absValue(widthOf(built.atNode()) - widthOf(avenue)) < 0.0001
+    assert same && testCount(built.atNode(), .Parking, .None) == 0 panic "nobody parks there, and people have the room"
+    testApproach(avenue, .(builtOut: true, length: 6.0, taper: 3.0))
+}
+
+test "an approach is the same street from either end" {
+    fin avenue = testAvenue()
+    fin approach: Approach = .(1, 0, 1, 3.0, 1.0, false, 30.0, 20.0)
+    fin made = approachStrips(avenue, approach)
+    fin turned = turnedRound(made.pairs)
+    fin section = sectionOf(turned, 0.02, 0.02, widthOf(avenue) - made.leftFirst,
+        widthOf(made.atNode()) - made.leftLast)
+    testInOrder(section)
+    testSameEnd(section, crossSection(turnedStrips(avenue), 0.02), false)
+    testSameEnd(section, crossSection(turnedStrips(made.atNode()), 0.02, widthOf(made.atNode()) - made.leftLast), true)
+}
+
+test "an approach is the same once it was written and read" {
+    fin approach: Approach = .(1, 0, 1, 3.25, 1.5, true, 32.5, 18.0)
+    var numbers: Array<Double> = [7.0]
+    for value in approach.numbers() then numbers.add(value)
+    fin again = approachFrom(numbers, 1)
+    assert again.numbers() == approach.numbers() && Approach().numbers().size == 0 panic "${again.numbers()}"
+    assert approachFrom([1.0], 1).plain panic "nothing is a plain one"
+}

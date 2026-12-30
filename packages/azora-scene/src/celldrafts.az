@@ -78,10 +78,10 @@ func cellText(world: World!, root: String, layer: String, place: CellPlace): Str
         fin at = draftAt(drafts, layer, place)
         if at >= 0 then return drafts.all[at].text
     }
-    return textOf("${root}/${cellFile(layer, place)}")
+    return fileText("${root}/${cellFile(layer, place)}")
 }
 
-func textOf(path: String): String {
+func fileText(path: String): String {
     var file = readFile(path)
     defer { file.release() }
     return if file.ok() then file.text(0, file.size) else ""
@@ -125,7 +125,7 @@ func writeCellPlaces(root: String, folder: String, places: Array<CellPlace>&): B
 /** The layers that tools added to the squares of [folder]. */
 func layersAdded(root: String, folder: String): Array<String> {
     var layers: Array<String> = []
-    for one in split(textOf("${root}/${folder}/${addedLayers}"), ",") then if one != "" then layers.add(one)
+    for one in split(fileText("${root}/${folder}/${addedLayers}"), ",") then if one != "" then layers.add(one)
     return take layers
 }
 
@@ -160,6 +160,7 @@ func saveCellDrafts(world: World!, grid: CellGrid&): Bool {
     for layer in added then list += if list == "" then layer else ",${layer}"
     makeFolders("${grid.root}/${grid.folder}")
     if !writeTextFile("${grid.root}/${grid.folder}/${addedLayers}", list) then return false
+    for layer in layers then if !tellWritten(world, grid, layer) then return false
     for i: Int in 0..<drafts.all.size then drafts.all[i].saved = true
     return true
 }

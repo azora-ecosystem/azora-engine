@@ -1,0 +1,271 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+/**
+ * Changing what is set at an intersection, one thing at a time.
+ *
+ * What says nothing any more is not kept: an intersection where all was put back is one that nobody touched.
+ */
+module engine.roads.settingchanges
+
+import std.string
+import std.traits::Clone
+import engine.roads.armtracks::CornerShape
+import engine.roads.settings
+import engine.roads.solve
+
+/** Whether [setting] leaves everything to the solver. */
+func saysNothing(setting: ArmSetting&): Bool = setting.waiting < 0 && setting.turning < 0 && setting.joining < 0 &&
+    setting.length < 0.0 && setting.taper < 0.0 && setting.median < 0.0 && !setting.builtOut
+
+/** Whether [ban] keeps everybody from going as [link] does. */
+func forbids(ban: LaneLink&, link: LaneLink&): Bool = !ban.allowed && ban.from == link.from && ban.to == link.to &&
+    (ban.fromLane < 0 || ban.fromLane == link.fromLane) && (ban.toLane < 0 || ban.toLane == link.toLane)
+
+impl NodeSettings {
+    /** What is set at the corner between [from] and [to]; what says nothing where nobody set anything. */
+    func &.corner(from: String, to: String): CornerSetting {
+        for one in self.corners then if one.from == from && one.to == to then return one.clone()
+        return .(from, to)
+    }
+
+    /** What is set for the street called [name] here. */
+    func &.arm(name: String): ArmSetting {
+        for one in self.arms then if one.arm == name then return one.clone()
+        return .(name)
+    }
+
+    /** Has [setting] be what is set at its corner. */
+    func !.putCorner(setting: CornerSetting&) {
+        for i: Int in 0..<self.corners.size
+            then if self.corners[i].from == setting.from && self.corners[i].to == setting.to {
+            self.corners.removeAt(i)
+            break
+        }
+        if setting.radius >= 0.0 || setting.slip >= 0.0 then self.corners.add(setting.clone())
+    }
+
+    /** Has [setting] be what is set for its street. */
+    func !.putArm(setting: ArmSetting&) {
+        for i: Int in 0..<self.arms.size then if self.arms[i].arm == setting.arm {
+            self.arms.removeAt(i)
+            break
+        }
+        if !saysNothing(setting) then self.arms.add(setting.clone())
+    }
+
+    /** Has the one lane of [link] lead into the other; [planned] is whether it does by itself. */
+    func !.connect(link: LaneLink&, planned: Bool) {
+        self.forget(link)
+        var kept = false
+        for ban in self.links then if forbids(ban, link) then kept = true
+        if planned && !kept then return
+        var made = link.clone()
+        made.allowed = true
+        self.links.add(take made)
+    }
+
+    /** Has the one lane of [link] not lead into the other any more; [planned] is whether it does by itself. */
+    func !.disconnect(link: LaneLink&, planned: Bool) {
+        self.forget(link)
+        if !planned then return
+        for ban in self.links then if forbids(ban, link) then return
+        var made = link.clone()
+        made.allowed = false
+        self.links.add(take made)
+    }
+
+    /** Takes away what is set for exactly the two lanes of [link]. */
+    func !.forget(link: LaneLink&) {
+        var left: Array<LaneLink> = []
+        for one in self.links
+            then if one.from != link.from || one.fromLane != link.fromLane || one.to != link.to ||
+            one.toLane != link.toLane then left.add(one.clone())
+        self.links = take left
+    }
+
+    /**
+     * Leaves to the solver where lane [lane] of the street [name] leads, which has so many [lanes] that come here; or
+     * all of them, for lane -1.
+     */
+    func !.freeLane(name: String, lane: Int, lanes: Int) {
+        var left: Array<LaneLink> = []
+        for one in self.links {
+            if one.from != name {
+                left.add(one.clone())
+                continue
+            }
+            if lane < 0 || one.fromLane == lane then continue
+            if one.fromLane >= 0 {
+                left.add(one.clone())
+                continue
+            }
+            // It is for every lane, and for every other one from now on.
+            for other: Int in 0..<lanes then if other != lane {
+                var each = one.clone()
+                each.fromLane = other
+                left.add(take each)
+            }
+        }
+        self.links = take left
+    }
+
+    /**
+     * Has the connections of the street [name] go on belonging to their lanes when there are [more] lanes beside the
+     * middle than before, or fewer: those that come here, or with [leaves] those that go. A lane that is gone takes its
+     * connections with it; how many those were.
+     */
+    func !.shiftLanes(name: String, leaves: Bool, more: Int): Int {
+        var left: Array<LaneLink> = []
+        var gone = 0
+        for one in self.links {
+            var link = one.clone()
+            if !leaves && link.from == name && link.fromLane >= 0 {
+                link.fromLane += more
+                if link.fromLane < 0 {
+                    gone++
+                    continue
+                }
+            }
+            if leaves && link.to == name && link.toLane >= 0 {
+                link.toLane += more
+                if link.toLane < 0 {
+                    gone++
+                    continue
+                }
+            }
+            left.add(take link)
+        }
+        self.links = take left
+        return gone
+    }
+}
+
+/**
+ * What [wants] asks for at a node with streets called [names], and [shape] has no room for: in words, for whoever set
+ * it.
+ */
+func unmetIn(wants: NodeWants&, names: Array<String>&, shape: NodeShape&): Array<String> {
+    if shape.fault == .Round then return ["There is no room for the roundabout"]
+    // It has no lanes round its corners, and nobody crosses its middle.
+    if shape.round.radius > 0.0 then return []
+    fin settings = settingsFrom(wants.settings)
+    var refused = 0
+    for corner in settings.corners {
+        fin from = placeIn(names, corner.from)
+        fin to = placeIn(names, corner.to)
+        if corner.slip <= 0.0 || from < 0 || to < 0 then continue
+        var there = false
+        for one in shape.corners then if one.from == from && one.to == to && one.slip > 0.0 then there = true
+        if !there then refused++
+    }
+    var unmet: Array<String> = []
+    if refused == 1 then unmet.add("One corner has no room for a slip lane")
+    if refused > 1 then unmet.add("${refused} corners have no room for a slip lane")
+    var short = 0
+    for one in settings.arms {
+        fin at = placeIn(names, one.arm)
+        if at < 0 || at >= shape.arms.size then continue
+        fin has = shape.arms[at].approach
+        if has.inner < one.waiting || has.outer < one.turning || has.leaving < one.joining then short++
+    }
+    if short == 1 then unmet.add("One street has no room for the lanes that are set")
+    if short > 1 then unmet.add("${short} streets have no room for the lanes that are set")
+    if settings.closed && shape.through.size == 0 then unmet.add("No median can go on through here")
+    return take unmet
+}
+
+test "what is put back leaves nothing" {
+    var settings: NodeSettings = .()
+    settings.putCorner(CornerSetting("a/end", "b/start", 6.0))
+    settings.putCorner(CornerSetting("b/start", "a/end", slip: 4.5))
+    settings.putCorner(CornerSetting("a/end", "b/start", 8.0))
+    settings.putArm(ArmSetting("a/end", 1))
+    settings.putArm(ArmSetting("a/end", 1, length: 40.0))
+    assert settings.corners.size == 2 && settings.corner("a/end", "b/start").radius == 8.0 panic
+        "${settings.corners.size} corners"
+    assert settings.corner("a/end", "c/end").radius < 0.0 && settings.corner("b/start", "a/end").slip == 4.5 panic
+        "each has its own"
+    assert settings.arms.size == 1 && settings.arm("a/end").length == 40.0 panic "${settings.arms.size} streets"
+    settings.putCorner(CornerSetting("a/end", "b/start"))
+    settings.putCorner(CornerSetting("b/start", "a/end"))
+    settings.putArm(ArmSetting("a/end"))
+    assert settings.plain && settingsText(settings) == "" panic settingsText(settings)
+}
+
+test "a connection is set only where it is not there by itself" {
+    var settings: NodeSettings = .()
+    fin link: LaneLink = .("a/end", 0, "b/start", 1)
+    settings.connect(link, true)
+    assert settings.plain panic "it is there by itself"
+    settings.disconnect(link, true)
+    assert settings.links.size == 1 && !settings.links[0].allowed panic "it is forbidden"
+    settings.connect(link, true)
+    assert settings.plain panic "and it is as it was"
+    settings.connect(link, false)
+    assert settings.links.size == 1 && settings.links[0].allowed panic "one that nobody planned"
+    settings.connect(link, false)
+    assert settings.links.size == 1 panic "is there once"
+    settings.disconnect(link, false)
+    assert settings.plain panic "and goes without a trace"
+    // Where nobody may turn off at all, one lane still may if somebody says so.
+    settings.links.add(LaneLink("a/end", -1, "b/start", -1, false))
+    settings.disconnect(link, true)
+    assert settings.links.size == 1 panic "it is forbidden already"
+    settings.connect(link, true)
+    assert settings.links.size == 2 && settings.links[1].allowed panic "one lane may"
+}
+
+test "a lane goes back to the solver alone, and its connections go where it goes" {
+    var settings: NodeSettings = .(links: [LaneLink("a/end", -1, "b/start", -1, false),
+        LaneLink("a/end", 1, "c/start", 0), LaneLink("b/start", 0, "a/end", 1)])
+    settings.freeLane("a/end", 1, 3)
+    var bans = 0
+    for one in settings.links then if one.from == "a/end" && !one.allowed && one.fromLane != 1 then bans++
+    assert bans == 2 && settings.links.size == 3 panic "${bans} of ${settings.links.size} for the other two lanes"
+    // A lane more beside the middle: what was the first is the second.
+    assert settings.shiftLanes("a/end", false, 1) == 0 panic "nothing is lost"
+    assert settings.links[0].fromLane == 1 && settings.links[1].fromLane == 3 && settings.links[2].fromLane == 0 panic
+        "${settings.links[0].fromLane}, ${settings.links[1].fromLane}"
+    assert settings.links[2].toLane == 1 panic "who arrives there is not meant"
+    assert settings.shiftLanes("a/end", false, -2) == 1 && settings.links.size == 2 panic
+        "the one of the lane that is gone goes too"
+    settings.freeLane("a/end", -1, 2)
+    assert settings.links.size == 1 && settings.links[0].from == "b/start" panic "all of the street"
+}
+
+test scope {
+    import engine.roads.approaches::Approach
+}
+
+test "what finds no room is said" {
+    fin names: Array<String> = ["a/end", "b/end", "c/end"]
+    var shape: NodeShape = .(.Patch, corners: [CornerShape(0, 1, slip: 4.5), CornerShape(1, 2), CornerShape(2, 0)])
+    var wants: NodeWants = .()
+    assert unmetIn(wants, names, shape).size == 0 panic "nobody asked for anything"
+    wants.settings = settingsText(NodeSettings([CornerSetting("a/end", "b/end", slip: 4.5)]))
+    assert unmetIn(wants, names, shape).size == 0 panic "it is there"
+    wants.settings = settingsText(NodeSettings([CornerSetting("b/end", "c/end", slip: 4.5),
+        CornerSetting("c/end", "a/end", 9.0), CornerSetting("d/end", "a/end", slip: 4.5)], closed: true))
+    fin unmet = unmetIn(wants, names, shape)
+    assert unmet.size == 2 && startsWith(unmet[0], "One corner") panic "${unmet.size}: a corner and the median"
+    shape.arms = [ArmShape(approach: Approach(1, length: 20.0)), ArmShape(), ArmShape()]
+    wants.settings = settingsText(NodeSettings(arms: [ArmSetting("a/end", 1), ArmSetting("b/end", 0)]))
+    assert unmetIn(wants, names, shape).size == 0 panic "there is one to wait in, and none was meant to be"
+    wants.settings = settingsText(NodeSettings(arms: [ArmSetting("a/end", 2), ArmSetting("b/end", turning: 1)]))
+    assert startsWith(unmetIn(wants, names, shape)[0], "2 streets") panic "neither has what is set for it"
+    shape.fault = .Round
+    assert unmetIn(wants, names, shape).size == 1 panic "of a roundabout that is not there nothing else is said"
+}

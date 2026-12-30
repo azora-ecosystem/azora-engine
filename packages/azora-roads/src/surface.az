@@ -40,9 +40,15 @@ import engine.io
 import engine.math
 import engine.scene.ground
 import engine.roads
+import engine.roads.approaches
 import engine.roads.curve
+import engine.roads.corners::{CornerShape, eased01}
 import engine.roads.deck
+import engine.roads.fill
+import engine.roads.junction
+import engine.roads.junctionland::patchBed
 import engine.roads.network
+import engine.roads.nodelines
 import engine.roads.section
 import engine.roads.solve
 import engine.roads.types
@@ -76,6 +82,8 @@ pack RoadStation derives (Copy, Clone) {
     var part: Double = 0.0
     /** 1 where all steps of its section are gone. */
     var sunk: Double = 0.0
+    /** How much higher it is for each metre to its right. */
+    var tilt: Double = 0.0
     var hold: RoadHold = .Ground
 }
 
@@ -83,7 +91,7 @@ pack RoadStation derives (Copy, Clone) {
 enum PieceKind: Int { Street(0) Bend(1) Patch(2) }
 
 /** Something of the pavement that is built in one go. */
-pack PavedPiece {
+pack PavedPiece derives Clone {
     /** The print of the key of its street or node. */
     var id: Long = 0
     var kind: PieceKind = .Street
@@ -102,6 +110,8 @@ pack PavedPiece {
     var middle: Vec3 = .(0.0, 0.0, 0.0)
     var rim: Array<RimPoint> = []
     var strips: Array<GroundStrip> = []
+    /** Or, where streets meet with corners, all there is to know of that. */
+    var junction: JunctionPlan = .()
     var surface: RoadSurface = .Asphalt
     /** Whether it is held up, with the land below left as it is. */
     var held: Bool = false
@@ -157,7 +167,17 @@ pack StreetLine {
     var high: Double
     /** From its middle to its edge: how far off a stretch is counts there. */
     var half: Double
+    /** So much of it at either end is tilted, seen along it: whole for so many metres, and less and less from there. */
+    var tiltFirst: Double = 0.0
+    var flatFirst: Double = 0.0
+    var tiltLast: Double = 0.0
+    var flatLast: Double = 0.0
+    /** How far something of its section goes aside from its beginning to its end. */
+    var shift: Double = 0.0
 }
+
+/** Over so many metres a street that was tilted at a node lies as others do again. */
+inline fin tiltEase: Double = 20.0
 
 impl StreetLine {
     func &.stationAt(along: Double): RoadStation {
@@ -175,8 +195,21 @@ impl StreetLine {
             y = self.heights.heightAt(along)
         }
         fin right = way.right
-        return .(at.x, y, at.z, right.x, right.z, along - self.from,
+        return .(at.x, y, at.z, right.x, right.z, along - self.from, self.partAt(along), tilt: self.tiltAt(along),
             hold: self.heights.holdAt(along))
+    }
+
+    /** How far the section has gone over there: slowly at first and in the end, so that no edge has a kink. */
+    func &.partAt(along: Double): Double {
+        fin part = (along - self.from) / max(self.to - self.from, 0.001)
+        return if self.shift > 0.0 then eased01(part) else clamp(part, 0.0, 1.0)
+    }
+
+    func &.tiltAt(along: Double): Double {
+        if self.tiltFirst == 0.0 && self.tiltLast == 0.0 then return 0.0
+        fin ease = min(tiltEase, max(self.measure.length - self.flatFirst - self.flatLast, 0.01))
+        return self.tiltFirst * (1.0 - eased01((along - self.flatFirst) / ease)) +
+            self.tiltLast * (1.0 - eased01((self.measure.length - along - self.flatLast) / ease))
     }
 
     /** Adds stations after [a] until and with [b], as many as it takes to be near the curve. */
@@ -191,7 +224,16 @@ impl StreetLine {
                 (a.z + a.rightZ * aside + b.z + b.rightZ * aside) * 0.5
             off = max(off, sqrt(x * x + z * z))
         }
-        fin high = absValue(middle.y - (a.y + b.y) * 0.5)
+        off = max(off, absValue(middle.part - (a.part + b.part) * 0.5) * self.shift)
+        fin twist = max(absValue(middle.tilt - (a.tilt + b.tilt) * 0.5), absValue(b.tilt - a.tilt) * 0.25) * self.half
+        var high = max(absValue(middle.y - (a.y + b.y) * 0.5), twist)
+        // What goes from one even part to another is right between them in its middle, however far off beside that.
+        for side: Int in 0..1 {
+            fin part: Double = if side == 0 then 0.25 else 0.75
+            fin along = self.from + a.along + (b.along - a.along) * part
+            high = max(high, absValue(self.heights.heightAt(along) - (a.y + (b.y - a.y) * part)))
+            off = max(off, absValue(self.partAt(along) - (a.part + (b.part - a.part) * part)) * self.shift)
+        }
         if depth > 0 && (off > stretchAside || high > stretchHigh || a.hold != b.hold) && b.along - a.along > 0.25 {
             self.fill(a, middle, depth - 1, stations)
             self.fill(middle, b, depth - 1, stations)
@@ -221,7 +263,6 @@ impl StreetLine {
         for i: Int in 1..<marks.size then self.fill(stations[stations.size - 1], self.stationAt(marks[i]), 6, stations)
         for i: Int in 0..<stations.size {
             fin along = stations[i].along
-            stations[i].part = along / max(long, 0.001)
             if sunkFirst && along < ramp then stations[i].sunk = 1.0 - along / ramp
             if sunkLast && long - along < ramp then stations[i].sunk = 1.0 - (long - along) / ramp
         }
@@ -238,28 +279,155 @@ func riseAt(heights: RoadHeights&, along: Double): Double {
     return if b - a < 0.001 then 0.0 else (heights.heightAt(b) - heights.heightAt(a)) / (b - a)
 }
 
-/** The street in [segment], of [type], between its nodes. */
-func streetPiece(net: RoadNet&, segment: NetSegment&, type: RoadType&): PavedPiece {
-    var piece: PavedPiece = .(segment.id, .Street, crossSection(type.strips, type.fall))
+/** The parts of a street from its start to its end: what it is like before either node, and between those. */
+enum StreetPart: Int { AtStart(1) FromStart(2) Whole(0) ToEnd(3) AtEnd(4) }
+
+/** The name of a part of street [id]. */
+func partId(id: Long, part: StreetPart): Long {
+    if part == .Whole then return id
+    var print: Fingerprint = .(id)
+    print.addInt(part.value)
+    return print.value
+}
+
+/** Where a part of a street begins and ends along it, and what it is like. */
+pack StreetStretch {
+    var part: StreetPart
+    var from: Double
+    var to: Double
+    var section: CrossSection
+    /** Its strips from left to right along the street, as they are at its beginning and at its end. */
+    var pairs: Array<StripPair>
+    /** So many metres of them are left of the middle there. */
+    var leftFirst: Double
+    var leftLast: Double
+}
+
+/** [strips] as they go on without any change. */
+func samePairs(strips: Array<RoadStrip>&): Array<StripPair> {
+    var pairs: Array<StripPair> = []
+    for strip in strips then pairs.add(StripPair(strip.clone(), strip.clone()))
+    return take pairs
+}
+
+/** The stretches of [segment], of [type], between its nodes; none where it cannot be built. */
+func stretchesOf(segment: NetSegment&, type: RoadType&): Array<StreetStretch> {
+    var stretches: Array<StreetStretch> = []
+    fin from = segment.first.cut
     fin to = segment.length - segment.last.cut
-    if !segment.solved || to - segment.first.cut < 0.05 || type.strips.size == 0 then return take piece
-    fin line: StreetLine = .(segment.curve, segment.measure.clone(), segment.heights.clone(), segment.first.place,
-        segment.first.way, segment.last.place, segment.last.way.scaled(-1.0), segment.first.cut, to,
-        segment.heights.heightAt(segment.first.cut), segment.heights.heightAt(to), type.width * 0.5)
-    piece.stations = line.stations(segment.first.sunk, segment.last.sunk)
-    piece.opens = segment.startNode >= 0 && net.nodes[segment.startNode].arms.size == 1
-    piece.closes = segment.endNode >= 0 && net.nodes[segment.endNode].arms.size == 1
-    fin before = holdBeyond(net, segment, false)
-    fin after = holdBeyond(net, segment, true)
-    if before == .Tunnel && segment.heights.holdAt(0.0) != .Tunnel then piece.before = .(segment.first.place.x,
-        segment.first.place.z, -segment.first.way.x, -segment.first.way.z)
-    if after == .Tunnel && segment.heights.holdAt(segment.length) != .Tunnel then piece.after = .(segment.last.place.x,
-        segment.last.place.z, -segment.last.way.x, -segment.last.way.z)
-    // A bend goes on as this street does, and is closed in its middle if need be.
-    piece.deckOpens = before != .Bridge && !bendsAt(net, segment.startNode)
-    piece.deckCloses = after != .Bridge && !bendsAt(net, segment.endNode)
-    closePiece(piece)
-    return take piece
+    if !segment.solved || to - from < 0.05 || type.strips.size == 0 then return take stretches
+    fin whole = crossSection(type.strips, type.fall)
+    fin start = segment.first.approach
+    fin end = segment.last.approach
+    fin low = from + (if start.plain then 0.0 else start.length + start.taper)
+    fin high = to - (if end.plain then 0.0 else end.length + end.taper)
+    if !start.plain {
+        fin there = approachStrips(type.strips, start)
+        fin strips = there.atNode()
+        if start.length > 0.01 then stretches.add(StreetStretch(.AtStart, from, from + start.length,
+            crossSection(strips, type.fall, there.leftLast), samePairs(strips), there.leftLast, there.leftLast))
+        fin pairs = turnedAbout(there.pairs)
+        stretches.add(StreetStretch(.FromStart, from + start.length, low,
+            sectionOf(pairs, type.fall, type.fall, there.leftLast, there.leftFirst), pairs.clone(), there.leftLast,
+            there.leftFirst))
+    }
+    fin half = type.width * 0.5
+    if high - low > 0.01
+        then stretches.add(StreetStretch(.Whole, low, high, whole.clone(), samePairs(type.strips), half, half))
+    if !end.plain {
+        // Seen from its node it is the other way round.
+        fin there = approachStrips(turnedStrips(type.strips), end)
+        fin strips = turnedStrips(there.atNode())
+        fin wide = widthOf(strips) - there.leftLast
+        fin pairs = turnedRound(there.pairs)
+        stretches.add(StreetStretch(.ToEnd, high, to - end.length,
+            sectionOf(pairs, type.fall, type.fall, type.width - there.leftFirst, wide), pairs.clone(),
+            type.width - there.leftFirst, wide))
+        if end.length > 0.01 then stretches.add(StreetStretch(.AtEnd, to - end.length, to,
+            crossSection(strips, type.fall, wide), samePairs(strips), wide, wide))
+    }
+    return take stretches
+}
+
+/** The street in [segment], of [type], between its nodes, in as many pieces as it has parts. */
+func streetPieces(net: RoadNet&, segment: NetSegment&, type: RoadType&): Array<PavedPiece> {
+    fin stretches = stretchesOf(segment, type)
+    var pieces: Array<PavedPiece> = []
+    for i: Int in 0..<stretches.size {
+        fin stretch = stretches[i].&
+        fin first = i == 0
+        fin last = i == stretches.size - 1
+        fin line = streetLine(segment, type, stretch)
+        var piece: PavedPiece = .(partId(segment.id, stretch.part), .Street, stretch.section.clone())
+        piece.stations = line.stations(first && segment.first.sunk, last && segment.last.sunk)
+        if first {
+            piece.opens = segment.startNode >= 0 && net.nodes[segment.startNode].arms.size == 1
+            fin before = holdBeyond(net, segment, false)
+            if before == .Tunnel && segment.heights.holdAt(0.0) != .Tunnel then piece.before =
+                .(segment.first.place.x, segment.first.place.z, -segment.first.way.x, -segment.first.way.z)
+            // A bend goes on as this street does, and is closed in its middle if need be.
+            piece.deckOpens = before != .Bridge && !bendsAt(net, segment.startNode)
+        }
+        if last {
+            piece.closes = segment.endNode >= 0 && net.nodes[segment.endNode].arms.size == 1
+            fin after = holdBeyond(net, segment, true)
+            if after == .Tunnel && segment.heights.holdAt(segment.length) != .Tunnel then piece.after =
+                .(segment.last.place.x, segment.last.place.z, -segment.last.way.x, -segment.last.way.z)
+            piece.deckCloses = after != .Bridge && !bendsAt(net, segment.endNode)
+        }
+        // Between two parts a bridge ends only if it ends there.
+        if !first then piece.deckOpens = segment.heights.holdAt(stretch.from - 0.5) != .Bridge
+        if !last then piece.deckCloses = segment.heights.holdAt(stretch.to + 0.5) != .Bridge
+        closePiece(piece)
+        pieces.add(take piece)
+    }
+    return take pieces
+}
+
+/** The stations of each of [stretches] of [segment], which are the very ones its pavement has. */
+func stationsAlong(
+    segment: NetSegment&
+    type: RoadType&
+    stretches: Array<StreetStretch>&
+): Array<Array<RoadStation>> {
+    var all: Array<Array<RoadStation>> = []
+    for i: Int in 0..<stretches.size then all.add(streetLine(segment, type, stretches[i]).stations(
+        i == 0 && segment.first.sunk, i == stretches.size - 1 && segment.last.sunk))
+    return take all
+}
+
+/** [stretch] of [segment] as a line. */
+func streetLine(segment: NetSegment&, type: RoadType&, stretch: StreetStretch&): StreetLine {
+    // Where little is left between two nodes, each has it lie as itself for no more than a third.
+    fin third = max(segment.length - segment.first.cut - segment.last.cut, 0.0) / 3.0
+    fin flatFirst = min(segment.first.flat, segment.first.cut + third)
+    fin flatLast = min(segment.last.flat, segment.last.cut + third)
+    var line: StreetLine = .(segment.curve, segment.measure.clone(), segment.heights.clone(), segment.first.place,
+        segment.first.way, segment.last.place, segment.last.way.scaled(-1.0), segment.first.cut,
+        segment.length - segment.last.cut, segment.heights.heightAt(segment.first.cut),
+        segment.heights.heightAt(segment.length - segment.last.cut), type.width * 0.5, segment.first.tilt,
+        flatFirst, -segment.last.tilt, flatLast)
+    // Where it goes over into another part both have the very same station.
+    if stretch.from > line.from {
+        fin at = line.stationAt(stretch.from)
+        line.start = .(at.x, at.z)
+        line.startWay = .(at.rightZ, -at.rightX)
+        line.low = at.y
+    }
+    if stretch.to < line.to {
+        fin at = line.stationAt(stretch.to)
+        line.end = .(at.x, at.z)
+        line.endWay = .(at.rightZ, -at.rightX)
+        line.high = at.y
+    }
+    line.from = stretch.from
+    line.to = stretch.to
+    fin section = stretch.section.&
+    for i: Int in 0..<section.points {
+        line.half = max(line.half, max(absValue(section.asideFirst[i]), absValue(section.asideLast[i])))
+        line.shift = max(line.shift, absValue(section.asideLast[i] - section.asideFirst[i]))
+    }
+    return take line
 }
 
 /** What holds up that which comes after an end of [segment]: the ground, where nothing comes after it. */
@@ -291,9 +459,16 @@ func isHeld(net: RoadNet&, node: NetNode&): Bool {
 
 /** An arm of a node as its bend or patch meets it. */
 pack ArmEnd {
+    /** The street from the node on, and how much of it the node takes. */
+    var curve: RoadCurve
+    var measure: CurveMeasure
+    var cut: Double
+    /** Its strips where it ends, seen from the node, and how much of them is left of its middle. */
     var strips: Array<RoadStrip>
+    var left: Double
     var fall: Double
     var half: Double
+    var tilt: Double
     var place: PlanPoint
     /** Away from the node. */
     var way: PlanPoint
@@ -313,9 +488,12 @@ func armEnds(net: RoadNet&, node: NetNode&, types: RoadTypes&): Array<ArmEnd> {
         fin end = segment.endAt(arm.last)
         fin along = if arm.last then segment.length - end.cut else end.cut
         fin rise = riseAt(segment.heights, along)
-        ends.add(ArmEnd(if arm.last then turnedStrips(type.strips) else type.strips.clone(), type.fall,
-            type.width * 0.5, end.place, end.way, segment.heights.heightAt(along), if arm.last then -rise else rise,
-            segment.heights.holdAt(along)))
+        fin there = approachStrips(if arm.last then turnedStrips(type.strips) else type.strips.clone(), end.approach)
+        ends.add(ArmEnd(if arm.last then segment.curve.turned else segment.curve.clone(),
+            if arm.last then segment.measure.turned() else segment.measure.clone(), end.cut, there.atNode(),
+            there.leftLast,
+            type.fall, type.width * 0.5, end.tilt, end.place, end.way, segment.heights.heightAt(along),
+            if arm.last then -rise else rise, segment.heights.holdAt(along)))
     }
     return take ends
 }
@@ -329,7 +507,8 @@ func nodePiece(net: RoadNet&, node: NetNode&, types: RoadTypes&): PavedPiece {
     if node.shape.fill == .Bend then bendPiece(piece, ends[0], ends[1])
     else {
         piece.held = isHeld(net, node)
-        patchPiece(piece, node, ends)
+        if node.shape.corners.size > 0 then junctionPiece(piece, node, ends)
+        else patchPiece(piece, node, ends)
     }
     closePiece(piece)
     return take piece
@@ -356,6 +535,24 @@ func bendPiece(piece: PavedPiece!, first: ArmEnd&, last: ArmEnd&) {
         line.heights.holds.add(if t < 0.5 then first.hold else last.hold)
     }
     piece.stations = line.stations(false, false)
+}
+
+/** The pavement of a node that has its corners. */
+func junctionPiece(piece: PavedPiece!, node: NetNode&, ends: Array<ArmEnd>&) {
+    piece.kind = .Patch
+    piece.middle = node.place.clone()
+    var plan: JunctionPlan = .(node.place.clone(), node.shape.lean, around: node.shape.around.clone(),
+        corners: node.shape.corners.clone(), through: node.shape.through.clone(), round: node.shape.round,
+        held: piece.held)
+    var widest: Double = 0.0
+    for end in ends {
+        plan.arms.add(JunctionArm(end.curve.clone(), end.measure.clone(), end.cut, end.strips.clone(), end.left,
+            end.fall, end.place, end.way, end.height, end.tilt))
+        if end.half <= widest then continue
+        widest = end.half
+        for strip in end.strips then if strip.use == .Lane then plan.surface = strip.surface
+    }
+    piece.junction = take plan
 }
 
 /** How far a patch reaches down where streets leave more than half of its rim to the land. */
@@ -419,7 +616,8 @@ func closePiece(piece: PavedPiece!) {
     print.addInt(piece.kind.value)
     for i: Int in 0..<piece.stations.size {
         fin at = piece.stations[i]
-        for value in [at.x, at.y, at.z, at.rightX, at.rightZ, at.along, at.sunk, at.part] then print.addReal(value)
+        for value in [at.x, at.y, at.z, at.rightX, at.rightZ, at.along, at.sunk, at.part, at.tilt]
+            then print.addReal(value)
         print.addInt(at.hold.value)
         if i > 0 then addTile(piece.tiles, stretchTile(piece.stations[i - 1], at))
     }
@@ -437,9 +635,40 @@ func closePiece(piece: PavedPiece!) {
         for point in piece.rim then for value in [point.x, point.y, point.z, point.leanX, point.leanZ]
             then print.addReal(value)
         // A patch is one thing, however far it reaches.
-        if piece.rim.size > 2 then addTile(piece.tiles, tileKey(piece.middle.x, piece.middle.z))
+        print.add(junctionPrint(piece.junction))
+        if piece.rim.size > 2 || piece.junction.arms.size > 0
+            then addTile(piece.tiles, tileKey(piece.middle.x, piece.middle.z))
     }
     piece.print = print.value
+}
+
+func junctionPrint(plan: JunctionPlan&): Long {
+    var print: Fingerprint = .()
+    for value in [plan.middle.x, plan.middle.y, plan.middle.z, plan.lean.x, plan.lean.z] then print.addReal(value)
+    print.addInt(plan.surface.value)
+    print.addBool(plan.held)
+    for arm in plan.arms {
+        for at in [arm.curve.start, arm.curve.first, arm.curve.second, arm.curve.end, arm.place, arm.way] {
+            print.addReal(at.x)
+            print.addReal(at.z)
+        }
+        for value in [arm.cut, arm.left, arm.fall, arm.height, arm.tilt] then print.addReal(value)
+        print.addInt(arm.strips.size)
+        for strip in arm.strips then addStrip(print, strip)
+    }
+    for i in plan.around then print.addInt(i)
+    for i in plan.through then print.addInt(i)
+    for value in [plan.round.radius, plan.round.width, plan.round.apron] then print.addReal(value)
+    print.addInt(plan.round.lanes)
+    print.addBool(plan.round.green)
+    for corner in plan.corners {
+        print.addInt(corner.from)
+        print.addInt(corner.to)
+        print.addInt(corner.kind.value)
+        print.addReal(corner.radius)
+        print.addReal(corner.slip)
+    }
+    return print.value
 }
 
 func stretchTile(a: RoadStation, b: RoadStation): Long = tileKey((a.x + b.x) * 0.5, (a.z + b.z) * 0.5)
@@ -524,12 +753,6 @@ func boxTile(tile: BuiltTile!) {
     tile.high = .(high[0], high[1], high[2])
 }
 
-/** A corner of the pavement. */
-pack SkinPoint derives Clone {
-    var at: Vec3
-    var normal: Vec3
-}
-
 /** Builds square [key] of [pieces]; it comes out the same whatever order they are in. */
 func buildTile(key: Long, pieces: Array<SyncShared<PavedPiece>>&): BuiltTile {
     var tile: BuiltTile = .(key)
@@ -594,7 +817,7 @@ func headingAt(piece: PavedPiece&, k: Int): Vec3 {
 func skinAt(piece: PavedPiece&, k: Int, i: Int): Vec3 {
     fin here = piece.stations[k]
     fin aside = piece.section.aside(i, here.part)
-    return .(here.x + here.rightX * aside, here.y + piece.section.height(i, here.part, here.sunk),
+    return .(here.x + here.rightX * aside, here.y + piece.section.height(i, here.part, here.sunk) + here.tilt * aside,
         here.z + here.rightZ * aside)
 }
 
@@ -602,7 +825,8 @@ func skinAt(piece: PavedPiece&, k: Int, i: Int): Vec3 {
 func skinNormal(piece: PavedPiece&, k: Int, i: Int): Vec3 {
     fin here = piece.stations[k]
     fin wide = piece.section.aside(i + 1, here.part) - piece.section.aside(i, here.part)
-    fin rise = piece.section.height(i + 1, here.part, here.sunk) - piece.section.height(i, here.part, here.sunk)
+    fin rise = piece.section.height(i + 1, here.part, here.sunk) - piece.section.height(i, here.part, here.sunk) +
+        here.tilt * wide
     if absValue(wide) + absValue(rise) < 0.000001 then return .(0.0, 1.0, 0.0)
     fin across: Vec3 = .(here.rightX * wide, rise, here.rightZ * wide)
     fin up = across.cross(headingAt(piece, k))
@@ -620,8 +844,8 @@ func buildStretch(tile: BuiltTile!, piece: PavedPiece&, k: Int) {
         fin d = skinAt(piece, k, i)
         fin near = skinNormal(piece, k - 1, i)
         fin far = skinNormal(piece, k, i)
-        pave(tile, surface, .(a.clone(), near.clone()), .(b.clone(), near.clone()), .(c.clone(), far.clone()))
-        pave(tile, surface, .(a.clone(), near.clone()), .(c.clone(), far.clone()), .(d.clone(), far.clone()))
+        paveBetween(tile, surface, a, near, b, near, c, far)
+        paveBetween(tile, surface, a, near, c, far, d, far)
     }
     fin from = piece.stations[k - 1]
     fin to = piece.stations[k]
@@ -638,15 +862,20 @@ func buildStretch(tile: BuiltTile!, piece: PavedPiece&, k: Int) {
 }
 
 /** A triangle of the pavement: drawn, and driven on. */
-func pave(tile: BuiltTile!, surface: RoadSurface, a: SkinPoint, b: SkinPoint, c: SkinPoint) {
-    fin u = b.at.subtract(a.at)
-    fin v = c.at.subtract(a.at)
+func pave(tile: BuiltTile!, surface: RoadSurface, a: SkinPoint&, b: SkinPoint&, c: SkinPoint&) {
+    paveBetween(tile, surface, a.at, a.normal, b.at, b.normal, c.at, c.normal)
+}
+
+/** [pave] with the three corners and what each of them faces. */
+func paveBetween(tile: BuiltTile!, surface: RoadSurface, a: Vec3&, upA: Vec3&, b: Vec3&, upB: Vec3&, c: Vec3&,
+    upC: Vec3&) {
     // Where a strip has no width there is nothing; and nothing is stood on from the side.
-    fin flat = u.z * v.x - u.x * v.z
-    if flat < 0.000001 then return
-    for corner in [a.clone(), b.clone(), c.clone()] then tile.meshes[surface.value].add(corner.at, corner.normal)
-    tile.sheet.triangles.add(.(a.at.x, a.at.y, a.at.z, b.at.x, b.at.y, b.at.z, c.at.x, c.at.y, c.at.z, 0,
-        surfaceGrip(surface)))
+    if (b.z - a.z) * (c.x - a.x) - (b.x - a.x) * (c.z - a.z) < 0.000000001 then return
+    let mesh: PavedMesh! = tile.meshes[surface.value]
+    mesh.add(a, upA)
+    mesh.add(b, upB)
+    mesh.add(c, upC)
+    tile.sheet.triangles.add(.(a.x, a.y, a.z, b.x, b.y, b.z, c.x, c.y, c.z, 0, surfaceGrip(surface)))
     tile.sheet.greens.add(surface == .Grass)
 }
 
@@ -719,7 +948,8 @@ func layBed(tile: BuiltTile!, piece: PavedPiece&, k: Int) {
     fin tunnel = a.hold == .Tunnel && b.hold == .Tunnel
     fin decked = a.hold == .Bridge && b.hold == .Bridge
     var strip: GroundStrip = .(a.x, a.y + raise, a.z, b.x, b.y + raise, b.z, a.rightX, a.rightZ, left, right,
-        fall: fall, bed: groundBed + raise, cuts: !tunnel && !decked, fineBed: fineGroundBed + raise)
+        fall: fall, bed: groundBed + raise, cuts: !tunnel && !decked, fineBed: fineGroundBed + raise,
+        tilt: (a.tilt + b.tilt) * 0.5)
     if strip.cuts {
         strip.behind = mouthNear(piece, k - 1, false)
         strip.ahead = mouthNear(piece, k, true)
@@ -732,8 +962,6 @@ func layBed(tile: BuiltTile!, piece: PavedPiece&, k: Int) {
 /** How far under the pavement the land is cut, and how far where it is drawn as finely as it was made. */
 inline fin groundBed: Double = 0.35
 inline fin fineGroundBed: Double = 0.1
-/** The same under a patch, which is only about level. */
-inline fin patchBed: Double = 0.16
 
 func lowerRaise(section: CrossSection&, at: RoadStation): Double {
     fin outer = section.points - 1
@@ -763,16 +991,61 @@ func mouthNear(piece: PavedPiece&, from: Int, ahead: Bool): GroundWall {
 
 /** Whole and in one square: the patch where streets meet. */
 func buildPatch(tile: BuiltTile!, piece: PavedPiece&) {
+    if piece.junction.arms.size > 0 {
+        layJunction(tile, piece.junction)
+        return
+    }
     fin middle: SkinPoint = .(piece.middle.clone(), .(0.0, 1.0, 0.0))
     for i: Int in 0..<piece.rim.size {
         fin a = piece.rim[i]
         fin b = piece.rim[(i + 1) % piece.rim.size]
-        pave(tile, piece.surface, middle.clone(), rimPoint(b), rimPoint(a))
+        pave(tile, piece.surface, middle, rimPoint(b), rimPoint(a))
         if a.open && !piece.held then skirt(tile, .(b.x, b.y, b.z), .(a.x, a.y, a.z), piece.surface.value)
     }
     if piece.held then holdPatch(tile, piece)
     for strip in piece.strips then tile.sheet.strips.add(strip.clone())
 }
+
+/** Lays the pavement of a junction with corners. */
+func layJunction(tile: BuiltTile!, plan: JunctionPlan&) {
+    fin first = tile.sheet.triangles.size
+    fin skin = buildJunction(plan)
+    for t: Int in 0..<skin.surfaces.size
+        then pave(tile, skin.surfaces[t], skin.points[t * 3], skin.points[t * 3 + 1], skin.points[t * 3 + 2])
+    for line in linesThrough(plan) then layAcross(tile, line, first)
+    if plan.held then holdJunction(tile, plan, skin)
+    else for i: Int in 0..<skin.edges.size / 2
+        then skirt(tile, skin.edges[i * 2 + 1].clone(), skin.edges[i * 2].clone(), skin.edgeSurfaces[i].value)
+    for strip in skin.strips then tile.sheet.strips.add(strip.clone())
+}
+
+/** The slab under a junction that is held up, on one pillar, with parapets where no street begins. */
+func holdJunction(tile: BuiltTile!, plan: JunctionPlan&, skin: JunctionSkin&) {
+    var faces: Array<DeckFace> = []
+    for i: Int in 0..<skin.edges.size / 2 then rimFaces(faces, skin.edges[i * 2], skin.edges[i * 2 + 1])
+    var outline: RaisedOutline = .()
+    for at in skin.rim then outline.add(at)
+    outline.close()
+    var below = fillPlan(outline.places, [0], slabSpacing)
+    if below.whole {
+        below.raise(outline.heights)
+        for t: Int in 0..<below.corners.size / 3 {
+            var corners: Array<Vec3> = []
+            // Seen from below they go against the clock.
+            for k: Int in 0..2 {
+                fin i = below.corners[t * 3 + k]
+                corners.add(.(below.places[i].x, below.heights[i] - deckDepth, below.places[i].z))
+            }
+            faces.add(DeckFace(corners[0].clone(), corners[1].clone(), corners[2].clone(),
+                corners[2].add(corners[0]).scale(0.5)))
+        }
+    }
+    pillarAt(faces, raisedBy(plan.middle, -deckDepth), .(1.0, 0.0, 0.0), SplineRoad().pierDepth)
+    addFaces(tile, faces)
+}
+
+/** How far apart places on the underside of a junction are, in metres. */
+inline fin slabSpacing: Double = 8.0
 
 /** The slab under a patch that is held up, on one pillar, with parapets where no street begins. */
 func holdPatch(tile: BuiltTile!, piece: PavedPiece&) {
@@ -841,6 +1114,46 @@ func layLines(tile: BuiltTile!, piece: PavedPiece&, k: Int, first: Int) {
     }
 }
 
+/** Lays [line] on what a node has in [tile] from triangle [first] on. */
+func layAcross(tile: BuiltTile!, line: NodeLine&, first: Int) {
+    var points: Array<Vec3> = []
+    var low: PlanPoint = line.points[0]
+    var high = low
+    for at in line.points {
+        points.add(.(at.x, 0.0, at.z))
+        low = .(min(low.x, at.x), min(low.z, at.z))
+        high = .(max(high.x, at.x), max(high.z, at.z))
+    }
+    fin border = markLine(points)
+    fin look = line.look.&
+    fin room = look.lineWidth * 1.5
+    var triangles: Array<Int> = []
+    for t: Int in first..<tile.sheet.triangles.size {
+        fin triangle = tile.sheet.triangles[t].&
+        if max(max(triangle.x0, triangle.x1), triangle.x2) < low.x - room ||
+            min(min(triangle.x0, triangle.x1), triangle.x2) > high.x + room ||
+            max(max(triangle.z0, triangle.z1), triangle.z2) < low.z - room ||
+            min(min(triangle.z0, triangle.z1), triangle.z2) > high.z + room then continue
+        if pavedNormal(triangle).y > 0.9 && touches(triangle, border, room) then triangles.add(t)
+    }
+    fin mark: MarkLook = .(if look.paint == .Yellow then yellowPaint else whitePaint, relief: 1.0,
+        fadeDistance: lineSight)
+    fin whole = border.length
+    if look.line != .Dashed {
+        layOn(tile, triangles, border, mark, whole * 0.5, 0.0, whole, look.lineWidth)
+        return
+    }
+    // Half a dash at either end: the streets have the other half.
+    fin count = max(round(whole / (look.dash + look.gap)) as Int, 1)
+    fin each = whole / (count as Double)
+    fin painted = each * look.dash / (look.dash + look.gap)
+    for i: Int in 0..count {
+        fin from = max(each * (i as Double) - painted * 0.5, 0.0)
+        fin to = min(each * (i as Double) + painted * 0.5, whole)
+        layOn(tile, triangles, border, mark, (from + to) * 0.5, 0.0, to - from, look.lineWidth)
+    }
+}
+
 /**
  * Dashes are measured along the middle of the road, and as many as fit go from its one end to the other, each end in
  * the middle of one: so they go on in the next street.
@@ -886,7 +1199,8 @@ exposed test scope {
         fin types = borrowResource<RoadTypes>(world)
         var pieces: Array<SyncShared<PavedPiece>> = []
         for segment in net.segments then if segment.holders.size > 0
-            then pieces.add(syncSharedOf(streetPiece(net, segment, types.known[segment.typeRow].type)))
+            then for piece in streetPieces(net, segment, types.known[segment.typeRow].type)
+                then pieces.add(syncSharedOf(piece.clone()))
         for node in net.nodes then if node.holders.size > 0 then pieces.add(syncSharedOf(nodePiece(net, node, types)))
         return take pieces
     }
@@ -987,6 +1301,23 @@ test "a street with its curbs is one closed surface that wheels feel" {
     for tile in tiles then marks += tile.marks.count
     assert marks > 0 && tiles[0].sheet.strips.size + tiles[1].sheet.strips.size >= 15 panic
         "lined, and laid on the land"
+}
+
+test "a street that climbs from one even part to another is as high as it says all along" {
+    fin curve = straightCurve(.(0.0, 0.0), .(24.0, 0.0))
+    fin heights: RoadHeights = .(8.0, [0.0, 0.0, 3.0, 3.0])
+    fin line: StreetLine = .(curve, measured(curve), heights.clone(), .(0.0, 0.0), .(1.0, 0.0), .(24.0, 0.0),
+        .(1.0, 0.0), 0.0, 24.0, 0.0, 3.0, 4.0)
+    fin stations = line.stations(false, false)
+    var off: Double = 0.0
+    for i: Int in 1..<stations.size then for k: Int in 1..7 {
+        fin part: Double = (k as Double) / 8.0
+        fin a = stations[i - 1].clone()
+        fin b = stations[i].clone()
+        fin high = heights.heightAt(a.along + (b.along - a.along) * part)
+        off = max(off, absValue(high - (a.y + (b.y - a.y) * part)))
+    }
+    assert off < stretchHigh * 1.5 panic "it is ${off} m off"
 }
 
 test "bends, tapers and crossings of any streets have no gaps, and nothing lies twice" {

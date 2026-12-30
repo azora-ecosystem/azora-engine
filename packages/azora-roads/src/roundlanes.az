@@ -1,0 +1,223 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+/**
+ * The ways through a roundabout: which lane leads onto which part of the ring and off it where, and the line it takes.
+ *
+ * Whoever has one lane to choose from stays on the outer lane of the ring. Where two or more lanes come to it, the one
+ * at the edge leads out up to the street ahead, and those farther in go farther round, on an inner lane. Each way is
+ * one lane from where it comes in to where it leads out, so nobody has to change lanes on the ring.
+ */
+module engine.roads.roundlanes
+
+import std.math
+import engine.math
+import engine.roads.corners
+import engine.roads.curve
+import engine.roads.lanes::Movement
+import engine.roads.movements
+import engine.roads.planning
+import engine.roads.ringcorner
+import engine.roads.rounds::splitBeside
+import engine.roads.solve
+
+/** Nobody drives onto a ring on a tighter curve than this, in metres. */
+inline fin tightestOnto: Double = 4.0
+
+/** The arms in the order in which whoever comes from arm [from] passes them; the last one is that arm again. */
+func passedArms(around: Array<Int>&, from: Int): Array<Int> {
+    var at = 0
+    for i: Int in 0..<around.size then if around[i] == from then at = i
+    // On the right one goes round against the clock.
+    fin next = if drivesOnTheRight() then around.size - 1 else 1
+    var passed: Array<Int> = []
+    for i: Int in 1..around.size then passed.add(around[(at + i * next) % around.size])
+    return take passed
+}
+
+/** The ways through a roundabout whose arms come [around] with the clock, with what somebody chose by hand. */
+func roundMovements(arms: Array<MovementArm>&, turns: NodeTurns&, around: Array<Int>&,
+    choices: Array<LaneChoice>&): Array<Movement> {
+    var made: Array<Movement> = []
+    for from: Int in 0..<arms.size {
+        fin count = arms[from].arriving.size
+        if count == 0 then continue
+        var exits: Array<Int> = []
+        var ahead = -1
+        for to in passedArms(around, from) then if arms[to].leaving.size > 0 {
+            if to == turns.ahead[from] then ahead = exits.size
+            exits.add(to)
+        }
+        if exits.size == 0 then continue
+        fin leadsBack = exits[exits.size - 1] == from
+        fin others = if leadsBack then exits.size - 1 else exits.size
+        if ahead < 0 then ahead = max((others - 1) / 2, 0)
+        for lane: Int in 0..<count {
+            // From the edge of the road: that is how far in it goes on the ring.
+            fin inward = count - 1 - lane
+            for exit: Int in 0..<exits.size {
+                fin to = exits[exit]
+                fin into = arms[to].leaving.size
+                var goes = true
+                if count > 1 {
+                    if inward == 0 then goes = exit <= ahead
+                    else if lane == 0 then goes = exit > ahead || (exit == ahead && (into > 1 || others <= ahead + 1))
+                    else goes = exit == ahead
+                }
+                if goes then made.add(Movement(from, lane, to, max(into - 1 - inward, 0),
+                    if to == from then turnedBack() else turns.turn(from, to)))
+            }
+        }
+    }
+    return chosen(made, arms, turns, choices)
+}
+
+/** Which lane of the ring the way [one] takes, counted from the outer one. */
+func ringLaneOf(round: RoundShape, one: Movement, arms: Array<MovementArm>&): Int =
+    min(arms[one.from].arriving.size - 1 - one.fromLane, round.lanes - 1)
+
+/** How far from the middle of [round] the middle of its lane [inward] is, counted from the outer one. */
+func ringLaneAway(round: RoundShape, inward: Int): Double =
+    round.radius - round.width * ((inward as Double) + 0.5) / (max(round.lanes, 1) as Double)
+
+/** The curve of a lane [aside] of [track] onto a ring lane [ring] from the [middle], within [cut] metres. */
+func ontoRing(track: ArmTrack&, cut: Double, aside: Double, side: Double, radius: Double, middle: PlanPoint,
+    ring: Double): RingEntry {
+    var wide = radius
+    var entry = ringEntry(track, aside, side, wide, middle, ring)
+    // It has to begin after the street ends.
+    while wide > tightestOnto && (entry.along < 0.0 || entry.along > cut) {
+        wide = max(wide * 0.9, tightestOnto)
+        entry = ringEntry(track, aside, side, wide, middle, ring)
+    }
+    return entry
+}
+
+/**
+ * How far from the edge of [round] a lane comes to it that is so far [beside] the edge of its street. That of a narrow
+ * road, which has no splitter, turns farther out, for the wheels on the inner side to stay on the road; and one that
+ * has a strip for parking beside it, or another lane, turns before it is on the island.
+ */
+func ringBeside(round: RoundShape, beside: Double): Double =
+    min(if beside < splitBeside * 0.5 then narrowBeside else beside, max(round.width - clearOfIsland, round.width * 0.5))
+inline fin narrowBeside: Double = 2.0
+/** Between the middle of a car and the island there is at least so much, in metres. */
+inline fin clearOfIsland: Double = 1.4
+
+/** On so many metres a car moves [aside] by that many, on its way around a ring. */
+func moveLength(aside: Double): Double = max(12.0 * sqrt(aside), 1.0)
+
+/** The line of the way [one] through the roundabout of [shape], as seen from above. */
+func lineRound(shape: NodeShape&, arms: Array<MovementArm>&, tracks: Array<ArmTrack>&,
+    one: Movement): Array<PlanPoint> {
+    fin from = arms[one.from].&
+    fin to = arms[one.to].&
+    fin a = tracks[one.from].&
+    fin b = tracks[one.to].&
+    fin comes = from.arriving[one.fromLane]
+    fin goes = to.leaving[one.toLane]
+    // On the right whoever comes has the edge of the road to the left, seen from the node.
+    fin side: Double = if drivesOnTheRight() then 1.0 else -1.0
+    var edgeIn: Double = 0.0
+    var edgeOut: Double = 0.0
+    var middle = a.places[0]
+    for corner in shape.corners {
+        if corner.kind == .Ring then middle = corner.middle
+        if (if drivesOnTheRight() then corner.to else corner.from) == one.from then edgeIn = corner.radius
+        if (if drivesOnTheRight() then corner.from else corner.to) == one.to then edgeOut = corner.radius
+    }
+    fin besideIn = absValue(comes - (if drivesOnTheRight() then from.leftEdge else from.rightEdge))
+    fin besideOut = absValue(goes - (if drivesOnTheRight() then to.rightEdge else to.leftEdge))
+    // It comes in and leads out as far from the edge as its lane is, and between the two it moves over to its place.
+    fin comesAt = shape.round.radius - ringBeside(shape.round, besideIn)
+    fin leavesAt = shape.round.radius - ringBeside(shape.round, besideOut)
+    fin onto = ontoRing(a, from.room, comes, -side, edgeIn + besideIn, middle, comesAt)
+    fin off = ontoRing(b, to.room, goes, side, edgeOut + besideOut, middle, leavesAt)
+    fin turn = if onto.along < 0.0 || off.along < 0.0 then 0.0
+        else ringSweep(a, b, one.from == one.to, onto.middle.minus(middle), off.middle.minus(middle), side)
+    if turn <= 0.02 {
+        // The two are so near to each other that nobody comes to the ring.
+        var curbs: Array<RoundCurb> = []
+        for corner in shape.corners then if takesSlip(corner, one)
+            then curbs.add(if corner.kind == .Round || onto.along < 0.0 then .(corner.middle, corner.radius)
+                else .(onto.middle, edgeIn))
+        return laneAround(a, from.room, comes, b, to.room, goes, curbs)
+    }
+    var points: Array<PlanPoint> = []
+    addLane(points, a, from.room, onto.along, comes)
+    if points.size == 0 then points.add(a.at(onto.along, comes))
+    addBend(points, onto.middle, a.wayAt(onto.along).right.scaled(side), middle.minus(onto.middle), onto.radius)
+    fin start = onto.middle.minus(middle).unit
+    fin ring = ringLaneAway(shape.round, ringLaneOf(shape.round, one, arms))
+    fin long = turn * ring
+    fin moves = moveLength(max(absValue(ring - comesAt), absValue(ring - leavesAt)))
+    // Where it is too short to get there, it goes as far as it can at the same ease.
+    fin room = min(long * 0.5 / moves, 1.0)
+    fin steps = max(ceil(long / acrossStep) as Int, 1)
+    for i: Int in 1..steps {
+        fin part: Double = (i as Double) / (steps as Double)
+        fin straight = comesAt + (leavesAt - comesAt) * eased01(part)
+        fin over = eased01(long * part / (moves * room)) * eased01(long * (1.0 - part) / (moves * room)) * room * room
+        points.add(middle.plus(turnedBy(start, -side * turn * part), straight + (ring - straight) * over))
+    }
+    addBend(points, off.middle, middle.minus(off.middle), b.wayAt(off.along).right.scaled(-side), off.radius)
+    var rest: Array<PlanPoint> = []
+    addLane(rest, b, off.along, to.room, goes)
+    for i: Int in 1..<rest.size then points.add(rest[i])
+    return take points
+}
+
+/** Adds the shorter way about [middle] from one direction to another; its first place is there already. */
+func addBend(points: Array<PlanPoint>!, middle: PlanPoint, from: PlanPoint, to: PlanPoint, radius: Double) {
+    fin start = from.unit
+    fin turn = turnBetween(start, to.unit)
+    fin steps = max(ceil(absValue(turn) * radius / acrossStep) as Int, 1)
+    for i: Int in 1..steps
+        then points.add(middle.plus(turnedBy(start, turn * (i as Double) / (steps as Double)), radius))
+}
+
+/**
+ * How far one goes round a ring, in radians, from [enters] to [leaves], which are ways from its middle; from arm [a]
+ * to arm [b], or [back] to the same one. With [side] 1 that is against the clock, with -1 with it. Less than 0 where
+ * the two pass each other.
+ */
+func ringSweep(a: ArmTrack&, b: ArmTrack&, back: Bool, enters: PlanPoint, leaves: PlanPoint, side: Double): Double {
+    fin around: Double = 6.283185307179586
+    fin wayA = a.at(kindLook, 0.0).minus(a.places[0]).unit
+    fin wayB = b.at(kindLook, 0.0).minus(b.places[0]).unit
+    fin between = -side * turnBetween(wayA, wayB)
+    fin whole = if back then around else if between <= 0.0 then between + around else between
+    return whole + side * turnBetween(wayA, enters.unit) - side * turnBetween(wayB, leaves.unit)
+}
+
+test "whoever comes with one lane may go everywhere, and of two the one at the edge leads out first" {
+    fin turns = testCross(1)
+    var arms: Array<MovementArm> = []
+    for i: Int in 0..3 then arms.add(testMovementArm(1, 1))
+    fin around: Array<Int> = [0, 1, 2, 3]
+    fin one = roundMovements(arms, turns, around, [])
+    // From the north one passes west, south and east.
+    assert testLeads(one, 0, 0) == " 3.0 2.0 1.0 0.0" panic testLeads(one, 0, 0)
+    for i: Int in 0..3 then arms[i] = testMovementArm(2, 2)
+    fin two = roundMovements(arms, turns, around, [])
+    assert testLeads(two, 0, 1) == " 3.1 2.1" panic testLeads(two, 0, 1)
+    assert testLeads(two, 0, 0) == " 2.0 1.0 0.0" panic testLeads(two, 0, 0)
+    // Into a narrow street ahead leads the outer lane alone.
+    arms[2] = testMovementArm(1, 1)
+    fin narrow = roundMovements(arms, turns, around, [LaneChoice(1, -1, 1, -1, false)])
+    assert testLeads(narrow, 0, 1) == " 3.1 2.0" panic testLeads(narrow, 0, 1)
+    assert testLeads(narrow, 0, 0) == " 1.0 0.0" panic testLeads(narrow, 0, 0)
+    assert testLeads(narrow, 1, 0) == " 3.0 2.0" panic testLeads(narrow, 1, 0)
+}

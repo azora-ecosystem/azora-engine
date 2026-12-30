@@ -38,6 +38,7 @@ func lineUp(world: World!) {
 | [stepping](src/stepping.az) | `DrivenVehicle`, `VehicleSetup`, `HeldVehicle` | Builds the vehicle where its `Transform` stands, steps and shows it; holds it still |
 | [controls](src/controls.az) | `driveActions()`, `possess` | The player's keys, stick and triggers become a `DriveInput` |
 | [routes](src/routes.az) | `RouteFollower`, `DrivingLine`, `LaneFollower` | What to drive along: a road, a line of points, or the lanes of every road there is: those of the street network, across its crossings, and of old roads |
+| [journey](src/journey.az) | `Journey` | Drives to a place, however far, over streets that are not loaded yet; `arrived` when it is there |
 | [racingline](src/racingline.az) | `cutsCorners` of a `RouteFollower` | The smoothest way through the bends between both edges |
 | [drivers](src/drivers.az) · [hands](src/hands.az) | `DriverSkill` | How fast each bend can be taken, when to brake, and the pedals and steering for it |
 | [traffic](src/traffic.az) · [passing](src/passing.az) | `KeepDistance`, `Overtaking` | Stays behind who is slower, or goes around where there is room |
@@ -54,7 +55,7 @@ What happened is told by events: `RaceStarted`, `GatePassed`, `LapCompleted`, `R
 | Circuit race | A closed road, `RaceCourse`, `StartingGrid` |
 | Sprint or hill climb | An open road: it is driven once, from its start to its end |
 | Time trial | The same with one `Racer`; `bestLap` and `LapCompleted` are there already |
-| Town traffic | `LaneFollower`, `KeepDistance` and `DriverSkill` with a `topSpeed`; no race |
+| Town traffic | `LaneFollower`, `KeepDistance` and `DriverSkill` with a `topSpeed`; no race. With a `Journey` a car goes somewhere |
 | Oncoming traffic in a race | Both of the above in one scene |
 | Chase | [Pursuit](../azora-pursuit/README.md) on top of any of these |
 

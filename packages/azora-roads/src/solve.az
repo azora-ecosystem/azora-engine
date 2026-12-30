@@ -27,8 +27,12 @@ import std.string
 import std.traits::{Copy, Clone}
 import engine.math
 import engine.scene
+import engine.roads.approaches
+import engine.roads.corners
 import engine.roads.curve
+import engine.roads.islands
 import engine.roads.parts
+import engine.roads.section
 import engine.roads.types
 
 // ── Nodes ───────────────────────────────────────────────────────────────
@@ -41,16 +45,53 @@ pack RoadArm derives Clone {
     /** Its strips from left to right, seen from the node. */
     var strips: Array<RoadStrip>
     var fall: Double
+    /** How fast it is driven, in metres a second. */
+    var speed: Double = 13.9
+    /** How much higher its other end is than the node, in metres. */
+    var rise: Double = 0.0
+    /** Whether the node at its other end takes nothing of it, as a [NodeFill.End] and a [NodeFill.Through] do. */
+    var free: Bool = false
 }
+
+/** So far from a node, in metres, one sees which way its streets lead off. */
+inline fin armLook: Double = 12.0
 
 impl RoadArm {
     prop &.length: Double = self.measure.length
 
-    prop &.half: Double {
-        var sum: Double = 0.0
-        for strip in self.strips then sum += strip.width
-        return sum * 0.5
+    /** The way it leads off from the node, one metre long. */
+    prop &.lead: PlanPoint =
+        self.curve.pointAt(self.curve.partAt(self.measure, min(armLook, self.length))).minus(self.curve.start).unit
+    prop &.half: Double = widthOf(self.strips) * 0.5
+
+    /** How many lanes come to the node ([StripWay.Backward]) or leave it. */
+    func &.lanes(way: StripWay): Int {
+        var count = 0
+        for strip in self.strips then if strip.use == .Lane && strip.way == way then count++
+        return count
     }
+
+    /** How wide the lanes are, by the one nearest to the middle that goes [way]; 0 for none. */
+    func &.laneWidth(way: StripWay): Double {
+        var width: Double = 0.0
+        for strip in self.strips then if strip.use == .Lane && strip.way == way {
+            if width == 0.0 || way == .Backward then width = strip.width
+        }
+        return width
+    }
+
+    /** The width of the strip at its edge, or of all of it where nobody drives. */
+    prop &.lane: Double {
+        fin (first, last) = carriageOf(self.strips)
+        return if last < 0 then 0.0 else self.strips[last].width
+    }
+}
+
+/** How far whoever comes by [from] turns to leave by [to], in radians: to the right is more than 0. */
+func turnInto(from: RoadArm&, to: RoadArm&): Double {
+    fin came = from.lead.scaled(-1.0)
+    fin goes = to.lead
+    return atan2(came.cross(goes), came.dot(goes))
 }
 
 /** What is between the ends of the streets at a node. */
@@ -65,32 +106,64 @@ enum NodeFill {
     Patch
 }
 
+/** Why streets cannot meet as they are drawn. */
+enum NodeFault: Int {
+    None(0)
+    /** A street is too short for its corners at this node. */
+    Short(1)
+    /** Two leave the node so nearly the same way that they do not part while they may still be one. */
+    Together(2)
+    /** A street is too short for a roundabout of this size: it is an intersection without one. */
+    Round(3)
+}
+
 /** What a node does to one of its arms. */
 pack ArmShape derives Clone {
     /** How many metres of it the node takes. */
     var cut: Double = 0.0
-    /** Whether its curbs come down before it ends there. */
+    /** Whether its curbs come down before it ends there: only at a node that has no corners. */
     var sunk: Bool = false
     /** Where the middle of what is left of it begins, and the way it goes there from the node, one metre long. */
     var place: PlanPoint = .()
     var way: PlanPoint = .()
+    /**
+     * For so many metres from the node it lies in the plane of the node: it rises so much for each of them, and so much
+     * for each metre to its right.
+     */
+    var flat: Double = 0.0
+    var slope: Double = 0.0
+    var tilt: Double = 0.0
+    /** What it has more, or less, before the node. */
+    var approach: Approach = .()
 }
 
-/** [value] as a file keeps it: a multiple of a millionth, and then of [part]. */
-func settled(value: Double, part: Double = 0.001): Double {
-    // Rounded twice, a number is the same one after it was written and read.
-    fin fine = nearestWhole(value * 1000000.0) / 1000000.0
-    return nearestWhole(fine / part) / (1.0 / part)
+/** How long the way is from where a node ends to the middle of a crossing for people on foot, and to a stop line. */
+inline fin crossingAway: Double = 2.0
+inline fin stopAway: Double = 4.5
+
+impl ArmShape {
+    /** Where people would cross the street, and where cars would wait for them, in metres from the node. */
+    prop &.crossing: Double = self.cut + crossingAway
+    prop &.stop: Double = self.cut + stopAway
 }
 
-func nearestWhole(value: Double): Double {
-    fin whole = floor(absValue(value) + 0.5) as Double
-    return if value < 0.0 then -whole else whole
+/** A roundabout as it was solved; there is none where [radius] is 0. */
+pack RoundShape derives (Copy, Clone) {
+    /** From the middle of the node to the outer edge of the ring, in metres. */
+    var radius: Double = 0.0
+    /** How wide the ring is, and how many lanes there are on it. */
+    var width: Double = 0.0
+    var lanes: Int = 0
+    /** How wide the ring within that is which long cars roll over; as wide as the island where all of that is so. */
+    var apron: Double = 0.0
+    /** Whether grass grows within it. */
+    var green: Bool = true
 }
 
-/** A way one metre long, to a millionth. */
-func settledWay(way: PlanPoint): PlanPoint = .(settled(way.x, 0.000001), settled(way.z, 0.000001))
-func settledPlace(at: PlanPoint): PlanPoint = .(settled(at.x), settled(at.z))
+impl RoundShape {
+    /** From the middle to the inner edge of the ring. */
+    prop &.inner: Double = self.radius - self.width
+}
 
 /** How a node is filled, and what it takes of its arms, in their order. */
 pack NodeShape derives Clone {
@@ -98,73 +171,495 @@ pack NodeShape derives Clone {
     var arms: Array<ArmShape> = []
     /** The arms from the first on to the right, as seen from above: with the clock. */
     var around: Array<Int> = []
+    /** The corner after each of them; none where the node is filled without. */
+    var corners: Array<CornerShape> = []
+    /** The two arms whose median goes through the node; none where it is open. */
+    var through: Array<Int> = []
+    /** What is in the middle, if that is a roundabout. */
+    var round: RoundShape = .()
+    /** How much the node rises for each metre east and south. */
+    var lean: PlanPoint = .()
+    /** Why it is not as it was to be, and which arm is to blame: it would need so many metres. */
+    var fault: NodeFault = .None
+    var culprit: Int = -1
+    var needed: Double = 0.0
+    /** Everything of it is within so many metres of the node. */
+    var reach: Double = 0.0
+}
+
+/** What somebody wants a corner to be; the arms by their number, and what is below 0 is left to the solver. */
+pack CornerWish derives (Copy, Clone) {
+    var from: Int = -1
+    var to: Int = -1
+    var radius: Double = -1.0
+    var slip: Double = -1.0
+}
+
+/** What somebody wants a node to be; what is not said is left to the solver. */
+pack NodeWishes derives Clone {
+    /** Of every corner that has none of its own. */
+    var radius: Double = -1.0
+    var corners: Array<CornerWish> = []
+    /** What the arms have before the node, in their order; none where nothing was found out. */
+    var approaches: Array<Approach> = []
+    /** How long the opening of the median is where two arms only go on into each other; 0 for none. */
+    var opening: Double = 0.0
+    /** The two arms whose median goes on through the node, so that nobody crosses it there; none for an open one. */
+    var through: Array<Int> = []
 }
 
 /** Two streets that turn less than this into each other, in radians, are one. */
 inline fin straightOnTurn: Double = 0.03
 
-/** A node never takes more of an arm than this part of it, nor more than so many metres. */
+/** A node never takes more of an arm than this part of it, nor more than so many metres; but see [longestCut]. */
 inline fin mostCutPart: Double = 0.45
-inline fin mostCut: Double = 60.0
+inline fin mostCut: Double = 150.0
 
-/** Beyond where the edges of two arms cross, a patch reaches so much farther, in metres. */
+/** Beyond its corners a node takes so much more of every arm, in metres, and so much at least. */
 inline fin patchMargin: Double = 0.5
+inline fin leastCut: Double = 1.0
 
 /** A bend turns with at least this much room between its inner edge and its middle, in metres. */
 inline fin bendRoom: Double = 3.0
 
-/** A road gets wider or narrower by one metre on so many, and over so many at least and at most. */
-inline fin taperPace: Double = 8.0
+/** Whoever goes aside does so by so many metres in a second; and a taper is so long at least and at most. */
+inline fin asideSpeed: Double = 1.0
 inline fin shortestTaper: Double = 8.0
-inline fin longestTaper: Double = 40.0
+inline fin longestTaper: Double = 160.0
+
+/** Whoever turns goes at this part of the speed of the slower street, and is pushed aside by so many m/s². */
+inline fin turningPart: Double = 0.35
+inline fin turningPush: Double = 2.2
+/** The radii that come of it are at least and at most so many metres; and for a path that no car takes. */
+inline fin tightestCorner: Double = 3.0
+inline fin widestCorner: Double = 15.0
+inline fin pathCorner: Double = 1.5
+/** A corner that has no room gets tighter down to this radius. */
+inline fin sharpestCorner: Double = 0.3
+
+/** A node leans by so much at most along its main street and across it, in steps of so much. */
+inline fin mostLean: Double = 0.08
+inline fin mostCrossLean: Double = 0.04
+inline fin leanStep: Double = 0.005
+
+/** So many metres beyond the end of a node its streets still lie in its plane. */
+inline fin flatBeyond: Double = 1.5
+
+/** Where every step of a curb is gone, so many metres before a street ends at a node without corners. */
+inline fin sinkLength: Double = 1.5
+
+impl NodeShape {
+    /** Whether it takes nothing of any street. */
+    prop &.takesNothing: Bool = self.fill == .End || self.fill == .Through
+}
 
 /** How the streets [arms] meet at their node. */
-func solveNode(arms: Array<RoadArm>&): NodeShape {
+func solveNode(arms: Array<RoadArm>&, wishes: NodeWishes& = NodeWishes()): NodeShape {
     var shape: NodeShape = .()
     for arm in arms
         then shape.arms.add(ArmShape(place: settledPlace(arm.curve.start), way: settledWay(arm.curve.wayAt(0.0))))
     if arms.size < 2 then return take shape
-    shape.around = clockwise(shape.arms)
     if arms.size > 2 {
-        shape.fill = .Patch
-        for i: Int in 0..<arms.size {
-            fin here = shape.around[i]
-            fin next = shape.around[(i + 1) % arms.size]
-            fin meet = edgesMeet(arms[here], arms[next])
-            shape.arms[here].cut = max(shape.arms[here].cut, meet.x)
-            shape.arms[next].cut = max(shape.arms[next].cut, meet.z)
+        var approaches = wishes.approaches.clone()
+        while approaches.size < arms.size then approaches.add(Approach())
+        // With the corners it is known how much room an approach has. One that has none goes, and the corners change.
+        for round: Int in 0..arms.size {
+            if !roundCorners(shape, arms, approaches, wishes) {
+                plainPatch(shape, arms)
+                break
+            }
+            if fitApproaches(shape, arms, approaches) then break
         }
-        for i: Int in 0..<arms.size {
-            shape.arms[i].cut = min(shape.arms[i].cut + patchMargin, longestCut(arms[i]))
-            shape.arms[i].sunk = true
-        }
+        if shape.fill == .Patch && wishes.through.size == 2 && hasMedian(arms[wishes.through[0]],
+            shape.arms[wishes.through[0]].approach) && hasMedian(arms[wishes.through[1]],
+            shape.arms[wishes.through[1]].approach) then shape.through = wishes.through.clone()
+    } else if wishes.opening > 0.0 && opensMedian(shape, arms, wishes) {
+        // The two only go on into each other, but between them somebody may turn back.
     } else {
+        shape.around = [0, 1]
         joinTwo(shape, arms)
     }
-    for i: Int in 0..<arms.size then if shape.arms[i].cut > 0.0 {
-        shape.arms[i].cut = settled(shape.arms[i].cut)
-        fin part = arms[i].curve.partAt(arms[i].measure, shape.arms[i].cut)
-        shape.arms[i].place = settledPlace(arms[i].curve.pointAt(part))
-        shape.arms[i].way = settledWay(arms[i].curve.wayAt(part))
-    }
+    placeArms(shape, arms)
     return take shape
 }
 
-func longestCut(arm: RoadArm&): Double = min(arm.length * mostCutPart, mostCut)
+/** Says where the arms of [shape] end by how much is cut of them, how they lie there, and how far the node reaches. */
+func placeArms(shape: NodeShape!, arms: Array<RoadArm>&) {
+    for i: Int in 0..<arms.size {
+        shape.arms[i].cut = settled(shape.arms[i].cut)
+        shape.arms[i].flat = settled(shape.arms[i].flat)
+        if shape.arms[i].cut > 0.0 {
+            fin part = arms[i].curve.partAt(arms[i].measure, shape.arms[i].cut)
+            shape.arms[i].place = settledPlace(arms[i].curve.pointAt(part))
+            shape.arms[i].way = settledWay(arms[i].curve.wayAt(part))
+        }
+        fin away = shape.arms[i].place.minus(arms[i].curve.start)
+        shape.arms[i].slope = if shape.arms[i].cut < 0.001 then 0.0
+            else settled(shape.lean.dot(away) / shape.arms[i].cut, 0.000001)
+        shape.arms[i].tilt = settled(shape.lean.dot(shape.arms[i].way.right), 0.000001)
+        shape.reach = max(shape.reach, away.length + arms[i].half)
+    }
+}
 
-/** The numbers of [arms] by the way they leave, with the clock, seen from above; the first one stays the first. */
-func clockwise(arms: Array<ArmShape>&): Array<Int> {
+/** Whether [arm] with [approach] has one median at its node, that wheels do not go over. */
+func hasMedian(arm: RoadArm&, approach: Approach): Bool =
+    raisedStrips(approachStrips(arm.strips, approach).atNode()).size == 1
+
+/** Leaves the median open between two arms, as long as [wishes] say, if both have one; whether it did. */
+func opensMedian(shape: NodeShape!, arms: Array<RoadArm>&, wishes: NodeWishes&): Bool {
+    var approaches = wishes.approaches.clone()
+    while approaches.size < 2 then approaches.add(Approach())
+    for i: Int in 0..1 then if !hasMedian(arms[i], approaches[i]) then return false
+    var plain: NodeShape = .(arms: shape.arms.clone())
+    joinTwo(plain, arms)
+    if !roundCorners(shape, arms, approaches, wishes) then return false
+    for i: Int in 0..1 {
+        // The noses reach into the node: see `noseOf` in `engine.roads.junction`.
+        fin raised = raisedStrips(arms[i].strips)
+        var wide: Double = 0.0
+        for one in raised then for k: Int in one.first..one.last then wide += arms[i].strips[k].width
+        fin half = wishes.opening * 0.5
+        fin cut = max(min(half + wide * 0.5, half / (1.0 - nosePart)), plain.arms[i].cut)
+        shape.arms[i].cut = min(max(shape.arms[i].cut, cut), longestCut(arms[i]))
+        shape.arms[i].flat = shape.arms[i].cut + flatBeyond
+    }
+    return true
+}
+
+/** How far a nose reaches into a node, as a part of what the node takes of the arm; at most half its own width. */
+inline fin nosePart: Double = 0.35
+
+/** What a node leaves of a street that ends beyond it is no steeper than this, in metres for each metre. */
+inline fin steepestRest: Double = 0.12
+
+/**
+ * How many metres a node takes of [arm] at most. Where the node at its other end takes nothing it may have more: as
+ * much as can lie in the plane of the node, if the rest still gets to where the other end is without being a ramp.
+ */
+func longestCut(arm: RoadArm&): Double {
+    var most = arm.length * mostCutPart
+    if arm.free then most = max(most, min(arm.length * mostEven - flatBeyond,
+        arm.length - absValue(arm.rise) / steepestRest))
+    return min(most, mostCut)
+}
+
+/** How long a street is that ends [rise] metres higher, for a node to take [needed] metres of it: see [longestCut]. */
+func lengthFor(needed: Double, free: Bool, rise: Double): Double {
+    fin long = needed / mostCutPart
+    if !free then return long
+    return min(long, max((needed + flatBeyond) / mostEven, needed + absValue(rise) / steepestRest))
+}
+
+// ── Corners ─────────────────────────────────────────────────────────────
+
+/** The radius of the corner between two streets that nobody gave one: that of a car that turns there at ease. */
+func cornerRadius(a: RoadArm&, b: RoadArm&): Double {
+    if a.lanes(.Forward) + a.lanes(.Backward) == 0 || b.lanes(.Forward) + b.lanes(.Backward) == 0 then return pathCorner
+    fin speed = min(a.speed, b.speed) * turningPart
+    return clamp(speed * speed / turningPush - min(a.lane, b.lane), tightestCorner, widestCorner)
+}
+
+/** An arm with all that corners ask of it. */
+pack ArmFace {
+    var track: ArmTrack
+    /** Its strips at the node from left to right, how much of them is left of its middle, and its section. */
+    var strips: Array<RoadStrip>
+    var left: Double
+    var section: CrossSection
+    /** The points of the section where the carriageway has its left and its right edge. */
+    var leftEdge: Int
+    var rightEdge: Int
+}
+
+/** [arm] as it is at its node with [approach], for [long] metres. */
+func faceOf(arm: RoadArm&, approach: Approach, long: Double): ArmFace {
+    fin there = approachStrips(arm.strips, approach)
+    return faceFrom(trackOf(arm.curve, arm.measure, long), there.atNode(), there.leftLast, arm.fall)
+}
+
+func faceFrom(track: ArmTrack, strips: Array<RoadStrip>, left: Double, fall: Double): ArmFace {
+    fin section = crossSection(strips, fall, left)
+    fin (first, last) = carriageOf(strips)
+    return .(take track, take strips, left, section.clone(), if first > 0 then section.ends[first - 1] else 0,
+        section.begins[last])
+}
+
+/** What runs beside the corner between the right side of [a] and the left side of [b]. */
+func cornerBorder(a: ArmFace&, b: ArmFace&): CornerBorder {
+    fin section = borderSection(borderStrips(a.strips), borderStrips(turnedStrips(b.strips)))
+    return .(a.section.asideFirst[a.rightEdge], b.section.asideFirst[b.leftEdge], section.asideFirst.clone(),
+        section.asideLast.clone())
+}
+
+/**
+ * At most this part of a street belongs to a node with all that is before it: the node at the other end may want as
+ * much. Where that one takes nothing it may be nearly all of it.
+ */
+inline fin mostApproachPart: Double = 0.5
+inline fin mostAlonePart: Double = 0.9
+
+/**
+ * Shortens the [approaches] of [arms] to the room that the corners leave; whether each still is what the corners were
+ * solved for.
+ */
+func fitApproaches(shape: NodeShape!, arms: Array<RoadArm>&, approaches: Array<Approach>!): Bool {
+    var same = true
+    for i: Int in 0..<arms.size {
+        if approaches[i].plain then continue
+        fin part = if arms[i].free then mostAlonePart else mostApproachPart
+        fin fitted = fittedApproach(approaches[i], arms[i].length * part - shape.arms[i].cut)
+        shape.arms[i].approach = fitted
+        if fitted.plain {
+            approaches[i] = fitted
+            same = false
+        }
+    }
+    return same
+}
+
+/**
+ * Solves the corners of a node with three arms or more, and how much of each arm they take; whether they can be. An arm
+ * that is too short has its corners tighter first.
+ */
+func roundCorners(shape: NodeShape!, arms: Array<RoadArm>&, approaches: Array<Approach>&, wishes: NodeWishes&): Bool {
+    var faces: Array<ArmFace> = []
+    shape.corners.clear()
+    for i: Int in 0..<arms.size {
+        shape.arms[i].approach = approaches[i]
+        faces.add(faceOf(arms[i], approaches[i], longestCut(arms[i])))
+    }
+    shape.around = clockwise(faces)
+    var cuts: Array<Double> = []
+    for arm in arms then cuts.add(leastCut)
+    for i: Int in 0..<arms.size {
+        fin from = shape.around[i]
+        fin to = shape.around[(i + 1) % arms.size]
+        fin a = faces[from].&
+        fin b = faces[to].&
+        fin border = cornerBorder(a, b)
+        fin mostA = longestCut(arms[from]) - patchMargin
+        fin mostB = longestCut(arms[to]) - patchMargin
+        var corner: CornerShape = .(from, to, kindBetween(a.track, b.track))
+        var wanted = cornerRadius(arms[from], arms[to])
+        if wishes.radius >= 0.0 then wanted = wishes.radius
+        for wish in wishes.corners then if wish.from == from && wish.to == to {
+            if wish.radius >= 0.0 then wanted = wish.radius
+            if wish.slip > 0.0 then corner.slip = wish.slip
+        }
+        // At a sharp corner it goes back as far as at a right angle, and not to where the two are miles apart.
+        fin free = min(turnFrom(a.track, b.track, kindLook), 1.5707963267948966)
+        corner.radius = max(wanted * tan(free * 0.5), sharpestCorner)
+        var needs = cornerNeeds(a.track, b.track, corner, border)
+        if corner.slip > 0.0 {
+            var slip = corner
+            fin room = slipCorner(slip, a, b, border, wanted, mostA, mostB)
+            if room.found {
+                cuts[from] = max(cuts[from], room.first)
+                cuts[to] = max(cuts[to], room.second)
+                shape.corners.add(slip)
+                continue
+            }
+            // Without it the corner is as any other. Who asked for it sees that there is none.
+            corner.slip = 0.0
+        }
+        if corner.kind == .Round && needs.found && !turnsRound(a.track, b.track, corner, border) {
+            // They bend until there is no corner left.
+            corner.kind = .Side
+            needs = cornerNeeds(a.track, b.track, corner, border)
+        }
+        if corner.kind == .Round && (!needs.found || needs.first > mostA || needs.second > mostB) {
+            fin widest = corner.radius
+            corner.radius = sharpestCorner
+            needs = cornerNeeds(a.track, b.track, corner, border)
+            if !needs.found || needs.first > mostA || needs.second > mostB {
+                if !needs.found {
+                    // Not within what the node may take. Farther out they may part: then they are only too short.
+                    fin wholeA = faceOf(arms[from], approaches[from], min(arms[from].length, mostCut))
+                    fin wholeB = faceOf(arms[to], approaches[to], min(arms[to].length, mostCut))
+                    needs = cornerNeeds(wholeA.track, wholeB.track, corner, border)
+                }
+                fin first = !needs.found || needs.first - mostA > needs.second - mostB
+                shape.culprit = if first then from else to
+                shape.needed = if !needs.found then 0.0 else (if first then needs.first else needs.second) + patchMargin
+                shape.fault = if needs.found && shape.needed < mostCut then .Short else .Together
+                return false
+            }
+            // As round as there is room for.
+            var low = sharpestCorner
+            var high = widest
+            for round: Int in 0..<12 {
+                corner.radius = (low + high) * 0.5
+                fin there = cornerNeeds(a.track, b.track, corner, border)
+                if there.found && there.first <= mostA && there.second <= mostB {
+                    low = corner.radius
+                    needs = there
+                } else {
+                    high = corner.radius
+                }
+            }
+            corner.radius = low
+        }
+        corner.radius = settled(corner.radius)
+        if corner.kind == .Round {
+            fin at = meeting(a.track, border.first + corner.radius, b.track, border.second - corner.radius)
+            corner.middle = settledPlace(a.track.at(at.first, border.first + corner.radius))
+        }
+        cuts[from] = max(cuts[from], min(needs.first, mostA))
+        cuts[to] = max(cuts[to], min(needs.second, mostB))
+        shape.corners.add(corner)
+    }
+    for corner in shape.corners then if corner.kind == .Side then roomForSide(cuts, arms, faces, corner)
+    shape.fill = .Patch
+    shape.lean = leanOf(arms, faces)
+    for i: Int in 0..<arms.size {
+        shape.arms[i].cut = min(cuts[i] + patchMargin, longestCut(arms[i]))
+        shape.arms[i].flat = shape.arms[i].cut + flatBeyond
+    }
+    return true
+}
+
+/** So deep is an island at least from its nose to the lane behind it, and so deep if there is room, in metres. */
+inline fin leastIsland: Double = 2.5
+inline fin goodIsland: Double = 5.0
+/** The lane round a corner is no wider a circle than this, in metres. */
+inline fin widestSlip: Double = 60.0
+
+/**
+ * Has [corner] go round so wide that there is room for a lane of its own, [CornerShape.slip] metres wide, and for an
+ * island; how much of both arms it takes. Not found where there is no room for them.
+ */
+func slipCorner(corner: CornerShape!, a: ArmFace&, b: ArmFace&, border: CornerBorder&, wanted: Double, mostA: Double,
+    mostB: Double): ArmMeeting {
+    if corner.kind != .Round then return .()
+    fin half = sin(min(turnFrom(a.track, b.track, kindLook), 3.1) * 0.5)
+    fin besideNose = islandGap + islandRound
+    for depth in [goodIsland, (goodIsland + leastIsland) * 0.5, leastIsland] {
+        // As far as the nose is from the middle, less the lane and the island.
+        fin least = (corner.slip + depth + besideNose * (1.0 / half - 1.0)) / (1.0 / half - 1.0)
+        corner.radius = settled(if depth == goodIsland then max(least, wanted) else least)
+        if corner.radius > widestSlip then continue
+        fin needs = cornerNeeds(a.track, b.track, corner, border)
+        fin touch = meeting(a.track, border.first + corner.radius, b.track, border.second - corner.radius)
+        fin nose = meeting(a.track, border.first + besideNose, b.track, border.second - besideNose)
+        if !needs.found || !touch.found || !nose.found || needs.first > mostA || needs.second > mostB then continue
+        corner.middle = settledPlace(a.track.at(touch.first, border.first + corner.radius))
+        corner.nose = settledPlace(a.track.at(nose.first, border.first + besideNose))
+        // Where the arms bend it may be another matter.
+        if corner.nose.distanceTo(corner.middle) + islandRound < corner.radius + corner.slip + leastIsland * 0.8
+            then continue
+        return needs
+    }
+    return .()
+}
+
+/**
+ * Where a node reaches as far as to where one side goes over into the next, gives it the room to do so on a curve. It
+ * does not ask for more than that: two streets of different width may meet far out, and a node is not to grow for it.
+ */
+func roomForSide(cuts: Array<Double>!, arms: Array<RoadArm>&, faces: Array<ArmFace>&, corner: CornerShape) {
+    fin a = faces[corner.from].&
+    fin b = faces[corner.to].&
+    fin border = cornerBorder(a, b)
+    for line in [0, border.leaves.size - 1] {
+        fin met = meeting(a.track, border.first + border.leaves[line], b.track, border.second - border.joins[line],
+            farBehind)
+        if !met.found || met.first > cuts[corner.from] || met.second > cuts[corner.to] then continue
+        fin mostA = longestCut(arms[corner.from]) - patchMargin
+        fin mostB = longestCut(arms[corner.to]) - patchMargin
+        // An arm that it does not come to goes on past the node as long as it has to.
+        if met.first > 0.0 then cuts[corner.from] = max(cuts[corner.from], min(met.first + sideEase, mostA))
+        if met.second > 0.0 then cuts[corner.to] = max(cuts[corner.to], min(met.second + sideEase, mostB))
+    }
+}
+
+/** Whether a corner that is to be round turns as one: away from the one arm, against the clock, and by enough. */
+func turnsRound(a: ArmTrack&, b: ArmTrack&, corner: CornerShape, border: CornerBorder&): Bool {
+    fin reach = cornerReach(a, b, corner, border, 0)
+    fin start = a.wayAt(reach.first).right
+    fin end = b.wayAt(reach.second).right.scaled(-1.0)
+    return atan2(start.cross(end), start.dot(end)) < -0.3
+}
+
+/**
+ * How much a node rises to the east and to the south: as the street that goes most nearly straight on, and as another
+ * one across it, by the heights of their other ends.
+ */
+func leanOf(arms: Array<RoadArm>&, faces: Array<ArmFace>&): PlanPoint {
+    var first = -1
+    var second = -1
+    var best: Double = 0.6
+    for i: Int in 0..<arms.size then for k: Int in i + 1..<arms.size {
+        fin turn = turnFrom(faces[i].track, faces[k].track, kindLook)
+        // The wider and the faster road says how it lies.
+        fin off = absValue(turn - 3.141592653589793) - min(arms[i].speed, arms[k].speed) * 0.01 -
+            min(arms[i].half, arms[k].half) * 0.02
+        if absValue(turn - 3.141592653589793) > 0.6 || off >= best then continue
+        best = off
+        first = i
+        second = k
+    }
+    if first < 0 then return .()
+    fin along = faces[first].track.ways[0].minus(faces[second].track.ways[0]).unit
+    fin main = leanAlong(arms[first], arms[second], mostLean)
+    var across: Double = 0.0
+    for i: Int in 0..<arms.size then for k: Int in i + 1..<arms.size {
+        if i == first || i == second || k == first || k == second || across != 0.0 then continue
+        fin way = faces[i].track.ways[0].minus(faces[k].track.ways[0]).unit
+        if absValue(turnFrom(faces[i].track, faces[k].track, kindLook) - 3.141592653589793) > 0.6 ||
+            absValue(along.cross(way)) < 0.5 then continue
+        // What the other street rises that the first one does not say already.
+        fin more = leanAlong(arms[i], arms[k], mostCrossLean) - along.dot(way) * main
+        across = clamp(more / along.cross(way), -mostCrossLean, mostCrossLean)
+    }
+    fin lean = along.scaled(main).plus(along.right, across)
+    return .(settled(lean.x, leanStep), settled(lean.z, leanStep))
+}
+
+/** How much a street that goes on from [b] into [a] rises for each metre. */
+func leanAlong(a: RoadArm&, b: RoadArm&, most: Double): Double =
+    clamp((a.rise - b.rise) / max(a.length + b.length, 1.0), -most, most)
+
+/** The numbers of the arms by the way they lead off, with the clock, seen from above; the first one stays the first. */
+func clockwise(faces: Array<ArmFace>&): Array<Int> {
     var order: Array<Int> = []
     var turns: Array<Double> = []
-    for i: Int in 0..<arms.size {
-        fin turn = atan2(arms[0].way.cross(arms[i].way), arms[0].way.dot(arms[i].way))
-        fin round = if i == 0 then -1.0 else if turn < 0.0 then turn + 6.283185307179586 else turn
+    // Two that leave the same way part farther out.
+    var look = kindLook
+    for face in faces then look = min(look, face.track.length)
+    for i: Int in 0..<faces.size {
+        fin turn = if i == 0 then -1.0 else turnFrom(faces[0].track, faces[i].track, look)
         var at = order.size
-        while at > 0 && turns[at - 1] > round then at--
+        while at > 0 && turns[at - 1] > turn then at--
         order.insert(at, i)
-        turns.insert(at, round)
+        turns.insert(at, turn)
     }
     return take order
+}
+
+// ── Without corners ─────────────────────────────────────────────────────
+
+/**
+ * A node that cannot have its corners is a plain patch between the ends of its streets, whose curbs come down before
+ * it. That can always be, so there is never a hole in the road.
+ */
+func plainPatch(shape: NodeShape!, arms: Array<RoadArm>&) {
+    shape.fill = .Patch
+    shape.corners = []
+    shape.lean = .()
+    var cuts: Array<Double> = .[arms.size]
+    for i: Int in 0..<arms.size {
+        fin here = shape.around[i]
+        fin next = shape.around[(i + 1) % arms.size]
+        fin meet = edgesMeet(arms[here], arms[next])
+        cuts[here] = max(cuts[here], meet.x)
+        cuts[next] = max(cuts[next], meet.z)
+    }
+    for i: Int in 0..<arms.size {
+        shape.arms[i].approach = .()
+        shape.arms[i].cut = min(max(cuts[i] + patchMargin, leastCut), longestCut(arms[i]))
+        shape.arms[i].sunk = true
+        shape.arms[i].flat = shape.arms[i].cut + sinkLength
+    }
 }
 
 /** Two arms: one street that goes on, or a bend between two. */
@@ -172,7 +667,8 @@ func joinTwo(shape: NodeShape!, arms: Array<RoadArm>&) {
     fin came = shape.arms[0].way.scaled(-1.0)
     fin goes = shape.arms[1].way
     fin turn = absValue(atan2(came.cross(goes), came.dot(goes)))
-    fin same = arms[0].fall == arms[1].fall && sameStrips(turnedStrips(arms[0].strips), arms[1].strips)
+    fin before = turnedStrips(arms[0].strips)
+    fin same = arms[0].fall == arms[1].fall && sameStrips(before, arms[1].strips)
     if same && turn < straightOnTurn {
         shape.fill = .Through
         // Both end in the one section between them.
@@ -185,45 +681,30 @@ func joinTwo(shape: NodeShape!, arms: Array<RoadArm>&) {
     fin wide = max(arms[0].half, arms[1].half)
     fin bend = if turn < straightOnTurn then 0.0 else tan(min(turn, 2.8) * 0.5) * (wide + bendRoom)
     fin taper = if same then 0.0
-        else clamp(absValue(arms[0].half - arms[1].half) * taperPace, shortestTaper, longestTaper) * 0.5
+        else taperLength(goesAside(before, arms[1].strips), max(arms[0].speed, arms[1].speed)) * 0.5
     for i: Int in 0..1 then shape.arms[i].cut = min(max(max(bend, taper), 1.0), longestCut(arms[i]))
+}
+
+/** How long a road takes to move what is on it by [aside] metres, for whoever goes at [speed]. */
+func taperLength(aside: Double, speed: Double): Double =
+    clamp(aside * speed / asideSpeed, shortestTaper, longestTaper)
+
+/**
+ * How far the edge of a lane, or of the road, goes aside at most where a road of [first] goes over into one of [last].
+ */
+func goesAside(first: Array<RoadStrip>&, last: Array<RoadStrip>&): Double {
+    fin section = goingOver(first, last, 0.0, 0.0)
+    var most: Double = 0.0
+    for i: Int in 0..<section.points then most = max(most, absValue(section.asideLast[i] - section.asideFirst[i]))
+    return most
 }
 
 /** How far along [a] and along [b] the right edge of the one last crosses the left edge of the other; 0 for never. */
 func edgesMeet(a: RoadArm&, b: RoadArm&): PlanPoint {
-    fin right = armEdge(a, a.half)
-    fin left = armEdge(b, -b.half)
-    var most: PlanPoint = .()
-    for i: Int in 1..<right.size {
-        fin p = right[i - 1].&
-        fin oneX = right[i].x - p.x
-        fin oneZ = right[i].z - p.z
-        for k: Int in 1..<left.size {
-            fin r = left[k - 1].&
-            fin otherX = left[k].x - r.x
-            fin otherZ = left[k].z - r.z
-            fin det = oneX * otherZ - oneZ * otherX
-            if absValue(det) < 0.0000001 then continue
-            fin u = ((r.x - p.x) * otherZ - (r.z - p.z) * otherX) / det
-            fin v = ((r.x - p.x) * oneZ - (r.z - p.z) * oneX) / det
-            if u < 0.0 || v < 0.0 || u > 1.0 || v > 1.0 then continue
-            most.x = max(most.x, ((i - 1) as Double + u) * longestCut(a) / ((right.size - 1) as Double))
-            most.z = max(most.z, ((k - 1) as Double + v) * longestCut(b) / ((left.size - 1) as Double))
-        }
-    }
-    return most
-}
-
-/** Places [aside] of the middle of [arm], evenly spaced, as far as a node can take of it. */
-func armEdge(arm: RoadArm&, aside: Double): Array<PlanPoint> {
-    fin long = longestCut(arm)
-    fin steps = clamp(ceil(long) as Int, 4, 60)
-    var points: Array<PlanPoint> = []
-    for i: Int in 0..(steps) {
-        fin part = arm.curve.partAt(arm.measure, long * (i as Double) / (steps as Double))
-        points.add(arm.curve.pointAt(part).plus(arm.curve.wayAt(part).right, aside))
-    }
-    return take points
+    fin meet = meeting(trackOf(a.curve, a.measure, longestCut(a)), a.half,
+        trackOf(b.curve, b.measure, longestCut(b)), -b.half)
+    return if meet.found then .(clamp(meet.first, 0.0, longestCut(a)), clamp(meet.second, 0.0, longestCut(b)))
+        else .(0.0, 0.0)
 }
 
 // ── Heights ─────────────────────────────────────────────────────────────
@@ -250,7 +731,7 @@ inline fin beyondEnds: Int = 4
 /** So far above the land, in metres, a road is a bridge, if nothing else is said. */
 inline fin bridgeFrom: Double = 5.0
 
-/** Over so many metres a road leaves the level part it begins with. */
+/** Over so many metres a road leaves the even part it begins with. */
 inline fin levelEase: Double = 20.0
 
 /** No grade is wanted. */
@@ -262,8 +743,9 @@ inline fin gradeEase: Double = 60.0
 /** How a road is to begin or to end. */
 pack HeightEnd derives (Copy, Clone) {
     var height: Double = 0.0
-    /** For so many metres it is level. */
+    /** For so many metres it is even, and rises there by so much for each of them, away from that end. */
     var level: Double = 0.0
+    var slope: Double = 0.0
     /** How much it rises there for each metre along the road, from its start to its end. */
     var grade: Double = anyGrade
 }
@@ -288,10 +770,14 @@ func solveHeights(length: Double, start: HeightEnd, end: HeightEnd, land: Array<
         fin off = (solved.heights[last] - solved.heights[last - 1]) - end.grade * solved.step
         for i: Int in 1..<last then solved.heights[last - i] += off * gradeWeight(i, solved.step, length)
     }
+    // Between two even parts there is a stretch to go from the one to the other, however short the road is.
+    fin even = start.level + end.level
+    fin room = if even > length * mostEven then length * mostEven / even else 1.0
+    fin ease = min(levelEase, length - even * room)
     for i: Int in 0..<count {
         fin along = solved.step * (i as Double)
-        if start.level > 0.0 then solved.heights[i] = eased(solved.heights[i], start.height, along - start.level)
-        if end.level > 0.0 then solved.heights[i] = eased(solved.heights[i], end.height, length - along - end.level)
+        if start.level > 0.0 then solved.heights[i] = eased(solved.heights[i], start, along, room, ease)
+        if end.level > 0.0 then solved.heights[i] = eased(solved.heights[i], end, length - along, room, ease)
         fin under = if land.size == count + beyondEnds * 2 then land[beyondEnds + i] else noLand
         solved.holds.add(when form {
             .Automatic then if under != noLand && solved.heights[i] - under > bridgeFrom then .Bridge else .Ground
@@ -336,10 +822,16 @@ func looseGrade(length: Double, start: Double, end: Double, land: Array<Double>&
     return (heights[at] - heights[at - 1]) / (length / ((heights.size - 1) as Double))
 }
 
-/** From [level], which holds as far as [beyond] is below 0, to [height]. */
-func eased(height: Double, level: Double, beyond: Double): Double {
-    fin part = clamp(beyond / levelEase, 0.0, 1.0)
-    return level + (height - level) * part * part * (3.0 - 2.0 * part)
+/** Of a road that is even at both ends at most this part is. */
+inline fin mostEven: Double = 0.7
+
+/**
+ * The height [away] metres from [end]: on the even part at first, [room] of it, and then more and more [height], within
+ * [ease] metres.
+ */
+func eased(height: Double, end: HeightEnd, away: Double, room: Double, ease: Double): Double {
+    fin even = end.height + end.slope * away
+    return even + (height - even) * eased01((away - end.level * room) / ease)
 }
 
 /** Each of [values] with something of the two on either side. */
@@ -434,23 +926,120 @@ test "a street goes on through a node, around a corner by a bend, and into anoth
     var wide = street.clone()
     wide.strips.insert(2, RoadStrip(.Bike, 2.0, .Backward))
     fin taper = solveNode([testArm(street, 0.0, 1.0), testArm(wide, 0.0, -1.0)])
-    assert taper.fill == .Bend && taper.arms[0].cut == 4.0 && taper.arms[1].cut == 4.0 panic "8 m for a metre a side"
+    // Each side goes a metre aside, at 13.9 m/s.
+    fin long = taper.arms[0].cut + taper.arms[1].cut
+    assert taper.fill == .Bend && absValue(long - street.speed) < 0.01 panic "a taper of ${long} m"
+    assert taper.arms[0].cut == taper.arms[1].cut panic "half of it on either side"
+    var quick = testArm(street, 0.0, 1.0)
+    quick.speed = street.speed * 2.0
+    fin longer = solveNode([take quick, testArm(wide, 0.0, -1.0)])
+    assert absValue(longer.arms[0].cut - street.speed) < 0.01 panic "twice as long at twice the speed"
     assert solveNode([testArm(street, 0.0, 1.0)]).fill == .End panic "alone it ends"
 }
 
-test "a patch takes of every arm what its neighbours cover" {
+test "a node takes of every arm what its corners need" {
     fin street = testStreet()
     fin cross = solveNode([testArm(street, 0.0, 1.0), testArm(street, 1.0, 0.0), testArm(street, 0.0, -1.0),
         testArm(street, -1.0, 0.0)])
-    assert cross.fill == .Patch panic "four arms"
-    for arm in cross.arms then assert arm.sunk && absValue(arm.cut - 6.25) < 0.02 panic "half a street: ${arm.cut}"
+    assert cross.fill == .Patch && cross.fault == .None && cross.corners.size == 4 panic "four corners"
+    fin arm = testArm(street, 0.0, 1.0)
+    fin radius = cornerRadius(arm, arm)
+    fin (first, last) = carriageOf(arm.strips)
+    fin edge = arm.half - widthOf(borderStrips(arm.strips)) + arm.strips[last].width
+    for shape in cross.arms {
+        assert !shape.sunk && absValue(shape.cut - edge - radius - patchMargin) < 0.02 panic "it takes ${shape.cut} m"
+        assert shape.crossing > shape.cut && shape.stop > shape.crossing panic "and beyond it people cross"
+    }
     // With the clock from the south: west, north, east.
     assert cross.around[0] == 0 && cross.around[1] == 3 && cross.around[2] == 2 && cross.around[3] == 1 panic "around"
-    fin side = solveNode([testArm(street, 0.0, 1.0), testArm(street, 0.0, -1.0), testArm(street, 1.0, 0.3)])
-    assert side.arms[2].cut > 6.0 && side.arms[0].cut > side.arms[1].cut panic "the sharper corner takes more"
-    fin near = solveNode([testArm(street, 0.0, 1.0, 10.0), testArm(street, 0.1, 1.0, 10.0),
-        testArm(street, 0.0, -1.0)])
-    assert near.arms[0].cut <= 4.51 && near.arms[1].cut <= 4.51 panic "never more than a part of it"
+    for corner in cross.corners then assert absValue(corner.radius - radius) < 0.001 panic "${corner.radius} m round"
+    fin wished = solveNode([testArm(street, 0.0, 1.0), testArm(street, 1.0, 0.0), testArm(street, 0.0, -1.0)],
+        .(6.0, [CornerWish(2, 1, 3.0)]))
+    for corner in wished.corners {
+        if corner.kind == .Side then continue
+        fin wanted = if corner.from == 2 then 3.0 else 6.0
+        assert absValue(corner.radius - wanted) < 0.001 panic "${corner.radius} m, and not ${wanted}"
+    }
+}
+
+test "an arm that is short has tighter corners, and one that is too short says so" {
+    fin street = testStreet()
+    fin near = solveNode([testArm(street, 0.0, 1.0, 20.0), testArm(street, 1.0, 0.0), testArm(street, 0.0, -1.0)])
+    assert near.fault == .None && near.arms[0].cut <= 9.001 panic "${near.arms[0].cut} m of 20"
+    var tight = false
+    for corner in near.corners then if corner.kind == .Round && corner.radius < 6.5 then tight = true
+    assert tight panic "it is as round as there is room for"
+    fin short = solveNode([testArm(street, 0.0, 1.0, 10.0), testArm(street, 1.0, 0.0), testArm(street, 0.0, -1.0)])
+    assert short.fault == .Short && short.culprit == 0 && short.needed > 4.5 panic "${short.fault} at ${short.culprit}"
+    assert short.fill == .Patch && short.corners.size == 0 && short.arms[0].sunk panic "and it is a plain patch then"
+    var bent = testArm(street, 0.0, 1.0, 60.0)
+    bent.curve = .(.(0.0, 0.0), .(0.0, 25.0), .(0.0, 40.0), .(-20.0, 60.0))
+    bent.measure = measured(bent.curve)
+    fin late = solveNode([bent.clone(), testArm(street, 0.05, 1.0, 60.0), testArm(street, 0.0, -1.0)])
+    assert late.fault == .Short && late.needed > 27.0 panic "they part too late: ${late.fault}, ${late.needed}"
+    fin same = solveNode([testArm(street, 0.0, 1.0), testArm(street, 0.02, 1.0), testArm(street, 0.0, -1.0)])
+    assert same.fault == .Together panic "two on top of each other never part: ${same.fault}"
+}
+
+test "of a street that ends beyond it a node takes more, if the rest is not steep" {
+    var arm = testArm(testStreet(), 0.0, 1.0, 60.0)
+    assert absValue(longestCut(arm) - 27.0) < 0.0001 panic "another node may want as much: ${longestCut(arm)}"
+    arm.free = true
+    assert absValue(longestCut(arm) - 40.5) < 0.0001 panic "nobody else wants any: ${longestCut(arm)}"
+    arm.rise = -3.0
+    assert absValue(longestCut(arm) - 35.0) < 0.0001 panic "3 m down: ${longestCut(arm)}"
+    assert absValue(lengthFor(35.0, true, 3.0) - 60.0) < 0.0001 panic "and so long it has to be for that"
+    arm.rise = 9.0
+    assert absValue(longestCut(arm) - 27.0) < 0.0001 panic "9 m up: ${longestCut(arm)}"
+}
+
+test "lanes to wait in have more room on a street that ends beyond it" {
+    fin street = testStreet()
+    var arms = [testArm(street, 0.0, 1.0, 70.0), testArm(street, 1.0, 0.0), testArm(street, 0.0, -1.0)]
+    fin wishes: NodeWishes = .(approaches: [Approach(1, lane: 3.0, length: 40.0, taper: 25.0), Approach(), Approach()])
+    fin tight = solveNode(arms, wishes)
+    arms[0].free = true
+    fin alone = solveNode(arms, wishes)
+    fin long = alone.arms[0].approach.length + alone.arms[0].approach.taper
+    assert tight.arms[0].approach.plain && long > 26.0 && alone.arms[0].cut + long < 63.01 panic
+        "${long} m of it beyond ${alone.arms[0].cut}"
+}
+
+test "whatever the angles are, the corners fit between the arms" {
+    fin street = testStreet()
+    var plain = street.clone()
+    plain.strips = [RoadStrip(.Lane, 2.4, .Backward), RoadStrip(.Lane, 2.4, .Forward)]
+    var wide = street.clone()
+    for i: Int in 0..2 then wide.strips.insert(3, RoadStrip(.Lane, 3.5, .Backward))
+    fin types = [street.clone(), take plain, take wide]
+    var solved = 0
+    for one: Int in 2..34 then for two: Int in one + 2..34 {
+        fin a: Double = (one as Double) * 0.17453292519943295
+        fin b: Double = (two as Double) * 0.17453292519943295
+        fin shape = solveNode([testArm(types[one % 3], 1.0, 0.0), testArm(types[two % 3], cos(a), sin(a)),
+            testArm(types[(one + two) % 3], cos(b), sin(b))])
+        assert shape.around.size == 3 && shape.around[1] == 1 && shape.around[2] == 2 panic "with the clock"
+        assert shape.fault != .Together || two - one < 3 || one < 3 || two > 33 panic "${one}, ${two}: ${shape.fault}"
+        if shape.fault == .None then solved++
+        for arm in shape.arms then assert arm.cut >= leastCut && arm.cut <= 45.0 panic "${arm.cut} m"
+    }
+    assert solved > 440 panic "${solved} of them have corners"
+}
+
+test "a node leans as its streets rise" {
+    fin street = testStreet()
+    var arms = [testArm(street, 1.0, 0.0), testArm(street, 0.0, 1.0), testArm(street, -1.0, 0.0),
+        testArm(street, 0.0, -1.0)]
+    arms[0].rise = 5.0
+    arms[2].rise = -5.0
+    fin shape = solveNode(arms)
+    assert absValue(shape.lean.x - 0.05) < 0.0001 && shape.lean.z == 0.0 panic "${shape.lean.x}, ${shape.lean.z}"
+    assert absValue(shape.arms[0].slope - 0.05) < 0.0001 && absValue(shape.arms[2].slope + 0.05) < 0.0001 panic
+        "up along the one and down along the other"
+    assert absValue(shape.arms[1].slope) < 0.0001 panic "level across it"
+    arms[1].rise = 60.0
+    arms[3].rise = -60.0
+    assert absValue(solveNode(arms).lean.z - mostCrossLean) < 0.0001 panic "but never more than anybody would drive"
 }
 
 test "a road follows the land evenly, begins and ends where it should, and is a bridge over a valley" {

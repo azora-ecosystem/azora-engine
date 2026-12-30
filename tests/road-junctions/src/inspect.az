@@ -1,0 +1,294 @@
+/** Looks at pavement as a wheel would meet it: for cracks, for places that lie over each other, and for steps. */
+module inspect
+
+import std.container.map
+import std.math
+import std.string
+import engine.core
+import engine.io::Fingerprint
+import engine.landscape.collision
+import engine.math
+import engine.roads
+import engine.roads.curve
+import engine.roads.lanes
+import engine.scene.ground
+
+/** What was found wrong, and where first. */
+pack Flaws {
+    var looked: Int = 0
+    var cracks: Int = 0
+    var holes: Int = 0
+    var twice: Int = 0
+    var missing: Int = 0
+    var buried: Int = 0
+    var steps: Int = 0
+    /** The most that the middle of a lane is above the pavement or below it, in metres. */
+    var off: Double = 0.0
+    var first: String = ""
+}
+
+impl Flaws {
+    prop &.sum: Int = self.cracks + self.holes + self.twice + self.missing + self.buried + self.steps
+
+    func !.say(what: String, x: Double, z: Double) {
+        if stringLength(self.first) < 9500 then self.first += " ${what} at ${x}, ${z};"
+    }
+}
+
+/** So far beside an open edge there must be no pavement, and so far above or below it there may be. */
+inline fin beside: Double = 0.03
+inline fin otherLevel: Double = 0.4
+/** The curbs of all types that are laid here. */
+inline fin curbHeight: Double = 0.12
+
+/** The pavement of all squares in one list. */
+func inOne(paving: PavedGround&): PavedGround {
+    var whole: PavedGround = .()
+    for t in paving.triangles then whole.triangles.add(t.clone())
+    for sheet in paving.sheets then for t in sheet.get.triangles then whole.triangles.add(t.clone())
+    assert whole.triangles.size > 1000 panic "there are only ${whole.triangles.size} triangles to look at"
+    indexPaving(whole)
+    return take whole
+}
+
+func edgeName(t: PavedTriangle&, from: Int, to: Int): Long {
+    var print: Fingerprint = .()
+    for i in [from, to] {
+        print.addReal(if i == 0 then t.x0 else if i == 1 then t.x1 else t.x2)
+        print.addReal(if i == 0 then t.y0 else if i == 1 then t.y1 else t.y2)
+        print.addReal(if i == 0 then t.z0 else if i == 1 then t.z1 else t.z2)
+    }
+    return print.value
+}
+
+func cornerOf(t: PavedTriangle&, i: Int): Vec3 =
+    if i == 0 then .(t.x0, t.y0, t.z0) else if i == 1 then .(t.x1, t.y1, t.z1) else .(t.x2, t.y2, t.z2)
+
+/**
+ * Finds edges that only one triangle has although there is pavement on their other side; not around [failed], where
+ * streets lie on each other since they cannot meet.
+ */
+func findCracks(paving: PavedGround&, failed: Array<PlanPoint>&, flaws: Flaws!) {
+    var edges: HashMap<Long, Int> = .()
+    for t in paving.triangles then for i: Int in 0..2 then edges.put(edgeName(t, i, (i + 1) % 3), 1)
+    for t in paving.triangles then for i: Int in 0..2 {
+        if edges.containsKey(edgeName(t, (i + 1) % 3, i)) then continue
+        fin a = cornerOf(t, i)
+        fin b = cornerOf(t, (i + 1) % 3)
+        fin long = sqrt((b.x - a.x) * (b.x - a.x) + (b.z - a.z) * (b.z - a.z))
+        if long < 0.01 then continue
+        // Seen from above a triangle goes against the clock, so what is outside is to the right.
+        fin x = (a.x + b.x) * 0.5 - (b.z - a.z) / long * beside
+        fin z = (a.z + b.z) * 0.5 + (b.x - a.x) / long * beside
+        fin there = roadSurfaceAt(paving, x, z)
+        var known = false
+        for one in failed then if one.distanceTo(.(x, z)) < 107.0 then known = true
+        if known then continue
+        flaws.looked++
+        if there.found && absValue(there.height - (a.y + b.y) * 0.5) < otherLevel {
+            flaws.cracks++
+            flaws.say("a crack beside an edge of ${long} m, ${there.height - (a.y + b.y) * 0.5} m up,", x, z)
+        }
+    }
+}
+
+func placeName(at: Vec3&): Long {
+    var print: Fingerprint = .()
+    for value in [at.x, at.y, at.z] then print.addReal(value)
+    return print.value
+}
+
+/** A rim of the pavement around less than this, in square metres, is a hole. The land between streets is larger. */
+inline fin leastBlock: Double = 60.0
+
+/** Finds gaps that pavement lies all around. */
+func findHoles(paving: PavedGround&, flaws: Flaws!) {
+    var edges: HashMap<Long, Int> = .()
+    for t in paving.triangles then for i: Int in 0..2 then edges.put(edgeName(t, i, (i + 1) % 3), 1)
+    // Every edge of the rim, from its beginning to its end; and another that begins at the same place.
+    var starts: Array<Vec3> = []
+    var ends: Array<Vec3> = []
+    var others: Array<Int> = []
+    var startAt: HashMap<Long, Int> = .()
+    for t in paving.triangles then for i: Int in 0..2 {
+        if edges.containsKey(edgeName(t, (i + 1) % 3, i)) then continue
+        fin a = cornerOf(t, i)
+        others.add(startAt.getOrDefault(placeName(a), -1))
+        startAt.put(placeName(a), starts.size)
+        starts.add(a.clone())
+        ends.add(cornerOf(t, (i + 1) % 3))
+    }
+    var seen: Array<Bool> = .[starts.size]
+    for first: Int in 0..<starts.size {
+        if seen[first] then continue
+        var area: Double = 0.0
+        var at = first
+        var closed = false
+        while !seen[at] {
+            seen[at] = true
+            // Where the rim touches itself it goes on along the same gap, which is to the right.
+            var next = -1
+            var most: Double = -4.0
+            var other = startAt.getOrDefault(placeName(ends[at]), -1)
+            while other >= 0 {
+                fin x = ends[at].x - starts[at].x
+                fin z = ends[at].z - starts[at].z
+                fin turn = atan2(x * (ends[other].z - starts[other].z) - z * (ends[other].x - starts[other].x),
+                    x * (ends[other].x - starts[other].x) + z * (ends[other].z - starts[other].z))
+                if turn > most {
+                    most = turn
+                    next = other
+                }
+                other = others[other]
+            }
+            if next < 0 then break
+            area += (starts[at].x - starts[first].x) * (starts[next].z - starts[first].z) -
+                (starts[next].x - starts[first].x) * (starts[at].z - starts[first].z)
+            at = next
+            closed = at == first
+        }
+        flaws.looked++
+        // The outer rim goes against the clock as its triangles do, one around a gap with it.
+        if closed && area * 0.5 > 0.000001 && area * 0.5 < leastBlock {
+            flaws.holes++
+            flaws.say("a hole of ${area * 0.5} m2", starts[first].x, starts[first].z)
+        }
+    }
+}
+
+/** A triangle of [paving] that lies flat and has others on all three sides. */
+func flatTriangle(paving: PavedGround&): Int {
+    var edges: HashMap<Long, Int> = .()
+    for t in paving.triangles then for i: Int in 0..2 then edges.put(edgeName(t, i, (i + 1) % 3), 1)
+    for k: Int in paving.triangles.size / 2..<paving.triangles.size {
+        fin t = paving.triangles[k].&
+        var inside = (t.x2 - t.x0) * (t.z1 - t.z0) - (t.x1 - t.x0) * (t.z2 - t.z0) > 0.05
+        for i: Int in 0..2 then if !edges.containsKey(edgeName(t, (i + 1) % 3, i)) then inside = false
+        if inside then return k
+    }
+    return 0
+}
+
+/** How many triangles of [paving] a place is well within, that are not the face of a step, about [height] high. */
+func layersAt(paving: PavedGround&, x: Double, z: Double, height: Double): Int {
+    var count = 0
+    for item in groundNear(paving.grid, .(x, z, x, z)) {
+        fin t = paving.triangles[item].&
+        if absValue(t.y0 - height) > 1.5 then continue
+        fin whole = (t.x2 - t.x0) * (t.z1 - t.z0) - (t.x1 - t.x0) * (t.z2 - t.z0)
+        if whole < 0.0001 then continue
+        fin a = ((t.x1 - x) * (t.z0 - z) - (t.x0 - x) * (t.z1 - z)) / whole
+        fin b = ((t.x2 - x) * (t.z1 - z) - (t.x1 - x) * (t.z2 - z)) / whole
+        fin c = ((t.x0 - x) * (t.z2 - z) - (t.x2 - x) * (t.z0 - z)) / whole
+        if a > 0.0001 && b > 0.0001 && c > 0.0001 then count++
+    }
+    return count
+}
+
+/** The height of the step between two places on the pavement, [from] and [to] on the line of all z at [x]. */
+func stepBetween(paving: PavedGround&, x: Double, from: Double, to: Double): Double {
+    var a = from
+    var b = to
+    var low = roadSurfaceAt(paving, x, a).height
+    var high = roadSurfaceAt(paving, x, b).height
+    // What rises evenly becomes less with every half, and a step stays.
+    while b - a > 0.004 {
+        fin z = (a + b) * 0.5
+        fin here = roadSurfaceAt(paving, x, z)
+        if !here.found then return 0.0
+        if absValue(here.height - low) > absValue(high - here.height) {
+            b = z
+            high = here.height
+        } else {
+            a = z
+            low = here.height
+        }
+    }
+    return absValue(high - low)
+}
+
+/**
+ * Looks at places [apart] metres apart around ([x], [z]): that nothing lies there twice, and no step between two of
+ * them is higher than a curb.
+ */
+func lookAround(paving: PavedGround&, land: Array<CollisionSurface>&, x: Double, z: Double, reach: Double,
+    apart: Double, flaws: Flaws!) {
+    fin across = (reach * 2.0 / apart) as Int
+    for i: Int in 0..across {
+        var before: Double = 0.0
+        var found = false
+        for k: Int in 0..across {
+            fin px = x - reach + ((i as Double) + 0.137) * apart
+            fin pz = z - reach + ((k as Double) + 0.291) * apart
+            fin here = roadSurfaceAt(paving, px, pz)
+            if here.found {
+                flaws.looked++
+                if layersAt(paving, px, pz, here.height) > 1 {
+                    flaws.twice++
+                    flaws.say("pavement twice", px, pz)
+                }
+                if i % 2 == 0 && k % 2 == 0 && wellWithin(paving, px, pz) {
+                    fin under = castLandscape(land, .(px, here.height + 3.0, pz), .(0.0, -1.0, 0.0), 10.0)
+                    if under.hit && under.py > here.height - 0.005 {
+                        flaws.buried++
+                        flaws.say("land ${under.py - here.height} m over the pavement", px, pz)
+                    }
+                }
+                if found && absValue(here.height - before) > curbHeight {
+                    fin step = stepBetween(paving, px, pz - apart, pz)
+                    if step > curbHeight + 0.004 {
+                        flaws.steps++
+                        flaws.say("a step of ${step} m", px, pz)
+                    }
+                }
+            }
+            before = here.height
+            found = here.found
+        }
+    }
+}
+
+/** Whether there is pavement all around a place: right at its edge the land comes up to it. */
+func wellWithin(paving: PavedGround&, x: Double, z: Double): Bool {
+    for i: Int in 0..3 then if !roadSurfaceAt(paving, x + [0.3, -0.3, 0.0, 0.0][i], z + [0.0, 0.0, 0.3, -0.3][i]).found
+        then return false
+    return true
+}
+
+/** Looks at the pavement of [lane], which is called [name], as wide as a car, and at the land below it. */
+func lookAlong(paving: PavedGround&, land: Array<CollisionSurface>&, lane: Lane&, name: String, flaws: Flaws!) {
+    for i: Int in 0..<lane.line.x.size {
+        fin way = lane.line.directionFrom(min(i, lane.line.x.size - 2))
+        // At a dead end the pavement ends with the lane, and the land comes up to it: a step before it.
+        fin inward: Double = if i == 0 then 0.4 else if i == lane.line.x.size - 1 then -0.4 else 0.0
+        var middle: Double = 0.0
+        for across: Int in 0..2 {
+            // The middle first.
+            fin aside: Double = if across == 0 then 0.0 else if across == 1 then -0.95 else 0.95
+            fin x = lane.line.x[i] + way.x * inward - way.z * aside
+            fin z = lane.line.z[i] + way.z * inward + way.x * aside
+            fin on = roadSurfaceAt(paving, x, z)
+            flaws.looked++
+            if !on.found {
+                flaws.missing++
+                flaws.say("no pavement under ${name}", x, z)
+                continue
+            }
+            if across == 0 {
+                middle = on.height
+                flaws.off = max(flaws.off, absValue(on.height - lane.line.y[i]))
+            }
+            // On a slope across of up to an eighth: more is a curb that a wheel is on.
+            if absValue(on.height - middle) > 0.12 || (across == 0 && absValue(on.height - lane.line.y[i]) > 0.15) {
+                flaws.steps++
+                flaws.say("a wheel on ${name} ${on.height - middle} m up, " +
+                    "${on.height - lane.line.y[i]} off", x, z)
+            }
+            fin under = castLandscape(land, .(x, on.height + 3.0, z), .(0.0, -1.0, 0.0), 10.0)
+            if under.hit && under.py > on.height - 0.005 {
+                flaws.buried++
+                flaws.say("land ${under.py - on.height} m over ${name}", x, z)
+            }
+        }
+    }
+}

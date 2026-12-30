@@ -27,21 +27,29 @@ import std.os
 import std.string
 import country
 import engine.core
+import engine.driving.journey
+import engine.driving.routes
 import engine.ecs
 import engine.io
 import engine.landscape
 import engine.math
+import engine.physics.d3
 import engine.roads.curve
 import engine.roads.edit
+import engine.roads.lanebuild
+import engine.roads.lanes
 import engine.roads.network
+import engine.roads.settings
 import engine.roads.sketch
 import engine.roads.solve
 import engine.roads.tiles
 import engine.roads.types
+import engine.roads.worldlanes
 import engine.scene
 import engine.scene.celldrafts
 import engine.scene.cells
 import engine.scene.ground
+import engine.scene.io
 import engine.world.partition
 
 fin layer: String = "squares/roads"
@@ -62,6 +70,7 @@ func theDrawing(): Array<String> {
     assert roadsInCells(world) panic "the world has no squares to draw in"
     var dice: Dice = .()
     fin edits = drawAll(world, dice)
+    fin shaped = shapeCrossings(world)
     settle(world)
     for row: Int in 0..<storageLength<RoadSegment>(ensureStorage<RoadSegment>(world))
         then assert storageHas<Streamed>(ensureStorage<Streamed>(world),
@@ -72,22 +81,23 @@ func theDrawing(): Array<String> {
     fin net = borrowResource<RoadNet>(world)
     var several = 0
     for one in net.segments then if one.holders.size > 1 then several++
+    var onEdges = 0
+    var onCorners = 0
+    var round = 0
+    for one in net.nodes {
+        if one.arms.size > 2 && one.holders.size > 1 then onEdges++
+        if one.arms.size > 2 && one.holders.size > 3 then onCorners++
+        if one.shape.round.radius > 0.0 then round++
+    }
     fin places = readCellPlaces(root, layer)
     println("drawn: ${edits.size} edits, ${net.segments.size >= 60} streets, in several squares ${several > 40}, " +
         "squares written ${places.size > 50}")
+    println("crossings: on an edge ${onEdges > 15}, on a corner ${onCorners > 5}, round ${round > 5}")
+    assert onEdges > 15 && onCorners > 5 && round > 5 panic
+        "of ${shaped} ${onEdges} are on an edge, ${onCorners} on a corner, ${round} are round"
     assert net.segments.size >= 60 && several > 40 && places.size > 50 panic
         "${net.segments.size} streets, ${several} in several squares, ${places.size} squares"
     return squares(world)
-}
-
-/** Whether a place is where a node that is not here would lay its patch. */
-func atMissingNode(world: World!, x: Double, z: Double): Bool {
-    for one in borrowResource<RoadNet>(world).segments {
-        if one.holders.size == 0 then continue
-        if one.startNode < 0 && absValue(one.first.x - x) + absValue(one.first.z - z) < 90.0 then return true
-        if one.endNode < 0 && absValue(one.last.x - x) + absValue(one.last.z - z) < 90.0 then return true
-    }
-    return false
 }
 
 /** Squares as somebody walks along [path], against [clean], which has everything; then all of them. */
@@ -111,7 +121,7 @@ func theOrder(name: String, path: Array<Double>&, clean: World!) {
         for k: Int in 0..<200 {
             fin px = x + dice.off(140.0)
             fin pz = z + dice.off(140.0)
-            if absValue(px) > 511.0 || absValue(pz) > 511.0 || atMissingNode(world, px, pz) then continue
+            if absValue(px) > 511.0 || absValue(pz) > 511.0 then continue
             fin here = pavedUnder(world, px, pz)
             fin there = pavedUnder(clean, px, pz)
             looked++
@@ -138,9 +148,16 @@ func pavedUnder(world: World!, x: Double, z: Double): GroundHeight {
     return .()
 }
 
+/** How many streets the map of [world] has, whether they are loaded or not. */
+func onTheMap(world: World!): Int {
+    fin lanes = buildLaneGraph(world)
+    return laneMap(world, lanes).streets.size
+}
+
 /**
  * An edit where only a part of the world is there, against the same one in the whole world; and its undoing. With
- * [held] somebody looks at the squares under the street before; without, the edit has to bring them itself.
+ * [held] somebody looks at the squares under the street before; without, the edit has to bring them itself. The map of
+ * the world knows of each.
  */
 func theEdit(before: Array<String>&, held: Bool) {
     fin from: Vec3 = .(-420.0, 4.0, -300.0)
@@ -149,14 +166,19 @@ func theEdit(before: Array<String>&, held: Bool) {
     var all = country("squares")
     streamWorld(all, root, .(0.0, 0.0, 0.0))
     settle(all)
+    fin streets = onTheMap(all)
     fin whole = drawn(all, from.clone(), to.clone(), curve, "avenue")
     assert squares(all) != before panic "the street is in no square"
+    fin more = onTheMap(all)
+    assert more > streets panic "the map has ${more} streets, and had ${streets}"
 
     var world = country("squares", 100.0)
     if held then lookAtCells(world, "hand", .(0.0, 0.0, 0.0), 700.0)
     streamWorld(world, root, from)
     settle(world)
+    assert onTheMap(world) == streets panic "the map has ${onTheMap(world)} streets of ${streets}"
     fin edit = drawn(world, from.clone(), to.clone(), curve, "avenue")
+    assert onTheMap(world) == more panic "after the edit the map has ${onTheMap(world)} streets of ${more}"
     assert edit.after.size == whole.after.size panic
         "${edit.after.size} streets and nodes changed, not ${whole.after.size}"
     leaveCells(world, "hand")
@@ -169,10 +191,195 @@ func theEdit(before: Array<String>&, held: Bool) {
     assert here < 30 panic "${here} squares are still there"
     putRoads(world, edit.after, edit.before)
     assert squares(world) == before panic "undone from far away, the squares are not what they were"
+    assert onTheMap(world) == streets panic "undone, the map has ${onTheMap(world)} streets of ${streets}"
     putRoads(world, edit.before, edit.after)
     putRoads(world, edit.after, edit.before)
     assert squares(world) == before panic "undone again, the squares are not what they were"
     println("an edit over squares that ${if held then "somebody holds" else "are not there"} is undone in all of them")
+}
+
+/**
+ * Node, or street, [record] as it was written before a node was in more squares than its own: what was solved said less
+ * then, and with less there are fewer squares that it is in.
+ */
+func older(record: RoadRecord&): RoadRecord {
+    var alone: World = .()
+    fin entity = alone.spawn()
+    setComponents(alone, entity, record.text)
+    storageRemove<RoadPatch>(ensureStorage<RoadPatch>(alone), entity)
+    let profiles = ensureStorage<RoadProfile>(alone)
+    fin at = storageIndexOf<RoadProfile>(profiles, entity)
+    if at >= 0 {
+        var start: Array<Double> = []
+        var end: Array<Double> = []
+        for i: Int in 0..<9 {
+            start.add(profiles.values[at].start[i])
+            end.add(profiles.values[at].end[i])
+        }
+        profiles.values[at].start = take start
+        profiles.values[at].end = take end
+    }
+    return .(record.key, record.node, componentsAzon(alone, entity), true)
+}
+
+/** Squares from before: they look the same once all are there, and a node that is changed takes its streets along. */
+func theOldSquares(clean: World!) {
+    fin folder = "old/roads"
+    emptySquares(folder)
+    var all = country("squares")
+    streamWorld(all, root, .(0.0, 0.0, 0.0))
+    settle(all)
+    var world = country("old")
+    streamWorld(world, root, .(0.0, 0.0, 0.0))
+    var records: Array<RoadRecord> = []
+    var none: Array<RoadRecord> = []
+    for side: Int in 0..1 {
+        fin node = side == 0
+        fin net = borrowResource<RoadNet>(all)
+        var keys: Array<String> = []
+        if node { for one in net.nodes then if one.holders.size > 0 then keys.add(one.key) }
+        else { for one in net.segments then if one.holders.size > 0 then keys.add(one.key) }
+        for key in keys {
+            records.add(older(roadRecord(all, key, node)))
+            none.add(.(key, node, "", true))
+        }
+    }
+    putRoads(world, none, records)
+    settle(world)
+    assert laid(world) == laid(clean) panic "squares from before do not look as they did"
+    // No turning from one street into the next: that is the node's alone, and its streets stay as they are.
+    var sketch = sketchOf(world)
+    var changed: Array<String> = []
+    for i: Int in 0..<sketch.nodes.size then if sketch.arms(i).size == 4 {
+        fin names = sketch.armNames(i)
+        sketch.set(i, .(links: [LaneLink(names[0], -1, names[1], -1, false)]))
+        changed.add(sketch.nodes[i].key)
+    }
+    var draft: RoadDraft = .()
+    draft.show(world, sketch)
+    draft.finish(world)
+    var places = 0
+    var missing = 0
+    fin net = borrowResource<RoadNet>(world)
+    for row: Int in 0..<8 then for column: Int in 0..<8 {
+        fin here = squareRecords(cellText(world, root, folder, .(column, row))) catch []
+        for one in here then if one.node && changed.contains(one.key) {
+            places++
+            for arm in net.nodes[net.nodeAt.getOrDefault(one.key, 0)].arms
+                then if !hasRecord(here, net.segments[arm.segment].key) then missing++
+        }
+    }
+    assert changed.size > 15 && places > changed.size * 2 && missing == 0 panic
+        "${changed.size} nodes in ${places} squares, where ${missing} of their streets are missing"
+    println("squares from before look as they did, and what is changed in them is whole in every square")
+}
+
+/** Somewhere on a street of [all], on [map]: the same place on either, by the key of the street. */
+func anywhere(dice: Dice!, all: LaneMap&, map: LaneMap&): MapPlace {
+    fin key = all.streets[dice.roll(all.streets.size)].key
+    fin back = dice.roll(2) == 1
+    fin part = (dice.roll(100) as Double) * 0.01
+    for i: Int in 0..<map.streets.size then if map.streets[i].key == key
+        then return .(i, back && map.streets[i].leads(true), map.streets[i].length * part)
+    return .()
+}
+
+/** What each of 60 journeys between places of [all] takes over [map], in seconds; 0 where there is no way. */
+func journeysOver(all: LaneMap&, map: LaneMap&): Array<Double> {
+    var dice: Dice = .(5)
+    var secs: Array<Double> = []
+    for i: Int in 0..<60 {
+        fin from = anywhere(dice, all, map)
+        fin to = anywhere(dice, all, map)
+        secs.add(map.plan(from, to).secs)
+    }
+    return take secs
+}
+
+func bothWays(street: StreetLanes&): Array<Int> {
+    var lanes = street.forward.clone()
+    for one in street.backward then lanes.add(one)
+    return take lanes
+}
+
+/** For how many of the 60 the lanes themselves, driven one after the other, say otherwise on whether there is a way. */
+func otherThanLanes(clean: World!, all: LaneMap&, secs: Array<Double>&): Int {
+    fin lanes = buildLaneGraph(clean)
+    fin net = borrowResource<RoadNet>(clean)
+    var dice: Dice = .(5)
+    var others = 0
+    for i: Int in 0..<60 {
+        fin from = anywhere(dice, all, all)
+        fin to = anywhere(dice, all, all)
+        if from.street == to.street then continue
+        fin here = lanes.network.streets[net.segmentAt.getOrDefault(all.streets[from.street].key, -1)].&
+        fin there = lanes.network.streets[net.segmentAt.getOrDefault(all.streets[to.street].key, -1)].&
+        fin first = if from.back then here.backward[0] else here.forward[0]
+        fin way = lanes.routeOver(first, bothWays(there), [])
+        if (way.size > 0) != (secs[i] > 0.0) then others++
+    }
+    return others
+}
+
+/** One drives from one end of the world to the other, by way of squares that are not there when he sets out. */
+func theJourney(clean: World!) {
+    fin whole = streetMap(borrowResource<RoadNet>(clean), buildLaneGraph(clean))
+    fin written = mapFrom(fileText("${root}/${layer}/${mapFile}"))
+    fin there = journeysOver(whole, whole)
+    fin read = journeysOver(whole, written)
+    var ways = 0
+    for i: Int in 0..<there.size {
+        if there[i] > 0.0 then ways++
+        assert absValue(there[i] - read[i]) < 0.5 panic "journey ${i} takes ${there[i]} s, and by the file ${read[i]} s"
+    }
+    fin others = otherThanLanes(clean, whole, there)
+    assert others == 0 panic "for ${others} journeys the lanes say otherwise on whether there is a way"
+    assert ways > 20 && written.streets.size == whole.streets.size panic "${ways} ways, ${written.streets.size} streets"
+
+    var world = country("squares", 150.0)
+    fin to: Vec3 = .(400.0, 0.0, 380.0)
+    fin start = whole.nearest(.(-440.0, -380.0), .(1.0, 0.0))
+    fin from = whole.streets[start.street].curve.start
+    var frame = 0
+    while frame < 3 || !worldSettled(world) {
+        walk(world, from.x, from.z, frame)
+        frame++
+    }
+    fin goal = whole.streets[whole.nearest(.(to.x, to.z)).street].key
+    fin first = borrowResource<RoadNet>(world)
+    assert first.segmentAt.getOrDefault(goal, -1) < 0 panic "the end of the way is there from the beginning"
+    fin driver = world.spawn()
+    world.insert(driver, transform3d(.(from.x + 5.0, 0.0, from.z + 2.0)))
+    world.edit<Transform3D>(driver).rotation = .(0.0, -90.0, 0.0)
+    world.insert(driver, RouteFollower(cutsCorners: false))
+    world.insert(driver, LaneFollower())
+    world.insert(driver, Journey(to: to.clone()))
+    var driven: Double = 0.0
+    var off: Double = 0.0
+    while !world.get<Journey>(driver).arrived && driven < 4000.0 {
+        fin at = world.get<Transform3D>(driver).position.clone()
+        walk(world, at.x, at.z, frame)
+        frame++
+        planJourneys(world, QueryOf<Journey&, LaneFollower&, RouteFollower&, Transform3D&>::provide(world))
+        gatherRoutes(world, QueryOf<RouteFollower&>::provide(world))
+        placeFollowers(world, QueryOf<RouteFollower!, Transform3D&>::provide(world))
+        fin follower = world.get<RouteFollower>(driver).clone()
+        // He was put down beside his lane, not on it.
+        if driven > 10.0 then off = max(off, follower.distance)
+        // On along its line, by 2 m a frame.
+        fin routes = borrowResource<Routes>(world)
+        fin line = routes.list[routes.numberOf(driver)].line.&
+        fin next = line.pointAt(follower.along + 2.0)
+        fin way = line.directionAt(follower.along + 2.0)
+        world.edit<Transform3D>(driver).position = .(next.x, next.y, next.z)
+        world.edit<Transform3D>(driver).rotation = .(0.0, atan2(-way.x, -way.z) * 57.29577951308232, 0.0)
+        driven += 2.0
+    }
+    fin planned = world.get<Journey>(driver).route.length
+    assert world.get<Journey>(driver).arrived panic "after ${driven} m of ${planned} m he has not arrived"
+    // Laid anew while he changes lanes his line begins on the one that is nearer.
+    assert off < ownLane && driven < planned * 1.1 + 20.0 panic "${off} m off his lanes, ${driven} m for ${planned} m"
+    println("a journey over squares that are not there yet: arrived ${driven > 900.0}, on his lanes ${off < ownLane}")
 }
 
 /** Takes away a street of which only the middle is there: the nodes in squares nobody looked at have to go too. */
@@ -241,7 +448,9 @@ func theLaps() {
             fin turn: Double = (i as Double) / (steps as Double) * 6.283185307179586
             walk(world, 280.0 * cos(turn), 280.0 * sin(turn), (lap - 1) * steps + i)
         }
-        // How long the tables get goes by how far behind the workers once were; how much of them is in use does not.
+        // How long the tables get goes by how far behind the workers once were; how much of them is in use does not,
+        // once all land is cut that they were asked for.
+        standOnLands(world, root, .(280.0, 0.0, 0.0), -1.0)
         settle(world)
         inUse.add(azLiveHeap(statistics))
         assert inUse[lap - 1] > 0 panic "the blocks in use cannot be counted"
@@ -253,7 +462,7 @@ func theLaps() {
         assert lap < 3 || now <= rows + rows / 10 panic
             "after ${lap} laps ${now} rows of the tables are in use, after two ${rows}"
     }
-    // Single laps differ by thousands, as the system loads something of its own when it likes: the least of the last
+    // Single laps differ by hundreds, as the system loads something of its own when it likes: the least of the last
     // four is held against the least of the four after the first. Of what is lost there are five laps more in it.
     fin left = (leastOf(inUse, 6, 10) - leastOf(inUse, 1, 5)) / 5
     assert left < 200 panic "a lap leaves ${left} blocks behind"
@@ -272,8 +481,10 @@ func main() {
     theOrder("from the middle around",
         [0.0, 0.0, 250.0, 0.0, 250.0, 250.0, 0.0, 260.0, -260.0, 100.0, -260.0, -260.0], clean)
     theOrder("from corner to corner", [450.0, 450.0, -450.0, -450.0, 450.0, -450.0, -450.0, 450.0, 0.0, 20.0], clean)
+    theJourney(clean)
     theEdit(drawn, held: true)
     theEdit(drawn, held: false)
     theRemoval()
+    theOldSquares(clean)
     theLaps()
 }

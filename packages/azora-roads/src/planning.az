@@ -1,0 +1,223 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+/**
+ * What streets have before a node if nobody says otherwise: a lane to wait in where a wide road is turned off to the
+ * left, a lane to slow down in before one leaves a fast road, and one to speed up in behind a ramp.
+ *
+ * It all comes from what meets: how many lanes there are, which way they go, how fast they are driven and how far one
+ * turns. What the solver has no room for it makes shorter, or leaves out.
+ */
+module engine.roads.planning
+
+import std.math
+import std.traits::Clone
+import engine.math
+import engine.roads.approaches
+import engine.roads.solve
+import engine.roads.types
+
+/** Turned by less than this, in radians, a way through a node goes straight on. */
+inline fin straightThrough: Double = 0.6
+
+/** Two ways straight on that differ by less than this, in radians, are not told apart. */
+inline fin sameTurn: Double = 0.01
+
+/** For so many seconds at the speed of the road one is in the lane to turn before one is at the node. */
+inline fin waitingTime: Double = 2.0
+inline fin shortestWait: Double = 12.0
+inline fin longestWait: Double = 60.0
+
+/** What is left of a median that gives its room to a lane, in metres, if it was as wide as that before. */
+inline fin medianLeft: Double = 1.0
+
+/** On a ramp and beside a fast road one gets faster and slower by so many m/s in a second. */
+inline fin rampPace: Double = 1.5
+/** Such a lane is for a road that is driven so much faster than the one that joins it or leaves it. */
+inline fin rampFaster: Double = 1.3
+inline fin shortestRamp: Double = 30.0
+inline fin longestRamp: Double = 220.0
+
+/** Where the arms of a node lead, for whoever comes by each. */
+pack NodeTurns derives Clone {
+    /** For arm i of n and arm k the turn from the one into the other is at i * n + k. */
+    var turns: Array<Double> = []
+    /** For each arm the one that goes straight on from it, or -1. */
+    var ahead: Array<Int> = []
+}
+
+impl NodeTurns {
+    func &.turn(from: Int, to: Int): Double = self.turns[from * self.ahead.size + to]
+
+    /** Whether one turns to the left of the way straight on from [from] into [to]. */
+    func &.isLeft(from: Int, to: Int): Bool =
+        to != from && to != self.ahead[from] && self.turn(from, to) < self.middle(from)
+    func &.isRight(from: Int, to: Int): Bool =
+        to != from && to != self.ahead[from] && self.turn(from, to) >= self.middle(from)
+
+    /** The turn that parts left from right: that of the way straight on, if there is one. */
+    func &.middle(from: Int): Double =
+        if self.ahead[from] < 0 then 0.0 else self.turn(from, self.ahead[from]) + sameTurn
+}
+
+/** Where [arms] lead. Straight on goes only into an arm that cars leave by. */
+func turnsOf(arms: Array<RoadArm>&): NodeTurns {
+    var made: NodeTurns = .()
+    for from in arms {
+        for to in arms then made.turns.add(turnInto(from, to))
+    }
+    for from: Int in 0..<arms.size {
+        var best = -1
+        for to: Int in 0..<arms.size {
+            if to == from || arms[to].lanes(.Forward) == 0 then continue
+            fin turn = made.turns[from * arms.size + to]
+            if absValue(turn) > straightThrough then continue
+            if best < 0 || straighter(arms, made.turns, from, to, best) then best = to
+        }
+        made.ahead.add(best)
+    }
+    return take made
+}
+
+/** Whether from arm [from] of [arms] the way on is into [one] rather than [other]: the greater road, or straighter. */
+func straighter(arms: Array<RoadArm>&, turns: Array<Double>&, from: Int, one: Int, other: Int): Bool {
+    fin speedOne = absValue(arms[one].speed - arms[from].speed)
+    fin speedOther = absValue(arms[other].speed - arms[from].speed)
+    fin offOne = absValue(turns[from * arms.size + one]) + speedOne * 0.02
+    fin offOther = absValue(turns[from * arms.size + other]) + speedOther * 0.02
+    return offOne < offOther - 0.000001
+}
+
+/** What [arms] have before their node if nobody says otherwise, in their order. */
+func plannedApproaches(arms: Array<RoadArm>&, turns: NodeTurns&): Array<Approach> {
+    var made: Array<Approach> = []
+    for arm in arms then made.add(Approach())
+    if arms.size < 3 then return take made
+    for i: Int in 0..<arms.size {
+        fin ramp = rampAt(arms, turns, i)
+        if ramp.beside >= 0 {
+            fin count = arms[i].lanes(if ramp.joins then .Forward else .Backward)
+            fin lanes = max(arms[i].lanes(.Forward) + arms[i].lanes(.Backward), count)
+            var approach = made[ramp.beside]
+            approach.lane = arms[ramp.beside].laneWidth(if ramp.joins then .Forward else .Backward)
+            if ramp.joins then approach.leaving = max(approach.leaving, lanes)
+            else approach.outer = max(approach.outer, lanes)
+            fin fast = arms[ramp.beside].speed
+            fin slow = arms[i].speed
+            approach.length = clamp((fast * fast - slow * slow) / (2.0 * rampPace), shortestRamp, longestRamp)
+            approach.taper = taperLength(approach.lane, fast)
+            made[ramp.beside] = approach
+        }
+        if made[i].plain && waitsToTurn(arms, turns, i) then made[i] = waitingLane(arms[i])
+    }
+    return take made
+}
+
+/** A ramp at an arm: the arm of the fast road that gets a lane for it, and whether it joins that road there. */
+pack RampPlace { var beside: Int = -1  var joins: Bool = false }
+
+/** Whether arm [i] is a ramp: driven one way, beside a road that goes on much faster, on its right. */
+func rampAt(arms: Array<RoadArm>&, turns: NodeTurns&, i: Int): RampPlace {
+    fin comes = arms[i].lanes(.Backward)
+    fin leaves = arms[i].lanes(.Forward)
+    if (comes == 0) == (leaves == 0) then return .()
+    for from: Int in 0..<arms.size {
+        fin to = turns.ahead[from]
+        if from == i || to < 0 || to == i then continue
+        if arms[from].lanes(.Backward) == 0 || min(arms[from].speed, arms[to].speed) < arms[i].speed * rampFaster
+            then continue
+        // Into the road one turns with the clock from its right side, and out of it to that side as well.
+        fin turn = if comes > 0 then turns.turn(i, to) else turns.turn(from, i) - turns.turn(from, to)
+        if turn > sameTurn && turn < straightThrough then return .(if comes > 0 then to else from, comes > 0)
+    }
+    return .()
+}
+
+/** Whether those who come by arm [i] get a lane to wait in before they turn left, across who comes toward them. */
+func waitsToTurn(arms: Array<RoadArm>&, turns: NodeTurns&, i: Int): Bool {
+    fin ahead = turns.ahead[i]
+    if arms[i].lanes(.Backward) < 2 || ahead < 0 || arms[ahead].lanes(.Backward) == 0 then return false
+    return turnsLeft(arms, turns, i)
+}
+
+/** Whether there is a street to the left for those who come by arm [i]. */
+func turnsLeft(arms: Array<RoadArm>&, turns: NodeTurns&, i: Int): Bool {
+    if arms[i].lanes(.Backward) == 0 then return false
+    for to: Int in 0..<arms.size
+        then if turns.isLeft(i, to) && arms[to].lanes(.Forward) > 0 && turns.turn(i, to) < -straightThrough
+            then return true
+    return false
+}
+
+/** A lane more beside the middle of [arm]; its median gives the room as far as it can. */
+func waitingLane(arm: RoadArm&): Approach {
+    fin lane = arm.laneWidth(.Backward)
+    var approach: Approach = .(1, lane: lane)
+    for strip in arm.strips then if strip.use == .Median
+        then approach.median = if strip.width < medianLeft then strip.width else max(strip.width - lane, medianLeft)
+    approach.length = clamp(arm.speed * waitingTime, shortestWait, longestWait)
+    approach.taper = taperLength(lane, arm.speed)
+    return approach
+}
+
+test scope {
+    func testWideArm(x: Double, z: Double, length: Double = 200.0): RoadArm {
+        var arm = testArm(testStreet(), x, z, length)
+        arm.strips = testAvenue()
+        return take arm
+    }
+
+    /** An arm of [lanes] that all go [way]. */
+    func testOneWay(x: Double, z: Double, way: StripWay, lanes: Int, speed: Double): RoadArm {
+        var arm = testArm(testStreet(), x, z, 400.0)
+        arm.strips = []
+        for i: Int in 0..<lanes then arm.strips.add(RoadStrip(.Lane, 3.5, way))
+        arm.speed = speed
+        return take arm
+    }
+}
+
+test "a wide road gets a lane to wait in where one turns left off it, and only there" {
+    fin street = testStreet()
+    fin arms = [testWideArm(1.0, 0.0), testWideArm(-1.0, 0.0), testArm(street, 0.0, 1.0)]
+    fin turns = turnsOf(arms)
+    assert turns.ahead[0] == 1 && turns.ahead[1] == 0 && turns.ahead[2] == -1 panic "${turns.ahead}"
+    // Whoever comes from the east turns left to the south.
+    assert turns.isLeft(0, 2) && turns.isRight(1, 2) && turns.isLeft(2, 1) && turns.isRight(2, 0) panic "left and right"
+    fin planned = plannedApproaches(arms, turns)
+    assert planned[0].inner == 1 && planned[1].plain && planned[2].plain panic "one lane, from the east"
+    assert planned[0].median == 1.0 && planned[0].length > 12.0 panic "from the median"
+    fin shape = solveNode(arms, .(approaches: planned.clone()))
+    assert shape.fault == .None && shape.arms[0].approach.inner == 1 panic "it has room"
+    // On a street of 60 m there is no room for it.
+    fin near = [testWideArm(1.0, 0.0, 60.0), testWideArm(-1.0, 0.0), testArm(street, 0.0, 1.0)]
+    fin tight = solveNode(near, .(approaches: plannedApproaches(near, turnsOf(near))))
+    assert tight.arms[0].approach.plain && tight.fault == .None panic "none where there is no room"
+}
+
+test "a ramp gets a lane to speed up in, and one to slow down in" {
+    fin from = testOneWay(-1.0, 0.0, .Backward, 2, 30.0)
+    fin to = testOneWay(1.0, 0.0, .Forward, 2, 30.0)
+    // From behind on the right, and away on the right.
+    fin joins = [from.clone(), to.clone(), testOneWay(-1.0, 0.2, .Backward, 1, 14.0)]
+    fin on = plannedApproaches(joins, turnsOf(joins))
+    assert on[1].leaving == 1 && on[1].length > 100.0 && on[0].plain && on[2].plain panic "behind the ramp"
+    fin leaves = [from.clone(), to.clone(), testOneWay(1.0, 0.2, .Forward, 1, 14.0)]
+    fin off = plannedApproaches(leaves, turnsOf(leaves))
+    assert off[0].outer == 1 && off[0].length > 100.0 && off[1].plain && off[2].plain panic "before the ramp"
+    fin slow = [testOneWay(-1.0, 0.0, .Backward, 2, 14.0), testOneWay(1.0, 0.0, .Forward, 2, 14.0),
+        testOneWay(1.0, 0.2, .Forward, 1, 14.0)]
+    for one in plannedApproaches(slow, turnsOf(slow)) then assert one.plain panic "a street parts without"
+}

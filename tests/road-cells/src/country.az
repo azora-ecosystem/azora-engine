@@ -32,6 +32,7 @@ import engine.roads.curve
 import engine.roads.edit
 import engine.roads.lanebuild
 import engine.roads.network
+import engine.roads.settings
 import engine.roads.sketch
 import engine.roads.tiles
 import engine.roads.types
@@ -131,6 +132,33 @@ func drawAll(world: World!, dice: Dice!): Array<RoadEdit> {
     return take edits
 }
 
+/** Makes something of crossings: roundabouts, some of them on a corner or an edge of the squares, and what is set. */
+func shapeCrossings(world: World!): Int {
+    var keys: Array<String> = []
+    fin first = sketchOf(world)
+    for i: Int in 0..<first.nodes.size then if first.arms(i).size == 4 then keys.add(first.nodes[i].key)
+    for k: Int in 0..<keys.size {
+        var sketch = sketchOf(world)
+        fin i = sketch.nodeOf(keys[k])
+        fin at = sketch.nodes[i].place.clone()
+        // The nearest corner of four squares, or edge of two, where that is near.
+        var edge: Vec3 = .(floor(at.x / square + 0.5) * square, at.y, at.z)
+        if k % 2 == 0 then edge.z = floor(at.z / square + 0.5) * square
+        if at.distanceTo(edge) < 45.0 then sketch.moveNode(world, i, SketchEnd(place: edge.clone()))
+        var wants = sketch.nodes[i].wants.clone()
+        if k % 3 == 0 {
+            wants.isRound = true
+        } else if k % 3 == 1 {
+            wants.radius = 14.0
+        }
+        sketch.node(i).wants = take wants
+        var draft: RoadDraft = .()
+        draft.show(world, sketch)
+        draft.finish(world)
+    }
+    return keys.size
+}
+
 /** The streets of [world] as entities of a world that is one scene, laid from nothing. */
 func whole(world: World!): World {
     var other = country()
@@ -147,6 +175,7 @@ func whole(world: World!): World {
         fin entity = other.spawn()
         storageInsert<Transform>(ensureStorage<Transform>(other), entity, .(translation: one.place.clone()))
         storageInsert<RoadNode>(ensureStorage<RoadNode>(other), entity, .(one.key))
+        putWants(other, entity, one.wants)
     }
     standOnLands(other, root, .(0.0, 0.0, 0.0), -1.0)
     settle(other)

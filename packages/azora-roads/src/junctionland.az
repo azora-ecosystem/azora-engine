@@ -1,0 +1,262 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * The land under a junction: it is cut under all of the pavement, and nowhere beside it.
+ *
+ * Every arm, every corner and whatever is left between them has pieces of its own. Each is straight, so where the
+ * junction bends they overlap a little.
+ */
+module engine.roads.junctionland
+
+import std.math
+import engine.math
+import engine.scene.ground
+import engine.roads.corners
+import engine.roads.curve
+import engine.roads.fill
+import engine.roads.junctionparts
+import engine.roads.section
+import engine.roads.solve
+import engine.roads.types
+
+/** How far under a junction the land is cut: its middle is not known to a hair there. */
+inline fin patchBed: Double = 0.16
+
+/** How long the pieces of an arm are that the land is cut in, in metres. */
+inline fin armPiece: Double = 6.0
+
+/** Cuts the land under the carriageway of every arm, from the node on. */
+func underArms(skin: JunctionSkin!, plan: JunctionPlan&, cuts: Array<ArmCut>&) {
+    for i: Int in 0..<plan.arms.size {
+        fin arm = plan.arms[i].&
+        fin cut = cuts[i].&
+        var left = -cut.section.asideFirst[cut.leftEdge]
+        var right = cut.section.asideFirst[cut.rightEdge]
+        // Where the edge goes over into that of a narrower street it is not cut wider than that one.
+        for corner in plan.corners then if corner.kind == .Side {
+            fin edge = cuts[corner.from].section.asideFirst[cuts[corner.from].rightEdge]
+            fin other = -cuts[corner.to].section.asideFirst[cuts[corner.to].leftEdge]
+            if corner.from == i then right = min(right, other)
+            if corner.to == i then left = min(left, edge)
+        }
+        fin pieces = if cut.track.straight then 1 else max(ceil(arm.cut / armPiece) as Int, 1)
+        for piece: Int in 0..<pieces {
+            fin s0 = arm.cut * (piece as Double) / (pieces as Double)
+            fin s1 = arm.cut * ((piece + 1) as Double) / (pieces as Double)
+            fin a = cut.track.at(s0, 0.0)
+            fin b = cut.track.at(s1, 0.0)
+            fin way = b.minus(a).unit
+            fin side = way.right
+            // What its end is off the plane it is less and less.
+            fin off = arm.height - plan.level(arm.place)
+            // Where it bends, two pieces would leave a gap on the outer side; so would the last one and the street.
+            fin before = if piece == 0 then 0.0 else max(left, right) * bendSpare(cut.track, s0, way)
+            fin after = max(left, right) * bendSpare(cut.track, s1, way)
+            fin y0 = plan.level(a) + off * s0 / arm.cut
+            fin y1 = plan.level(b) + off * s1 / arm.cut
+            fin rise = (y1 - y0) / max(b.distanceTo(a), 0.01)
+            skin.strips.add(GroundStrip(a.x - way.x * before, y0 - rise * before, a.z - way.z * before,
+                b.x + way.x * after, y1 + rise * after, b.z + way.z * after, side.x, side.z, left, right,
+                fall: arm.fall, bed: patchBed * 2.0, cuts: !plan.held, fineBed: patchBed, tilt: plan.lean.dot(side)))
+        }
+    }
+}
+
+/** How far a piece that goes [way] has to go on, for each metre it is wide, where its arm bends [along] metres out. */
+func bendSpare(track: ArmTrack&, along: Double, way: PlanPoint): Double {
+    fin there = track.wayAt(along)
+    // It is the chord of a piece, so the bend from this one to the next is twice as much as from it to the arm.
+    return tan(min(absValue(atan2(way.cross(there), way.dot(there))), 0.5)) + 0.02
+}
+
+/** Cuts the land under a corner: its border, and as far into the junction as the arms leave free. */
+func underCorner(skin: JunctionSkin!, plan: JunctionPlan&, corner: CornerShape, a: ArmCut&, b: ArmCut&,
+    lines: RaisedLines&) {
+    fin one = plan.arms[corner.from].&
+    fin other = plan.arms[corner.to].&
+    fin edge = a.section.asideFirst[a.rightEdge]
+    fin back = b.section.asideFirst[b.leftEdge]
+    fin last = lines.grid.stations - 1
+    fin outer = lines.grid.lines - 1
+    fin middle = lines.grid.at(last / 2, 0)
+    var into: Double = when corner.kind {
+        .Around then max(edge, -back)
+        .Side then absValue(edge + back) + (max(edge, -back) *
+            absValue(3.141592653589793 - turnFrom(a.track, b.track, kindLook))) + 0.5
+        .Ring then corner.ring * 0.4
+        .Round then 0.0
+    }
+    if corner.kind == .Round {
+        fin meet = meeting(a.track, edge, b.track, back)
+        if meet.found then into = middle.distanceTo(a.track.at(meet.first, edge)) + 0.5
+        into = min(into, max(one.cut, other.cut))
+    }
+    fin lean = plan.lean.length
+    for station: Int in 1..last {
+        fin p = lines.at(station - 1, 0)
+        fin q = lines.at(station, 0)
+        fin way: PlanPoint = .(q.x - p.x, q.z - p.z)
+        if way.length < 0.01 then continue
+        fin along = way.unit
+        fin right = along.right
+        fin first = lines.at(station - 1, outer)
+        fin second = lines.at(station, outer)
+        fin wide = PlanPoint(first.x - p.x, first.z - p.z).length
+        fin wider = PlanPoint(second.x - q.x, second.z - q.z).length
+        // Where it turns, two pieces would leave a gap on the outer side.
+        fin turn = turnAt(lines.grid, station)
+        fin spare = min(tan(min(absValue(turn), 1.0) * 0.5) * (if turn < 0.0 then into else min(wide, wider)), 2.0)
+        fin raise = max(first.y - p.y, second.y - q.y)
+        // A border that gets wider is cut in steps, so that no land is left under it, nor cut far beside it.
+        fin steps = clamp(ceil(absValue(wider - wide) / borderStep) as Int, 1, 6)
+        for k: Int in 0..<steps {
+            fin from: Double = (k as Double) / (steps as Double)
+            fin to: Double = ((k + 1) as Double) / (steps as Double)
+            fin before = if k == 0 then spare else 0.0
+            fin after = if k == steps - 1 then spare else 0.0
+            fin left = min(wide + (wider - wide) * from, wide + (wider - wide) * to)
+            skin.strips.add(GroundStrip(p.x + way.x * from - along.x * before, first.y + (second.y - first.y) * from,
+                p.z + way.z * from - along.z * before, p.x + way.x * to + along.x * after,
+                first.y + (second.y - first.y) * to, p.z + way.z * to + along.z * after, right.x, right.z,
+                max(left - 0.1, 0.0), into, bed: patchBed * 2.0 + max(raise, 0.0) + lean * into, cuts: !plan.held,
+                fineBed: patchBed + max(raise, 0.0) + lean * into))
+        }
+    }
+}
+
+/** How much wider the land under a border gets at once, in metres. */
+inline fin borderStep: Double = 0.4
+
+/** Rows so far apart look for places that no strip is under, in metres. */
+inline fin gapRows: Double = 0.25
+
+/** Two strips lie over each other by so much, in metres, or there is a gap between them. */
+inline fin overlap: Double = 0.02
+
+/** Adds to [under] from where to where on the row at [z] the land is cut by [strip], but for a little at its edges. */
+func addUnder(under: Array<Double>!, strip: GroundStrip&, z: Double) {
+    fin alongX = strip.x1 - strip.x0
+    fin alongZ = strip.z1 - strip.z0
+    fin long = sqrt(alongX * alongX + alongZ * alongZ)
+    if long < overlap * 2.0 then return
+    fin away = z - strip.z0
+    var first: Double = -1.0e30
+    var last: Double = 1.0e30
+    // Between its two ends, and then between its two sides: either grows evenly along the row.
+    for sides: Bool in [false, true] {
+        fin start = if sides then away * strip.rightZ - strip.x0 * strip.rightX
+            else (away * alongZ - strip.x0 * alongX) / long
+        fin pace = if sides then strip.rightX else alongX / long
+        fin low = if sides then overlap - strip.left else overlap
+        fin high = if sides then strip.right - overlap else long - overlap
+        if absValue(pace) < 0.000000001 {
+            if start < low || start > high then return
+            continue
+        }
+        fin one = (low - start) / pace
+        fin other = (high - start) / pace
+        first = max(first, min(one, other))
+        last = min(last, max(one, other))
+    }
+    if first > last then return
+    under.add(first)
+    under.add(last)
+}
+
+/** Where the row at [z] is within [outline]: the places where it comes in and goes out, from west to east. */
+func spansAt(outline: RaisedOutline&, z: Double): Array<Double> {
+    var spans: Array<Double> = []
+    for i: Int in 0..<outline.places.size {
+        fin a = outline.places[i]
+        fin b = outline.places[(i + 1) % outline.places.size]
+        if (a.z <= z) == (b.z <= z) then continue
+        fin x = a.x + (b.x - a.x) * (z - a.z) / (b.z - a.z)
+        var at = spans.size
+        while at > 0 && spans[at - 1] > x then at--
+        spans.insert(at, x)
+    }
+    return take spans
+}
+
+/**
+ * Cuts the land where neither an arm nor a corner does: in the middle of a wide node there may be room between them.
+ * What lies there is the plane of the node, no higher than the lowest arm has it.
+ */
+func underMiddle(skin: JunctionSkin!, plan: JunctionPlan&, outline: RaisedOutline&) {
+    if plan.held || outline.places.size < 3 then return
+    var low: Double = 1.0e30
+    var high: Double = -1.0e30
+    for at in outline.places {
+        low = min(low, at.z)
+        high = max(high, at.z)
+    }
+    var off: Double = 0.0
+    for arm in plan.arms then off = min(off, arm.height - plan.level(arm.place))
+    for row: Int in 1..<ceil((high - low) / gapRows) as Int {
+        fin z = low + (row as Double) * gapRows
+        fin spans = spansAt(outline, z)
+        var under: Array<Double> = []
+        for strip in skin.strips then addUnder(under, strip, z)
+        for span: Int in 0..<spans.size / 2 {
+            // Beside a curb there is what lies under the corner.
+            fin from = spans[span * 2] + gapRows * 2.0
+            fin to = spans[span * 2 + 1] - gapRows * 2.0
+            var begin: Double = 1.0e30
+            var end = begin
+            for k: Int in 0..(max(floor((to - from) / gapRows) as Int, -1)) {
+                fin x = from + (k as Double) * gapRows
+                var covered = false
+                for i: Int in 0..<under.size / 2 then if x >= under[i * 2] && x <= under[i * 2 + 1] {
+                    covered = true
+                    break
+                }
+                if !covered {
+                    if begin > x then begin = x
+                    end = x
+                }
+                fin last = x + gapRows > to
+                if begin > x || (!covered && !last) then continue
+                fin a: PlanPoint = .(begin - gapRows, z)
+                fin b: PlanPoint = .(end + gapRows, z)
+                skin.strips.add(GroundStrip(a.x, plan.level(a) + off, z, b.x, plan.level(b) + off, z, 0.0, 1.0,
+                    gapRows, gapRows, bed: patchBed * 2.0, fineBed: patchBed, tilt: plan.lean.z))
+                begin = 1.0e30
+            }
+        }
+    }
+}
+
+/** The most that the foot of a corner turns at either end of the stretch before [station]; with the clock above 0. */
+func turnAt(grid: LineGrid&, station: Int): Double {
+    fin here = grid.at(station, 0).minus(grid.at(station - 1, 0))
+    var most: Double = 0.0
+    for side: Int in 0..1 {
+        var k = if side == 0 then station - 2 else station + 1
+        while k >= 0 && k < grid.stations {
+            fin beyond = if side == 0 then grid.at(station - 1, 0).minus(grid.at(k, 0))
+                else grid.at(k, 0).minus(grid.at(station, 0))
+            if beyond.length > 0.01 {
+                fin turn = if side == 0 then atan2(beyond.cross(here), beyond.dot(here))
+                    else atan2(here.cross(beyond), here.dot(beyond))
+                if absValue(turn) > absValue(most) then most = turn
+                break
+            }
+            k += if side == 0 then -1 else 1
+        }
+    }
+    return most
+}

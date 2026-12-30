@@ -1,0 +1,480 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+/**
+ * What is set at an intersection by hand: how round one corner is, what one street has before the node, which lane
+ * leads where.
+ *
+ * A setting names its street by key, and never by a number: so it outlives undoing, loading, and whatever else becomes
+ * of the node. One that names a street which is not there does nothing, and is kept; [lostIn] tells which.
+ */
+module engine.roads.settings
+
+import std.container.list
+import std.math
+import std.serializer
+import std.string
+import std.traits::Clone
+import engine.ecs
+import engine.math
+import engine.scene
+import engine.roads.approaches
+import engine.roads.movements
+exposed import engine.roads.parts
+import engine.roads.planning
+import engine.roads.rounds
+import engine.roads.solve
+import engine.roads.types
+
+/** One corner, between the right side of a street and the left side of the next one with the clock. */
+pack CornerSetting derives Clone {
+    /** The two streets, as [armName] has them. */
+    var from: String = ""
+    var to: String = ""
+    /** How round, in metres. Below 0 this and everything else here is left to the solver. */
+    var radius: Double = -1.0
+    /** How wide a lane of its own is that goes round the corner behind an island; 0 for none. */
+    var slip: Double = -1.0
+}
+
+/** What one street has before the node. */
+pack ArmSetting derives Clone {
+    var arm: String = ""
+    /** How many lanes there are more: to wait in beside the middle, to turn off on the outside, and to join from. */
+    var waiting: Int = -1
+    var turning: Int = -1
+    var joining: Int = -1
+    /** How long they are, and how long the street takes to get so wide, in metres. */
+    var length: Double = -1.0
+    var taper: Double = -1.0
+    /** How wide the median is there; 0 for none. */
+    var median: Double = -1.0
+    /** Whether the curb comes forward to where the traffic goes: nobody parks before the node. */
+    var builtOut: Bool = false
+}
+
+/** From one lane into another, by hand: an arrow more, or one that is taken away. */
+pack LaneLink derives Clone {
+    var from: String = ""
+    /** Lanes are counted from the middle of the street; -1 for all of them. */
+    var fromLane: Int = -1
+    var to: String = ""
+    var toLane: Int = -1
+    var allowed: Bool = true
+}
+
+/** All that is set at a node, but for the radius of every corner, which [RoadIntersection] has. */
+pack NodeSettings derives Clone {
+    var corners: Array<CornerSetting> = []
+    var arms: Array<ArmSetting> = []
+    var links: Array<LaneLink> = []
+    /** How long the opening of the median is where a street only goes on, for who turns back; 0 for none. */
+    var opening: Double = 0.0
+    /** Whether the median goes on through the node, so that nobody crosses it there. */
+    var closed: Bool = false
+}
+
+impl NodeSettings {
+    prop &.plain: Bool = self.corners.size + self.arms.size + self.links.size == 0 && self.opening <= 0.0 &&
+        !self.closed
+}
+
+/** What a street is called at a node: a street may begin and end at the same one. */
+func armName(key: String, last: Bool): String = if last then "${key}/end" else "${key}/start"
+
+/** Which of [names] is [name]; -1 for none. */
+func placeIn(names: Array<String>&, name: String): Int {
+    for i: Int in 0..<names.size then if names[i] == name then return i
+    return -1
+}
+
+/** The key of the street of [armName]. */
+func streetIn(name: String): String {
+    for end in ["/end", "/start"]
+        then if endsWith(name, end) then return substring(name, 0, stringLength(name) - stringLength(end))
+    return name
+}
+
+// ── As text ─────────────────────────────────────────────────────────────
+
+func addReal(fields: ArrayList<SerialField>!, name: String, value: Double, plain: Double) {
+    if value == plain then return
+    fin number = serialNumber(shortReal(value)) catch SerialValue.Null
+    if number == .Null then return
+    fields.add(SerialField(name, take number))
+}
+
+func addWhole(fields: ArrayList<SerialField>!, name: String, value: Int, plain: Int) {
+    if value != plain then addReal(fields, name, value as Double, plain as Double)
+}
+
+func addRow(fields: ArrayList<SerialField>!, name: String, rows: ArrayList<SerialValue>) {
+    if rows.size > 0 then fields.add(SerialField(name, SerialValue.Array(take rows)))
+}
+
+/** [settings] as AZON, with only what is set; "" for nothing. */
+func settingsText(settings: NodeSettings&): String {
+    if settings.plain then return ""
+    var fields: ArrayList<SerialField> = .()
+    var corners: ArrayList<SerialValue> = .()
+    for corner in settings.corners {
+        var own: ArrayList<SerialField> = .()
+        own.add(textField("from", corner.from))
+        own.add(textField("to", corner.to))
+        addReal(own, "radius", corner.radius, -1.0)
+        addReal(own, "slip", corner.slip, -1.0)
+        corners.add(SerialValue.Object(take own))
+    }
+    addRow(fields, "corners", take corners)
+    var arms: ArrayList<SerialValue> = .()
+    for arm in settings.arms {
+        var own: ArrayList<SerialField> = .()
+        own.add(textField("arm", arm.arm))
+        addWhole(own, "waiting", arm.waiting, -1)
+        addWhole(own, "turning", arm.turning, -1)
+        addWhole(own, "joining", arm.joining, -1)
+        addReal(own, "length", arm.length, -1.0)
+        addReal(own, "taper", arm.taper, -1.0)
+        addReal(own, "median", arm.median, -1.0)
+        if arm.builtOut then own.add(SerialField("builtOut", SerialValue.Bool(true)))
+        arms.add(SerialValue.Object(take own))
+    }
+    addRow(fields, "arms", take arms)
+    var links: ArrayList<SerialValue> = .()
+    for link in settings.links {
+        var own: ArrayList<SerialField> = .()
+        own.add(textField("from", link.from))
+        addWhole(own, "fromLane", link.fromLane, -1)
+        own.add(textField("to", link.to))
+        addWhole(own, "toLane", link.toLane, -1)
+        if !link.allowed then own.add(SerialField("allowed", SerialValue.Bool(false)))
+        links.add(SerialValue.Object(take own))
+    }
+    addRow(fields, "links", take links)
+    addReal(fields, "opening", settings.opening, 0.0)
+    if settings.closed then fields.add(SerialField("closed", SerialValue.Bool(true)))
+    return encodeSerialValue(SerialValue.Object(take fields), serializerOptions()) catch ""
+}
+
+func boolIn(value: SerialValue&, name: String, fallback: Bool): Bool ?! SerializationError {
+    if !hasField(value, name) then return fallback
+    return try serialAsBool(try serialField(value, name))
+}
+
+func wholeIn(value: SerialValue&, name: String, fallback: Int): Int ?! SerializationError =
+    round(try realIn(value, name, fallback as Double)) as Int
+
+func readSettings(value: SerialValue&): NodeSettings ?! SerializationError {
+    var settings: NodeSettings = .(opening: clamp(try realIn(value, "opening", 0.0), 0.0, 60.0),
+        closed: try boolIn(value, "closed", false))
+    if hasField(value, "corners") then when try serialField(value, "corners") {
+        .Array(items) { for i: Int in 0..<items.size then settings.corners.add(CornerSetting(
+            try textIn(items[i], "from", ""), try textIn(items[i], "to", ""),
+            try realIn(items[i], "radius", -1.0), try realIn(items[i], "slip", -1.0))) }
+        else return .UnexpectedType
+    }
+    if hasField(value, "arms") then when try serialField(value, "arms") {
+        .Array(items) { for i: Int in 0..<items.size then settings.arms.add(ArmSetting(
+            try textIn(items[i], "arm", ""), min(try wholeIn(items[i], "waiting", -1), mostAdded),
+            min(try wholeIn(items[i], "turning", -1), mostAdded), min(try wholeIn(items[i], "joining", -1), mostAdded),
+            try realIn(items[i], "length", -1.0), try realIn(items[i], "taper", -1.0),
+            try realIn(items[i], "median", -1.0), try boolIn(items[i], "builtOut", false))) }
+        else return .UnexpectedType
+    }
+    if hasField(value, "links") then when try serialField(value, "links") {
+        .Array(items) { for i: Int in 0..<items.size then settings.links.add(LaneLink(
+            try textIn(items[i], "from", ""), try wholeIn(items[i], "fromLane", -1),
+            try textIn(items[i], "to", ""), try wholeIn(items[i], "toLane", -1),
+            try boolIn(items[i], "allowed", true))) }
+        else return .UnexpectedType
+    }
+    return take settings
+}
+
+/** What [settingsText] wrote; nothing is set where [text] is not that. */
+func settingsFrom(text: String): NodeSettings {
+    if text == "" then return .()
+    fin value = decodeSerialValue(text, serializerOptions()) catch SerialValue.Null
+    return readSettings(value) catch NodeSettings()
+}
+
+/** More lanes than these nobody adds on one side of a street. */
+inline fin mostAdded: Int = 3
+
+// ── At a node ───────────────────────────────────────────────────────────
+
+/** What somebody wants a node to be, as its [RoadIntersection] and its [Roundabout] have it. */
+pack NodeWants derives Clone {
+    /** See [RoadIntersection]. */
+    var radius: Double = -1.0
+    var settings: String = ""
+    /** Whether it is a roundabout, and which one. */
+    var isRound: Bool = false
+    var round: Roundabout = .()
+}
+
+impl NodeWants {
+    /** Whether all is left to the solver. */
+    prop &.plain: Bool = self.radius < 0.0 && self.settings == "" && !self.isRound
+}
+
+func sameWants(a: NodeWants&, b: NodeWants&): Bool = a.radius == b.radius && a.settings == b.settings &&
+    a.isRound == b.isRound && a.round.radius == b.round.radius && a.round.lanes == b.round.lanes &&
+    a.round.apron == b.round.apron && a.round.green == b.round.green
+
+/** What the components of [entity] say. */
+func wantsOf(world: World!, entity: Entity): NodeWants {
+    var wants: NodeWants = .()
+    let set = ensureStorage<RoadIntersection>(world)
+    fin at = storageIndexOf<RoadIntersection>(set, entity)
+    if at >= 0 {
+        wants.radius = set.values[at].radius
+        wants.settings = set.values[at].settings
+    }
+    let round = ensureStorage<Roundabout>(world)
+    fin there = storageIndexOf<Roundabout>(round, entity)
+    if there >= 0 {
+        wants.isRound = true
+        wants.round = round.values[there].clone()
+    }
+    return take wants
+}
+
+/** Has the components of [entity] say [wants]; there is none that says nothing. */
+func putWants(world: World!, entity: Entity, wants: NodeWants&) {
+    if sameWants(wantsOf(world, entity), wants) then return
+    if wants.radius < 0.0 && wants.settings == ""
+        then storageRemove<RoadIntersection>(ensureStorage<RoadIntersection>(world), entity)
+    else storageInsert<RoadIntersection>(ensureStorage<RoadIntersection>(world), entity,
+        .(wants.radius, wants.settings))
+    if wants.isRound then storageInsert<Roundabout>(ensureStorage<Roundabout>(world), entity, wants.round.clone())
+    else storageRemove<Roundabout>(ensureStorage<Roundabout>(world), entity)
+}
+
+/** The [settings] text once the street that was called [was] at the node is [now]. */
+func renamedText(settings: String, was: String, now: String): String =
+    if settings == "" then "" else settingsText(renamedIn(settingsFrom(settings), was, now))
+
+/** What a node is to be that two become: as [first], and as [second] where that one leaves something to the solver. */
+func joinedWants(first: NodeWants&, second: NodeWants&): NodeWants {
+    var made = first.clone()
+    if made.radius < 0.0 then made.radius = second.radius
+    if !made.isRound {
+        made.isRound = second.isRound
+        made.round = second.round.clone()
+    }
+    if second.settings == "" then return take made
+    var all = settingsFrom(first.settings)
+    fin more = settingsFrom(second.settings)
+    for corner in more.corners then all.corners.add(corner.clone())
+    for arm in more.arms then all.arms.add(arm.clone())
+    for link in more.links then all.links.add(link.clone())
+    if all.opening <= 0.0 then all.opening = more.opening
+    all.closed = all.closed || more.closed
+    made.settings = settingsText(all)
+    return take made
+}
+
+// ── What becomes of them ────────────────────────────────────────────────
+
+/** The settings of corner, arm and link that name a street which is not one of [names]; the names, each once. */
+func lostIn(settings: NodeSettings&, names: Array<String>&): Array<String> {
+    var lost: Array<String> = []
+    for corner in settings.corners then for name in [corner.from, corner.to] then addLost(lost, names, name)
+    for arm in settings.arms then addLost(lost, names, arm.arm)
+    for link in settings.links then for name in [link.from, link.to] then addLost(lost, names, name)
+    return take lost
+}
+
+func addLost(lost: Array<String>!, names: Array<String>&, name: String) {
+    if !names.contains(name) && !lost.contains(name) then lost.add(name)
+}
+
+/** [settings] once the street that was called [was] here is [now]: it was split, mended or turned round. */
+func renamedIn(settings: NodeSettings&, was: String, now: String): NodeSettings {
+    var made = settings.clone()
+    for i: Int in 0..<made.corners.size {
+        var corner = made.corners[i].clone()
+        if corner.from == was then corner.from = now
+        if corner.to == was then corner.to = now
+        made.corners[i] = take corner
+    }
+    for i: Int in 0..<made.arms.size then if made.arms[i].arm == was {
+        var arm = made.arms[i].clone()
+        arm.arm = now
+        made.arms[i] = take arm
+    }
+    for i: Int in 0..<made.links.size {
+        var link = made.links[i].clone()
+        if link.from == was then link.from = now
+        if link.to == was then link.to = now
+        made.links[i] = take link
+    }
+    return take made
+}
+
+/** [settings] without what is set for [name]: that street is left to the solver again. */
+func withoutArm(settings: NodeSettings&, name: String): NodeSettings {
+    var made: NodeSettings = .(opening: settings.opening, closed: settings.closed)
+    for corner in settings.corners
+        then if corner.from != name && corner.to != name then made.corners.add(corner.clone())
+    for arm in settings.arms then if arm.arm != name then made.arms.add(arm.clone())
+    for link in settings.links then if link.from != name && link.to != name then made.links.add(link.clone())
+    return take made
+}
+
+/** The two of [arms] that go on into each other and have a median each, the fastest road of all such; or none. */
+func medianThrough(arms: Array<RoadArm>&, turns: NodeTurns&): Array<Int> {
+    var best: Array<Int> = []
+    for i: Int in 0..<arms.size {
+        fin on = turns.ahead[i]
+        if on <= i || turns.ahead[on] != i || !hasMedian(arms[i], .()) || !hasMedian(arms[on], .()) then continue
+        if best.size == 0 || arms[i].speed + arms[i].half * 0.01 > arms[best[0]].speed + arms[best[0]].half * 0.01
+            then best = [i, on]
+    }
+    return take best
+}
+
+/** What [settings] ask of [solveNode] for streets called [names]; what they do not say is planned as ever. */
+func wishesOf(settings: NodeSettings&, radius: Double, names: Array<String>&, arms: Array<RoadArm>&,
+    turns: NodeTurns&): NodeWishes {
+    var wishes: NodeWishes = .(radius, approaches: plannedApproaches(arms, turns), opening: settings.opening)
+    if settings.closed then wishes.through = medianThrough(arms, turns)
+    // Nobody waits to turn off where nobody can.
+    for i in wishes.through then wishes.approaches[i].inner = 0
+    for corner in settings.corners {
+        fin from = placeIn(names, corner.from)
+        fin to = placeIn(names, corner.to)
+        if from >= 0 && to >= 0 then wishes.corners.add(CornerWish(from, to, corner.radius, corner.slip))
+    }
+    for one in settings.arms {
+        fin i = placeIn(names, one.arm)
+        if i < 0 || i >= wishes.approaches.size then continue
+        wishes.approaches[i] = approachSet(arms[i], wishes.approaches[i], one)
+    }
+    return take wishes
+}
+
+/** How [arms], which are called [names] and lead on as [turns] says, meet in a node that is to be as [wants] says. */
+func solvedNode(arms: Array<RoadArm>&, turns: NodeTurns&, names: Array<String>&, wants: NodeWants&): NodeShape {
+    fin wishes = wishesOf(settingsFrom(wants.settings), wants.radius, names, arms, turns)
+    return if wants.isRound then solveRound(arms, wishes, wants.round) else solveNode(arms, wishes)
+}
+
+/** A curb that comes forward does so for so many metres before the node, and gets there within so many. */
+inline fin builtLength: Double = 8.0
+inline fin builtTaper: Double = 3.0
+
+/** [planned] of [arm] with what somebody [set]. */
+func approachSet(arm: RoadArm&, planned: Approach, set: ArmSetting&): Approach {
+    var made = planned
+    if set.waiting == 0 then made.inner = 0
+    if set.waiting > 0 {
+        if made.inner == 0 {
+            fin waits = waitingLane(arm)
+            made.median = waits.median
+            made.lane = waits.lane
+            made.length = max(made.length, waits.length)
+            made.taper = max(made.taper, waits.taper)
+        }
+        made.inner = set.waiting
+    }
+    if set.waiting == 0 && set.median < 0.0 then made.median = -1.0
+    if set.turning >= 0 then made.outer = set.turning
+    if set.joining >= 0 then made.leaving = set.joining
+    if made.outer + made.leaving > planned.outer + planned.leaving && planned.outer + planned.leaving == 0 {
+        made.lane = arm.laneWidth(if made.outer > 0 then .Backward else .Forward)
+        made.length = max(made.length, clamp(arm.speed * waitingTime, shortestWait, longestWait))
+        made.taper = max(made.taper, taperLength(made.lane, arm.speed))
+    }
+    if set.median >= 0.0 {
+        made.median = set.median
+        made.length = max(made.length, builtLength)
+        made.taper = max(made.taper, taperLength(set.median * 0.5, arm.speed))
+    }
+    if set.builtOut {
+        made.builtOut = true
+        made.length = max(made.length, builtLength)
+        made.taper = max(made.taper, builtTaper)
+    }
+    if set.length >= 0.0 then made.length = min(set.length, mostApproach)
+    if set.taper >= 0.0 then made.taper = min(set.taper, mostApproach)
+    return made
+}
+
+/** No approach is longer than this, in metres; nor is what it takes to get there. */
+inline fin mostApproach: Double = 400.0
+
+/** The connections of [settings] between streets that are called [names]. */
+func choicesOf(settings: NodeSettings&, names: Array<String>&): Array<LaneChoice> {
+    var choices: Array<LaneChoice> = []
+    for link in settings.links {
+        fin from = placeIn(names, link.from)
+        fin to = placeIn(names, link.to)
+        if from >= 0 && to >= 0 then choices.add(LaneChoice(from, link.fromLane, to, link.toLane, link.allowed))
+    }
+    return take choices
+}
+
+test scope {
+    func testSettings(): NodeSettings = .(
+        [CornerSetting("a/end", "b/start", 12.5), CornerSetting("b/start", "c/start", -1.0, 4.5)],
+        [ArmSetting("a/end", 1, length: 40.0), ArmSetting("c/start", builtOut: true)],
+        [LaneLink("a/end", 0, "b/start", 1), LaneLink("c/start", -1, "a/end", -1, false)], 14.0, true)
+}
+
+test "what is set is read as it was written, and says nothing of the rest" {
+    fin text = settingsText(testSettings())
+    assert settingsText(settingsFrom(text)) == text panic text
+    assert !contains(text, "taper") && !contains(text, "slip: -") panic "what is not set is not in ${text}"
+    fin read = settingsFrom(text)
+    assert read.corners[0].radius == 12.5 && read.corners[1].radius == -1.0 && read.corners[1].slip == 4.5 panic text
+    assert read.arms[0].waiting == 1 && read.arms[0].turning == -1 && read.arms[1].builtOut panic text
+    assert read.links[0].toLane == 1 && !read.links[1].allowed && read.opening == 14.0 && read.closed panic text
+    assert settingsText(NodeSettings()) == "" && settingsFrom("").plain panic "nothing is nothing"
+    assert settingsFrom("{ what").plain && settingsFrom("[1, 2]").plain panic "and so is what cannot be read"
+}
+
+test "a setting follows its street, and one whose street is gone is kept and told of" {
+    fin names: Array<String> = ["a/end", "b/start", "c/start"]
+    fin all = testSettings()
+    assert lostIn(all, names).size == 0 panic "nothing is lost"
+    // The street a was split: its half at the node is another one.
+    fin split = renamedIn(all, "a/end", "d/end")
+    assert lostIn(split, ["d/end", "b/start", "c/start"]).size == 0 panic "the half at the node has them"
+    fin lost = lostIn(split, names)
+    assert lost.size == 1 && lost[0] == "d/end" && streetIn(lost[0]) == "d" panic "${lost.size} lost"
+    assert split.corners.size == 2 && split.links.size == 2 panic "they are kept"
+    // What is lost asks for nothing, and the rest is as it was.
+    fin choices = choicesOf(split, names)
+    assert choices.size == 0 panic "${choices.size} connections with a street that is gone"
+    fin alone = withoutArm(all, "a/end")
+    assert alone.corners.size == 1 && alone.arms.size == 1 && alone.links.size == 0 && alone.opening == 14.0 panic
+        "only the others are left"
+}
+
+test "what a street has by itself is there until somebody sets it" {
+    let arm = testArm(testStreet(), 0.0, 1.0)
+    fin planned: Approach = .(1, median: 1.0, length: 30.0, taper: 40.0, lane: 3.25)
+    fin longer = approachSet(arm, planned, ArmSetting("a", length: 55.0))
+    assert longer.inner == 1 && longer.length == 55.0 && longer.taper == 40.0 && longer.median == 1.0 panic
+        "only longer: ${longer.length}"
+    assert approachSet(arm, planned, ArmSetting("a", 0)).plain panic "none wanted"
+    fin more = approachSet(arm, Approach(), ArmSetting("a", turning: 1))
+    assert more.outer == 1 && more.lane == arm.laneWidth(.Backward) && more.length > 10.0 && more.taper > 5.0 panic
+        "${more.outer} lanes of ${more.lane} m to turn off, for ${more.length} m after ${more.taper} m"
+    fin built = approachSet(arm, Approach(), ArmSetting("a", builtOut: true))
+    assert built.builtOut && !built.plain && built.length == builtLength panic "the curb comes forward"
+}

@@ -1,0 +1,195 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+/**
+ * The corners of a roundabout: from the edge of a street on a curve into the edge of the ring, along that, and on
+ * another curve into the edge of the next street.
+ *
+ * Both curves are circles that touch the edge of the street and the ring from outside. Their middles are as far from
+ * the edge of the street as they are wide, and as far from the middle of the ring as both together. Everything that
+ * runs beside the carriageway keeps its distance to the edge all the way, so the curves have to be wider than that:
+ * see [leastEntry].
+ */
+module engine.roads.ringcorner
+
+import std.math
+import std.traits::{Copy, Clone}
+import engine.math
+import engine.roads.armtracks
+import engine.roads.curve
+
+/**
+ * How far from the node a place [beside] the middle of [track] is [away] metres from [middle]; the farthest such one,
+ * or below 0 where there is none as far as the track goes.
+ */
+func farthestAt(track: ArmTrack&, beside: Double, middle: PlanPoint, away: Double): Double {
+    if track.at(track.length, beside).distanceTo(middle) < away then return -1.0
+    var high = track.length
+    var low = high
+    // Outwards it only gets farther, but for a street that comes back: from its end in, until it is nearer.
+    while low > 0.0 && track.at(low, beside).distanceTo(middle) >= away {
+        high = low
+        low = max(low - trackStep, 0.0)
+    }
+    if low >= high then return -1.0
+    for halving: Int in 0..<40 {
+        fin half = (low + high) * 0.5
+        if track.at(half, beside).distanceTo(middle) < away then low = half else high = half
+    }
+    return (low + high) * 0.5
+}
+
+/** A curve from what lies beside a street onto a ring, or back: a circle that touches both. */
+pack RingEntry derives (Copy, Clone) {
+    /** How far from the node it touches what is beside the street; below 0 where there is no such curve. */
+    var along: Double = -1.0
+    var middle: PlanPoint = .()
+    var radius: Double = 0.0
+}
+
+/**
+ * The curve [radius] wide between what is [beside] the middle of [track] and a circle [ring] metres around [middle].
+ * It lies on the [side] of the street that is given, to its right with 1 and to its left with -1.
+ */
+func ringEntry(track: ArmTrack&, beside: Double, side: Double, radius: Double, middle: PlanPoint,
+    ring: Double): RingEntry {
+    fin aside = beside + side * radius
+    fin along = farthestAt(track, aside, middle, ring + radius)
+    return if along < 0.0 then .() else .(along, track.at(along, aside), radius)
+}
+
+/** The edge of a corner of a roundabout, from one arm along the ring to the next. */
+pack RingEdge derives (Copy, Clone) {
+    var first: RingEntry = .()
+    var second: RingEntry = .()
+    /** Seen from the middle of the ring: where the first curve ends, and how far with the clock it goes on then. */
+    var start: PlanPoint = .()
+    var turn: Double = 0.0
+    /** Whether it comes to the ring, and does not go from the one arm into the other before that. */
+    var onRing: Bool = false
+}
+
+func ringEdge(a: ArmTrack&, b: ArmTrack&, corner: CornerShape, border: CornerBorder&): RingEdge {
+    var edge: RingEdge = .(ringEntry(a, border.first, 1.0, corner.radius, corner.middle, corner.ring),
+        ringEntry(b, border.second, -1.0, corner.radius, corner.middle, corner.ring))
+    if edge.first.along < 0.0 || edge.second.along < 0.0 then return edge
+    edge.start = edge.first.middle.minus(corner.middle).unit
+    edge.turn = turnBetween(edge.start, edge.second.middle.minus(corner.middle).unit)
+    // More than half of the ring may be free between two arms, and nearly all of it if there is only one.
+    if edge.turn < 0.0 && (corner.from == corner.to || turnFrom(a, b, kindLook) > 3.141592653589793)
+        then edge.turn += 6.283185307179586
+    edge.onRing = edge.turn > 0.0
+    return edge
+}
+
+/** How wide the curves of a corner of a roundabout are at least, for all of its [border] to go round within them. */
+func leastEntry(border: CornerBorder&): Double {
+    var most: Double = 0.0
+    for aside in border.leaves then most = max(most, aside)
+    for aside in border.joins then most = max(most, aside)
+    return most + 0.5
+}
+
+/** How much of both arms a corner of a roundabout takes at least; not found where its edge never comes to the ring. */
+func ringNeeds(a: ArmTrack&, b: ArmTrack&, corner: CornerShape, border: CornerBorder&): ArmMeeting {
+    fin edge = ringEdge(a, b, corner, border)
+    return if edge.onRing then .(edge.first.along, edge.second.along, true) else .()
+}
+
+/** So many stations a turn of [sweep] radians has on a circle of [radius], none of them off it by much. */
+func roundSteps(sweep: Double, radius: Double): Int =
+    clamp(ceil(absValue(sweep) / (2.0 * acos(1.0 - min(roundOff / max(radius, 0.05), 0.5)))) as Int, 2, 96)
+
+/** A border that changes does so along the ring; where that is short it takes so many metres for each it gets wider. */
+inline fin borderPace: Double = 6.0
+
+/** From where to where along the edge of a corner the border of the one street becomes that of the other. */
+pack BorderChange derives (Copy, Clone) {
+    var from: Double = 0.0
+    var to: Double = 0.0
+}
+
+impl BorderChange {
+    /** How far it has changed [along] metres on, from 0 to 1. */
+    func &.overAt(along: Double): Double = eased01((along - self.from) / max(self.to - self.from, 0.001))
+}
+
+/** Where [border] changes, on an edge of a [first] curve, then the [ring], then the [last] curve, all in metres. */
+func borderChange(border: CornerBorder&, first: Double, ring: Double, last: Double): BorderChange {
+    var most: Double = 0.0
+    for line: Int in 0..<border.leaves.size then most = max(most, absValue(border.joins[line] - border.leaves[line]))
+    fin whole = first + ring + last
+    fin long = max(ring, min(most * borderPace, whole))
+    fin from = clamp(first + (ring - long) * 0.5, 0.0, whole - long)
+    return .(from, from + long)
+}
+
+/** Adds a station of [border] beside [edge], whose lines lie [outward] from it, with the border [over] so far. */
+func besideEdge(grid: LineGrid!, edge: PlanPoint, outward: PlanPoint, border: CornerBorder&, over: Double) {
+    for line: Int in 0..<grid.lines then grid.places.add(edge.plus(outward,
+        border.leaves[line] + (border.joins[line] - border.leaves[line]) * over))
+    grid.parts.add(over)
+}
+
+/** The lines of a corner of a roundabout: see `cornerLines` in `engine.roads.corners`. */
+func ringLines(a: ArmTrack&, cutA: Double, b: ArmTrack&, cutB: Double, corner: CornerShape,
+    border: CornerBorder&): LineGrid {
+    var grid: LineGrid = .(border.leaves.size)
+    fin edge = ringEdge(a, b, corner, border)
+    fin leaves = min(edge.first.along, cutA)
+    fin joins = min(edge.second.along, cutB)
+    for along in stationsOf(cutA, [leaves])
+        then besideEdge(grid, a.at(along, border.first), a.wayAt(along).right, border, 0.0)
+    // Whatever is beside the edge lies towards the middle of a curve, and away from that of the ring.
+    fin leaving = a.wayAt(leaves).right
+    fin joining = b.wayAt(joins).right.scaled(-1.0)
+    fin end = turnedBy(edge.start, edge.turn)
+    fin firstTurn = turnBetween(leaving, edge.start)
+    fin lastTurn = turnBetween(end, joining)
+    fin firstLong = absValue(firstTurn) * corner.radius
+    fin ringLong = edge.turn * corner.ring
+    fin lastLong = absValue(lastTurn) * corner.radius
+    fin change = borderChange(border, firstLong, ringLong, lastLong)
+    fin steps = roundSteps(firstTurn, corner.radius)
+    for i: Int in 1..steps {
+        fin part: Double = (i as Double) / (steps as Double)
+        fin outward = turnedBy(leaving, firstTurn * part)
+        besideEdge(grid, edge.first.middle.plus(outward, -corner.radius), outward, border,
+            change.overAt(firstLong * part))
+    }
+    fin along = max(roundSteps(edge.turn, corner.ring), ceil(ringLong / cornerStep) as Int)
+    for i: Int in 1..along {
+        fin part: Double = (i as Double) / (along as Double)
+        fin outward = turnedBy(edge.start, edge.turn * part)
+        besideEdge(grid, corner.middle.plus(outward, corner.ring), outward, border,
+            change.overAt(firstLong + ringLong * part))
+    }
+    fin rest = roundSteps(lastTurn, corner.radius)
+    for i: Int in 1..rest {
+        fin part: Double = (i as Double) / (rest as Double)
+        fin outward = turnedBy(end, lastTurn * part)
+        besideEdge(grid, edge.second.middle.plus(outward, -corner.radius), outward, border,
+            change.overAt(firstLong + ringLong + lastLong * part))
+    }
+    fin up = stationsOf(cutB, [joins])
+    for i: Int in 2..up.size {
+        fin back = up[up.size - i]
+        besideEdge(grid, b.at(back, border.second), b.wayAt(back).right.scaled(-1.0), border, 1.0)
+    }
+    return take grid
+}
+
+/** From one way to another, in radians, with the clock above 0. */
+func turnBetween(from: PlanPoint, to: PlanPoint): Double = atan2(from.cross(to), from.dot(to))

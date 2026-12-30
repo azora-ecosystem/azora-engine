@@ -37,6 +37,7 @@ import engine.scene.io
 import engine.scene.transforms
 import engine.roads.curve
 import engine.roads.network
+import engine.roads.settings
 import engine.roads.sketch
 import engine.roads.solve
 import engine.roads.types
@@ -49,6 +50,12 @@ inline fin roadLayer: String = "roads"
  * and which squares have it does not depend on its type.
  */
 inline fin besideStreet: Double = 32.0
+
+/**
+ * A node is in every square within so many metres of its pavement, and each of its streets is in all of those too. So
+ * whatever a square shows of a node is made of all that the node is made of.
+ */
+inline fin besideNode: Double = 16.0
 
 /** A node or a street as an entity has it. */
 pack RoadRecord derives Clone {
@@ -108,12 +115,13 @@ impl RoadDraft {
     }
 
     /**
-     * Notes all that can change with node [key]: its streets end elsewhere then, and the ones beyond them that they go
-     * on into rise in another way.
+     * Notes all that can change with node [key]: its streets end elsewhere then, also at the next nodes, and the ones
+     * beyond those that they go on into rise in another way.
      */
     func !.rememberAround(world: World!, key: String) {
         if !hasResource<RoadNet>(world) then return
         var streets: Array<String> = []
+        var nodes: Array<String> = [key]
         fin net = borrowResource<RoadNet>(world)
         fin at = net.nodeAt.getOrDefault(key, -1)
         if at < 0 then return
@@ -121,8 +129,11 @@ impl RoadDraft {
             fin near = net.segments[arm.segment].&
             streets.add(near.key)
             fin far = if arm.last then near.startNode else near.endNode
-            if far >= 0 then for other in net.nodes[far].arms then streets.add(net.segments[other.segment].key)
+            if far < 0 then continue
+            nodes.add(net.nodes[far].key)
+            for other in net.nodes[far].arms then streets.add(net.segments[other.segment].key)
         }
+        for node in nodes then self.remember(world, node, true)
         for street in streets then self.remember(world, street, false)
     }
 
@@ -164,6 +175,7 @@ impl RoadDraft {
             if !storageHas<Name>(ensureStorage<Name>(world), entity)
                 then storageInsert<Name>(ensureStorage<Name>(world), entity, .("Road Node"))
             putAt(world, entity, node.place)
+            putWants(world, entity, node.wants)
         }
     }
 
@@ -398,6 +410,7 @@ func putInCells(world: World!, from: Array<RoadRecord>&, to: Array<RoadRecord>&)
     if places.size == 0 then return
     var texts: Array<String> = []
     for one in to then texts.add(if one.cells && one.text != "" then entityText(one.text) catch "" else "")
+    fin others = streetsBeside(world, to)
     for place in places {
         fin text = cellText(world, grid.root, layer, place)
         var records = squareRecords(text) catch []
@@ -407,6 +420,8 @@ func putInCells(world: World!, from: Array<RoadRecord>&, to: Array<RoadRecord>&)
         }
         for i: Int in 0..<to.size then if to[i].cells
             then putRecord(records, to[i].key, to[i].node, if hasPlace(after[i], place) then texts[i] else "")
+        for one in others then if hasPlace(after[one.row], place) && !hasRecord(records, one.street.key)
+            then putRecord(records, one.street.key, false, one.street.text)
         draftCell(world, layer, place, sceneOf(records))
     }
     openCells(world, places)
@@ -479,6 +494,8 @@ func cellsOf(grid: CellGrid&, record: RoadRecord&): Array<CellPlace> {
         fin at = worldPosition(alone, entity)
         fin place = grid.under(at.x, at.y, at.z)
         if grid.has(place) then places.add(place)
+        addAround(places, grid, .(at.x, at.z),
+            storageGetOrDefault<RoadPatch>(ensureStorage<RoadPatch>(alone), entity, .()).reach)
         return take places
     }
     fin segment = storageGet<RoadSegment>(ensureStorage<RoadSegment>(alone), entity).&
@@ -501,7 +518,57 @@ func cellsOf(grid: CellGrid&, record: RoadRecord&): Array<CellPlace> {
         }
         before = at
     }
+    addAround(places, grid, .(start.x, start.z), start.reach)
+    addAround(places, grid, .(end.x, end.z), end.reach)
     return take places
+}
+
+/** Adds the squares that a node at [middle] is in which reaches so far; none for one that takes nothing. */
+func addAround(places: Array<CellPlace>!, grid: CellGrid&, middle: PlanPoint, reach: Double) {
+    if reach <= 0.0 then return
+    fin wide = reach + besideNode
+    fin low = grid.under(middle.x - wide, 0.0, middle.z - wide)
+    fin high = grid.under(middle.x + wide, 0.0, middle.z + wide)
+    for row: Int in low.row..high.row then for column: Int in low.column..high.column {
+        fin place: CellPlace = .(column, row)
+        if grid.has(place) then addPlace(places, place)
+    }
+}
+
+/** A street that an edit leaves as it is, at a node that it changes: the one in this row of it. */
+pack StreetBeside derives Clone {
+    var row: Int = 0
+    var street: SquareRecord = .()
+}
+
+/**
+ * The streets at the nodes in [to] that are not in it themselves. A square that gets such a node has to have them as
+ * well, or it would be solved without them; in squares from before nodes were in more than one they can be missing.
+ */
+func streetsBeside(world: World!, to: Array<RoadRecord>&): Array<StreetBeside> {
+    var found: Array<StreetBeside> = []
+    if !hasResource<RoadNet>(world) then return take found
+    var keys: HashMap<String, Int> = .()
+    for i: Int in 0..<to.size then if !to[i].node then keys.put(to[i].key, i)
+    var rows: Array<Int> = []
+    var streets: Array<String> = []
+    fin net = borrowResource<RoadNet>(world)
+    for i: Int in 0..<to.size {
+        if !to[i].node || !to[i].cells || to[i].text == "" then continue
+        fin at = net.nodeAt.getOrDefault(to[i].key, -1)
+        if at < 0 then continue
+        for arm in net.nodes[at].arms {
+            fin key = net.segments[arm.segment].key
+            if keys.containsKey(key) then continue
+            rows.add(i)
+            streets.add(key)
+        }
+    }
+    for k: Int in 0..<rows.size {
+        fin text = entityText(roadRecord(world, streets[k], false).text) catch ""
+        if text != "" then found.add(StreetBeside(rows[k], SquareRecord(streets[k], false, text)))
+    }
+    return take found
 }
 
 /** What a square has of a node or a street. */
@@ -567,6 +634,12 @@ func putRecord(records: Array<SquareRecord>!, key: String, node: Bool, text: Str
     if there then records[at].text = text else records.insert(at, SquareRecord(key, node, text))
 }
 
+/** Whether street [key] is among [records]. */
+func hasRecord(records: Array<SquareRecord>&, key: String): Bool {
+    for one in records then if !one.node && one.key == key then return true
+    return false
+}
+
 /** The scene of a square with [records]; empty for none. */
 func sceneOf(records: Array<SquareRecord>&): String {
     var texts: Array<String> = []
@@ -598,7 +671,7 @@ test scope {
         fin street = dice.roll(sketch.streets.size)
         fin x = (dice.roll(300) as Double) - 150.0
         fin z = (dice.roll(300) as Double) - 150.0
-        when dice.roll(6) {
+        when dice.roll(8) {
             0 {
                 fin from: SketchEnd = if sketch.streets[street].gone then .(.(x, 5.0, z))
                     else .(sketch.placeOn(street, 0.5), street: street, part: 0.5)
@@ -610,6 +683,19 @@ test scope {
                 then sketch.moveNode(world, sketch.streets[street].end, .(.(x, 6.0, z))) }
             3 { if !sketch.streets[street].gone then sketch.remove(world, [street]) }
             4 { if !sketch.streets[street].gone then sketch.retype(world, [street], "avenue") }
+            5 {
+                if sketch.streets[street].gone then return
+                fin node = sketch.streets[street].start
+                var settings = sketch.settings(node)
+                settings.arms.add(ArmSetting(armName(sketch.streets[street].key, false), dice.roll(2), length: 20.0))
+                sketch.set(node, settings)
+                sketch.node(node).wants.radius = (dice.roll(4) as Double) * 5.0 - 1.0
+            }
+            6 {
+                if sketch.streets[street].gone then return
+                let node = sketch.node(sketch.streets[street].end).!
+                node.wants.isRound = !node.wants.isRound
+            }
             else { if !sketch.streets[street].gone then sketch.turnRound(world, [street]) }
         }
     }

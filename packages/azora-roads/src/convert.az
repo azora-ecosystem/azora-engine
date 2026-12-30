@@ -21,11 +21,16 @@ import engine.ecs
 import engine.math
 import engine.scene
 import engine.scene.ground
+import engine.scene.transforms::worldPosition
 import engine.roads
 import engine.roads.curve
 import engine.roads.fitting
+import engine.roads.lanebuild::rimReach
 import engine.roads.network
+import engine.roads.rounds
+import engine.roads.settings
 import engine.roads.sketch
+import engine.roads.sketchnodes
 import engine.roads.solve
 import engine.roads.types
 
@@ -83,7 +88,7 @@ func convertedPath(type: RoadType&): String {
     return "Roads/converted-${name}.azon"
 }
 
-/** What is lost of [junction] when it becomes a node; a roundabout does not become one. */
+/** What is lost of [junction] when it becomes a node. */
 func junctionLoss(junction: RoadJunction&): Array<String> {
     var lost: Array<String> = []
     if junction.crosswalks then lost.add("crosswalks")
@@ -91,11 +96,119 @@ func junctionLoss(junction: RoadJunction&): Array<String> {
     return take lost
 }
 
+/** A [RoadJunction] that is a roundabout, and the node of the sketch that is in its middle now. */
+pack ConvertedRound derives Clone {
+    var node: Int = -1
+    var middle: Vec3 = .(0.0, 0.0, 0.0)
+    var radius: Double = 0.0
+}
+
+/** Draws the middle of the roundabout [junction], for the roads that [convertRoad] leads to it. */
+func convertRound(world: World!, sketch: RoadSketch!, junction: Entity): ConvertedRound {
+    fin site = storageGet<RoadJunction>(ensureStorage<RoadJunction>(world), junction).clone()
+    fin radius = roadLimit(site.radius, 3.0, 60.0)
+    fin middle = worldPosition(world, junction)
+    // As many lanes as are about as wide as what is driven on there.
+    var lanes = 1
+    for count: Int in 2..mostRingLanes
+        then if absValue(roundWidth(count) - site.carriageway) < absValue(roundWidth(lanes) - site.carriageway)
+        then lanes = count
+    fin node = sketch.addNode(middle)
+    sketch.node(node).wants = .(isRound: true, round: .(radius: radius, lanes: lanes))
+    return .(node, middle, radius)
+}
+
+/** How wide a ring of [lanes] is for roads whose lanes are as wide as most are. */
+func roundWidth(lanes: Int): Double =
+    (SplineRoad().laneWidth + (if lanes == 1 then oneWider else eachWider)) * (lanes as Double)
+
+/** What became of a [ConvertedRound]: whether it is a node now, and what is not as it was; empty for nothing. */
+pack RoundFit derives Clone {
+    var there: Bool = true
+    var lost: String = ""
+}
+
 /**
- * Draws [road] as streets of [type], a path of the project, and has them meet whatever they cross. Nothing is done with
- * the road itself.
+ * Has each of [rounds] be one its streets have room for, after all of them were drawn; one that no road leads to is
+ * taken out of the sketch.
  */
-func convertRoad(world: World!, sketch: RoadSketch!, road: Entity, type: String): RoadConversion {
+func fitRounds(world: World!, sketch: RoadSketch!, rounds: Array<ConvertedRound>&): Array<RoundFit> {
+    var fits: Array<RoundFit> = []
+    for round in rounds {
+        if sketch.arms(round.node).size == 0 {
+            sketch.node(round.node).gone = true
+            fits.add(RoundFit(false, "no road leads to it; it stays as it is"))
+            continue
+        }
+        if meetingAt(world, sketch, round.node).shape.fault == .None {
+            fits.add(RoundFit())
+            continue
+        }
+        sketch.node(round.node).wants.round.radius = -1.0
+        fin size = meetingAt(world, sketch, round.node).shape.clone()
+        if size.fault != .None {
+            sketch.node(round.node).wants = .()
+            fits.add(RoundFit(lost: "its roads are too short for a roundabout; they meet in an intersection"))
+        } else fits.add(RoundFit(lost: "its radius of ${formatDecimal(round.radius, 1)} m has no room; it is ${
+            formatDecimal(size.round.radius, 1)} m now"))
+    }
+    return take fits
+}
+
+/** Which of [rounds] [at] is in, or within [reach] of its edge; -1 for none. */
+func roundAt(at: Vec3&, rounds: Array<ConvertedRound>&, reach: Double): Int {
+    for i: Int in 0..<rounds.size {
+        fin middle = rounds[i].middle.&
+        if roadHorizontal(at, middle) < rounds[i].radius + reach && absValue(at.y - middle.y) < headroom then return i
+    }
+    return -1
+}
+
+/** A street that comes to a roundabout goes on for so many times the radius of that, and turns to it on half of it. */
+inline fin roundRoom: Double = 4.0
+
+/** Whether [at] is within [times] the radius of one of [rounds]. */
+func nearRound(at: Vec3&, rounds: Array<ConvertedRound>&, times: Double): Bool {
+    for round in rounds then if roadHorizontal(at, round.middle) < round.radius * times then return true
+    return false
+}
+
+/** A part of a line between roundabouts, or between one and an end: the nodes it begins and ends at, -1 for none. */
+pack LinePart derives Clone {
+    var line: Array<Vec3> = []
+    var first: Int = -1
+    var last: Int = -1
+}
+
+/**
+ * [line] in parts from one of [rounds] to the next: what of it is in one, or ends at the edge of one, is drawn together
+ * to the middle of that.
+ */
+func betweenRounds(line: Array<Vec3>&, rounds: Array<ConvertedRound>&): Array<LinePart> {
+    var parts: Array<LinePart> = []
+    var part: LinePart = .()
+    var inside = -1
+    for i: Int in 0..<line.size {
+        fin now = roundAt(line[i], rounds, if i == 0 || i + 1 == line.size then rimReach else 0.0)
+        if now < 0 then part.line.add(line[i].clone())
+        else if now != inside {
+            part.line.add(rounds[now].middle.clone())
+            part.last = rounds[now].node
+            if part.line.size > 1 then parts.add(part.clone())
+            part = .([rounds[now].middle.clone()], rounds[now].node)
+        }
+        inside = now
+    }
+    if part.line.size > 1 then parts.add(take part)
+    return take parts
+}
+
+/**
+ * Draws [road] as streets of [type], a path of the project, and has them meet whatever they cross, and lead to those of
+ * [rounds] that it comes to. Nothing is done with the road itself.
+ */
+func convertRoad(world: World!, sketch: RoadSketch!, road: Entity, type: String,
+    rounds: Array<ConvertedRound>& = []): RoadConversion {
     let roads = ensureStorage<SplineRoad>(world)
     fin row = storageIndexOf<SplineRoad>(roads, road)
     if row < 0 then return .()
@@ -110,24 +223,31 @@ func convertRoad(world: World!, sketch: RoadSketch!, road: Entity, type: String)
     fin line = middleLine(world, road, style)
     if line.size < 2 then return take made
     fin form: RoadForm = if style.isBridge then .Bridge else if style.isTunnel then .Tunnel else .Automatic
-    var cuts: Array<Int> = [0]
-    cutLine(world, line, 0, line.size - 1, form, cuts)
     fin half = halfWidth(world, type)
+    fin parts = betweenRounds(line, rounds)
     fin closed = style.closed && line[0].distanceTo(line[line.size - 1]) < 0.01
-    fin first = sketch.nodeFor(world, convertedEnd(sketch, line[0], half))
-    var here = first
-    for i: Int in 1..<cuts.size {
-        fin at = line[cuts[i]].clone()
-        fin node = if i + 1 < cuts.size then sketch.addNode(at) else if closed then first
-            else sketch.nodeFor(world, convertedEnd(sketch, at, half))
-        if node == here then continue
-        fin curve = pieceOf(line, cuts[i - 1], cuts[i])
-        fin none: PlanPoint = .()
-        fin straight = straightness(curve) < 0.02
-        fin street = sketch.addStreet(world, here, node, if straight then none else curve.first.minus(curve.start),
-            if straight then none else curve.second.minus(curve.end), type, form)
-        for piece in sketch.meet(world, street) then made.streets.add(piece)
-        here = node
+    var here = -1
+    var first = -1
+    for p: Int in 0..<parts.size {
+        fin part = parts[p].&
+        if part.first >= 0 then here = part.first
+        else here = sketch.nodeFor(world, convertedEnd(sketch, part.line[0], half))
+        if p == 0 then first = here
+        var cuts: Array<Int> = [0]
+        cutLine(world, part.line, 0, part.line.size - 1, form, rounds, cuts)
+        for i: Int in 1..<cuts.size {
+            fin at = part.line[cuts[i]].clone()
+            fin node = if i + 1 < cuts.size then sketch.addNode(at) else if part.last >= 0 then part.last
+                else if closed then first else sketch.nodeFor(world, convertedEnd(sketch, at, half))
+            if node == here then continue
+            fin curve = pieceOf(part.line, cuts[i - 1], cuts[i])
+            fin none: PlanPoint = .()
+            fin straight = straightness(curve) < 0.02
+            fin street = sketch.addStreet(world, here, node, if straight then none else curve.first.minus(curve.start),
+                if straight then none else curve.second.minus(curve.end), type, form)
+            for piece in sketch.meet(world, street) then made.streets.add(piece)
+            here = node
+        }
     }
     return take made
 }
@@ -168,8 +288,19 @@ func pieceOf(line: Array<Vec3>&, first: Int, last: Int): RoadCurve {
     return fitCurve(part, lineWay(line, first), lineWay(line, last).scaled(-1.0))
 }
 
-/** Adds the places between [first] and [last] where [line] is cut, and [last]. */
-func cutLine(world: World!, line: Array<Vec3>&, first: Int, last: Int, form: RoadForm, cuts: Array<Int>!) {
+/**
+ * Adds the places between [first] and [last] where [line] is cut, and [last]. Beside one of [rounds] it may lie as it
+ * comes out: it has to turn to the middle of that.
+ */
+func cutLine(
+    world: World!
+    line: Array<Vec3>&
+    first: Int
+    last: Int
+    form: RoadForm
+    rounds: Array<ConvertedRound>&
+    cuts: Array<Int>!
+) {
     if last - first < 2 {
         cuts.add(last)
         return
@@ -185,7 +316,8 @@ func cutLine(world: World!, line: Array<Vec3>&, first: Int, last: Int, form: Roa
         fin there = curve.nearest(inPlan(line[i]))
         fin rise = absValue(heights.heightAt(curve.distanceTo(measure, there.part)) - line[i].y)
         // As a part of what is allowed, so that beside and above are weighed alike.
-        fin off = max(there.away / convertedBeside,
+        fin turns = nearRound(line[i], rounds, roundRoom * 0.5)
+        fin off = max(if turns then 0.0 else there.away / convertedBeside,
             if measure.length < shortestPiece then 0.0 else rise / convertedRise)
         if off <= most then continue
         most = off
@@ -197,9 +329,19 @@ func cutLine(world: World!, line: Array<Vec3>&, first: Int, last: Int, form: Roa
     }
     // Not so near to an end that nothing is left there.
     fin room = max((last - first) / 5, 1)
-    fin at = clamp(worst, first + room, last - room)
-    cutLine(world, line, first, at, form, cuts)
-    cutLine(world, line, at, last, form, cuts)
+    var at = clamp(worst, first + room, last - room)
+    // Whoever is cut beside a roundabout is too short for that.
+    while at < last && nearRound(line[at], rounds, roundRoom) then at++
+    if at == last {
+        at--
+        while at > first && nearRound(line[at], rounds, roundRoom) then at--
+    }
+    if at == first {
+        cuts.add(last)
+        return
+    }
+    cutLine(world, line, first, at, form, rounds, cuts)
+    cutLine(world, line, at, last, form, rounds, cuts)
 }
 
 test scope {
@@ -215,6 +357,14 @@ test scope {
             world.setParent(point, road)
         }
         return road
+    }
+}
+
+test scope {
+    func testLengths(sketch: RoadSketch&, node: Int): String {
+        var text = ", streets of"
+        for arm in sketch.arms(node) then text += " ${formatDecimal(sketch.streets[arm].measure.length, 1)} m"
+        return text
     }
 }
 
@@ -259,4 +409,38 @@ test "roads that met in one place meet in a node, and what cannot come along is 
     fin node = sketch.nodeAt(.(0.0, 0.0), 0.1)
     assert node >= 0 && sketch.arms(node).size == 3 panic "they do not meet"
     assert junctionLoss(.(crosswalks: true)).size == 1 && junctionLoss(.()).size == 0 panic "the crosswalks"
+}
+
+test "a roundabout becomes a node that its roads lead to, as large as it was or as there is room for" {
+    var world: World = .()
+    var style: SplineRoad = .()
+    keepRoadType(world, "Roads/a.azon", typeOf(style))
+    fin circle = world.spawn()
+    storageInsert<Transform>(ensureStorage<Transform>(world), circle, .(Vec3(0.0, 5.0, 0.0)))
+    storageInsert<RoadJunction>(ensureStorage<RoadJunction>(world), circle, .(kind: 2, radius: 16.0, carriageway: 8.0))
+    // Two that end at its edge, one of them half a metre before that, and one that somebody drew through it.
+    fin west = testSpline(world, style.clone(), [-120.0, 5.0, 0.0, -16.5, 5.0, 0.0])
+    fin south = testSpline(world, style.clone(), [0.0, 5.0, 16.0, 10.0, 5.0, 120.0])
+    fin over = testSpline(world, style.clone(), [30.0, 5.0, -100.0, 2.0, 5.0, 0.0, 100.0, 5.0, 40.0])
+    var sketch: RoadSketch = .()
+    fin round = convertRound(world, sketch, circle)
+    for road in [west, south, over] then convertRoad(world, sketch, road, "Roads/a.azon", [round.clone()])
+    fin fits = fitRounds(world, sketch, [round.clone()])
+    assert fits[0].there && fits[0].lost == "" panic "${fits[0].lost}${testLengths(sketch, round.node)}"
+    assert sketch.arms(round.node).size == 4 panic "${sketch.arms(round.node).size} roads lead to it"
+    fin shape = meetingAt(world, sketch, round.node).shape
+    assert shape.fault == .None && shape.round.radius == 16.0 && shape.round.lanes == 2 panic
+        "${shape.round.radius} m, with ${shape.round.lanes} lanes; ${shape.fault}${testLengths(sketch, round.node)}"
+    // One that is too large for a road of 16 m is made smaller, and that is told.
+    var small: RoadSketch = .()
+    fin wide = convertRound(world, small, circle)
+    small.node(wide.node).wants.round.radius = 30.0
+    fin short = testSpline(world, style.clone(), [16.0, 5.0, 0.0, 32.0, 5.0, 0.0])
+    for road in [west, south, short] then convertRoad(world, small, road, "Roads/a.azon", [wide.clone()])
+    fin told = fitRounds(world, small, [wide.clone()])[0].lost
+    assert contains(told, "has no room") panic "nobody says that it is smaller: ${told}"
+    assert meetingAt(world, small, wide.node).shape.round.radius > 0.0 panic "it is none any more"
+    var empty: RoadSketch = .()
+    fin alone = convertRound(world, empty, circle)
+    assert !fitRounds(world, empty, [alone.clone()])[0].there && empty.nodes[alone.node].gone panic "one without a road"
 }

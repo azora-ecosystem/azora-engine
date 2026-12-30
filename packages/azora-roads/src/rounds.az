@@ -1,0 +1,294 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+/**
+ * Roundabouts: how large one is, and how its streets come to it.
+ *
+ * What nobody sets follows from the streets. The faster they are, the wider the ring is, so that everybody slows down
+ * to the same part of it; it has as many lanes as the street with the most of them brings; and the apron is as wide as
+ * a long car needs that turns on it. Where the streets are too short for that it is smaller, down to one that is only a
+ * bump in the middle of a crossing.
+ *
+ * The lanes of it are made in `engine.roads.roundlanes`, and its surface in `engine.roads.junction`.
+ */
+module engine.roads.rounds
+
+import std.math
+import engine.math
+import engine.roads.approaches
+import engine.roads.corners
+import engine.roads.curve
+import engine.roads.parts
+import engine.roads.ringcorner
+import engine.roads.section
+import engine.roads.solve
+import engine.roads.types
+
+/** Whoever goes round does so at about this part of the speed of the fastest street, and is pushed aside so much. */
+inline fin ringPart: Double = 0.5
+inline fin ringPush: Double = 3.5
+
+/** The middle of its lanes is at least and at most so far from that of the ring, unless somebody asks for more. */
+inline fin tightestRing: Double = 6.0
+inline fin widestRing: Double = 22.0
+
+/** How much wider than the lanes that come to it one lane of a ring is, and each of several, in metres. */
+inline fin oneWider: Double = 1.25
+inline fin eachWider: Double = 0.75
+inline fin mostRingLanes: Int = 3
+
+/** The part of a long car, in metres, whose rear wheels run farther in than its front wheels do on a ring. */
+inline fin longBody: Double = 8.0
+inline fin widestApron: Double = 3.0
+
+/** An island that would be smaller than this, in metres from its middle to its edge, is a bump to roll over. */
+inline fin leastRingIsland: Double = 2.0
+
+/** The curve from a street onto the ring is so much of the ring's own radius wide, and within so many metres. */
+inline fin entryPart: Double = 0.8
+inline fin tightestEntry: Double = 5.0
+inline fin widestEntry: Double = 20.0
+
+/** From this radius on streets get an island between who comes and who leaves; so wide, without its curbs. */
+inline fin splitFrom: Double = 11.0
+inline fin splitWidth: Double = 1.5
+/** Beside such an island a lane is at least so wide, in metres. */
+inline fin splitBeside: Double = 2.9
+/** So many metres of it are as wide as that before the node. */
+inline fin splitLength: Double = 4.0
+
+/** How many lanes the ring gets where nobody says so: as many as any of [arms] brings with its approach. */
+func ringLanes(arms: Array<RoadArm>&, approaches: Array<Approach>&): Int {
+    var most = 1
+    for i: Int in 0..<arms.size then most = max(most, arms[i].lanes(.Backward) + approaches[i].outer)
+    return min(most, mostRingLanes)
+}
+
+/** The roundabout that [arms] get, of which [wanted] says what somebody set. */
+func plannedRing(arms: Array<RoadArm>&, approaches: Array<Approach>&, wanted: Roundabout&): RoundShape {
+    fin lanes = if wanted.lanes > 0 then min(wanted.lanes, mostRingLanes) else ringLanes(arms, approaches)
+    var wide: Double = 0.0
+    var speed: Double = 0.0
+    for arm in arms {
+        wide = max(wide, max(arm.laneWidth(.Backward), arm.laneWidth(.Forward)))
+        speed = max(speed, arm.speed)
+    }
+    if wide == 0.0 then wide = 3.0
+    var ring: RoundShape = .(lanes: lanes, green: wanted.green)
+    ring.width = (wide + (if lanes == 1 then oneWider else eachWider)) * (lanes as Double)
+    fin pace = speed * ringPart
+    fin middle = clamp(pace * pace / ringPush, tightestRing, widestRing)
+    ring.radius = settled(if wanted.radius >= 0.0 then max(wanted.radius, ring.width + 0.5)
+        else max(middle, ring.width * 0.5 + leastRingIsland) + ring.width * 0.5)
+    return withApron(ring, wanted.apron)
+}
+
+/** [ring] with an apron as wide as [wanted], or as its size asks for. */
+func withApron(ring: RoundShape, wanted: Double): RoundShape {
+    var made = ring
+    fin needed = longBody * longBody / (2.0 * max(made.radius - made.width * 0.5, 1.0))
+    made.apron = settled(if wanted >= 0.0 then wanted else min(needed, widestApron))
+    if made.inner - made.apron < leastRingIsland then made.apron = made.inner
+    return made
+}
+
+/**
+ * How a node is solved that is a roundabout, as [wanted] says; one without where there is no room for any. Where no
+ * street leads to it there is nothing.
+ */
+func solveRound(arms: Array<RoadArm>&, wishes: NodeWishes&, wanted: Roundabout&): NodeShape {
+    if arms.size == 0 then return .()
+    var plain = wishes.approaches.clone()
+    while plain.size < arms.size then plain.add(Approach())
+    var ring = plannedRing(arms, plain, wanted)
+    fin least = tightestRing + ring.width * 0.5
+    var first: NodeShape = .()
+    for size: Int in 0..<12 {
+        var shape: NodeShape = .(round: ring)
+        for arm in arms
+            then shape.arms.add(ArmShape(place: settledPlace(arm.curve.start), way: settledWay(arm.curve.wayAt(0.0))))
+        if ringNode(shape, arms, plain, wishes) {
+            placeArms(shape, arms)
+            shape.reach = max(shape.reach, ring.radius)
+            return take shape
+        }
+        if size == 0 then first = shape.clone()
+        // Somebody's own size is kept or refused.
+        if wanted.radius >= 0.0 || ring.radius <= least + 0.001 then break
+        ring.radius = settled(max(ring.radius * 0.88, least))
+        ring = withApron(ring, wanted.apron)
+    }
+    var crossing = solveNode(arms, wishes)
+    if crossing.fault == .None {
+        crossing.fault = .Round
+        crossing.culprit = first.culprit
+        crossing.needed = first.needed
+    }
+    return take crossing
+}
+
+/** Whether [arm] has lanes both ways that are wide enough to pass a curb, and no median between them yet. */
+func canSplit(arm: RoadArm&): Bool =
+    arm.lanes(.Forward) > 0 && arm.lanes(.Backward) > 0 && raisedStrips(arm.strips).size == 0 &&
+        min(arm.laneWidth(.Forward), arm.laneWidth(.Backward)) >= splitBeside
+
+/** Solves the corners of a roundabout, and how much it takes of each arm; whether there is room for it. */
+func ringNode(shape: NodeShape!, arms: Array<RoadArm>&, plain: Array<Approach>&, wishes: NodeWishes&): Bool {
+    var approaches = plain.clone()
+    for i: Int in 0..<arms.size {
+        // Nobody waits in the middle of the road here.
+        approaches[i].inner = 0
+        if shape.round.radius < splitFrom || approaches[i].median >= 0.0 || !canSplit(arms[i]) then continue
+        approaches[i].median = splitWidth
+        approaches[i].length = max(approaches[i].length, splitLength)
+        approaches[i].taper = max(approaches[i].taper, taperLength(splitWidth * 0.5, arms[i].speed))
+    }
+    for round: Int in 0..arms.size {
+        if !ringCorners(shape, arms, approaches, wishes) then return false
+        if fitApproaches(shape, arms, approaches) then break
+    }
+    shape.fill = .Patch
+    return true
+}
+
+/** The corners between [arms] around the ring of [shape]; not where one of them has no room for it. */
+func ringCorners(shape: NodeShape!, arms: Array<RoadArm>&, approaches: Array<Approach>&, wishes: NodeWishes&): Bool {
+    fin middle = settledPlace(arms[0].curve.start)
+    fin radius = shape.round.radius
+    var faces: Array<ArmFace> = []
+    shape.corners.clear()
+    for i: Int in 0..<arms.size {
+        shape.arms[i].approach = approaches[i]
+        faces.add(faceOf(arms[i], approaches[i], longestCut(arms[i])))
+    }
+    shape.around = clockwise(faces)
+    var cuts: Array<Double> = []
+    for arm in arms then cuts.add(radius + patchMargin)
+    for i: Int in 0..<arms.size {
+        fin from = shape.around[i]
+        fin to = shape.around[(i + 1) % arms.size]
+        fin a = faces[from].&
+        fin b = faces[to].&
+        fin border = cornerBorder(a, b)
+        fin mostA = longestCut(arms[from]) - patchMargin
+        fin mostB = longestCut(arms[to]) - patchMargin
+        var wanted = clamp(radius * entryPart, tightestEntry, widestEntry)
+        var asked = false
+        if wishes.radius >= 0.0 {
+            wanted = wishes.radius
+            asked = true
+        }
+        for wish in wishes.corners then if wish.from == from && wish.to == to && wish.radius >= 0.0 {
+            wanted = wish.radius
+            asked = true
+        }
+        fin least = settled(leastEntry(border))
+        var corner: CornerShape = .(from, to, .Ring, max(settled(wanted), least), middle, ring: radius)
+        var needs = ringCorner(corner, a, b, border)
+        // Tighter where the streets are short.
+        while !asked && corner.radius > max(tightestEntry, least) &&
+            (!needs.found || needs.first > mostA || needs.second > mostB) {
+            corner.radius = max(settled(corner.radius * 0.8), max(tightestEntry, least))
+            corner.middle = middle
+            needs = ringCorner(corner, a, b, border)
+        }
+        if !needs.found || needs.first > mostA || needs.second > mostB || cuts[from] > mostA || cuts[to] > mostB {
+            fin one = max(needs.first, cuts[from]) - mostA
+            fin other = max(needs.second, cuts[to]) - mostB
+            shape.culprit = if one > other then from else to
+            shape.needed = (if one > other then one + mostA else other + mostB) + patchMargin
+            return false
+        }
+        cuts[from] = max(cuts[from], needs.first)
+        cuts[to] = max(cuts[to], needs.second)
+        shape.corners.add(corner)
+    }
+    shape.lean = leanOf(arms, faces)
+    for i: Int in 0..<arms.size {
+        shape.arms[i].cut = min(cuts[i] + patchMargin, longestCut(arms[i]))
+        shape.arms[i].flat = shape.arms[i].cut + flatBeyond
+    }
+    return true
+}
+
+/**
+ * Has [corner] go along the ring, or, where the two arms are so near to each other that it would not come to that,
+ * straight from the one into the other; how much of both it takes.
+ */
+func ringCorner(corner: CornerShape!, a: ArmFace&, b: ArmFace&, border: CornerBorder&): ArmMeeting {
+    corner.kind = .Ring
+    fin needs = cornerNeeds(a.track, b.track, corner, border)
+    if needs.found then return needs
+    fin middle = corner.middle
+    corner.kind = .Round
+    fin straight = cornerNeeds(a.track, b.track, corner, border)
+    fin at = meeting(a.track, border.first + corner.radius, b.track, border.second - corner.radius)
+    if !straight.found || !at.found then return .()
+    fin round = settledPlace(a.track.at(at.first, border.first + corner.radius))
+    // It has to stay off the ring.
+    if round.distanceTo(middle) < corner.ring + corner.radius - 0.05 {
+        corner.kind = .Ring
+        return .()
+    }
+    corner.middle = round
+    return straight
+}
+
+test "a roundabout is as large as its streets are fast, and smaller where they are short" {
+    fin street = testStreet()
+    var sizes: Array<Double> = []
+    fin speeds: Array<Double> = [8.333, 13.889, 16.667]
+    for speed in speeds {
+        var arms: Array<RoadArm> = []
+        for i: Int in 0..3 {
+            var arm = testArm(street, cos((i as Double) * 1.5707963), sin((i as Double) * 1.5707963), 150.0)
+            arm.speed = speed
+            arms.add(take arm)
+        }
+        fin shape = solveRound(arms, .(), .())
+        assert shape.fault == .None && shape.corners.size == 4 panic "at ${speed}: ${shape.fault}"
+        sizes.add(shape.round.radius)
+        for corner in shape.corners then assert corner.kind == .Ring panic "not along the ring"
+        for arm in shape.arms then assert arm.cut > shape.round.radius panic "it ends on the ring"
+    }
+    assert sizes[0] < 10.0 && sizes[1] > 14.0 && sizes[2] > sizes[1] + 2.0 panic "${sizes[0]}, ${sizes[1]}, ${sizes[2]}"
+    var near: Array<RoadArm> = []
+    for i: Int in 0..2 then near.add(testArm(street, cos((i as Double) * 2.0), sin((i as Double) * 2.0), 44.0))
+    fin small = solveRound(near, .(), .())
+    assert small.fault == .None && small.round.radius < sizes[1] panic "${small.fault}, ${small.round.radius} m"
+    // Somebody's own size is not made smaller: there is an intersection, and it says why.
+    fin refused = solveRound(near, .(), Roundabout(30.0))
+    assert refused.fault == .Round && refused.round.radius == 0.0 && refused.corners.size == 3 &&
+        refused.needed > 20.0 panic "${refused.fault}, needs ${refused.needed}"
+    // Its last street may be taken away, and what is set stays.
+    fin alone = solveRound([], .(), .())
+    assert alone.fill == .End && alone.round.radius == 0.0 && alone.corners.size == 0 panic "no street, no ring"
+}
+
+test "streets at any angle come to a roundabout, and two that are near to each other go into each other before it" {
+    var near = 0
+    for degrees: Int in 2..15 {
+        var arms: Array<RoadArm> = [testArm(testStreet(), 1.0, 0.0, 200.0), testArm(testStreet(), -1.0, 0.1, 200.0)]
+        fin angle: Double = ((degrees * 10) as Double) * 0.017453292519943295
+        arms.add(testArm(testStreet(), cos(angle), sin(angle), 200.0))
+        fin shape = solveRound(arms, .(), Roundabout(16.0))
+        assert shape.fault == .None panic "${degrees * 10} degrees: ${shape.fault}, needs ${shape.needed}"
+        for corner in shape.corners then if corner.kind == .Round {
+            near++
+            assert corner.middle.length > 16.0 + corner.radius - 0.06 panic "it cuts into the ring"
+        }
+    }
+    assert near > 1 && near < 12 panic "${near}"
+}

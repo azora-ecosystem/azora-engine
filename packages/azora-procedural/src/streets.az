@@ -1,0 +1,635 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * The street network of a made world: where its nodes are, and which streets are between them.
+ *
+ * Every settlement has a grid of streets, as wide as the settlement needs. Where a line of the grid leaves the
+ * settlement is a *gate*. A road from one settlement to another begins at a gate and ends at one, goes around every
+ * settlement on its way, and where it comes near a road that is there already it joins that one, or crosses it. So no
+ * two roads lie beside each other, and wherever streets meet there is a node. How they meet there is the business of
+ * `engine.roads.solve`, as for streets that somebody draws.
+ */
+module engine.procedural.streets
+
+import std.math
+import std.traits::Clone
+import engine.core
+import engine.math
+import engine.procedural.land
+import engine.procedural.noise
+import engine.roads.curve
+
+/** The types of the streets of a made world, below its project. */
+inline fin mainRoad: String = "Roads/main.azon"
+inline fin countryRoad: String = "Roads/rural.azon"
+inline fin avenue: String = "Roads/avenue.azon"
+inline fin parkingStreet: String = "Roads/street-parking.azon"
+inline fin plainStreet: String = "Roads/street.azon"
+
+/** Every type a made world may have: whoever makes one brings these into its project. */
+func madeRoadTypes(): Array<String> = [mainRoad, countryRoad, avenue, parkingStreet, plainStreet]
+
+/** A place where streets meet, or where one ends. */
+pack StreetNode derives Clone {
+    var key: String = ""
+    var place: Vec3 = .(0.0, 0.0, 0.0)
+    /** Whether one goes round it. */
+    var round: Bool = false
+    /** Which ways streets leave it. */
+    var ways: Array<PlanPoint> = []
+}
+
+/** A street between two nodes, by their numbers, with handles as a `RoadSegment` has them. */
+pack StreetLink derives Clone {
+    var key: String = ""
+    var start: Int = 0
+    var end: Int = 0
+    var type: String = ""
+    var startHandle: PlanPoint = .()
+    var endHandle: PlanPoint = .()
+}
+
+/** Where a street leaves a settlement: [way] leads out. */
+pack StreetGate derives Clone {
+    var node: Int = 0
+    var way: PlanPoint = .()
+    /** Whether it is the end of the widest street. */
+    var main: Bool = false
+}
+
+/** A node on a road, [along] metres from its start. */
+pack RoadMark derives Clone {
+    var along: Double = 0.0
+    var node: Int = 0
+}
+
+/** A road between settlements, as points every [roadPitch] metres from one node to another. */
+pack MadeRoad derives Clone {
+    var points: Array<PlanPoint> = []
+    var heights: Array<Double> = []
+    /** The metres between two of them. */
+    var pitch: Double = 60.0
+    /** Whether it is a main road. */
+    var wide: Bool = false
+    /** The nodes on it, the nearest to its start first. */
+    var marks: Array<RoadMark> = []
+}
+
+/** What [planStreets] decided. */
+pack StreetPlan derives Clone {
+    var nodes: Array<StreetNode> = []
+    var links: Array<StreetLink> = []
+    var roads: Array<MadeRoad> = []
+    /** For each node another that it is connected with, up to one that has itself. */
+    var linked: Array<Int> = []
+}
+
+inline fin roadPitch: Double = 60.0
+/** Whoever comes nearer to another road than this, in metres, joins it, and leaves it when he is so far from it. */
+inline fin joinNear: Double = 130.0
+inline fin leaveFar: Double = 280.0
+/** Two nodes on one road are at least so far apart, in metres. */
+inline fin nodesApart: Double = 130.0
+/** So far apart are the nodes of a road that nothing meets, in metres. */
+inline fin plainStretch: Double = 320.0
+/** A line of a grid goes on beyond its last crossing if there is at least so much of it, in metres. */
+inline fin leastStub: Double = 45.0
+/** Streets leave a node at least so far from each other, as a cosine: 50 degrees. */
+inline fin apartAtNode: Double = 0.6427876096865394
+/** Roads rise by no more than this if they can, and one that would need more than [tooSteep] is not laid. */
+inline fin steepest: Double = 0.07
+inline fin tooSteep: Double = 0.14
+/** The land lies so far below the middle of a street, in metres: the edges of a street are lower than its middle. */
+inline fin streetLift: Double = 0.25
+/** The narrowest bends of a road that winds up a mountain, in metres. */
+inline fin windingBend: Double = 75.0
+
+// ── Settlements ─────────────────────────────────────────────────────────
+
+/** The grid of a settlement: its lines are [spacing] apart, and as many on either side of its middle as [lines]. */
+pack TownGrid derives Clone {
+    var middle: PlanPoint = .()
+    var radius: Double = 0.0
+    /** How high its streets are. */
+    var height: Double = 0.0
+    var kind: Int = 0
+    var spacing: Double = 100.0
+    var lines: Int = 0
+    /** Along its first lines, and to the next of them. */
+    var way: PlanPoint = .(1.0, 0.0)
+    var next: PlanPoint = .(0.0, 1.0)
+}
+
+func gridOf(recipe: WorldRecipe&, town: WorldTown&): TownGrid {
+    fin spacing = when town.kind {
+        2 then recipe.blockSize
+        1 then recipe.blockSize * 1.25
+        else town.radius
+    }
+    fin way: PlanPoint = .(cos(town.angle), sin(town.angle))
+    fin height = town.height + streetLift
+    return .(.(town.x, town.z), town.radius, height, town.kind, spacing, (town.radius / spacing) as Int, way,
+        way.right)
+}
+
+impl TownGrid {
+    /** Where line [k] of the first ones crosses line [i] of the others. */
+    func &.at(i: Int, k: Int): PlanPoint = self.middle.plus(self.way, (i as Double) * self.spacing)
+        .plus(self.next, (k as Double) * self.spacing)
+
+    /** Whether there is a crossing. */
+    func &.crosses(i: Int, k: Int): Bool = absInt(i) <= self.lines && absInt(k) <= self.lines &&
+        ((i * i + k * k) as Double) * self.spacing * self.spacing <= self.radius * self.radius * 0.92
+
+    /** How far the street along line [line] goes from the middle of that, either way; 0 where there is none. */
+    func &.reachOf(line: Int): Double {
+        var last = -1
+        for i: Int in 0..self.lines then if self.crosses(i, line) then last = i
+        if last < 0 then return 0.0
+        fin aside = (line as Double) * self.spacing
+        fin whole = sqrt(self.radius * self.radius - aside * aside)
+        fin crossed = (last as Double) * self.spacing
+        // Not as far as the next line, if there is one: at the rim they have no crossing.
+        fin most = if self.crosses(0, last + 1) then crossed + self.spacing * 0.6 else whole
+        return if min(most, whole) - crossed < leastStub then crossed else min(most, whole)
+    }
+
+    /** What the streets along line [line] are. */
+    func &.typeOf(line: Int): String = if self.kind == 2 && line == 0 then avenue
+        else if (self.kind == 1 && line == 0) || (self.kind == 2 && absInt(line) * 2 <= self.lines) then parkingStreet
+        else plainStreet
+}
+
+func absInt(value: Int): Int = if value < 0 then -value else value
+
+/** Lays the streets of settlement [t], and answers with its gates. */
+func layGrid(plan: StreetPlan!, grid: TownGrid&, t: Int): Array<StreetGate> {
+    fin side = grid.lines * 2 + 1
+    var at: Array<Int> = .[side * side]
+    for i: Int in -grid.lines..grid.lines then for k: Int in -grid.lines..grid.lines {
+        at[(i + grid.lines) * side + k + grid.lines] = -1
+        if !grid.crosses(i, k) then continue
+        fin place = grid.at(i, k)
+        fin round = grid.kind == 1 && i == 0 && k == 0
+        at[(i + grid.lines) * side + k + grid.lines] =
+            plan.add(StreetNode("t${t}n${i}.${k}", .(place.x, grid.height, place.z), round))
+    }
+    var gates: Array<StreetGate> = []
+    for turned in [false, true] then for line: Int in -grid.lines..grid.lines {
+        fin way = if turned then grid.next else grid.way
+        var before = -1
+        var last = 0
+        for step: Int in -grid.lines..grid.lines {
+            fin i = if turned then line else step
+            fin k = if turned then step else line
+            fin node = at[(i + grid.lines) * side + k + grid.lines]
+            if node < 0 then continue
+            if before < 0 then gates.add(layStub(plan, grid, node, way.scaled(-1.0), line, step, "t${t}${turned}"))
+            else plan.link("t${t}${turned}${line}.${step}", before, node, grid.typeOf(line))
+            before = node
+            last = step
+        }
+        if before >= 0 then gates.add(layStub(plan, grid, before, way, line, last, "t${t}${turned}"))
+    }
+    return take gates
+}
+
+/** Lets line [line] of a grid go on from its last crossing [node] to the edge of the settlement, if that is far. */
+func layStub(
+    plan: StreetPlan!
+    grid: TownGrid&
+    node: Int
+    way: PlanPoint
+    line: Int
+    step: Int
+    name: String
+): StreetGate {
+    fin rest = grid.reachOf(line) - (absInt(step) as Double) * grid.spacing
+    if rest < leastStub then return .(node, way, line == 0)
+    fin from = plan.nodes[node].place.clone()
+    fin side = if way.dot(grid.way) + way.dot(grid.next) > 0.0 then "e" else "b"
+    fin end = plan.add(StreetNode("${name}${line}${side}", .(from.x + way.x * rest, from.y, from.z + way.z * rest)))
+    plan.link("${name}${line}.${side}", node, end, grid.typeOf(line))
+    return .(end, way, line == 0)
+}
+
+impl StreetPlan {
+    /** Takes [node] in; its number. */
+    func !.add(node: StreetNode): Int {
+        self.nodes.add(take node)
+        self.linked.add(self.nodes.size - 1)
+        return self.nodes.size - 1
+    }
+
+    /** The one node that stands for all that [node] is connected with. */
+    func &.groupOf(node: Int): Int {
+        var at = node
+        while self.linked[at] != at then at = self.linked[at]
+        return at
+    }
+
+    func &.connected(a: Int, b: Int): Bool = self.groupOf(a) == self.groupOf(b)
+
+    /** Notes that a street leads from [a] to [b]. */
+    func !.connect(a: Int, b: Int) {
+        fin group = self.groupOf(a)
+        self.linked[group] = self.groupOf(b)
+        self.linked[a] = self.linked[group]
+    }
+
+    /** A straight street between two nodes. */
+    func !.link(key: String, start: Int, end: Int, type: String) {
+        self.links.add(StreetLink(key, start, end, type))
+        self.connect(start, end)
+        fin way = self.placeOf(end).minus(self.placeOf(start)).unit
+        self.nodes[start].ways.add(way)
+        self.nodes[end].ways.add(way.scaled(-1.0))
+    }
+
+    func &.placeOf(node: Int): PlanPoint = .(self.nodes[node].place.x, self.nodes[node].place.z)
+
+    /** The way nearest to [wanted] on which one more street can leave [node], and takes it. */
+    func !.takeWay(node: Int, wanted: PlanPoint): PlanPoint {
+        var least = apartAtNode
+        for tries: Int in 0..<3 {
+            for turn: Int in 0..36 then for side in [1.0, -1.0] {
+                fin angle = (turn as Double) * 0.08726646259971647 * side
+                fin way: PlanPoint = .(wanted.x * cos(angle) - wanted.z * sin(angle),
+                    wanted.x * sin(angle) + wanted.z * cos(angle))
+                var free = true
+                for one in self.nodes[node].ways then if one.dot(way) > least then free = false
+                if !free then continue
+                self.nodes[node].ways.add(way)
+                return way
+            }
+            // Too many streets for so much room: a little less will do.
+            least = least + (1.0 - least) * 0.4
+        }
+        self.nodes[node].ways.add(wanted)
+        return wanted
+    }
+}
+
+// ── Roads between them ──────────────────────────────────────────────────
+
+/** The best of [gates] for a road that leads [towards] there, and that it is taken. */
+func gateFor(plan: StreetPlan&, gates: Array<StreetGate>&, middle: PlanPoint, towards: PlanPoint): Int {
+    fin way = towards.minus(middle).unit
+    var best = 0
+    var most: Double = -1000.0
+    for i: Int in 0..<gates.size {
+        fin outwards = plan.placeOf(gates[i].node).minus(middle).unit
+        // One that a road leaves by already has more streets than its own.
+        fin taken = plan.nodes[gates[i].node].ways.size
+        fin wide = if gates[i].main then 0.4 else 0.0
+        fin worth = gates[i].way.dot(way) + outwards.dot(way) + wide - 0.3 * (taken as Double)
+        if worth <= most then continue
+        most = worth
+        best = i
+    }
+    return best
+}
+
+/** Points every [roadPitch] metres or so from [start] to [end], leaving them on the given ways. */
+func evenly(line: Array<PlanPoint>&, pitch: Double): Array<PlanPoint> {
+    var length: Double = 0.0
+    for i: Int in 1..<line.size then length += line[i].distanceTo(line[i - 1])
+    fin count = max((length / pitch + 0.5) as Int, 2)
+    fin step = length / (count as Double)
+    var points: Array<PlanPoint> = [line[0]]
+    var at = 1
+    var gone: Double = 0.0
+    for k: Int in 1..<count {
+        fin wanted = step * (k as Double)
+        while at < line.size - 1 && gone + line[at].distanceTo(line[at - 1]) < wanted {
+            gone += line[at].distanceTo(line[at - 1])
+            at++
+        }
+        fin long = line[at].distanceTo(line[at - 1])
+        points.add(between(line[at - 1], line[at], if long > 0.0 then min((wanted - gone) / long, 1.0) else 0.0))
+    }
+    points.add(line[line.size - 1])
+    return take points
+}
+
+/**
+ * The line of a road from [start] to [end] that goes around every settlement; [salt] makes it wind its own way. It has
+ * to climb by [climb].
+ */
+func windingLine(recipe: WorldRecipe&, towns: Array<WorldTown>&, start: PlanPoint, startWay: PlanPoint, end: PlanPoint,
+    endWay: PlanPoint, climb: Double, salt: Int): Array<PlanPoint> {
+    fin far = start.distanceTo(end)
+    fin reach = clamp(far * 0.35, 60.0, 900.0)
+    fin curve: RoadCurve = .(start, start.plus(startWay, reach), end.plus(endWay, reach), end)
+    fin steps = max((far / roadPitch) as Int, 4)
+    fin swing = worldClamp(far * 0.06, 0.0, 700.0)
+    var line: Array<PlanPoint> = [start]
+    for i: Int in 1..<steps {
+        fin part = (i as Double) / (steps as Double)
+        // Straight at both ends, so that it comes to its gates as they lie.
+        fin wide = swing * smoothRange(0.0, 0.2, part) * smoothRange(0.0, 0.2, 1.0 - part)
+        fin aside = fbm(recipe.seed + 31 + salt, part * far / 4000.0, 0.5, 3) * wide
+        line.add(curve.pointAt(part).plus(curve.wayAt(part).right, aside))
+    }
+    line.add(end)
+    var near: Array<Int> = []
+    for t: Int in 0..<towns.size {
+        fin middle: PlanPoint = .(towns[t].x, towns[t].z)
+        for at in line then if at.distanceTo(middle) < towns[t].radius + 400.0 {
+            near.add(t)
+            break
+        }
+    }
+    for round: Int in 0..<60 {
+        for i: Int in 2..<line.size - 2 then for t in near {
+            fin away = line[i].minus(.(towns[t].x, towns[t].z))
+            fin room = towns[t].radius + 90.0
+            if away.length < room then line[i] = PlanPoint(towns[t].x, towns[t].z).plus(away.unit, room)
+        }
+        var now = line.clone()
+        for i: Int in 2..<line.size - 2 then now[i] = between(between(line[i - 1], line[i + 1], 0.5), line[i], 0.5)
+        line = take now
+    }
+    return evenly(snaked(evenly(line, roadPitch), climb / (steepest * 1.2)), roadPitch)
+}
+
+/** [line] with bends to both sides, wide enough for it to be [wanted] metres long, if it is not. */
+func snaked(line: Array<PlanPoint>, wanted: Double): Array<PlanPoint> {
+    fin length = roadPitch * ((line.size - 1) as Double)
+    if wanted < length * 1.02 then return line
+    // A wave that is s times as steep as it is long makes a line sqrt(1 + s * s / 2) times as long, or a bit less.
+    fin times = min(wanted / length * 1.1, 2.6)
+    fin steep = sqrt(2.0 * (times * times - 1.0))
+    fin wave = 6.283185307179586 * windingBend * steep
+    fin wide = windingBend * steep * steep
+    var bent: Array<PlanPoint> = [line[0]]
+    fin steps = (line.size - 1) * 4
+    for i: Int in 1..<steps {
+        fin at = (i as Double) / 4.0
+        fin first = min(at as Int, line.size - 2)
+        fin part = (i as Double) / (steps as Double)
+        fin way = line[min(first + 2, line.size - 1)].minus(line[max(first - 1, 0)]).unit
+        fin grown = smoothRange(0.0, 0.15, part) * smoothRange(0.0, 0.15, 1.0 - part)
+        fin aside = wide * grown * sin(part * length / wave * 6.283185307179586)
+        bent.add(between(line[first], line[first + 1], at - (first as Double)).plus(way.right, aside))
+    }
+    bent.add(line[line.size - 1])
+    return take bent
+}
+
+/** Where a point is on the roads there are: the road, or -1, and how far along it. */
+pack RoadTouch derives Clone {
+    var road: Int = -1
+    var along: Double = 0.0
+    var distance: Double = joinNear
+}
+
+impl MadeRoad {
+    prop &.length: Double = self.pitch * ((self.points.size - 1) as Double)
+
+    func &.pointAt(along: Double): PlanPoint {
+        fin at = clamp(along / self.pitch, 0.0, (self.points.size - 1) as Double)
+        fin first = min(at as Int, self.points.size - 2)
+        return between(self.points[first], self.points[first + 1], at - (first as Double))
+    }
+
+    func &.heightAt(along: Double): Double {
+        fin at = clamp(along / self.pitch, 0.0, (self.points.size - 1) as Double)
+        fin first = min(at as Int, self.points.size - 2)
+        return self.heights[first] + (self.heights[first + 1] - self.heights[first]) * (at - (first as Double))
+    }
+
+    /** Which way it goes there. */
+    func &.wayAt(along: Double): PlanPoint =
+        self.pointAt(along + self.pitch).minus(self.pointAt(along - self.pitch)).unit
+}
+
+/** The place on [roads] nearest to [at], if it is nearer than [reach]. */
+func touchOf(roads: Array<MadeRoad>&, near: Array<Int>&, at: PlanPoint, reach: Double = joinNear): RoadTouch {
+    var best: RoadTouch = .(distance: reach)
+    for r in near {
+        fin points = roads[r].points.&
+        for i: Int in 1..<points.size {
+            // Pieces are no longer than a pitch and a bit.
+            if absValue(points[i].x - at.x) > reach + 90.0 || absValue(points[i].z - at.z) > reach + 90.0 then continue
+            fin way = points[i].minus(points[i - 1])
+            fin long = max(way.dot(way), 0.0001)
+            fin part = clamp(at.minus(points[i - 1]).dot(way) / long, 0.0, 1.0)
+            fin away = at.distanceTo(points[i - 1].plus(way, part))
+            if away >= best.distance then continue
+            best = .(r, ((i - 1) as Double + part) * roads[r].pitch, away)
+        }
+    }
+    return take best
+}
+
+/** The roads of [plan] whose box touches that of [line]. */
+func roadsNear(plan: StreetPlan&, line: Array<PlanPoint>&): Array<Int> {
+    fin (low, high) = boxOf(line)
+    var near: Array<Int> = []
+    for r: Int in 0..<plan.roads.size {
+        fin (a, b) = boxOf(plan.roads[r].points)
+        if a.x < high.x + leaveFar && b.x > low.x - leaveFar && a.z < high.z + leaveFar && b.z > low.z - leaveFar
+            then near.add(r)
+    }
+    return take near
+}
+
+func boxOf(line: Array<PlanPoint>&): (PlanPoint, PlanPoint) {
+    var low = line[0]
+    var high = line[0]
+    for at in line {
+        low = .(min(low.x, at.x), min(low.z, at.z))
+        high = .(max(high.x, at.x), max(high.z, at.z))
+    }
+    return (low, high)
+}
+
+impl StreetPlan {
+    /** The node [along] metres from the start of road [r]: one that is near, or a new one. */
+    func !.nodeOn(r: Int, along: Double): Int {
+        for mark in self.roads[r].marks then if absValue(mark.along - along) < nodesApart then return mark.node
+        fin at = self.roads[r].pointAt(along)
+        fin way = self.roads[r].wayAt(along)
+        fin height = self.roads[r].heightAt(along)
+        fin node = self.add(StreetNode("r${r}m${self.roads[r].marks.size}", .(at.x, height, at.z),
+            ways: [way, way.scaled(-1.0)]))
+        self.connect(node, self.roads[r].marks[0].node)
+        var place = 0
+        while place < self.roads[r].marks.size && self.roads[r].marks[place].along < along then place++
+        self.roads[r].marks.insert(place, RoadMark(along, node))
+        return node
+    }
+
+    /**
+     * Lays a road from gate [from] to gate [to], along [line] as far as nothing is beside that. What is near another
+     * road goes over that one.
+     */
+    func !.layRoad(recipe: WorldRecipe&, towns: Array<WorldTown>&, from: Int, to: Int, line: Array<PlanPoint>&,
+        wide: Bool) {
+        fin near = roadsNear(self.&, line)
+        fin last = line.size - 1
+        var node = from
+        var begun = 0
+        var i = 0
+        while i <= last {
+            fin first = touchOf(self.roads, near, line[i])
+            if first.road < 0 {
+                i++
+                continue
+            }
+            fin comes = i
+            var on = first.clone()
+            while i < last {
+                fin next = touchOf(self.roads, near, line[i + 1], leaveFar)
+                if next.road < 0 then break
+                on = next.clone()
+                i++
+            }
+            // Who only crosses it does so in one place.
+            fin once = on.road == first.road && absValue(on.along - first.along) < leaveFar
+            fin middle = (first.along + on.along) * 0.5
+            fin joins = self.nodeOn(first.road, if once then middle else first.along)
+            self.layPiece(recipe, towns, node, joins, line, begun, comes - 1, wide)
+            node = if once then joins else self.nodeOn(on.road, on.along)
+            i++
+            begun = i
+        }
+        self.layPiece(recipe, towns, node, to, line, begun, last, wide)
+    }
+
+    /** One road from node [from] to node [to] by way of the points of [line] from [first] to [last]. */
+    func !.layPiece(recipe: WorldRecipe&, towns: Array<WorldTown>&, from: Int, to: Int, line: Array<PlanPoint>&,
+        first: Int, last: Int, wide: Bool) {
+        fin start = self.placeOf(from)
+        fin end = self.placeOf(to)
+        if from == to || start.distanceTo(end) < 1.0 || self.joined(from, to) then return
+        // Nobody builds a second short way beside the one there is, nor one that no car gets up.
+        fin climb = absValue(self.nodes[from].place.y - self.nodes[to].place.y)
+        fin long = max(start.distanceTo(end), ((last - first) as Double) * roadPitch)
+        if self.connected(from, to) && (last - first < 4 || climb > long * tooSteep) then return
+        // What is near its ends makes way for the bends there.
+        var middle: Array<PlanPoint> = []
+        for i: Int in first..last then if line[i].distanceTo(start) > 110.0 && line[i].distanceTo(end) > 110.0
+            then middle.add(line[i])
+        fin startWay = self.takeWay(from, (if middle.size > 0 then middle[0] else end).minus(start).unit)
+        fin endWay = self.takeWay(to, (if middle.size > 0 then middle[middle.size - 1] else start).minus(end).unit)
+        var points: Array<PlanPoint> = [start]
+        if middle.size == 0 then bendInto(points, start, startWay, end, endWay)
+        else {
+            fin next = if middle.size > 1 then middle[1].minus(middle[0]).unit else end.minus(middle[0]).unit
+            bendInto(points, start, startWay, middle[0], next.scaled(-1.0))
+            for i: Int in 1..<middle.size then points.add(middle[i])
+            fin before = if middle.size > 1 then middle[middle.size - 1].minus(middle[middle.size - 2]).unit else next
+            bendInto(points, middle[middle.size - 1], before, end, endWay)
+        }
+        var road: MadeRoad = .(evenly(points, roadPitch), wide: wide)
+        var length: Double = 0.0
+        for i: Int in 1..<road.points.size then length += road.points[i].distanceTo(road.points[i - 1])
+        road.pitch = length / ((road.points.size - 1) as Double)
+        var rough: Array<Double> = []
+        for at in road.points then rough.add(drawnHeight(recipe, landHeight(recipe, towns, at.x, at.z)) + streetLift)
+        road.heights = smoothedHeights(rough, 6)
+        road.heights[0] = self.nodes[from].place.y
+        road.heights[road.heights.size - 1] = self.nodes[to].place.y
+        limitGrade(road.heights, road.pitch, max(steepest, climb / max(length, 1.0) * 1.1))
+        self.connect(from, to)
+        road.marks = [RoadMark(0.0, from), RoadMark(road.length, to)]
+        self.roads.add(take road)
+    }
+
+    /** Whether a road leads from the one node to the other already, and nowhere else. */
+    func &.joined(a: Int, b: Int): Bool {
+        for road in self.roads {
+            fin first = road.marks[0].node
+            fin last = road.marks[road.marks.size - 1].node
+            if (first == a && last == b) || (first == b && last == a) then return true
+        }
+        return false
+    }
+
+    /** The streets along road [r], from node to node, with nodes of its own between those that are far apart. */
+    func !.linkRoad(r: Int) {
+        fin road = self.roads[r].clone()
+        fin type = if road.wide then mainRoad else countryRoad
+        var before = road.marks[0].node
+        var count = 0
+        for m: Int in 1..<road.marks.size {
+            fin from = road.marks[m - 1].along
+            fin gap = road.marks[m].along - from
+            fin pieces = max((gap / plainStretch + 0.5) as Int, 1)
+            fin long = gap / (pieces as Double)
+            for i: Int in 1..pieces {
+                fin along = from + long * (i as Double)
+                var node = road.marks[m].node
+                if i < pieces {
+                    fin at = road.pointAt(along)
+                    node = self.add(StreetNode("r${r}p${count}", .(at.x, road.heightAt(along), at.z)))
+                }
+                self.links.add(StreetLink("r${r}s${count}", before, node, type,
+                    self.leaving(road, along - long, before).scaled(long / 3.0),
+                    self.leaving(road, along, node, home: true).scaled(long / 3.0)))
+                self.connect(before, node)
+                before = node
+                count++
+            }
+        }
+    }
+
+    /** Which way [road] leaves [node], which is [along] metres from its start; [home] for the way back to its start. */
+    func &.leaving(road: MadeRoad&, along: Double, node: Int, home: Bool = false): PlanPoint {
+        fin wanted = road.wayAt(along).scaled(if home then -1.0 else 1.0)
+        // At its ends it was turned until there was room.
+        fin atEnd = if home then along > road.length - 1.0 else along < 1.0
+        if !atEnd then return wanted
+        var best = wanted
+        var most: Double = 0.5
+        for way in self.nodes[node].ways then if way.dot(wanted) > most {
+            most = way.dot(wanted)
+            best = way
+        }
+        return best
+    }
+}
+
+/** Adds the points of a bend that leaves [start] on [startWay] and comes to [end], from which [endWay] leads back. */
+func bendInto(points: Array<PlanPoint>!, start: PlanPoint, startWay: PlanPoint, end: PlanPoint, endWay: PlanPoint) {
+    fin long = start.distanceTo(end)
+    fin curve: RoadCurve = .(start, start.plus(startWay, long * 0.4), end.plus(endWay, long * 0.4), end)
+    fin steps = max((long / 10.0) as Int, 4)
+    for i: Int in 1..steps then points.add(curve.pointAt((i as Double) / (steps as Double)))
+}
+
+/** The streets of a world with [towns]; each of [edges] is a road, 100000 times the one settlement and the other. */
+func planStreets(recipe: WorldRecipe&, towns: Array<WorldTown>&, edges: Array<Int>&): StreetPlan {
+    var plan: StreetPlan = .()
+    var gates: Array<Array<StreetGate>> = []
+    for t: Int in 0..<towns.size then gates.add(layGrid(plan, gridOf(recipe, towns[t]), t))
+    for edge in edges {
+        fin a = edge / 100000
+        fin b = edge % 100000
+        fin from: PlanPoint = .(towns[a].x, towns[a].z)
+        fin to: PlanPoint = .(towns[b].x, towns[b].z)
+        fin start = gates[a][gateFor(plan, gates[a], from, to)].clone()
+        fin end = gates[b][gateFor(plan, gates[b], to, from)].clone()
+        fin line = windingLine(recipe, towns, plan.placeOf(start.node), start.way, plan.placeOf(end.node), end.way,
+            absValue(towns[a].height - towns[b].height), a * 7 + b * 13)
+        plan.layRoad(recipe, towns, start.node, end.node, line, towns[a].kind > 0 && towns[b].kind > 0)
+    }
+    for r: Int in 0..<plan.roads.size then plan.linkRoad(r)
+    return take plan
+}

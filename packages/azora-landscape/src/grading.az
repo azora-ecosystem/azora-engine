@@ -133,29 +133,73 @@ impl GradeColumn {
     }
 }
 
-/** What [strip] asks at a place. [margin] is how far beside it its land is level: at least a cell and a half. */
-func gradeStrip(column: GradeColumn!, strip: GroundStrip&, x: Double, z: Double, margin: Double, fine: Bool) {
+/** A [GroundStrip] for whoever asks it at one place after the other: what is the same at all of them. */
+pack StripAsked {
+    var x: Double
+    var z: Double
+    var y: Double
+    var rise: Double
+    /** The way along it, a metre long, and how far it goes. */
+    var alongX: Double
+    var alongZ: Double
+    var long: Double
+    /** How far it reaches to the left of that way and to the right, and what it falls there for each metre. */
+    var left: Double
+    var right: Double
+    var fallLeft: Double
+    var fallRight: Double
+    /** How far under its surface the land is, and beside it. */
+    var bed: Double
+    var beside: Double
+    var slope: Double
+    var blend: Double
+    /** Whether land is left standing at one of its ends. */
+    var walled: Bool
+    var behind: GroundWall
+    var ahead: GroundWall
+}
+
+/** [strip] for places of land that is drawn [fine], or in coarse cells; without a length it asks nothing. */
+func stripAsked(strip: GroundStrip&, fine: Bool): StripAsked {
     fin dx = strip.x1 - strip.x0
     fin dz = strip.z1 - strip.z0
     fin long = sqrt(dx * dx + dz * dz)
-    if long < 0.000001 then return
-    fin wall = lower(strip.behind.before(x, z), strip.ahead.before(x, z))
-    fin along = ((x - strip.x0) * dx + (z - strip.z0) * dz) / long
-    fin over = (z - strip.z0) * dx / long - (x - strip.x0) * dz / long
-    fin offX = x - strip.x0 - along * dx / long
-    fin offZ = z - strip.z0 - along * dz / long
-    fin side = if offX * strip.rightX + offZ * strip.rightZ >= 0.0 then strip.right else strip.left
-    fin lateral = magnitude(over)
-    fin beside = higher(lateral - side, 0.0)
-    fin past = higher(higher(-along, along - long), 0.0)
-    fin away = length(higher(beside - margin, 0.0), 0.0, past)
-    if away >= strip.blend + bankEnd then return
-    fin t = clampReal(along / long, 0.0, 1.0)
-    fin edge = strip.y0 + t * (strip.y1 - strip.y0) - lower(lateral, side) * strip.fall
+    fin alongX = if long < 0.000001 then 0.0 else dx / long
+    fin alongZ = if long < 0.000001 then 0.0 else dz / long
+    // Its own right need not be that of the way along it.
+    fin turned = alongX * strip.rightZ - alongZ * strip.rightX < 0.0
     fin bed = if fine then lower(strip.fineBed, strip.bed) else strip.bed
-    fin height = edge - (if fine && beside > 0.0 then lower(verge, bed) else bed)
-    if away == 0.0 then column.cover(height, wall)
-    else column.bank(height, away, clampReal(strip.slope, 0.2, 10.0), strip.blend, wall)
+    return .(x: strip.x0, z: strip.z0, y: strip.y0, rise: strip.y1 - strip.y0, alongX: alongX, alongZ: alongZ,
+        long: long, left: if turned then strip.right else strip.left, right: if turned then strip.left else strip.right,
+        fallLeft: if turned then strip.fall - strip.tilt else strip.fall + strip.tilt,
+        fallRight: if turned then strip.fall + strip.tilt else strip.fall - strip.tilt,
+        bed: bed, beside: if fine then lower(verge, bed) else bed, slope: clampReal(strip.slope, 0.2, 10.0),
+        blend: strip.blend, walled: strip.behind.stands || strip.ahead.stands, behind: strip.behind.clone(),
+        ahead: strip.ahead.clone())
+}
+
+/** What [strip] asks at a place. [margin] is how far beside it its land is level: at least a cell and a half. */
+func gradeStrip(column: GradeColumn!, strip: StripAsked&, x: Double, z: Double, margin: Double) {
+    fin offX = x - strip.x
+    fin offZ = z - strip.z
+    fin along = offX * strip.alongX + offZ * strip.alongZ
+    fin past = higher(higher(-along, along - strip.long), 0.0)
+    fin over = offZ * strip.alongX - offX * strip.alongZ
+    fin lateral = magnitude(over)
+    fin side = if over >= 0.0 then strip.right else strip.left
+    fin level = higher(lateral - side - margin, 0.0)
+    // Whatever lies right over the place is all that counts there.
+    if column.covered && (level > 0.0 || past > 0.0) then return
+    fin end = strip.blend + bankEnd
+    if level >= end || past >= end then return
+    fin away = if past == 0.0 then level else if level == 0.0 then past else sqrt(level * level + past * past)
+    if away >= end then return
+    fin part = clampReal(along / strip.long, 0.0, 1.0)
+    fin edge = strip.y + part * strip.rise -
+        lower(lateral, side) * (if over >= 0.0 then strip.fallRight else strip.fallLeft)
+    fin height = edge - (if lateral > side then strip.beside else strip.bed)
+    fin wall = if strip.walled then lower(strip.behind.before(x, z), strip.ahead.before(x, z)) else 1.0e9
+    if away == 0.0 then column.cover(height, wall) else column.bank(height, away, strip.slope, strip.blend, wall)
 }
 
 func gradeDisc(column: GradeColumn!, disc: GroundDisc&, x: Double, z: Double, margin: Double, fine: Bool) {
@@ -368,6 +412,11 @@ func gradeSurface(shaft: Shaft!, field: Field&, here: GroundHere&, frame: LandFr
     fin cell = field.cell * frame.scale
     fin margin = cell * 1.5
     fin fine = !coarse && cell <= 1.0
+    var strips: Array<StripAsked> = []
+    for strip in here.strips {
+        fin asked = stripAsked(strip, fine)
+        if asked.long >= 0.000001 then strips.add(take asked)
+    }
     for z: Int in 0..<16 {
         for x: Int in 0..<16 {
             if !gradable(field, a * 16 + x, c * 16 + z) then continue
@@ -376,7 +425,7 @@ func gradeSurface(shaft: Shaft!, field: Field&, here: GroundHere&, frame: LandFr
             fin wx = frame.worldX(lx, lz)
             fin wz = frame.worldZ(lx, lz)
             var column: GradeColumn = .()
-            for strip in here.strips then gradeStrip(column, strip, wx, wz, margin, fine)
+            for i: Int in 0..<strips.size then gradeStrip(column, strips[i], wx, wz, margin)
             for disc in here.discs then gradeDisc(column, disc, wx, wz, margin, fine)
             column.agree()
             // Heights are points of the grid from here on.

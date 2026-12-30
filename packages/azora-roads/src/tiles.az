@@ -43,7 +43,7 @@ import engine.roads.workers
 /** The name the network lays its [GroundLayer] under. */
 inline fin networkLayer: String = "road network"
 
-/** How many threads share a world that has to be ready at once, and how many squares each has at least. */
+/** How many threads share the squares that are to be built, and how many of them each has at least. */
 inline fin mostWorkers: Int = 8
 inline fin workerTiles: Int = 6
 
@@ -63,7 +63,7 @@ pack TileRow {
 
 /** What was last made of a street or a node; none where there is nothing to build. */
 pack PieceSlot {
-    var piece: Array<SyncShared<PavedPiece>> = []
+    var pieces: Array<SyncShared<PavedPiece>> = []
 }
 
 /** Squares on their way: a worker has the address of [job]. */
@@ -110,42 +110,52 @@ impl RoadTiles {
             fin end = if segment.endNode < 0 then 0 else net.nodes[segment.endNode].revision
             if max(max(segment.revision, start), end) <= self.seen then continue
             fin there = segment.holders.size > 0 && segment.solved
-            self.change(i, true, if there then streetPiece(net, segment, types.known[segment.typeRow].type)
-                else PavedPiece())
+            self.change(i, true, if there then streetPieces(net, segment, types.known[segment.typeRow].type) else [])
         }
         for i: Int in 0..<net.nodes.size {
             fin node = net.nodes[i].&
             if node.revision <= self.seen then continue
-            self.change(i, false, if node.holders.size > 0 then nodePiece(net, node, types) else PavedPiece())
+            self.change(i, false, if node.holders.size > 0 then [nodePiece(net, node, types)] else [])
         }
         self.seen = net.revision
     }
 
-    /** Puts [piece] in the place of what was made of street or node [slot] before. */
-    func !.change(slot: Int, street: Bool, piece: PavedPiece) {
-        fin old = if street then self.streets[slot].piece.clone() else self.nodes[slot].piece.clone()
-        if (if old.size > 0 then old[0].get.print else 0) == piece.print then return
+    /** Puts [pieces] in the place of what was made of street or node [slot] before. */
+    func !.change(slot: Int, street: Bool, pieces: Array<PavedPiece>) {
+        fin old = if street then self.streets[slot].pieces.clone() else self.nodes[slot].pieces.clone()
+        var kept: Array<SyncShared<PavedPiece>> = []
         for one in old {
-            for key in one.get.tiles {
+            var stays = false
+            for piece in pieces then if piece.id == one.get.id && piece.print == one.get.print then stays = true
+            if stays then kept.add(one.clone()) else self.leave(one)
+        }
+        for piece in pieces {
+            if piece.tiles.size == 0 then continue
+            var there = false
+            for one in kept then if one.get.id == piece.id then there = true
+            if there then continue
+            fin new = syncSharedOf(piece.clone())
+            for key in piece.tiles {
                 fin at = self.rowOf(key)
                 let row: TileRow! = self.rows[at]
-                fin id = one.get.id
-                for i: Int in 0..<row.pieces.size then if row.pieces[i].get.id == id {
-                    row.pieces.removeAt(i)
-                    break
-                }
+                row.pieces.add(new.clone())
+            }
+            kept.add(new.clone())
+        }
+        if street then self.streets[slot].pieces = take kept else self.nodes[slot].pieces = take kept
+    }
+
+    /** Takes [piece] out of its squares. */
+    func !.leave(piece: SyncShared<PavedPiece>&) {
+        for key in piece.get.tiles {
+            fin at = self.rowOf(key)
+            let row: TileRow! = self.rows[at]
+            fin id = piece.get.id
+            for i: Int in 0..<row.pieces.size then if row.pieces[i].get.id == id {
+                row.pieces.removeAt(i)
+                break
             }
         }
-        var new: Array<SyncShared<PavedPiece>> = []
-        if piece.tiles.size > 0 {
-            new.add(syncSharedOf(take piece))
-            for key in new[0].get.tiles {
-                fin at = self.rowOf(key)
-                let row: TileRow! = self.rows[at]
-                row.pieces.add(new[0].clone())
-            }
-        }
-        if street then self.streets[slot].piece = take new else self.nodes[slot].piece = take new
     }
 
     /** The row of square [key], which is to be built again. */
@@ -168,8 +178,9 @@ impl RoadTiles {
         return at
     }
 
-    /** Hands what is to be built to [workers] threads. */
-    func !.start(workers: Int) {
+    /** Hands what is to be built to as many threads as it is worth. */
+    func !.start() {
+        fin workers = clamp(self.dirty.size / workerTiles, 1, mostWorkers)
         fin first = self.tasks.size
         for i: Int in 0..<workers then self.tasks.add(TileTask(alloc^ TileJob(done: alloc^ 0)))
         for i: Int in 0..<self.dirty.size {
@@ -219,7 +230,7 @@ impl RoadTiles {
         for task in self.tasks then while !task.job[0].ready { }
         self.finish()
         if self.dirty.size == 0 then return
-        self.start(clamp(self.dirty.size / workerTiles, 1, mostWorkers))
+        self.start()
         var jobs: Array<TileJob^> = []
         for task in self.tasks then jobs.add(task.job)
         buildTogether(jobs)
@@ -239,8 +250,8 @@ func buildRoads(world: World!, now: Bool = false) {
     else {
         tiles.finish()
         if tiles.tasks.size == 0 && tiles.dirty.size > 0 {
-            tiles.start(1)
-            buildBeside(tiles.tasks[0].job)
+            tiles.start()
+            for task in tiles.tasks then buildBeside(task.job)
         }
     }
     insertResource(world, take tiles)
@@ -296,6 +307,8 @@ func streetCell(world: World!, root: String, area: GroundArea&, stage: CellStage
 }
 
 exposed test scope {
+    import engine.roads.settings
+
     /** What is in the ground of [world]: the prints of its sheets, whatever order they are in. */
     func testGround(world: World!): Array<Long> {
         var prints: Array<Long> = []
@@ -327,7 +340,7 @@ exposed test scope {
             fin i = storageLength<RoadNode>(nodes) - back
             fin node = storageEntityAt<RoadNode>(nodes, i)
             fin at = storageGet<Transform>(ensureStorage<Transform>(world), node).translation
-            testNode(again, nodes.values[i].key, at.x, at.y, at.z)
+            putWants(again, testNode(again, nodes.values[i].key, at.x, at.y, at.z), wantsOf(world, node))
         }
         settleRoads(again)
         refreshGround(again)

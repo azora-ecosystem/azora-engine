@@ -1,0 +1,436 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * The streets of a whole world in a few numbers each, for routes that lead beyond what is loaded.
+ *
+ * A [LaneMap] has of every street where it runs, how long and how fast it is, how many lanes go each way, and into
+ * which streets one can go on at either end. [LaneMap.plan] finds the fastest way from one place to another over them.
+ * What somebody then drives are the lanes of a [LaneGraph], which are there where the world is loaded: `lanesAlong` of
+ * `engine.roads.worldlanes` says which of those a route takes, and the same module says where a map comes from.
+ *
+ * @since 0.1.0
+ */
+module engine.roads.lanemap
+
+import std.container.list
+import std.math
+import std.serializer
+import std.string
+import std.traits::{Copy, Clone}
+import engine.core
+import engine.math
+import engine.roads.curve
+import engine.roads.lanes
+import engine.roads.network
+import engine.roads.settings
+import engine.roads.types
+
+/** A street in one direction, as a number: twice its row in [LaneMap.streets], and one more against its curve. */
+func directed(street: Int, back: Bool): Int = street * 2 + (if back then 1 else 0)
+
+/** A street of the world. */
+pack MapStreet derives Clone {
+    var key: String = ""
+    /** From the middle of the one node to that of the other. */
+    var curve: RoadCurve = .()
+    var length: Double = 0.0
+    /** How fast it is meant to be driven, in metres a second. */
+    var speed: Double = 0.0
+    /** How many lanes go along its curve, and how many come back. */
+    var forward: Int = 0
+    var backward: Int = 0
+    /** Where one can go on at its end, and where from its start for who comes back: see [directed]. */
+    var afterEnd: Array<Int> = []
+    var afterStart: Array<Int> = []
+}
+
+impl MapStreet {
+    /** So many seconds [metres] of it take. */
+    func &.secs(metres: Double): Double = metres / max(self.speed, 1.0)
+
+    /** Whether one can drive it that way. */
+    func &.leads(back: Bool): Bool = (if back then self.backward else self.forward) > 0
+}
+
+/** A place on a street of a [LaneMap]; [street] is -1 for none. */
+pack MapPlace derives (Copy, Clone) {
+    var street: Int = -1
+    /** Whether somebody there drives against its curve. */
+    var back: Bool = false
+    /** So many metres from its start, and from the middle of the street. */
+    var along: Double = 0.0
+    var distance: Double = 0.0
+}
+
+/** A way over the streets of a world. It goes by their keys, so it is still the same when a map was made anew. */
+@Experimental(since: "0.1")
+pack MapRoute derives Clone {
+    var streets: Array<String> = []
+    /** Whether each of them is driven against its curve. */
+    var backs: Array<Bool> = []
+    /** How long it is, in metres, and how long it takes who drives as fast as the streets are meant for. */
+    var length: Double = 0.0
+    var secs: Double = 0.0
+}
+
+/** The streets of a whole world. */
+@Experimental(since: "0.1")
+@Resource
+pack LaneMap {
+    var streets: Array<MapStreet> = []
+    /** Whether who made the world up put it here: nobody else makes it anew then. */
+    var given: Bool = false
+    /** What it was made of. */
+    var stamp: Long = -1
+}
+
+/** Turning back in a street is worth a way round of so many seconds. */
+inline fin backSecs: Double = 20.0
+
+/** What a search has still to look at, the soonest first. */
+pack WayHeap {
+    var at: Array<Double> = []
+    var way: Array<Int> = []
+}
+
+/** How far a search for a way has come: see [LaneMap.plan]. */
+pack WaySearch {
+    var done: Array<Bool> = []
+    var comes: Array<Double> = []
+    var before: Array<Int> = []
+    var waiting: WayHeap = .()
+}
+
+impl WayHeap {
+    func !.push(at: Double, way: Int) {
+        self.at.add(at)
+        self.way.add(way)
+        var i = self.at.size - 1
+        while i > 0 && self.at[(i - 1) / 2] > self.at[i] {
+            self.swap(i, (i - 1) / 2)
+            i = (i - 1) / 2
+        }
+    }
+
+    /** Takes the soonest out. */
+    func !.pop(): Int {
+        fin way = self.way[0]
+        self.swap(0, self.at.size - 1)
+        self.at.removeAt(self.at.size - 1)
+        self.way.removeAt(self.way.size - 1)
+        var i = 0
+        while true {
+            var least = i
+            for child: Int in i * 2 + 1..i * 2 + 2
+                then if child < self.at.size && self.at[child] < self.at[least] then least = child
+            if least == i then return way
+            self.swap(i, least)
+            i = least
+        }
+        return way
+    }
+
+    func !.swap(one: Int, other: Int) {
+        fin at = self.at[one]
+        fin way = self.way[one]
+        self.at[one] = self.at[other]
+        self.way[one] = self.way[other]
+        self.at[other] = at
+        self.way[other] = way
+    }
+}
+
+impl LaneMap {
+    /** The street nearest to [at] and where on it, driven the way that is nearest to [way]. */
+    func &.nearest(at: PlanPoint, way: PlanPoint = PlanPoint()): MapPlace {
+        var best: MapPlace = .(distance: 1.0e30)
+        for i: Int in 0..<self.streets.size {
+            fin curve = self.streets[i].curve.&
+            // No street leaves the box around the points of its curve.
+            fin asideX = max(max(min(min(curve.start.x, curve.first.x), min(curve.second.x, curve.end.x)) - at.x,
+                at.x - max(max(curve.start.x, curve.first.x), max(curve.second.x, curve.end.x))), 0.0)
+            fin asideZ = max(max(min(min(curve.start.z, curve.first.z), min(curve.second.z, curve.end.z)) - at.z,
+                at.z - max(max(curve.start.z, curve.first.z), max(curve.second.z, curve.end.z))), 0.0)
+            if asideX * asideX + asideZ * asideZ >= best.distance * best.distance then continue
+            fin near = curve.nearest(at)
+            if near.away >= best.distance then continue
+            best = .(i, curve.wayAt(near.part).dot(way) < 0.0, near.part, near.away)
+        }
+        if best.street < 0 then return .()
+        fin street = self.streets[best.street].&
+        best.along = street.curve.distanceTo(measured(street.curve), best.along)
+        // Nobody drives a one-way street the other way, whichever way he looks.
+        if !street.leads(best.back) then best.back = !best.back
+        return best
+    }
+
+    /** Where one can go on after a street that is driven so: see [directed]. */
+    func &.after(way: Int): Array<Int>& =
+        if way % 2 == 0 then self.streets[way / 2].afterEnd.& else self.streets[way / 2].afterStart.&
+
+    /**
+     * The fastest way from [from], the way somebody drives there, to [to], from whichever side; without a street where
+     * there is none.
+     */
+    func &.plan(from: MapPlace, to: MapPlace): MapRoute {
+        if from.street < 0 || to.street < 0 then return .()
+        fin start = self.streets[from.street].&
+        fin first = directed(from.street, from.back)
+        fin ahead = if from.back then from.along - to.along else to.along - from.along
+        if from.street == to.street && ahead >= 0.0
+            then return .([start.key], [from.back], ahead, start.secs(ahead))
+        fin rest = if from.back then from.along else start.length - from.along
+        // When one comes into each street, and out of which; -1 for the one where one is.
+        var search: WaySearch = .(.[self.streets.size * 2])
+        for i: Int in 0..<self.streets.size * 2 {
+            search.comes.add(1.0e30)
+            search.before.add(-1)
+        }
+        self.goOn(search, first, -1, start.secs(rest))
+        fin goal = self.streets[to.street].&
+        var last = -1
+        var least: Double = 1.0e30
+        while search.waiting.at.size > 0 && search.waiting.at[0] < least {
+            fin here = search.waiting.pop()
+            if search.done[here] then continue
+            search.done[here] = true
+            fin street = self.streets[here / 2].&
+            if here / 2 == to.street {
+                fin there = search.comes[here] +
+                    goal.secs(if here % 2 == 1 then goal.length - to.along else to.along)
+                if there < least {
+                    least = there
+                    last = here
+                }
+            }
+            self.goOn(search, here, here, search.comes[here] + street.secs(street.length))
+        }
+        if last < 0 then return .()
+        var back: Array<Int> = []
+        var on = last
+        while on >= 0 {
+            back.add(on)
+            on = search.before[on]
+        }
+        var route: MapRoute = .([start.key], [from.back], rest, least)
+        for i: Int in 1..back.size {
+            fin way = back[back.size - i]
+            route.streets.add(self.streets[way / 2].key)
+            route.backs.add(way % 2 == 1)
+            route.length += if i < back.size then self.streets[way / 2].length
+                else if way % 2 == 1 then goal.length - to.along else to.along
+        }
+        return take route
+    }
+
+    /** Who comes to the end of [here] after [end] seconds goes on from there; that is [noted] as what came before. */
+    func &.goOn(search: WaySearch!, here: Int, noted: Int, end: Double) {
+        for next in self.after(here) {
+            fin there = end + (if next / 2 == here / 2 then backSecs else 0.0)
+            if there >= search.comes[next] then continue
+            search.comes[next] = there
+            search.before[next] = noted
+            search.waiting.push(there, next)
+        }
+    }
+}
+
+// ── From the streets themselves ─────────────────────────────────────────
+
+/** The map of all that is in [net], whose [lanes] are up to date with it. */
+func streetMap(net: RoadNet&, lanes: LaneGraph&): LaneMap {
+    var map: LaneMap = .()
+    var rows: Array<Int> = []
+    for i: Int in 0..<net.segments.size {
+        fin one = net.segments[i].&
+        fin there = one.holders.size > 0 && one.first.known && one.last.known && i < lanes.network.streets.size
+        rows.add(if there then map.streets.size else -1)
+        if !there then continue
+        fin has = lanes.network.streets[i].&
+        var speed: Double = 0.0
+        for number in has.forward then speed = max(speed, lanes.lanes[number].speed)
+        for number in has.backward then speed = max(speed, lanes.lanes[number].speed)
+        map.streets.add(MapStreet(one.key, one.curve.clone(), one.length, speed, has.forwardLast.size,
+            has.backwardLast.size))
+    }
+    for i: Int in 0..<min(net.nodes.size, lanes.network.nodes.size) {
+        fin node = net.nodes[i].&
+        for way in lanes.network.nodes[i].ways {
+            fin from = node.arms[way.from]
+            fin to = node.arms[way.to]
+            if rows[from.segment] < 0 || rows[to.segment] < 0 then continue
+            // Who comes to where a street begins comes back along it, and who leaves where one ends does so too.
+            map.streets[rows[from.segment]].leadTo(from.last, directed(rows[to.segment], to.last))
+        }
+    }
+    return take map
+}
+
+impl MapStreet {
+    /** Has one go on into [next] at its end, or where it starts. */
+    func !.leadTo(end: Bool, next: Int) {
+        for one in if end then self.afterEnd.& else self.afterStart.& then if one == next then return
+        if end then self.afterEnd.add(next) else self.afterStart.add(next)
+    }
+}
+
+// ── As a file ───────────────────────────────────────────────────────────
+
+inline fin mapFormat: String = "azora-lane-map"
+
+/** To a tenth of a metre: whoever drives goes by the lanes themselves. */
+func roughly(value: Double): SerialValue ?! SerializationError = try serialNumber(shortReal(settled(value, 0.1)))
+
+func wholeRow(values: Array<Int>&): SerialValue ?! SerializationError {
+    var row: ArrayList<SerialValue> = .()
+    for value in values then row.add(try serialNumber("${value}"))
+    return SerialValue.Array(take row)
+}
+
+func mapToSerial(map: LaneMap&): SerialValue ?! SerializationError {
+    var streets: ArrayList<SerialValue> = .()
+    for street in map.streets {
+        var own: ArrayList<SerialField> = .()
+        own.add(textField("key", street.key))
+        var curve: ArrayList<SerialValue> = .()
+        for at in [street.curve.start, street.curve.first, street.curve.second, street.curve.end] {
+            curve.add(try roughly(at.x))
+            curve.add(try roughly(at.z))
+        }
+        own.add(SerialField("curve", SerialValue.Array(take curve)))
+        own.add(SerialField("speed", try roughly(street.speed)))
+        own.add(SerialField("lanes", try wholeRow([street.forward, street.backward])))
+        own.add(SerialField("afterEnd", try wholeRow(street.afterEnd)))
+        own.add(SerialField("afterStart", try wholeRow(street.afterStart)))
+        streets.add(SerialValue.Object(take own))
+    }
+    var fields: ArrayList<SerialField> = .()
+    fields.add(textField("format", mapFormat))
+    fields.add(SerialField("version", try serialNumber("1")))
+    fields.add(SerialField("streets", SerialValue.Array(take streets)))
+    return SerialValue.Object(take fields)
+}
+
+/** [map] as AZON. */
+func mapText(map: LaneMap&): String {
+    fin value = mapToSerial(map) catch SerialValue.Null
+    return encodeSerialValue(value, serializerOptions()) catch ""
+}
+
+func realsIn(value: SerialValue&, name: String): Array<Double> ?! SerializationError {
+    var row: Array<Double> = []
+    when try serialField(value, name) {
+        .Array(items) { for i: Int in 0..<items.size then row.add(try serialAsReal(items[i])) }
+        else return .UnexpectedType
+    }
+    return take row
+}
+
+/** The streets named in the row [name], as far as there are [count] of them each way. */
+func waysIn(value: SerialValue&, name: String, count: Int): Array<Int> ?! SerializationError {
+    var row: Array<Int> = []
+    for one in try realsIn(value, name) {
+        fin way = round(one) as Int
+        if way < 0 || way >= count * 2 then return .UnexpectedType
+        row.add(way)
+    }
+    return take row
+}
+
+func mapFromSerial(value: SerialValue&): LaneMap ?! SerializationError {
+    if try textIn(value, "format", "") != mapFormat then return .UnexpectedType
+    var map: LaneMap = .()
+    when try serialField(value, "streets") {
+        .Array(items) {
+            for i: Int in 0..<items.size {
+                fin at = try realsIn(items[i], "curve")
+                fin lanes = try realsIn(items[i], "lanes")
+                if at.size != 8 || lanes.size != 2 then return .UnexpectedType
+                fin curve: RoadCurve = .(.(at[0], at[1]), .(at[2], at[3]), .(at[4], at[5]), .(at[6], at[7]))
+                map.streets.add(MapStreet(try textIn(items[i], "key", ""), curve.clone(), measured(curve).length,
+                    try realIn(items[i], "speed", 0.0), round(lanes[0]) as Int, round(lanes[1]) as Int,
+                    try waysIn(items[i], "afterEnd", items.size), try waysIn(items[i], "afterStart", items.size)))
+            }
+        }
+        else return .UnexpectedType
+    }
+    return take map
+}
+
+/** What [mapText] wrote; without a street where [text] is not that. */
+func mapFrom(text: String): LaneMap {
+    fin value = decodeSerialValue(text, serializerOptions()) catch SerialValue.Null
+    return mapFromSerial(value) catch LaneMap()
+}
+
+test scope {
+    import engine.ecs
+    import engine.roads.lanebuild
+
+    /** The map of all streets of [world]. */
+    func testMap(world: World!): LaneMap {
+        planRoads(world)
+        fin lanes = buildLaneGraph(world)
+        return streetMap(borrowResource<RoadNet>(world), lanes)
+    }
+
+    func testStreets(route: MapRoute&): String {
+        var text = ""
+        for i: Int in 0..<route.streets.size then text += " ${route.streets[i]}" + (if route.backs[i] then "-" else "")
+        return text
+    }
+}
+
+test "the fastest way over the streets, there and back" {
+    var world = testCrossing()
+    fin map = testMap(world)
+    assert map.streets.size == 5 panic "${map.streets.size} streets"
+    // From the middle of the west street, which comes to the crossing, to the far end of the east one.
+    fin from = map.nearest(.(-50.0, 3.0), .(1.0, 0.0))
+    fin to = map.nearest(.(180.0, 0.0))
+    fin there = map.plan(from, to)
+    assert testStreets(there) == " mw me ef" && absValue(there.length - 230.0) < 0.5 panic
+        "${testStreets(there)}, ${there.length} m"
+    fin back = map.plan(map.nearest(.(180.0, 0.0), .(-1.0, 0.0)), from)
+    assert testStreets(back) == " ef- me- mw-" && absValue(back.length - 230.0) < 0.5 panic
+        "${testStreets(back)}, ${back.length} m"
+    assert map.plan(from, map.nearest(.(-20.0, 0.0))).streets.size == 1 panic "it is on the same street"
+    // Behind oneself: nowhere is room to turn back, before there is a roundabout to do it at.
+    fin behind = map.nearest(.(-80.0, 0.0))
+    assert map.plan(from, behind).streets.size == 0 panic "somebody turns back where there is no room"
+    fin net = borrowResource<RoadNet>(world)
+    world.insert(net.nodes[net.nodeAt.getOrDefault("e", 0)].holders[0], Roundabout())
+    fin round = testMap(world)
+    fin way = round.plan(from, behind)
+    assert testStreets(way) == " mw me me- mw-" && absValue(way.length - 330.0) < 0.5 panic
+        "it goes${testStreets(way)}, ${way.length} m"
+}
+
+test "a map is the same once it was written and read" {
+    var world = testCrossing()
+    fin map = testMap(world)
+    fin text = mapText(map)
+    fin again = mapFrom(text)
+    assert mapText(again) == text && again.streets.size == map.streets.size panic "${text}"
+    for i: Int in 0..<map.streets.size {
+        fin a = map.streets[i].&
+        fin b = again.streets[i].&
+        assert a.key == b.key && absValue(a.length - b.length) < 0.3 && a.forward == b.forward &&
+            a.afterEnd == b.afterEnd && a.afterStart == b.afterStart panic "${a.key} is not the same"
+    }
+    assert mapFrom("{ nothing }").streets.size == 0 panic "that is no map"
+}

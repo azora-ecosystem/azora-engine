@@ -45,8 +45,12 @@ import engine.scene
 import engine.scene.ground
 import engine.scene.io
 import engine.scene.transforms
+import engine.roads.approaches
 import engine.roads.curve
 exposed import engine.roads.parts
+import engine.roads.movements
+import engine.roads.planning
+import engine.roads.settings
 import engine.roads.solve
 import engine.roads.types
 
@@ -94,8 +98,14 @@ pack NetNode {
     var place: Vec3 = .(0.0, 0.0, 0.0)
     /** The streets here, by the ids of their keys. */
     var arms: Array<NetArm> = []
-    /** What was solved for them, in their order. */
+    /** What was solved for them, in their order, and where they lead. */
     var shape: NodeShape = .()
+    var turns: NodeTurns = .()
+    /** What somebody wants it to be, and what of that is about lanes and their connections. */
+    var wants: NodeWants = .()
+    var choices: Array<LaneChoice> = []
+    /** Whether it takes nothing of its streets: the nodes at their other ends may have the more then. */
+    var free: Bool = false
     var revision: Int = 0
     var moved: Bool = false
     var reshape: Bool = false
@@ -107,12 +117,20 @@ pack SegmentEnd derives (Copy, Clone) {
     var x: Double = 0.0
     var y: Double = 0.0
     var z: Double = 0.0
+    /** How far the pavement of its node goes: the street is in every square of the world that this is in. */
+    var reach: Double = 0.0
     /** How many metres of the street its node takes, and whether the curbs come down before that. */
     var cut: Double = 0.0
     var sunk: Bool = false
     /** Where the street begins then, and which way it goes there from the node. */
     var place: PlanPoint = .()
     var way: PlanPoint = .()
+    /** For so many metres from its node it lies in the plane of that, rising so much along and so much to its right. */
+    var flat: Double = 0.0
+    var slope: Double = 0.0
+    var tilt: Double = 0.0
+    /** What it has more, or less, before the node; seen from there. */
+    var approach: Approach = .()
     var known: Bool = false
 }
 
@@ -178,22 +196,40 @@ pack RoadNet {
     var waiting: Bool = false
 }
 
-/** Where every step of a curb is gone, so many metres before a street ends at a crossing. */
-inline fin sinkLength: Double = 1.5
-
 func asPlace(at: Vec3&): Vec3 = .(settled(at.x), settled(at.y), settled(at.z))
 
 impl SegmentEnd {
-    /** Its numbers in a row: the node, the cut, 1 for sunk, the place and the way. None where it is not known. */
-    prop &.numbers: Array<Double> = if !self.known then [] else [self.x, self.y, self.z, self.cut,
-        if self.sunk then 1.0 else 0.0, self.place.x, self.place.z, self.way.x, self.way.z]
+    /**
+     * Its numbers in a row: the node, the cut, 1 for sunk, the place, the way and how far the node reaches; then the
+     * flat part with its slope and its tilt, and the approach, as far as there are any. None where it is not known.
+     */
+    func &.numbers(): Array<Double> {
+        if !self.known then return []
+        var numbers: Array<Double> = [self.x, self.y, self.z, self.cut, if self.sunk then 1.0 else 0.0, self.place.x,
+            self.place.z, self.way.x, self.way.z, self.reach]
+        fin approach = self.approach.numbers()
+        if self.flat == 0.0 && approach.size == 0 then return take numbers
+        for value in [self.flat, self.slope, self.tilt] then numbers.add(value)
+        for value in approach then numbers.add(value)
+        return take numbers
+    }
 }
 
 /** What [SegmentEnd.numbers] says. */
 func endFrom(numbers: Array<Double>&): SegmentEnd {
-    if numbers.size != 9 then return .()
-    return .(settled(numbers[0]), settled(numbers[1]), settled(numbers[2]), settled(numbers[3]), numbers[4] > 0.5,
-        .(settled(numbers[5]), settled(numbers[6])), settledWay(.(numbers[7], numbers[8])), true)
+    if numbers.size < 9 then return .()
+    var end: SegmentEnd = .(settled(numbers[0]), settled(numbers[1]), settled(numbers[2]), 0.0, settled(numbers[3]),
+        numbers[4] > 0.5, .(settled(numbers[5]), settled(numbers[6])), settledWay(.(numbers[7], numbers[8])))
+    // The first scenes with streets have no more than that.
+    if numbers.size >= 10 then end.reach = settled(numbers[9])
+    if numbers.size >= 13 {
+        end.flat = settled(numbers[10])
+        end.slope = settled(numbers[11], 0.000001)
+        end.tilt = settled(numbers[12], 0.000001)
+        end.approach = approachFrom(numbers, 13)
+    }
+    end.known = true
+    return end
 }
 
 // ── Keeping it in step ──────────────────────────────────────────────────
@@ -223,6 +259,15 @@ func nodePrint(world: World!, entity: Entity, node: RoadNode&): Long {
     print.addReal(place.x)
     print.addReal(place.y)
     print.addReal(place.z)
+    fin wants = wantsOf(world, entity)
+    if wants.plain then return print.value | 1
+    print.addReal(wants.radius)
+    print.addText(wants.settings)
+    if wants.isRound {
+        for value in [wants.round.radius, wants.round.apron] then print.addReal(value)
+        print.addInt(wants.round.lanes)
+        print.addBool(wants.round.green)
+    }
     return print.value | 1
 }
 
@@ -250,7 +295,8 @@ func formOf(world: World!, entity: Entity): RoadForm {
 impl RoadNet {
     func !.follow(world: World!, frame: Int): Bool {
         fin stamp = ensureStorage<RoadNode>(world).revision + ensureStorage<RoadSegment>(world).revision * 7 +
-            ensureStorage<RoadElevation>(world).revision * 13 + ensureStorage<Visibility>(world).revision * 29
+            ensureStorage<RoadElevation>(world).revision * 13 + ensureStorage<Visibility>(world).revision * 29 +
+            ensureStorage<RoadIntersection>(world).revision * 31 + ensureStorage<Roundabout>(world).revision * 37
         fin types = roadTypes(world).revision
         if stamp == self.stamp && types == self.types && !self.waiting && (frame < 0 || frame == self.frame)
             then return false
@@ -284,7 +330,12 @@ impl RoadNet {
         // Who only moved in the storage comes before it goes, and is there all the time.
         for i in came {
             fin entity = self.nodesSeen[i].entity
-            self.nodesSeen[i].slot = self.holdNode(entity, store.values[i].key, asPlace(worldPosition(world, entity)))
+            fin slot = self.holdNode(entity, store.values[i].key, asPlace(worldPosition(world, entity)))
+            self.nodesSeen[i].slot = slot
+            fin wants = wantsOf(world, entity)
+            if sameWants(self.nodes[slot].wants, wants) then continue
+            self.nodes[slot].wants = wants.clone()
+            self.nodes[slot].reshape = true
         }
         for one in gone then if one.slot >= 0 then self.dropNode(one.slot, one.entity)
     }
@@ -546,13 +597,17 @@ impl NetSegment {
     /** What is known of its end at [node]; [last] for the one it ends at. */
     func &.endAt(last: Bool): SegmentEnd = if last then self.last else self.first
 
+    /** The node at its [last] end, or at its start. */
+    func &.nodeAt(last: Bool): Int = if last then self.endNode else self.startNode
+
     /** Whether two ends of the two are solved alike. */
     func !.setEnd(last: Bool, end: SegmentEnd): Bool {
         fin before = self.endAt(last)
         if last then self.last = end else self.first = end
         return !before.known || before.cut != end.cut || before.sunk != end.sunk || before.x != end.x ||
-            before.y != end.y || before.z != end.z || !sameSpot(before.place, end.place) ||
-            !sameSpot(before.way, end.way)
+            before.y != end.y || before.z != end.z || before.reach != end.reach || !sameSpot(before.place, end.place) ||
+            !sameSpot(before.way, end.way) || before.flat != end.flat || before.slope != end.slope ||
+            before.tilt != end.tilt || !sameNumbers(before.approach.numbers(), end.approach.numbers())
     }
 
     /** What its heights come from but for its nodes. */
@@ -590,12 +645,7 @@ impl RoadNet {
             self.segments[i].changed = false
             self.segments[i].bent = false
         }
-        for i: Int in 0..<self.nodes.size then if self.nodes[i].reshape {
-            touched = true
-            self.nodes[i].reshape = false
-            self.nodes[i].revision = next
-            if self.nodes[i].holders.size > 0 then self.shapeNode(world, i, next)
-        }
+        if self.shapeNodes(world, next) then touched = true
         if !touched && !self.waiting then return false
         fin waited = self.waiting
         self.waiting = false
@@ -618,6 +668,25 @@ impl RoadNet {
         if !touched && !raised then return false
         self.revision = next
         return true
+    }
+
+    /** Solves all nodes that ask for it; whether there was any. */
+    func !.shapeNodes(world: World!, next: Int): Bool {
+        var any = false
+        var again = true
+        while again {
+            again = false
+            // Those of one or two streets first: whether they take nothing is what the others go by.
+            for many in [false, true] then for i: Int in 0..<self.nodes.size {
+                if !self.nodes[i].reshape || (self.nodes[i].arms.size > 2) != many then continue
+                any = true
+                again = true
+                self.nodes[i].reshape = false
+                self.nodes[i].revision = next
+                if self.nodes[i].holders.size > 0 then self.shapeNode(world, i, next)
+            }
+        }
+        return any
     }
 
     /** The curve of segment [i] between its nodes as they stand. */
@@ -649,30 +718,73 @@ impl RoadNet {
     func !.shapeNode(world: World!, i: Int, next: Int) {
         var arms: Array<RoadArm> = []
         for arm in self.nodes[i].arms then arms.add(self.armOf(world, arm))
-        fin shape = solveNode(arms)
+        fin turns = turnsOf(arms)
+        fin names = self.armNames(i)
+        fin shape = solvedNode(arms, turns, names, self.nodes[i].wants)
+        self.nodes[i].choices = choicesOf(settingsFrom(self.nodes[i].wants.settings), names)
         for k: Int in 0..<self.nodes[i].arms.size {
             fin arm = self.nodes[i].arms[k]
             fin solved = shape.arms[k].&
             var end = self.segments[arm.segment].endAt(arm.last)
+            end.reach = settled(shape.reach)
             end.cut = solved.cut
             end.sunk = solved.sunk
             end.place = solved.place
             end.way = solved.way
+            end.flat = solved.flat
+            end.slope = solved.slope
+            end.tilt = solved.tilt
+            end.approach = solved.approach
             if self.segments[arm.segment].setEnd(arm.last, end) then self.segments[arm.segment].revision = next
             self.segments[arm.segment].check = true
             // Whoever goes on into a street here goes by how that rises.
             if shape.fill != .Through then continue
-            fin far = if arm.last then self.segments[arm.segment].startNode else self.segments[arm.segment].endNode
+            fin far = self.segments[arm.segment].nodeAt(!arm.last)
             if far >= 0 then for other in self.nodes[far].arms.clone() then self.segments[other.segment].check = true
         }
+        if shape.takesNothing != self.nodes[i].free {
+            self.nodes[i].free = shape.takesNothing
+            for arm in self.nodes[i].arms.clone() {
+                fin far = self.segments[arm.segment].nodeAt(!arm.last)
+                if far >= 0 && far != i then self.nodes[far].reshape = true
+            }
+        }
         self.nodes[i].shape = shape.clone()
+        self.nodes[i].turns = turns.clone()
+        self.keepPatch(world, i)
+    }
+
+    /** Writes what was solved for node [i] to its entities. */
+    func &.keepPatch(world: World!, i: Int) {
+        fin reach = settled(self.nodes[i].shape.reach)
+        let store = ensureStorage<RoadPatch>(world)
+        for entity in self.nodes[i].holders {
+            fin at = storageIndexOf<RoadPatch>(store, entity)
+            if at >= 0 && absValue(store.values[at].reach - reach) < 0.0000005 then continue
+            if world.isAlive(entity) then storageInsert<RoadPatch>(store, entity, .(reach))
+        }
+    }
+
+    /** What the streets at node [i] are called in its settings: see [armName]. */
+    func &.armNames(i: Int): Array<String> {
+        var names: Array<String> = []
+        for arm in self.nodes[i].arms then names.add(armName(self.segments[arm.segment].key, arm.last))
+        return take names
     }
 
     func &.armOf(world: World!, arm: NetArm): RoadArm {
         fin segment = self.segments[arm.segment].&
         fin type = roadTypes(world).known[segment.typeRow].type.&
-        return if arm.last then .(segment.curve.turned, segment.measure.turned, turnedStrips(type.strips), type.fall)
-            else .(segment.curve.clone(), segment.measure.clone(), type.strips.clone(), type.fall)
+        fin rise = segment.last.y - segment.first.y
+        fin far = segment.nodeAt(!arm.last)
+        fin end = segment.endAt(!arm.last)
+        // Of a node that is not here it is known by what it took.
+        fin free = far != segment.nodeAt(arm.last) &&
+            (if far >= 0 then self.nodes[far].free else end.known && end.cut == 0.0)
+        return if arm.last then .(segment.curve.turned, segment.measure.turned(), turnedStrips(type.strips), type.fall,
+                type.speed, -rise, free)
+            else .(segment.curve.clone(), segment.measure.clone(), type.strips.clone(), type.fall, type.speed, rise,
+                free)
     }
 
     /** What is at an end of segment [i], as far as it matters for heights. */
@@ -685,9 +797,10 @@ impl RoadNet {
             print.addInt(2)
             print.addBool(other.last)
             print.add(self.segments[other.segment].ownPrint)
-        } else if end.sunk {
-            print.addInt(3)
-            print.add(nearestWhole(end.cut * 1000.0) as Long)
+        } else if end.flat > 0.0 {
+            print.addInt(4)
+            print.add(nearestWhole(end.flat * 1000.0) as Long)
+            print.add(nearestWhole(end.slope * 1000000.0) as Long)
         } else {
             print.addInt(1)
         }
@@ -749,7 +862,7 @@ impl RoadNet {
 
     func &.heightEnd(world: World!, i: Int, last: Bool, below: LandBelow!): HeightEnd {
         fin end = self.segments[i].endAt(last)
-        if end.sunk then return .(end.y, end.cut + sinkLength)
+        if end.flat > 0.0 then return .(end.y, end.flat, end.slope)
         fin other = self.goesOnInto(i, last)
         if other.segment < 0 then return .(end.y)
         // Both rise by as much there: the shorter street has more to say.
@@ -781,7 +894,7 @@ impl RoadNet {
     /** Writes what was solved for segment [i] to its entities. */
     func &.keepProfile(world: World!, i: Int) {
         fin segment = self.segments[i].&
-        fin profile: RoadProfile = .(segment.first.numbers, segment.last.numbers,
+        fin profile: RoadProfile = .(segment.first.numbers(), segment.last.numbers(),
             segment.heights.heights.clone(), holdNumbers(segment.heights.holds), segment.print)
         let store = ensureStorage<RoadProfile>(world)
         for entity in segment.holders {
@@ -818,16 +931,16 @@ exposed test scope {
         return net.segments[net.segmentAt.getOrDefault(key, -1)]
     }
 
-    /** A crossroads of four streets of 100 m, one of which goes on for another 100 m. */
-    func testCrossing(): World {
+    /** A crossroads at ([x], [z]) of four streets of 100 m, one of which goes on for another 100 m. */
+    func testCrossing(x: Double = 0.0, z: Double = 0.0): World {
         var world: World = .()
         keepRoadType(world, "street", testStreet())
-        testNode(world, "m", 0.0, 10.0, 0.0)
-        testNode(world, "n", 0.0, 10.0, -100.0)
-        testNode(world, "e", 100.0, 12.0, 0.0)
-        testNode(world, "s", 0.0, 10.0, 100.0)
-        testNode(world, "w", -100.0, 8.0, 0.0)
-        testNode(world, "f", 200.0, 20.0, 0.0)
+        testNode(world, "m", x, 10.0, z)
+        testNode(world, "n", x, 10.0, z - 100.0)
+        testNode(world, "e", x + 100.0, 12.0, z)
+        testNode(world, "s", x, 10.0, z + 100.0)
+        testNode(world, "w", x - 100.0, 8.0, z)
+        testNode(world, "f", x + 200.0, 20.0, z)
         testRoad(world, "mn", "m", "n")
         testRoad(world, "me", "m", "e")
         testRoad(world, "ms", "m", "s")
@@ -854,7 +967,10 @@ test "streets find their nodes, whoever comes first" {
     fin middle = net.nodes[net.nodeAt.getOrDefault("m", -1)].&
     assert middle.arms.size == 4 && middle.shape.fill == .Patch panic "four arms"
     fin along = testSegment(world, "me").&
-    assert along.first.sunk && along.first.cut > 6.0 && along.last.cut == 0.0 panic "cut at the crossing only"
+    assert !along.first.sunk && along.first.cut > 6.0 && along.last.cut == 0.0 panic "cut at the crossing only"
+    // It rises 2 m on 100, and so does what comes from the other side: the node leans so.
+    assert absValue(along.first.slope - 0.02) < 0.0001 && along.first.tilt == 0.0 panic "${along.first.slope}"
+    assert absValue(testSegment(world, "ms").first.tilt + 0.02) < 0.0001 panic "${testSegment(world, "ms").first.tilt}"
     assert along.solved && along.heights.heights[0] == 10.0 &&
         absValue(along.heights.heightAt(100.0) - 12.0) < 0.001 panic
         "from 10 m up to 12"
@@ -882,9 +998,25 @@ test "streets find their nodes, whoever comes first" {
     for key in ["mn", "me", "ms", "mw", "ef"] {
         fin a = testSegment(world, key).&
         fin b = testSegment(late, key).&
-        assert a.solved && b.solved && a.first.numbers == b.first.numbers && a.last.numbers == b.last.numbers &&
+        assert a.solved && b.solved && a.first.numbers() == b.first.numbers() && a.last.numbers() == b.last.numbers() &&
             a.heights.heights == b.heights.heights && a.print == b.print panic
             "${key}: ${a.print}, and late ${b.print}"
+    }
+}
+
+test "far from the middle of the world streets are solved as near it" {
+    var near = testCrossing()
+    var far = testCrossing(41000.0, -23000.0)
+    planRoads(near)
+    planRoads(far)
+    for key in ["mn", "me", "ms", "mw", "ef"] {
+        fin one = testSegment(near, key).&
+        fin other = testSegment(far, key).&
+        assert other.solved && absValue(one.length - other.length) < 0.001 panic "${key} is ${other.length} m long"
+        fin off = max(absValue(one.first.cut - other.first.cut), absValue(one.last.cut - other.last.cut))
+        assert off < 0.002 panic
+            "${key} is cut at ${other.first.cut} m and ${other.last.cut} m"
+        assert sameNumbers(one.heights.heights, other.heights.heights) panic "${key} rises otherwise"
     }
 }
 
@@ -894,7 +1026,7 @@ test "what was solved is in the text of a street, and comes back from it" {
     fin holder = testSegment(world, "me").holders[0]
     fin text = componentsAzon(world, holder)
     fin before = profileOf(world, holder)
-    assert before.start.size == 9 && before.heights.size > 2 && before.print != "" panic "nothing was solved"
+    assert before.start.size == 13 && before.heights.size > 2 && before.print != "" panic "nothing was solved"
     var other: World = .()
     fin entity = other.spawn()
     setComponents(other, entity, text)
@@ -935,7 +1067,7 @@ test "what was solved is kept with the street, and is enough without its nodes" 
     storageInsert<RoadProfile>(ensureStorage<RoadProfile>(cell), entity, profileOf(world, whole.holders[0]))
     planRoads(cell)
     fin alone = testSegment(cell, "me").&
-    assert alone.solved && alone.first.numbers == whole.first.numbers &&
+    assert alone.solved && alone.first.numbers() == whole.first.numbers() &&
         alone.heights.heights == whole.heights.heights panic
         "without its nodes it is another"
     // A second copy of it changes nothing, and nor does losing the first.

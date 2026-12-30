@@ -1,0 +1,331 @@
+/**
+ * Places where streets meet in awkward ways, and many more by chance, on sculpted hills and without a window: that
+ * their pavement has no crack, lies nowhere twice, has no step but a curb, and is under every lane with no land over
+ * it; and that cars get across on every kind of way there is.
+ */
+
+import std.io
+import std.math
+import std.string
+import std.traits::Clone
+import cases
+import inspect
+import engine.core
+import engine.driving
+import engine.ecs
+import engine.gameplay.ground::Ground
+import engine.landscape
+import engine.landscape.collision
+import engine.math
+import engine.physics.core::Gravity
+import engine.physics.d3
+import engine.roads
+import engine.roads.curve
+import engine.roads.lanebuild
+import engine.roads.lanes
+import engine.roads.network
+import engine.roads.networklanes
+import engine.roads.solve
+import engine.roads.tiles
+import engine.roads.types
+import engine.scene
+import engine.scene.ground
+import engine.scene.transforms
+import engine.vehicles
+
+fin landRoot: String = ".azora-build/lands"
+
+/** A world with the hills and the types of the library. */
+func hills(): World {
+    var world: World = .()
+    fin land = world.spawn()
+    storageInsert<Transform>(ensureStorage<Transform>(world), land, .())
+    storageInsert<PluginObject>(ensureStorage<PluginObject>(world), land, .(landPlugin, 1, ""))
+    storageInsert<LandscapeCollision>(ensureStorage<LandscapeCollision>(world), land, .())
+    openRoadTypes(world, "../../materials/roads")
+    standOnLands(world, landRoot, .(0.0, 0.0, 0.0), -1.0)
+    return take world
+}
+
+/** What rays and wheels find of [world]: its pavement, or else its land. */
+func surfacesOf(world: World!, pavement: Bool): Array<CollisionSurface> {
+    var surfaces = loadLandscapeColliders(world, landRoot)
+    var found: Array<CollisionSurface> = []
+    var rest: Array<CollisionSurface> = []
+    while surfaces.size > 0 {
+        var one = surfaces.removeAt(surfaces.size - 1)
+        if one.pavement == pavement then found.add(take one) else rest.add(take one)
+    }
+    releaseLandscapeColliders(rest)
+    return take found
+}
+
+/** Whether [node] is a patch without corners. Where only a roundabout has no room there is an intersection. */
+func isPlain(node: NetNode&): Bool = node.shape.fault != .None && node.shape.fault != .Round
+
+/** Looks at everything of [world], and says what is wrong; how many nodes are plain patches. */
+func theNodes(world: World!, what: String): Int {
+    settleRoads(world)
+    refreshGround(world)
+    fin lanes = buildLaneGraph(world)
+    var land = surfacesOf(world, false)
+    var paved = surfacesOf(world, true)
+    fin paving = inOne(paved[0].roads)
+    var flaws: Flaws = .()
+    findHoles(paving, flaws)
+    // One triangle less is found out at once.
+    var torn = paving.clone()
+    torn.triangles.removeAt(flatTriangle(torn))
+    var gap: Flaws = .()
+    findHoles(torn, gap)
+    assert gap.holes == 1 panic "a missing triangle makes ${gap.holes} holes"
+    fin net = borrowResource<RoadNet>(world)
+    var failed: Array<PlanPoint> = []
+    for node in net.nodes then if isPlain(node) then failed.add(.(node.place.x, node.place.z))
+    findCracks(paving, failed, flaws)
+    var plain = 0
+    for i: Int in 0..<net.nodes.size {
+        fin node = net.nodes[i].&
+        if node.holders.size == 0 || (node.arms.size < 2 && node.shape.round.radius == 0.0) then continue
+        if isPlain(node) {
+            plain++
+            continue
+        }
+        lookAround(paving, land, node.place.x, node.place.z, min(node.shape.reach, 40.0), 0.37, flaws)
+        fin there = lanes.network.nodes[i].&
+        for k: Int in 0..<there.ways.size {
+            if there.laneOf[k] < 0 then continue
+            fin way = there.ways[k].&
+            lookAlong(paving, land, lanes.lanes[there.laneOf[k]],
+                "${node.key} ${way.from}.${way.fromLane}-${way.to}.${way.toLane}", flaws)
+        }
+    }
+    for i: Int in 0..<net.segments.size {
+        fin segment = net.segments[i].&
+        // Streets that cannot meet lie on top of each other there.
+        if segment.holders.size == 0 || isPlain(net.nodes[segment.startNode]) || isPlain(net.nodes[segment.endNode])
+            then continue
+        fin street = lanes.network.streets[i].&
+        for number in street.forward then lookAlong(paving, land, lanes.lanes[number], segment.key, flaws)
+        for number in street.backward then lookAlong(paving, land, lanes.lanes[number], segment.key, flaws)
+    }
+    releaseLandscapeColliders(land)
+    releaseLandscapeColliders(paved)
+    println("${what}: looked at ${flaws.looked > 50000}, cracks ${flaws.cracks}, holes ${flaws.holes}, " +
+        "twice ${flaws.twice}, steps ${flaws.steps}, no pavement ${flaws.missing}, land over it ${flaws.buried}")
+    assert flaws.sum == 0 panic "${flaws.looked} places;${flaws.first}"
+    return plain
+}
+
+func theCases() {
+    var world = hills()
+    putCases(world)
+    fin plain = theNodes(world, "the awkward cases")
+    fin net = borrowResource<RoadNet>(world)
+    fin all = allCases()
+    var failed = 0
+    for i: Int in 0..<all.size {
+        fin fault = net.nodes[net.nodeAt.getOrDefault("c${i}", 0)].shape.fault
+        assert (fault != .None) == all[i].fails panic "${all[i].name}: ${fault}"
+        if all[i].fails then failed++
+    }
+    println("what cannot be built says why: ${failed == 2 && plain == 2}")
+}
+
+func theOthers() {
+    var world = hills()
+    putOthers(world)
+    fin plain = theNodes(world, "36 more by chance")
+    println("few of them have no room: ${plain < 9}")
+    assert plain < 9 panic "${plain} of 36 are plain"
+}
+
+/** From which arm of case [key] ways lead to which, by their numbers there. */
+func waysAt(net: RoadNet&, lanes: LaneGraph&, key: String): String {
+    fin i = net.nodeAt.getOrDefault(key, 0)
+    var text = ""
+    for from: Int in 0..5 then for to: Int in 0..5 {
+        var count = 0
+        for way in lanes.network.nodes[i].ways then if net.segments[net.nodes[i].arms[way.from].segment].key ==
+            "s${key}-${from}" && net.segments[net.nodes[i].arms[way.to].segment].key == "s${key}-${to}" then count++
+        if count > 0 then text += " ${from}-${to}" + (if count > 1 then " x${count}" else "")
+    }
+    return text
+}
+
+/** What somebody sets at a node is there, and as whole as everything else. */
+func theWanted() {
+    var world = hills()
+    putSet(world, wantedCases(), "w")
+    fin plain = theNodes(world, "what is set by hand")
+    assert plain == 0 panic "${plain} have no corners"
+    fin net = borrowResource<RoadNet>(world)
+    fin lanes = buildLaneGraph(world)
+    var slips = 0
+    for corner in net.nodes[net.nodeAt.getOrDefault("w0", 0)].shape.corners then if corner.slip > 0.0 then slips++
+    println("${slips} lanes round corners")
+    println("past a median:${waysAt(net, lanes, "w2")}")
+    println("where one turns back:${waysAt(net, lanes, "w4")}")
+    println("no turning left:${waysAt(net, lanes, "w11")}")
+}
+
+/** Roundabouts, chosen and by chance. */
+func theRounds() {
+    var world = hills()
+    putSet(world, roundCases(), "o")
+    assert theNodes(world, "roundabouts") == 0 panic "not all are there"
+    fin net = borrowResource<RoadNet>(world)
+    for i: Int in 0..<roundCases().size {
+        fin shape = net.nodes[net.nodeAt.getOrDefault("o${i}", 0)].shape.&
+        assert shape.round.radius > 0.0 panic "${roundCases()[i].0.name}: ${shape.fault}, needs ${shape.needed} m"
+    }
+    fin lanes = buildLaneGraph(world)
+    println("through one lane:${waysAt(net, lanes, "o0")}")
+    println("through two lanes:${waysAt(net, lanes, "o2")}")
+    var other = hills()
+    putOthers(other)
+    roundOthers(other)
+    theNodes(other, "36 roundabouts by chance")
+    var round = 0
+    for node in borrowResource<RoadNet>(other).nodes then if node.shape.round.radius > 0.0 then round++
+    println("most of them have room: ${round > 24}")
+    assert round > 24 panic "${round} of 36 are round"
+}
+
+/** The way of one car: from a lane across a node into the next, by the numbers of the lanes. */
+pack Drive derives Clone {
+    var name: String = ""
+    var lanes: Array<Int> = []
+    /** Whether it turns back. */
+    var back: Bool = false
+}
+
+/** The ways across every node of the streets, from streets that are long enough to come by. */
+func drivesOf(net: RoadNet&, lanes: LaneGraph&): Array<Array<Drive>> {
+    var all: Array<Array<Drive>> = []
+    for n: Int in 0..<net.nodes.size {
+        fin node = net.nodes[n].&
+        fin there = lanes.network.nodes[n].&
+        var drives: Array<Drive> = []
+        for k: Int in 0..<there.ways.size {
+            if node.shape.corners.size == 0 || there.laneOf[k] < 0 then continue
+            fin way = there.ways[k]
+            fin across = there.laneOf[k]
+            for from: Int in 0..<lanes.lanes.size {
+                fin lane = lanes.lanes[from].&
+                if lane.kind != .Road || lane.line.length < 24.0 || !lane.next.contains(across) then continue
+                drives.add(Drive("${node.key} ${way.from}.${way.fromLane}-${way.to}.${way.toLane}",
+                    [from, across, lanes.lanes[across].next[0]], way.from == way.to))
+            }
+        }
+        if drives.size > 0 then all.add(take drives)
+    }
+    return take all
+}
+
+/** So many ways of every node are driven, one after the other, for so many seconds each. */
+inline fin waves: Int = 8
+inline fin waveSecs: Int = 13
+/** Round a roundabout it is farther. */
+inline fin roundSecs: Int = 30
+
+/** Whether the wheels on one side of a car at [pose] are off the pavement, or up on a curb. */
+func offRoad(paving: PavedGround&, pose: Transform&): Bool {
+    fin turn = pose.rotation.y * 0.017453292519943295
+    fin middle = roadSurfaceAt(paving, pose.translation.x, pose.translation.z)
+    for side: Int in 0..1 {
+        fin aside: Double = if side == 0 then 0.8 else -0.8
+        fin on = roadSurfaceAt(paving, pose.translation.x + cos(turn) * aside, pose.translation.z - sin(turn) * aside)
+        if !middle.found || !on.found || absValue(on.height - middle.height) > 0.13 then return true
+    }
+    return false
+}
+
+/** Cars on ways across every node: one at a time, since they do not look out for each other. */
+func theCars(plan: SystemPlan&, set: String, secs: Int) {
+    var world = hills()
+    world.setFixedTimestep(1.0 / 60.0)
+    fin down = world.spawn()
+    world.insert(down, Gravity())
+    insertResource(world, Ground(root: landRoot))
+    if set == "wanted" then putSet(world, wantedCases(), "w")
+    else if set == "round" then putSet(world, roundCases(), "o")
+    else putCases(world)
+    settleRoads(world)
+    fin lanes = buildLaneGraph(world)
+    refreshGround(world)
+    var paved = surfacesOf(world, true)
+    fin drives = drivesOf(borrowResource<RoadNet>(world), lanes)
+    // Whoever turns back swings out ahead, for which there has to be room.
+    var widest: Double = 0.0
+    var swing: Double = 0.0
+    var place = ""
+    var late = ""
+    var off = ""
+    var driven = 0
+    for wave: Int in 0..<waves {
+        var cars: Array<Entity> = []
+        var ways: Array<Drive> = []
+        var there: Array<Bool> = []
+        for node in drives {
+            fin at = if node.size <= waves then wave else wave * node.size / waves
+            if at >= node.size then continue
+            fin lane = lanes.lanes[node[at].lanes[0]].&
+            fin start = max(lane.line.length - 40.0, 6.0)
+            fin on = lane.line.pointAt(start)
+            fin way = lane.line.directionAt(start)
+            fin car = world.spawn()
+            world.insert(car, Transform(.(on.x, on.y + 0.7, on.z),
+                .(0.0, atan2(-way.x, -way.z) * 57.29577951308232, 0.0)))
+            world.insert(car, VehicleSetup(sport: true))
+            world.insert(car, DrivenVehicle())
+            world.insert(car, RouteFollower(cutsCorners: false))
+            world.insert(car, LaneFollower(lanes: node[at].lanes.clone()))
+            world.insert(car, DriverSkill(pace: 0.4, reaction: 1.0, aggressiveness: 0.2))
+            cars.add(car)
+            ways.add(node[at].clone())
+            there.add(false)
+            driven++
+        }
+        for step: Int in 0..<(60 * secs) {
+            world.progress(1.0 / 60.0)
+            runSystems(plan, world)
+            if step < 30 then continue
+            for k: Int in 0..<cars.size {
+                if there[k] then continue
+                fin follower = world.get<RouteFollower>(cars[k]).clone()
+                if follower.along >= 0.0 && ways[k].back then swing = max(swing, follower.distance)
+                else if follower.along >= 0.0 && follower.distance > widest {
+                    widest = follower.distance
+                    place = ways[k].name
+                }
+                if step % 6 == 0 && !contains(off, ways[k].name) &&
+                    offRoad(paved[0].roads, world.get<Transform>(cars[k])) then off += " ${ways[k].name}"
+                fin on = lanes.lanes[ways[k].lanes[2]].line.nearest(world.get<Transform>(cars[k]).translation)
+                if on.distance < 1.5 && on.along > min(3.0, lanes.lanes[ways[k].lanes[2]].line.length * 0.5)
+                    then there[k] = true
+            }
+        }
+        for k: Int in 0..<cars.size {
+            if !there[k] then late += " ${ways[k].name}"
+            world.despawn(cars[k])
+        }
+    }
+    releaseLandscapeColliders(paved)
+    println("cars: many ${driven > 60}, all across ${late == ""}, on the road ${off == ""}, " +
+        "on their way ${widest < 1.2 && swing < 2.0}")
+    assert late == "" panic "of ${driven} these never come across:${late}"
+    assert off == "" panic "of ${driven} these get off the road, or on a curb:${off}"
+    assert widest < 1.2 && swing < 2.0 panic "${widest} m off its lane at ${place}, ${swing} m turning back"
+}
+
+func main() {
+    casesLand(landRoot)
+    theCases()
+    theOthers()
+    theWanted()
+    theRounds()
+    theCars(systemPlan(), "cases", waveSecs)
+    theCars(systemPlan(), "wanted", waveSecs)
+    theCars(systemPlan(), "round", roundSecs)
+}

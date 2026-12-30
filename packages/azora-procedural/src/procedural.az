@@ -12,7 +12,11 @@ import engine.math.mat
 import engine.scene
 import engine.scene.terrain
 import engine.roads
+import engine.procedural.roadland
+import engine.procedural.streetcells
+exposed import engine.procedural.land
 exposed import engine.procedural.noise
+exposed import engine.procedural.streets
 
 // A whole world from a recipe. [planWorld] places the settlements (cities,
 // towns, villages) on the lowlands inside a ring of mountains, joins them
@@ -24,53 +28,6 @@ exposed import engine.procedural.noise
 //
 // Everything follows from the recipe's seed: the same recipe gives the same
 // world on every machine, so only the recipe is stored with the scene.
-
-/** The recipe of a procedural world, kept on the entity that holds its World Partition. */
-@Component
-@Inspectable(title: "World Recipe", serializedName: "WorldRecipe", icon: "map", category: "World", order: 50)
-pack WorldRecipe derives Clone {
-    var seed: Int = 2026
-    /** The world's extent east-west and north-south, in metres. */
-    @Range(min: 2000.0, max: 400000.0, step: 1000.0)
-    var width: Double = 116000.0
-    @Range(min: 2000.0, max: 400000.0, step: 1000.0)
-    var length: Double = 108000.0
-    /** A streamed cell's side, in metres. */
-    @Range(min: 500.0, max: 8000.0, step: 100.0)
-    var cellSize: Double = 2000.0
-    /** Kept for compatibility with recipes saved before terrain became independent of content cells. */
-    var cellSamples: Int = 257
-    /** The height of the lowest valleys, and the span a tile's 16-bit heights cover. */
-    var baseHeight: Double = 0.0
-    var heightRange: Double = 3600.0
-    @Range(min: 0.0, max: 5000.0, step: 50.0)
-    var mountainHeight: Double = 2300.0
-    @Range(min: 0.0, max: 800.0, step: 10.0)
-    var hillHeight: Double = 160.0
-    @Range(min: 0.0, max: 60.0, step: 1.0)
-    var cities: Int = 4
-    @Range(min: 0.0, max: 120.0, step: 1.0)
-    var towns: Int = 14
-    @Range(min: 0.0, max: 400.0, step: 1.0)
-    var villages: Int = 46
-    /** Street spacing in a city; towns and villages space theirs wider. */
-    @Range(min: 50.0, max: 300.0, step: 5.0)
-    var blockSize: Double = 105.0
-    /** Forest groves per square kilometre of countryside. */
-    @Range(min: 0.0, max: 4.0, step: 0.05)
-    var forest: Double = 0.9
-}
-
-/** A settlement: 0 village, 1 town, 2 city. */
-pack WorldTown derives Clone {
-    var x: Double = 0.0
-    var z: Double = 0.0
-    var radius: Double = 300.0
-    var height: Double = 0.0
-    var kind: Int = 0
-    /** The street grid's turn, radians. */
-    var angle: Double = 0.0
-}
 
 /** A road as points every few tens of metres, heights included: 0 highway, 1 country road, 2 street. */
 pack WorldRoad derives Clone {
@@ -105,45 +62,15 @@ pack WorldPlan {
     var roads: Array<WorldRoad> = []
     var junctions: Array<WorldJunction> = []
     var buildings: Array<WorldBuilding> = []
+    /** The streets of a recipe with [WorldRecipe.network]; its [roads] are only what buildings keep clear of. */
+    var streets: StreetPlan = .()
+    /** The land along its streets. */
+    var roadLand: RoadLand = .()
 }
 
-// ── Terrain ─────────────────────────────────────────────────────────────
-
-func worldClamp(x: Double, low: Double, high: Double): Double = if x < low then low else if x > high then high else x
-
-/**
- * The land before roads and settlements: rolling hills in the middle, and
- * mountains that rise toward the edges and in a few ranges inside.
- */
-func worldBaseHeight(recipe: WorldRecipe&, x: Double, z: Double): Double {
-    fin u = x / (recipe.width * 0.5)
-    fin v = z / (recipe.length * 0.5)
-    fin r = sqrt(u * u + v * v)
-    fin s = recipe.seed
-    fin hills = fbm(s, x / 2400.0, z / 2400.0, 5) * recipe.hillHeight
-    fin rolling = fbm(s + 11, x / 9000.0, z / 9000.0, 3) * recipe.hillHeight * 1.7
-    fin border = smoothRange(0.6, 0.97, r)
-    fin inner = smoothRange(0.55, 0.85, fbm(s + 23, x / 16000.0, z / 16000.0, 2) * 0.5 + 0.5) * 0.3
-    fin mass = clampUnit(border + inner)
-    fin peaks = ridged(s + 5, x / 5200.0, z / 5200.0, 6)
-    fin mountains = mass * recipe.mountainHeight * (0.3 + 0.7 * peaks)
-    return recipe.baseHeight + 140.0 + hills + rolling + mountains
-}
-
-/** The land with every settlement's ground levelled around it. */
-func worldHeight(recipe: WorldRecipe&, plan: WorldPlan&, x: Double, z: Double): Double {
-    var height = worldBaseHeight(recipe, x, z)
-    for town in plan.towns {
-        fin dx = x - town.x
-        fin dz = z - town.z
-        fin reach = town.radius * 1.6
-        if absValue(dx) > reach || absValue(dz) > reach then continue
-        fin d = sqrt(dx * dx + dz * dz)
-        fin level = 1.0 - smoothRange(town.radius * 1.05, reach, d)
-        height += (town.height - height) * level
-    }
-    return height
-}
+/** The height of the land of [plan]. */
+func worldHeight(recipe: WorldRecipe&, plan: WorldPlan&, x: Double, z: Double): Double =
+    plan.roadLand.levelled(landHeight(recipe, plan.towns, x, z), x, z)
 
 // ── Plan ────────────────────────────────────────────────────────────────
 
@@ -151,6 +78,10 @@ func worldHeight(recipe: WorldRecipe&, plan: WorldPlan&, x: Double, z: Double): 
 func planWorld(recipe: WorldRecipe&): WorldPlan {
     var plan: WorldPlan = .()
     placeTowns(recipe, plan)
+    if recipe.network {
+        planNetwork(recipe, plan)
+        return take plan
+    }
     connectTowns(recipe, plan)
     for t: Int in 0..<plan.towns.size then layOutTown(recipe, plan, t)
     return take plan
@@ -193,10 +124,20 @@ func placeTowns(recipe: WorldRecipe&, plan: WorldPlan!) {
  * highways form loops). Between towns a road is a highway.
  */
 func connectTowns(recipe: WorldRecipe&, plan: WorldPlan!) {
+    for edge in townEdges(plan) {
+        fin a = edge / 100000
+        fin b = edge % 100000
+        fin highway = plan.towns[a].kind > 0 && plan.towns[b].kind > 0
+        plan.roads.add(roadBetween(recipe, plan, a, b, if highway then 0 else 1))
+    }
+}
+
+/** Which settlements have a road between them: 100000 times the one and the other. */
+func townEdges(plan: WorldPlan&): Array<Int> {
     fin count = plan.towns.size
-    if count < 2 then return
-    var joined: Array<Bool> = .[count]
     var edges: Array<Int> = []
+    if count < 2 then return take edges
+    var joined: Array<Bool> = .[count]
     joined[0] = true
     for round: Int in 1..<count {
         var bestA = -1
@@ -234,11 +175,34 @@ func connectTowns(recipe: WorldRecipe&, plan: WorldPlan!) {
             if nearest >= 0 && best < 26000.0 then edges.add(a * 100000 + nearest)
         }
     }
-    for edge in edges {
-        fin a = edge / 100000
-        fin b = edge % 100000
-        fin highway = plan.towns[a].kind > 0 && plan.towns[b].kind > 0
-        plan.roads.add(roadBetween(recipe, plan, a, b, if highway then 0 else 1))
+    return take edges
+}
+
+/** The street network of [recipe], with buildings along the streets of its settlements. */
+func planNetwork(recipe: WorldRecipe&, plan: WorldPlan!) {
+    for t: Int in 0..<plan.towns.size then plan.towns[t].height = drawnHeight(recipe, plan.towns[t].height)
+    plan.streets = planStreets(recipe, plan.towns, townEdges(plan))
+    plan.roadLand = roadLandOf(plan.streets)
+    for road in plan.streets.roads {
+        var points: Array<Vec3> = []
+        for i: Int in 0..<road.points.size then points.add(Vec3(road.points[i].x, road.heights[i], road.points[i].z))
+        plan.roads.add(WorldRoad(take points, if road.wide then 0 else 1))
+    }
+    for t: Int in 0..<plan.towns.size {
+        fin town = plan.towns[t].clone()
+        fin grid = gridOf(recipe, town)
+        var random = rng(recipe.seed, 1000 + t)
+        fin crossed: Double = if town.kind == 2 then 5.0 else 0.0
+        for turned in [false, true] then for line: Int in -grid.lines..grid.lines {
+            fin half = grid.reachOf(line)
+            if half <= 0.0 then continue
+            fin way = if turned then grid.next else grid.way
+            fin aside = if turned then grid.way else grid.next
+            // An avenue is that much wider than the streets the rows of houses are meant for.
+            fin wider: Double = if grid.typeOf(line) == avenue then 5.0 else 0.0
+            lineStreet(recipe, plan, town, way.x, way.z, aside.x, aside.z, (line as Double) * grid.spacing, half,
+                grid.spacing, random, wider, crossed, clearsAll: true)
+        }
     }
 }
 
@@ -294,35 +258,6 @@ func roadBetween(recipe: WorldRecipe&, plan: WorldPlan&, a: Int, b: Int, kind: I
     return take road
 }
 
-/** [heights] averaged over [reach] points each side. */
-func smoothedHeights(heights: Array<Double>&, reach: Int): Array<Double> {
-    var result: Array<Double> = []
-    for i: Int in 0..<heights.size {
-        var sum: Double = 0.0
-        var count: Double = 0.0
-        for j: Int in (i - reach)..(i + reach) {
-            if j < 0 || j >= heights.size then continue
-            sum += heights[j]
-            count += 1.0
-        }
-        result.add(sum / count)
-    }
-    return take result
-}
-
-/** Keeps every rise between points [spacing] apart under [grade], both ways, the ends held. */
-func limitGrade(heights: Array<Double>!, spacing: Double, grade: Double) {
-    fin step = spacing * grade
-    for i: Int in 1..<heights.size - 1 {
-        heights[i] = worldClamp(heights[i], heights[i - 1] - step, heights[i - 1] + step)
-    }
-    var i = heights.size - 2
-    while i > 0 {
-        heights[i] = worldClamp(heights[i], heights[i + 1] - step, heights[i + 1] + step)
-        i--
-    }
-}
-
 /**
  * A settlement's streets, junctions and buildings: a grid turned to the
  * town's angle with a crossing at its centre (where the roads arrive),
@@ -371,9 +306,14 @@ func layOutTown(recipe: WorldRecipe&, plan: WorldPlan!, index: Int) {
     }
 }
 
-/** Buildings along both sides of one street, between its crossings. */
+/**
+ * Buildings along both sides of one street, between its crossings. They stand [wider] metres farther from it, and
+ * [crossed] metres farther from the streets it crosses, than an ordinary street needs. [clearsAll] keeps them clear of
+ * the crossing in the middle of a village too.
+ */
 func lineStreet(recipe: WorldRecipe&, plan: WorldPlan!, town: WorldTown&, dirX: Double, dirZ: Double,
-                offX: Double, offZ: Double, offset: Double, half: Double, spacing: Double, random: Rng!) {
+                offX: Double, offZ: Double, offset: Double, half: Double, spacing: Double, random: Rng!,
+                wider: Double = 0.0, crossed: Double = 0.0, clearsAll: Bool = false) {
     fin yaw = atan2(dirX, dirZ) / degreesToRadians
     for side: Int in 0..<2 {
         fin sign = if side == 0 then 1.0 else -1.0
@@ -387,8 +327,9 @@ func lineStreet(recipe: WorldRecipe&, plan: WorldPlan!, town: WorldTown&, dirX: 
             fin block = town.kind == 2 && centreDistance < 0.5
             fin width = if block then random.between(22.0, 40.0) else random.between(8.5, 13.0)
             fin depth = if block then random.between(13.0, 17.0) else random.between(8.0, 11.0)
-            fin setback = if block then 9.0 else 11.0
-            if absValue(cell) < setback + width * 0.5 + 4.0 && town.kind > 0 {
+            fin setback = (if block then 9.0 else 11.0) + wider
+            fin clear = (if block then 9.0 else 11.0) + crossed + width * 0.5 + 4.0
+            if absValue(cell) < clear && (town.kind > 0 || clearsAll) {
                 along += 6.0
                 continue
             }
@@ -475,11 +416,18 @@ func worldRecipeKey(recipe: WorldRecipe&): Long {
     print.addInt(recipe.villages)
     print.addReal(recipe.blockSize)
     print.addReal(recipe.forest)
+    if recipe.network then print.addInt(streetsRevision)
     return print.value
 }
 
 /** Counts the changes to what the generator makes; a new count regenerates every cached cell. */
 inline fin worldGeneratorRevision: Int = 3
+
+/** Counts the changes to the street networks that the generator makes, as [worldGeneratorRevision] does for the rest. */
+inline fin streetsRevision: Int = 1
+
+/** The map of all streets of [recipe]'s world under [folder]. */
+func streetMapPath(folder: String, recipe: WorldRecipe&): String = "${folder}/${worldCacheName(recipe)}_streets.azon"
 
 /** The content scene of cell ([column], [row]) of [recipe]'s world under [folder]. */
 func cellScenePath(folder: String, recipe: WorldRecipe&, column: Int, row: Int): String =
@@ -518,7 +466,7 @@ func sceneRecord(scene: StringBuilder!, count: Int!, parent: Int, components: St
 
 /** Generates a content cell as a scene under [folder], relative to project [root]. */
 func generateWorldCell(recipe: WorldRecipe&, plan: WorldPlan&, root: String, folder: String, column: Int, row: Int): Bool =
-    writeTextFile("${root}/${cellScenePath(folder, recipe, column, row)}", cellScene(recipe, plan, column, row))
+    writeTextFile("${root}/${cellScenePath(folder, recipe, column, row)}", cellScene(recipe, plan, column, row, root))
 
 func roadStyle(kind: Int): SplineRoad = when kind {
     0 then SplineRoad(forwardLanes: 2, reverseLanes: 2, laneWidth: 3.6, shoulder: 1.6, gradingWidth: 44.0)
@@ -546,16 +494,27 @@ func writeHeightImage(path: String, image: TerrainImage&): Bool {
     return written
 }
 
-/** The content scene of cell ([column], [row]): road pieces, junctions, buildings and forest. */
-func cellScene(recipe: WorldRecipe&, plan: WorldPlan&, column: Int, row: Int): String {
+/**
+ * The content scene of cell ([column], [row]): streets, or road pieces and junctions; buildings and forest. The types
+ * of its streets are read below [root].
+ */
+func cellScene(recipe: WorldRecipe&, plan: WorldPlan&, column: Int, row: Int, root: String = ""): String {
     fin left = cellLeft(recipe, column)
     fin top = cellTop(recipe, row)
     fin size = recipe.cellSize
     var scene: StringBuilder = .()
     var count = 0
     scene.append("{\"format\": \"azora-scene\", \"version\": 2, \"entities\": [\n    ")
+    if recipe.network {
+        fin grid = recipeGrid(recipe, worldColumns(recipe), worldRows(recipe))
+        for text in streetsOfCell(plan.streets, grid, root, column, row) {
+            if count > 0 then scene.append(",\n    ")
+            scene.append("{\"parent\": -1, \"components\": ${text}}")
+            count++
+        }
+    }
     // Road pieces: the runs of segments whose middles lie in this cell.
-    for road in plan.roads {
+    if !recipe.network then for road in plan.roads {
         var start = -1
         for i: Int in 0..<road.points.size {
             fin inside = i < road.points.size - 1 && segmentInCell(road.points[i], road.points[i + 1], left, top, size)
@@ -654,23 +613,26 @@ func forestRecords(recipe: WorldRecipe&, plan: WorldPlan&, scene: StringBuilder!
 /**
  * The whole world at low resolution as one 16-bit heightfield over every
  * cell, [overviewCellSamples] samples along a cell's side from cell (0, 0)'s
- * corner. Its lifetime is independent of which content cells are loaded.
+ * corner. Its lifetime is independent of which content cells are loaded. The
+ * streets of a network, whose types are below [root], are nowhere under it.
  */
-func generateWorldOverview(recipe: WorldRecipe&, plan: WorldPlan&, path: String): Bool {
+func generateWorldOverview(recipe: WorldRecipe&, plan: WorldPlan&, path: String, root: String = ""): Bool {
     fin middle = recipe.baseHeight + recipe.heightRange * 0.5
     fin perCell = overviewCellSamples(recipe)
     fin columns = worldColumns(recipe) * perCell + 1
     fin rows = worldRows(recipe) * perCell + 1
     fin step = recipe.cellSize / (perCell as Double)
+    var land: LandGrid = .(cellLeft(recipe, 0), cellTop(recipe, 0), step, columns, rows)
+    for j: Int in 0..<rows then for i: Int in 0..<columns
+        then land.heights.add(worldHeight(recipe, plan, land.left + step * (i as Double), land.top + step * (j as Double)))
+    if recipe.network {
+        var streets = allStreetsAlone(plan.streets, root)
+        land.cutFor(streets)
+    }
     fin bytes = azAlloc((columns as Long) * (rows as Long) * 8)
     if bytes == 0 then return false
-    for j: Int in 0..<rows {
-        for i: Int in 0..<columns {
-            fin x = cellLeft(recipe, 0) + step * (i as Double)
-            fin z = cellTop(recipe, 0) + step * (j as Double)
-            azPokeF64(bytes, ((j * columns + i) as Long) * 8, worldClamp((worldHeight(recipe, plan, x, z) - middle) / recipe.heightRange, -0.5, 0.5))
-        }
-    }
+    for i: Int in 0..<land.heights.size
+        then azPokeF64(bytes, (i as Long) * 8, worldClamp((land.heights[i] - middle) / recipe.heightRange, -0.5, 0.5))
     fin image: TerrainImage = .(columns, rows, bytes)
     fin written = writeHeightImage(path, image)
     azFree(bytes)

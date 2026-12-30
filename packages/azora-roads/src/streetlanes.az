@@ -1,0 +1,360 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+/**
+ * The lanes of one street, on the very pavement that is built.
+ *
+ * A lane goes on from the one node to the other. Where a node has more lanes than the street has elsewhere (see
+ * `engine.roads.approaches`) all lanes that go that way are parted where those begin, so that the way into a lane to
+ * turn is a way on like any other, and nobody can change into it before it is there.
+ */
+module engine.roads.streetlanes
+
+import std.math
+import std.traits::Clone
+import engine.core
+import engine.ecs
+import engine.io::Fingerprint
+import engine.math
+import engine.math.vec
+import engine.roads.approaches
+import engine.roads.curve
+import engine.roads.lanes
+import engine.roads.network
+import engine.roads.section
+import engine.roads.surface
+import engine.roads.trackline
+import engine.roads.types
+import engine.scene.ground
+
+/** A step in the road that is lower, in metres, is none for a wheel. */
+inline fin levelStep: Double = 0.05
+
+/** A lane that is being made: its neighbours, and those that it leads into, are places in the same list. */
+pack NewLane derives Clone {
+    var lane: Lane
+    var left: Int = -1
+    var right: Int = -1
+    var into: Array<Int> = []
+}
+
+/** The lanes of a street that go one way, and which of them begin where it does and end where it does. */
+pack NewLanes {
+    var lanes: Array<NewLane> = []
+    var firsts: Array<Int> = []
+    var lasts: Array<Int> = []
+}
+
+/** Whether a wheel can go on from a lane onto [strip], which lies beside it at about [height]. */
+func drivenOver(strip: RoadStrip&, height: Double): Bool = absValue(strip.height - height) < levelStep &&
+    (strip.use == .Lane || strip.use == .Parking || strip.use == .Bike || strip.use == .Shoulder ||
+        strip.use == .Gutter)
+
+/** From the middle of strip [i] to where one cannot drive any more, that many strips [step] at a time. */
+func roomBeside(strips: Array<RoadStrip>&, i: Int, step: Int): Double {
+    var room = strips[i].width * 0.5
+    var at = i + step
+    while at >= 0 && at < strips.size && drivenOver(strips[at], strips[i].height) {
+        room += strips[at].width
+        at += step
+    }
+    return room
+}
+
+/** A lane on one stretch of a street. */
+pack LaneStrip derives Clone {
+    var strip: RoadStrip
+    /** Its place among the strips that are there. */
+    var place: Int
+    /** From the middle of the street to its own, to the right, where the stretch begins and where it ends. */
+    var first: Double
+    var last: Double
+    /** Whether it is there at the beginning and at the end of the stretch. */
+    var begins: Bool
+    var ends: Bool
+    var leftEdge: Double
+    var rightEdge: Double
+}
+
+/** The lanes on [stretch] that go [way], from left to right along the street. */
+func laneStrips(stretch: StreetStretch&, way: StripWay): Array<LaneStrip> {
+    var found: Array<LaneStrip> = []
+    var first = -stretch.leftFirst
+    var last = -stretch.leftLast
+    // How much room there is beside a lane counts where the street has all of its strips.
+    var there: Array<RoadStrip> = []
+    var atEnd = false
+    for pair in stretch.pairs then if !pair.begins then atEnd = true
+    for pair in stretch.pairs then if (if atEnd then pair.ends else pair.begins)
+        then there.add(if atEnd then pair.last.clone() else pair.first.clone())
+    var place = 0
+    for i: Int in 0..<stretch.pairs.size {
+        fin pair = stretch.pairs[i].&
+        fin wideFirst: Double = if pair.begins then pair.first.width else 0.0
+        fin wideLast: Double = if pair.ends then pair.last.width else 0.0
+        fin strip = if pair.ends then pair.last.& else pair.first.&
+        fin counts = if atEnd then pair.ends else pair.begins
+        if strip.use == .Lane && strip.way == way && counts then found.add(LaneStrip(strip.clone(), place,
+            first + wideFirst * 0.5, last + wideLast * 0.5, pair.begins, pair.ends, roomBeside(there, place, -1),
+            roomBeside(there, place, 1)))
+        if counts then place++
+        first += wideFirst
+        last += wideLast
+    }
+    // One that is not there yet, or no more, is driven to from the lane beside it.
+    for i: Int in 0..<found.size {
+        if found[i].begins && found[i].ends then continue
+        fin from = nearestWhole(found, i, !found[i].begins)
+        if from < 0 then continue
+        if found[i].begins then found[i].last = found[from].last else found[i].first = found[from].first
+    }
+    return take found
+}
+
+/** The lane next to [i] of [lanes] that is there at the beginning ([first]), or at the end; -1 for none. */
+func nearestWhole(lanes: Array<LaneStrip>&, i: Int, first: Bool): Int {
+    for away: Int in 1..<lanes.size {
+        if i - away >= 0 && (if first then lanes[i - away].begins else lanes[i - away].ends) then return i - away
+        if i + away < lanes.size && (if first then lanes[i + away].begins else lanes[i + away].ends)
+            then return i + away
+    }
+    return -1
+}
+
+/** Whether a node with [approach] has more lanes for those who [arrive], or for those who leave. */
+func addsLanes(approach: Approach, arrive: Bool): Bool =
+    !approach.plain && (if arrive then approach.inner + approach.outer > 0 else approach.leaving > 0)
+
+/** The lanes of a street that go [back], or along it, from the leftmost each as its drivers see it. */
+func lanesOf(segment: NetSegment&, type: RoadType&, stretches: Array<StreetStretch>&,
+    stations: Array<Array<RoadStation>>&, back: Bool): NewLanes {
+    fin way: StripWay = if back then .Backward else .Forward
+    var made: NewLanes = .()
+    if stretches.size == 0 then return take made
+    // Runs of stretches with the same lanes, in the order they are driven in.
+    fin partsFirst = addsLanes(segment.first.approach, back)
+    fin partsLast = addsLanes(segment.last.approach, !back)
+    var runs: Array<Array<Int>> = []
+    var names: Array<Int> = []
+    for k: Int in 0..<stretches.size {
+        fin i = if back then stretches.size - 1 - k else k
+        fin part = stretches[i].part
+        fin name = if partsFirst && (part == .AtStart || part == .FromStart) then 1
+            else if partsLast && (part == .ToEnd || part == .AtEnd) then 2 else 0
+        if names.size > 0 && names[names.size - 1] == name then addStretch(runs[runs.size - 1].!, i)
+        else {
+            names.add(name)
+            runs.add([i])
+        }
+    }
+    var before: Array<Int> = []
+    var wholeBefore: Array<Bool> = []
+    for r: Int in 0..<runs.size {
+        fin here = runLanes(segment, type, stretches, stations, runs[r], back, way, names[r], made)
+        fin whole = wholeLanes(stretches, runs[r], back, way)
+        if r == 0 then made.firsts = here.clone()
+        else joinRuns(made, before, wholeBefore, here, whole)
+        before = here.clone()
+        wholeBefore = whole.clone()
+    }
+    made.lasts = before.clone()
+    return take made
+}
+
+func addStretch(run: Array<Int>!, i: Int) {
+    run.add(i)
+}
+
+/** For each lane of a run whether the street has it all the way. */
+func wholeLanes(stretches: Array<StreetStretch>&, run: Array<Int>&, back: Bool, way: StripWay): Array<Bool> {
+    var whole: Array<Bool> = []
+    for i in run {
+        fin strips = laneStrips(stretches[i], way)
+        for k: Int in 0..<strips.size {
+            fin strip = strips[if back then strips.size - 1 - k else k].&
+            fin all = strip.begins && strip.ends
+            if whole.size <= k then whole.add(all) else if !all then whole[k] = false
+        }
+    }
+    return take whole
+}
+
+/** Leads the lanes [from] into the lanes [to]: like into like, and one that is new, or ends, from and to the next. */
+func joinRuns(made: NewLanes!, from: Array<Int>&, wholeFrom: Array<Bool>&, to: Array<Int>&, wholeTo: Array<Bool>&) {
+    var i = 0
+    for k: Int in 0..<to.size {
+        if !wholeTo[k] then continue
+        while i < from.size && !wholeFrom[i] then i++
+        if i >= from.size then break
+        made.lanes[from[i]].into.add(to[k])
+        // Those that begin or end beside it.
+        for side: Int in 0..1 {
+            fin step = if side == 0 then -1 else 1
+            var other = k + step
+            while other >= 0 && other < to.size && !wholeTo[other] {
+                fin mine = side == 0 || !hasWhole(wholeTo, other, 1)
+                if mine then made.lanes[from[i]].into.add(to[other])
+                other += step
+            }
+            other = i + step
+            while other >= 0 && other < from.size && !wholeFrom[other] {
+                fin mine = side == 0 || !hasWhole(wholeFrom, other, 1)
+                if mine then made.lanes[from[other]].into.add(to[k])
+                other += step
+            }
+        }
+        i++
+    }
+}
+
+/** Whether there is a whole lane beyond [at], [step] by [step]. */
+func hasWhole(whole: Array<Bool>&, at: Int, step: Int): Bool {
+    var i = at + step
+    while i >= 0 && i < whole.size {
+        if whole[i] then return true
+        i += step
+    }
+    return false
+}
+
+/** Adds the lanes on the stretches [run] to [made]; their places there, from the leftmost. */
+func runLanes(
+    segment: NetSegment&
+    type: RoadType&
+    stretches: Array<StreetStretch>&
+    stations: Array<Array<RoadStation>>&
+    run: Array<Int>&
+    back: Bool
+    way: StripWay
+    name: Int
+    made: NewLanes!
+): Array<Int> {
+    var here: Array<Int> = []
+    var lines: Array<Array<Vec3>> = []
+    var strips: Array<LaneStrip> = []
+    for i in run {
+        fin found = laneStrips(stretches[i], way)
+        for k: Int in 0..<found.size {
+            fin strip = found[if back then found.size - 1 - k else k].&
+            if lines.size <= k {
+                lines.add([])
+                strips.add(strip.clone())
+            } else {
+                strips[k].leftEdge = min(strips[k].leftEdge, strip.leftEdge)
+                strips[k].rightEdge = min(strips[k].rightEdge, strip.rightEdge)
+                // Neighbours are neighbours where all of the lanes are.
+                if strip.ends && strip.begins then strips[k].place = strip.place
+            }
+            fin along = laneLine(stations[i], strip, type.fall, back)
+            goOn(lines[k].!, along)
+        }
+    }
+    for k: Int in 0..<lines.size {
+        fin strip = strips[k].&
+        var print: Fingerprint = .(segment.id)
+        print.addInt(way.value)
+        print.addInt(k)
+        if name > 0 then print.addInt(name)
+        // Only between lanes that lie side by side does anybody change.
+        fin apart = if k > 0 then strips[k - 1].place - strip.place else 0
+        fin beside = apart == 1 || apart == -1
+        fin number = made.lanes.size
+        if beside then made.lanes[number - 1].right = number
+        made.lanes.add(NewLane(Lane(
+            owner: segment.holders[0]
+            index: k
+            width: strip.strip.width
+            leftEdge: if back then strip.rightEdge else strip.leftEdge
+            rightEdge: if back then strip.leftEdge else strip.rightEdge
+            line: trackLine(lines[k])
+            identity: print.value | 1
+            speed: type.speed
+            grip: surfaceGrip(strip.strip.surface)
+        ), if beside then number - 1 else -1))
+        here.add(number)
+    }
+    return take here
+}
+
+/** The middle of the lane [strip] along [stations], driven [back] or as they go. */
+func laneLine(stations: Array<RoadStation>&, strip: LaneStrip&, fall: Double, back: Bool): Array<Vec3> {
+    var line: Array<Vec3> = []
+    for k: Int in 0..<stations.size {
+        fin at = stations[if back then stations.size - 1 - k else k]
+        fin aside = strip.first + (strip.last - strip.first) * at.part
+        line.add(.(at.x + at.rightX * aside,
+            at.y + strip.strip.height * (1.0 - at.sunk) - fall * absValue(aside) + at.tilt * aside,
+            at.z + at.rightZ * aside))
+    }
+    return take line
+}
+
+/** Adds [more] to [line]. Where two stretches meet they have the same station. */
+func goOn(line: Array<Vec3>!, more: Array<Vec3>&) {
+    for i: Int in (if line.size > 0 then 1 else 0)..<more.size then line.add(more[i].clone())
+}
+
+exposed test scope {
+    /** An avenue 300 m long whose ends have [first] and [last], solved and without a node taking anything of it. */
+    func testAvenueLanes(first: Approach, last: Approach): NewLanes {
+        fin type: RoadType = .("Avenue", "Streets", strips: testAvenue())
+        fin forth = testStreetLanes(type, first, last, false)
+        return take forth
+    }
+
+    func testStreetLanes(type: RoadType&, first: Approach, last: Approach, back: Bool): NewLanes {
+        var segment: NetSegment = .("s", 5, [::invalid], solved: true)
+        segment.curve = straightCurve(.(0.0, 0.0), .(0.0, -300.0))
+        segment.measure = measured(segment.curve)
+        segment.first = .(cut: 10.0, place: .(0.0, -10.0), way: .(0.0, -1.0), approach: first, known: true)
+        segment.last = .(z: -300.0, cut: 10.0, place: .(0.0, -290.0), way: .(0.0, 1.0), approach: last, known: true)
+        segment.heights = .(300.0, [0.0, 0.0], [.Ground, .Ground])
+        fin stretches = stretchesOf(segment, type)
+        return lanesOf(segment, type, stretches, stationsAlong(segment, type, stretches), back)
+    }
+}
+
+test "a lane goes on from node to node, and is parted only where a node has more lanes" {
+    fin plain = testAvenueLanes(.(), .())
+    assert plain.lanes.size == 2 && plain.firsts.size == 2 && plain.lasts.size == 2 panic "two lanes"
+    assert plain.lanes[0].right == 1 && plain.lanes[1].left == 0 && plain.lanes[0].into.size == 0 panic "side by side"
+    assert absValue(plain.lanes[0].lane.line.length - 280.0) < 0.01 panic "${plain.lanes[0].lane.line.length} m"
+    // With a lane to turn left at its end, 30 m and 20 m to get into it.
+    fin turning = testAvenueLanes(.(), .(1, lane: 3.0, median: 1.0, length: 30.0, taper: 20.0))
+    assert turning.lanes.size == 5 && turning.firsts.size == 2 && turning.lasts.size == 3 panic "${turning.lanes.size}"
+    fin left = turning.lanes[turning.firsts[0]].&
+    assert left.into.size == 2 && turning.lanes[turning.firsts[1]].into.size == 1 panic "from the left lane into two"
+    fin wait = turning.lanes[turning.lasts[0]].lane.line.&
+    fin through = turning.lanes[turning.lasts[1]].lane.line.&
+    assert wait.pointAt(0.0).distanceTo(left.lane.line.pointAt(left.lane.line.length)) < 0.001 panic "it begins there"
+    assert absValue(wait.length - 50.0) < 0.6 && absValue(through.pointAt(50.0).x - wait.pointAt(50.0).x - 3.125) <
+        0.05 panic "and ends beside the other: ${wait.length} m, ${wait.pointAt(50.0).x}"
+    assert turning.lanes[turning.lasts[0]].right == turning.lasts[1] panic "one changes between them"
+    // One that is there for a ramp ends, and leads into the lane beside it.
+    fin joined = testAvenueLanes(.(leaving: 1, lane: 3.0, length: 60.0, taper: 40.0), .())
+    assert joined.firsts.size == 3 && joined.lasts.size == 2 panic "three begin and two go on"
+    assert joined.lanes[joined.firsts[2]].into[0] == joined.lasts[1] &&
+        joined.lanes[joined.firsts[2]].into.size == 1 panic
+        "the last of them into the rightmost"
+    fin type: RoadType = .("Avenue", "Streets", strips: testAvenue())
+    fin back = testStreetLanes(type, .(1, 1, lane: 3.0, length: 30.0, taper: 20.0), .(leaving: 1, lane: 3.0,
+        length: 9.0,
+        taper: 20.0), true)
+    assert back.firsts.size == 3 && back.lasts.size == 4 && back.lanes.size == 9 panic
+        "${back.lanes.size} that come back"
+    for lane in back.lanes then for into in lane.into
+        then assert lane.lane.line.pointAt(lane.lane.line.length).distanceTo(back.lanes[into].lane.line.pointAt(0.0)) <
+            0.001 panic "one ends where the next begins"
+}

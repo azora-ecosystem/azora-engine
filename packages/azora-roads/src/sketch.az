@@ -26,6 +26,7 @@ import engine.math
 import engine.scene.ground
 import engine.roads.curve
 import engine.roads.network
+import engine.roads.settings
 import engine.roads.solve
 import engine.roads.types
 
@@ -44,6 +45,8 @@ pack SketchNode derives Clone {
     /** Whether it is in the world; of one in a square that is not there only the place is known. */
     var here: Bool = true
     var gone: Bool = false
+    /** What somebody wants it to be. */
+    var wants: NodeWants = .()
 }
 
 pack SketchStreet derives Clone {
@@ -105,7 +108,8 @@ func sketchOf(world: World!): RoadSketch {
     var absent: HashMap<String, Int> = .()
     for node in net.nodes {
         at.add(if node.holders.size > 0 then sketch.nodes.size else -1)
-        if node.holders.size > 0 then sketch.nodes.add(SketchNode(node.key, node.place.clone()))
+        if node.holders.size > 0 then sketch.nodes.add(SketchNode(node.key, node.place.clone(),
+            wants: node.wants.clone()))
     }
     for segment in net.segments {
         if segment.holders.size == 0 || !segment.first.known || !segment.last.known then continue
@@ -350,6 +354,13 @@ func nearEachOther(a: RoadCurve&, b: RoadCurve&, reach: Double): Bool {
 // ── Doing ───────────────────────────────────────────────────────────────
 
 impl RoadSketch {
+    /** Has what is set at node [i] for the street that was called [was] there be for the one called [now]. */
+    func !.rename(i: Int, was: String, now: String) {
+        if !self.nodes[i].here || self.nodes[i].wants.settings == "" then return
+        fin settings = renamedText(self.nodes[i].wants.settings, was, now)
+        if settings != self.nodes[i].wants.settings then self.node(i).wants.settings = settings
+    }
+
     /** The node at [end]: the one it names, one that splits its street there, or a new one. */
     func !.nodeFor(world: World!, end: SketchEnd&): Int {
         if end.node >= 0 then return end.node
@@ -393,8 +404,10 @@ impl RoadSketch {
         first.startHandle = if bent then settledPlace(before.first.minus(before.start)) else none
         first.endHandle = if bent then settledPlace(before.second.minus(before.end)) else none
         self.shape(world, i)
-        return self.addStreet(world, node, old.end, if bent then after.first.minus(after.start) else none,
+        fin rest = self.addStreet(world, node, old.end, if bent then after.first.minus(after.start) else none,
             if bent then after.second.minus(after.end) else none, old.type, old.form)
+        self.rename(old.end, armName(old.key, true), armName(self.streets[rest].key, true))
+        return rest
     }
 
     /**
@@ -504,7 +517,8 @@ impl RoadSketch {
 
     /** Makes the two streets at node [node] one, if that is what they would be without it. */
     func !.mend(world: World!, node: Int): Bool {
-        if !self.nodes[node].here then return false
+        // One that somebody set something at stays, or that would be gone with it.
+        if !self.nodes[node].here || !self.nodes[node].wants.plain then return false
         fin arms = self.arms(node)
         if arms.size != 2 || arms[0] == arms[1] then return false
         // From the one that ends here to the one that starts here.
@@ -528,6 +542,7 @@ impl RoadSketch {
         fin along = one.curve.distanceTo(one.measure, one.curve.nearest(.(place.x, place.z)).part)
         // It was held at another height there.
         if absValue(one.heights.heightAt(along) - place.y) > 0.5 then return false
+        self.rename(second.end, armName(second.key, true), armName(first.key, true))
         self.street(a)
         self.streets[a] = one.clone()
         self.street(b).gone = true
@@ -558,7 +573,11 @@ impl RoadSketch {
             if street.end == i then street.end = target
             if street.start == street.end then street.gone = true
         }
-        if target >= 0 then self.node(i).gone = true
+        if target >= 0 {
+            fin wants = joinedWants(self.nodes[target].wants, self.nodes[i].wants)
+            if self.nodes[target].here && !self.nodes[i].wants.plain then self.node(target).wants = wants.clone()
+            self.node(i).gone = true
+        }
         for arm in arms then if !self.streets[arm].gone then self.shape(world, arm)
         for arm in arms then if !self.streets[arm].gone then self.meet(world, arm)
         return if target >= 0 then target else i
@@ -649,8 +668,35 @@ impl RoadSketch {
             street.end = start
             street.startHandle = street.endHandle
             street.endHandle = startHandle
+            // What was its beginning is its end, and what is set there says so.
+            fin key = self.streets[i].key
+            fin first = self.streets[i].start
+            fin last = self.streets[i].end
+            for node in (if first == last then [first] else [first, last]) {
+                self.rename(node, armName(key, true), armName("~", true))
+                self.rename(node, armName(key, false), armName(key, true))
+                self.rename(node, armName("~", true), armName(key, false))
+            }
             self.shape(world, i)
         }
+    }
+
+    /** What is set at node [i] by hand. */
+    func &.settings(i: Int): NodeSettings = settingsFrom(self.nodes[i].wants.settings)
+
+    /** Has [settings] be what is set at node [i]. */
+    func !.set(i: Int, settings: NodeSettings&) {
+        self.node(i).wants.settings = settingsText(settings)
+    }
+
+    /** What the streets at node [i] are called in its settings: see [armName]. */
+    func &.armNames(i: Int): Array<String> {
+        var names: Array<String> = []
+        for arm in self.arms(i) {
+            if self.streets[arm].start == i then names.add(armName(self.streets[arm].key, false))
+            if self.streets[arm].end == i then names.add(armName(self.streets[arm].key, true))
+        }
+        return take names
     }
 
     /** Puts node [i] at [height]. */
@@ -882,4 +928,37 @@ test "streets go round, and are the same after two turns" {
         "It lies elsewhere, or did not turn"
     sketch.turnRound(world, [0])
     assert testText(sketch) == once panic "It is not as it was"
+}
+
+test "what is set at a node stays with its streets, whatever is done to them" {
+    var world: World = .()
+    // Three streets that meet at n1: r0 ends there, r1 and r2 start there.
+    var sketch = testSketch(world, [-100.0, 0.0, 0.0, 0.0, 100.0, 0.0, 0.0, 100.0], [0, 1, 1, 2, 1, 3])
+    fin ends = sketch.armNames(1)
+    assert ends.size == 3 && ends[0] == "${sketch.streets[0].key}/end" panic "${ends[0]}"
+    sketch.set(1, .([.(ends[0], ends[1], 9.0)], [.(ends[2], 1)], [.(ends[0], 0, ends[2], 0)]))
+    fin set = sketch.nodes[1].wants.settings
+    // Split near the node or far from it, the half at the node has what was set for the whole.
+    fin node = sketch.split(world, 0, 0.5)
+    assert lostIn(sketch.settings(1), sketch.armNames(1)).size == 0 panic sketch.nodes[1].wants.settings
+    assert sketch.nodes[1].wants.settings != set panic "that half is another street"
+    // One again, it is as it was.
+    assert sketch.mend(world, node) panic "they are not one"
+    assert sketch.nodes[1].wants.settings == set panic "mended it has ${sketch.nodes[1].wants.settings} for ${set}"
+    sketch.turnRound(world, [0, 2])
+    assert lostIn(sketch.settings(1), sketch.armNames(1)).size == 0 panic "turned: ${sketch.nodes[1].wants.settings}"
+    sketch.turnRound(world, [0, 2])
+    assert sketch.nodes[1].wants.settings == set panic "turned twice"
+    // On another node both are one, with what was set at either.
+    fin other = sketch.addNode(.(0.0, 0.0, -90.0))
+    sketch.addStreet(world, other, 2, .(), .(), "street", .Automatic)
+    fin last = sketch.addStreet(world, other, 3, .(), .(), "street", .Automatic)
+    sketch.set(other, .(arms: [.(armName(sketch.streets[last].key, false), turning: 1)]))
+    fin one = sketch.moveNode(world, 1, .(.(0.0, 0.0, -90.0), other))
+    assert one == other && sketch.settings(one).arms.size == 2 && sketch.settings(one).corners.size == 1 panic
+        sketch.nodes[one].wants.settings
+    // A street that is gone leaves its settings, and they say whose they were.
+    sketch.remove(world, [last])
+    fin lost = lostIn(sketch.settings(one), sketch.armNames(one))
+    assert lost.size == 1 && streetIn(lost[0]) == sketch.streets[last].key panic "${lost.size} lost"
 }

@@ -1,0 +1,294 @@
+/** Places where streets meet in ways that are hard to pave, on sculpted hills: whatever somebody may draw. */
+module cases
+
+import std.io
+import std.math
+import std.string
+import engine.core
+import engine.ecs
+import engine.landscape
+import engine.landscape.brushes
+import engine.landscape.field
+import engine.math
+import engine.roads.curve
+import engine.roads.network
+import engine.roads.settings
+import engine.roads.solve
+import engine.roads.types
+import engine.scene
+import engine.scene.ground
+import engine.scene.transforms
+
+/** How far apart the cases are, and how many are in a row. */
+fin caseApart: Double = 240.0
+fin casesInRow: Int = 5
+
+/** A street that leaves a node [turn] degrees with the clock from the east. */
+pack Arm derives Clone {
+    var turn: Double
+    var type: String = "street"
+    var length: Double = 90.0
+    /** How far it bends aside on its way, in metres. */
+    var bend: Double = 0.0
+    var form: RoadForm = .Automatic
+    /** Whether it comes to the node, and does not leave it. */
+    var comes: Bool = false
+}
+
+/** Streets around one node. */
+pack Case derives Clone {
+    var name: String
+    var arms: Array<Arm>
+    /** How high the node is above the land, and the ends of its streets. */
+    var above: Double = 0.0
+    /** Whether its corners cannot be: it is a plain patch, and says why. */
+    var fails: Bool = false
+}
+
+func allCases(): Array<Case> = [
+    Case("15 degrees", [Arm(0.0, length: 110.0), Arm(15.0, length: 115.0), Arm(180.0)])
+    Case("30 degrees", [Arm(0.0), Arm(30.0), Arm(180.0), Arm(210.0)])
+    Case("wide and narrow", [Arm(0.0, "avenue"), Arm(90.0, "street-one-way"), Arm(180.0, "avenue"),
+        Arm(270.0, "path")])
+    Case("six arms", [Arm(0.0), Arm(60.0, "avenue"), Arm(120.0), Arm(180.0, "street-parking"), Arm(240.0, "avenue"),
+        Arm(300.0, "street-bikes")])
+    Case("unequal sides", [Arm(5.0, "rural"), Arm(100.0, "street"), Arm(185.0, "street-parking")])
+    Case("one way", [Arm(0.0, "street-one-way"), Arm(90.0), Arm(180.0, "street-one-way", comes: true), Arm(270.0)])
+    Case("short arm", [Arm(0.0), Arm(90.0, length: 16.0), Arm(180.0)])
+    Case("too short", [Arm(0.0), Arm(90.0, length: 6.0), Arm(180.0)], fails: true)
+    Case("on a bridge", [Arm(0.0, form: .Bridge), Arm(95.0, form: .Bridge), Arm(180.0, "avenue", form: .Bridge)],
+        above: 9.0)
+    Case("gravel into street", [Arm(0.0), Arm(80.0, "gravel"), Arm(180.0)])
+    Case("bent arms", [Arm(0.0, bend: 25.0), Arm(120.0, bend: -30.0), Arm(230.0, "rural", bend: 30.0)])
+    Case("nowhere apart", [Arm(0.0), Arm(3.0), Arm(180.0)], fails: true)
+    Case("all to one side", [Arm(0.0), Arm(50.0), Arm(100.0, "avenue")])
+    Case("path across", [Arm(0.0, "avenue"), Arm(70.0, "path"), Arm(180.0, "avenue"), Arm(250.0, "path")])
+]
+
+/** Numbers that look random and are the same in every run. */
+pack Dice { var seed: Long = 20 }
+
+impl Dice {
+    func !.roll(sides: Int): Int {
+        self.seed = (self.seed * 1103515245 + 12345) % 2147483648
+        return ((self.seed / 65536) % (sides as Long)) as Int
+    }
+}
+
+/** Nodes with three to six arms at any angle, of any type, on slopes: others for another [seed]. */
+func putOthers(world: World!, seed: Long = 20) {
+    var dice: Dice = .(seed)
+    fin types: Array<String> = ["street", "avenue", "street-parking", "rural", "street-bikes", "gravel", "highway",
+        "street-one-way", "path"]
+    for row: Int in 0..<6 then for column: Int in 0..<6 {
+        fin count = 3 + dice.roll(4)
+        var one: Case = .("by chance", [])
+        for i: Int in 0..<count then one.arms.add(Arm(((i * 360 / count + dice.roll(44)) as Double),
+            types[dice.roll(9)], (52 + dice.roll(45)) as Double, (dice.roll(41) - 20) as Double,
+            comes: dice.roll(2) == 0))
+        putCase(world, one, "r${row}-${column}", .(((column as Double) - 2.5) * 215.0, ((row as Double) - 2.5) * 215.0))
+    }
+}
+
+/** The land under all of them, with a hill in the middle of every four. */
+func casesLand(folder: String) {
+    var field = startingField(1400, 96, 1400, 1.0, bottom: false)
+    for i: Int in 0..5 then for k: Int in 0..5 {
+        fin high = 4 + (i * 5 + k * 3) % 9
+        for h: Int in 0..<high then brushField(field, "raise",
+            .(((i as Double) - 2.5) * caseApart + 40.0, h as Double, ((k as Double) - 2.5) * caseApart - 30.0),
+            110.0, 1.0, 1.0, 0.0, .(), .(0.0, 1.0, 0.0))
+    }
+    var land = landFrom(1, "Cases", folder, take field)
+    assert land.save() panic "the land cannot be written"
+}
+
+/** Where case [number] is. */
+func casePlace(number: Int): PlanPoint = .(((number % casesInRow) as Double - 2.0) * caseApart,
+    ((number / casesInRow) as Double - 2.0) * caseApart)
+
+func putNode(world: World!, key: String, at: PlanPoint, above: Double): Entity {
+    fin entity = world.spawn()
+    fin land = naturalLand(world, at.x, at.z)
+    storageInsert<Transform>(ensureStorage<Transform>(world), entity,
+        .(translation: .(at.x, land.height + above, at.z)))
+    storageInsert<RoadNode>(ensureStorage<RoadNode>(world), entity, .(key))
+    return entity
+}
+
+/** Lays [one] around [middle]; its node is called [key]. */
+func putCase(world: World!, one: Case&, key: String, middle: PlanPoint) {
+    putNode(world, key, middle, one.above)
+    for i: Int in 0..<one.arms.size {
+        fin arm = one.arms[i].&
+        fin angle = arm.turn * 0.017453292519943295
+        fin way: PlanPoint = .(cos(angle), sin(angle))
+        fin end = "${key}-${i}"
+        putNode(world, end, middle.plus(way, arm.length).plus(way.right, arm.bend), one.above)
+        // It leaves the way it is turned, whatever it does then.
+        fin away: Vec3 = .(way.x * arm.length * 0.4, 0.0, way.z * arm.length * 0.4)
+        fin none: Vec3 = .(0.0, 0.0, 0.0)
+        fin bent = arm.bend != 0.0
+        fin street = world.spawn()
+        fin type = "Roads/${arm.type}.azon"
+        storageInsert<RoadSegment>(ensureStorage<RoadSegment>(world), street,
+            if arm.comes then .("s${end}", end, key, type, none, if bent then away else none)
+            else .("s${end}", key, end, type, if bent then away else none, none))
+        storageInsert<RoadElevation>(ensureStorage<RoadElevation>(world), street, .(arm.form))
+    }
+}
+
+/** Two crossings nearer to each other than their corners would like, a street that comes back, and a staggered one. */
+func putPairs(world: World!) {
+    fin near = casePlace(15)
+    putNode(world, "n0", near, 0.0)
+    putNode(world, "n1", near.plus(.(1.0, 0.0), 14.0), 0.0)
+    link(world, "n0", "n1", "street")
+    fin ends: Array<PlanPoint> = [.(-90.0, 0.0), .(0.0, 90.0), .(0.0, -90.0), .(104.0, 0.0), .(14.0, 90.0),
+        .(14.0, -90.0)]
+    for i: Int in 0..<ends.size {
+        putNode(world, "n${i + 2}", near.plus(ends[i], 1.0), 0.0)
+        link(world, if i < 3 then "n0" else "n1", "n${i + 2}", if i % 3 == 0 then "avenue" else "street")
+    }
+    fin round = casePlace(16)
+    putNode(world, "l0", round, 0.0)
+    putNode(world, "l1", round.plus(.(-1.0, 0.0), 90.0), 0.0)
+    link(world, "l0", "l1", "street")
+    link(world, "l0", "l0", "street", .(80.0, 0.0, 60.0), .(80.0, 0.0, -60.0))
+    fin aside = casePlace(17)
+    putNode(world, "a0", aside, 0.0)
+    putNode(world, "a1", aside.plus(.(1.0, 0.0), 32.0), 0.0)
+    putNode(world, "a2", aside.plus(.(-1.0, 0.0), 80.0), 0.0)
+    putNode(world, "a3", aside.plus(.(1.0, 0.0), 112.0), 0.0)
+    putNode(world, "a4", aside.plus(.(0.0, 1.0), 90.0), 0.0)
+    putNode(world, "a5", aside.plus(.(32.0, -90.0), 1.0), 0.0)
+    for pair in ["a0 a1 rural", "a0 a2 rural", "a1 a3 rural", "a0 a4 street", "a1 a5 street"] {
+        fin parts = split(pair, " ")
+        link(world, parts[0], parts[1], parts[2])
+    }
+}
+
+func link(world: World!, from: String, to: String, type: String, startHandle: Vec3 = Vec3(0.0, 0.0, 0.0),
+    endHandle: Vec3 = Vec3(0.0, 0.0, 0.0)) {
+    fin street = world.spawn()
+    storageInsert<RoadSegment>(ensureStorage<RoadSegment>(world), street,
+        .("${from}+${to}", from, to, "Roads/${type}.azon", take startHandle, take endHandle))
+}
+
+/** A ramp that leaves a highway, one that joins it, and one across a hill from an avenue onto a road. */
+func putRamps(world: World!) {
+    // In the middle between two places: a fast road has to be long for a lane beside it.
+    fin off = casePlace(20).plus(.(1.0, 0.0), 145.0)
+    putNode(world, "r0", off, 0.0)
+    putNode(world, "r1", off.plus(.(-1.0, 0.0), 330.0), 0.0)
+    putNode(world, "r2", off.plus(.(1.0, 0.0), 330.0), 0.0)
+    putNode(world, "r3", off.plus(.(200.0, 95.0), 1.0), 0.0)
+    link(world, "r1", "r0", "highway")
+    link(world, "r0", "r2", "highway")
+    link(world, "r0", "r3", "ramp", .(100.0, 0.0, 14.0), .(-60.0, 0.0, -50.0))
+    fin on = casePlace(23).plus(.(1.0, 0.0), 95.0)
+    putNode(world, "o0", on, 0.0)
+    putNode(world, "o1", on.plus(.(-1.0, 0.0), 330.0), 0.0)
+    putNode(world, "o2", on.plus(.(1.0, 0.0), 330.0), 0.0)
+    putNode(world, "o3", on.plus(.(-200.0, 95.0), 1.0), 0.0)
+    link(world, "o1", "o0", "highway")
+    link(world, "o0", "o2", "highway")
+    link(world, "o3", "o0", "ramp", .(60.0, 0.0, -50.0), .(-100.0, 0.0, 14.0))
+}
+
+/** What arm [i] of the node [key] of [putCase] is called in the settings of that node. */
+func armAt(key: String, i: Int, comes: Bool = false): String = armName("s${key}-${i}", comes)
+
+/** Nodes where somebody set something by hand, with what it is. */
+func wantedCases(): Array<(Case, NodeWants)> {
+    fin cross = [Arm(0.0), Arm(90.0, "avenue"), Arm(180.0), Arm(270.0, "avenue")]
+    fin wide = [Arm(0.0, "avenue", 110.0), Arm(90.0), Arm(180.0, "avenue", 110.0), Arm(270.0)]
+    fin parked = [Arm(0.0, "street-parking"), Arm(90.0, "street-parking"), Arm(180.0, "street-parking"),
+        Arm(270.0, "street-parking")]
+    var all: Array<(Case, NodeWants)> = []
+    var slips: NodeSettings = .()
+    for i: Int in 0..3 then slips.corners.add(CornerSetting(armAt("w0", i), armAt("w0", (i + 1) % 4), slip: 4.5))
+    all.add((Case("a lane round every corner", cross.clone()), NodeWants(settings: settingsText(slips))))
+    all.add((Case("one lane round a wide corner", [Arm(0.0, "avenue"), Arm(65.0), Arm(180.0, "avenue")]),
+        NodeWants(settings: settingsText(.([.(armAt("w1", 1), armAt("w1", 2), slip: 4.0)])))))
+    all.add((Case("a median past a side street", [Arm(0.0, "avenue"), Arm(90.0), Arm(180.0, "avenue")]),
+        NodeWants(settings: settingsText(.(closed: true)))))
+    all.add((Case("a median through a crossing", [Arm(0.0, "avenue"), Arm(80.0), Arm(190.0, "avenue"), Arm(270.0)]),
+        NodeWants(settings: settingsText(.(closed: true)))))
+    all.add((Case("a turning place", [Arm(0.0, "avenue"), Arm(180.0, "avenue")]),
+        NodeWants(settings: settingsText(.(opening: 16.0)))))
+    var built: NodeSettings = .()
+    for i: Int in 0..3 then built.arms.add(ArmSetting(armAt("w5", i), builtOut: true))
+    all.add((Case("curbs built out", parked.clone()), NodeWants(settings: settingsText(built))))
+    var waits: NodeSettings = .()
+    for i: Int in 0..3 then waits.arms.add(ArmSetting(armAt("w6", i), 1, length: 18.0, taper: 20.0, median: 1.5))
+    all.add((Case("lanes to wait in", cross.clone()), NodeWants(settings: settingsText(waits))))
+    all.add((Case("a lane to turn off and one to join from", wide.clone()), NodeWants(settings: settingsText(.(
+        [.(armAt("w7", 1), armAt("w7", 2), slip: 4.5)],
+        [.(armAt("w7", 2), turning: 1), .(armAt("w7", 0), joining: 1)])))))
+    all.add((Case("one round corner", cross.clone()), NodeWants(2.0,
+        settingsText(.([.(armAt("w8", 0), armAt("w8", 1), 22.0)])))))
+    all.add((Case("sharp corners", parked.clone()), NodeWants(0.0)))
+    all.add((Case("two lanes to wait in", wide.clone()), NodeWants(settings: settingsText(.(
+        arms: [.(armAt("w10", 0), 2, length: 30.0), .(armAt("w10", 2), 0)])))))
+    all.add((Case("no turning left", cross.clone()), NodeWants(settings: settingsText(.(
+        links: [.(armAt("w11", 0), to: armAt("w11", 1), allowed: false), .(armAt("w11", 2), 0, armAt("w11", 1), 1)])))))
+    return take all
+}
+
+/** Roundabouts of every kind, with what is set at them. */
+func roundCases(): Array<(Case, NodeWants)> {
+    fin round: Roundabout = .()
+    var all: Array<(Case, NodeWants)> = []
+    all.add((Case("one lane", [Arm(0.0), Arm(90.0), Arm(180.0), Arm(270.0)]), onRing(round)))
+    all.add((Case("a bump in the middle", [Arm(0.0), Arm(90.0), Arm(180.0), Arm(270.0)]), onRing(.(8.0))))
+    all.add((Case("two lanes", [Arm(0.0, "avenue"), Arm(90.0, "avenue"), Arm(180.0, "avenue"), Arm(270.0, "avenue")]),
+        onRing(round)))
+    all.add((Case("five streets", [Arm(10.0), Arm(75.0, "street-parking"), Arm(130.0, "rural"), Arm(200.0, "avenue"),
+        Arm(290.0, "street-bikes")]), onRing(round)))
+    all.add((Case("six streets, some near each other", [Arm(0.0), Arm(30.0), Arm(120.0, "avenue"), Arm(155.0),
+        Arm(230.0, "street-parking"), Arm(300.0)]), onRing(.(15.0))))
+    all.add((Case("country roads", [Arm(0.0, "rural", 110.0), Arm(110.0, "rural", 110.0), Arm(230.0, "gravel")]),
+        onRing(round)))
+    all.add((Case("one way in and out", [Arm(0.0, "street-one-way"), Arm(90.0),
+        Arm(180.0, "street-one-way", comes: true), Arm(270.0)]), onRing(round)))
+    all.add((Case("the end of a street", [Arm(40.0)]), onRing(.(11.0))))
+    all.add((Case("a long street with one", [Arm(0.0), Arm(185.0)]), onRing(round)))
+    all.add((Case("bent arms", [Arm(0.0, bend: 25.0), Arm(120.0, bend: -30.0), Arm(230.0, "rural", bend: 30.0)]),
+        onRing(round)))
+    all.add((Case("paved, with a wide apron", [Arm(0.0, "avenue"), Arm(80.0), Arm(180.0, "avenue"), Arm(260.0)]),
+        onRing(.(20.0, 2, 4.0, false))))
+    all.add((Case("three lanes", [Arm(0.0, "highway", 120.0), Arm(120.0, "avenue", 110.0),
+        Arm(240.0, "avenue", 110.0)]), onRing(.(lanes: 3))))
+    return take all
+}
+
+func onRing(round: Roundabout): NodeWants = NodeWants(isRound: true, round: take round)
+
+/** Lays [all] of some cases with their settings; their nodes are called [name] and their number. */
+func putSet(world: World!, all: Array<(Case, NodeWants)>&, name: String) {
+    for i: Int in 0..<all.size {
+        putCase(world, all[i].0, "${name}${i}", casePlace(i))
+        let nodes = ensureStorage<RoadNode>(world)
+        for k: Int in 0..<storageLength<RoadNode>(nodes) then if nodes.values[k].key == "${name}${i}"
+            then putWants(world, storageEntityAt<RoadNode>(nodes, k), all[i].1)
+    }
+}
+
+/** Makes a roundabout of every node of [putOthers], some of them of a size that may not fit. */
+func roundOthers(world: World!) {
+    fin sizes: Array<Double> = [-1.0, -1.0, 9.0, 14.0, 20.0]
+    var nodes: Array<Entity> = []
+    let stored = ensureStorage<RoadNode>(world)
+    for k: Int in 0..<storageLength<RoadNode>(stored) then if stringLength(stored.values[k].key) == 4
+        then nodes.add(storageEntityAt<RoadNode>(stored, k))
+    for i: Int in 0..<nodes.size then putWants(world, nodes[i], onRing(.(sizes[i % sizes.size], i % 4)))
+}
+
+/** Lays all of them. */
+func putCases(world: World!) {
+    fin all = allCases()
+    for i: Int in 0..<all.size then putCase(world, all[i], "c${i}", casePlace(i))
+    putPairs(world)
+    putRamps(world)
+}

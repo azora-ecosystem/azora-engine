@@ -1,0 +1,1014 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+/**
+ * Which lane leads into which where streets meet, along what line, and who lets whom go first.
+ *
+ * [movementsOf] goes by what drivers expect: who goes straight on stays in line, who turns left does it from the
+ * leftmost lane and whoever turns right from the rightmost, unless there is a lane of its own for it. What somebody
+ * connected by hand, or took away, is on top of that: see [LaneLink].
+ *
+ * [NodeMovements] says which of these ways part, join or cross, how far along each, and which goes first. Nobody obeys
+ * that yet; it is what signals and careful drivers go by.
+ */
+module engine.roads.movements
+
+import std.math
+import std.traits::{Copy, Clone}
+import engine.math
+import engine.math.vec
+import engine.roads.corners::{ArmTrack, CornerKind, CornerShape}
+import engine.roads.curve
+import engine.roads.islands::islandRound
+import engine.roads.lanes
+import engine.roads.planning
+
+/** Whether one drives on the right side of the road: the one place that says so. */
+func drivesOnTheRight(): Bool = true
+
+/** The turn of whoever leaves a node where they came, in radians. */
+func turnedBack(): Double = if drivesOnTheRight() then -3.14159 else 3.14159
+
+/** What is known of an arm of a node to say where its lanes lead: how far each lane is to the right of its middle. */
+pack MovementArm derives Clone {
+    /** The lanes that come to the node, from the leftmost as their drivers see it, and those that leave it. */
+    var arriving: Array<Double> = []
+    var leaving: Array<Double> = []
+    /** How many of those who come are there only to turn left and only to turn right. */
+    var inner: Int = 0
+    var outer: Int = 0
+    /** How many of those that leave are there only for whoever joins from the right. */
+    var joining: Int = 0
+    /** How far it is from where the arm ends to the middle of the node. */
+    var room: Double = 0.0
+    /** Where its middle ends, and the way it goes there from the node; and where one can drive to on either side. */
+    var place: PlanPoint = .()
+    var way: PlanPoint = .()
+    var leftEdge: Double = 0.0
+    var rightEdge: Double = 0.0
+}
+
+/** A connection somebody made by hand, or one that they took away; arms and lanes by their number. */
+pack LaneChoice derives (Copy, Clone) {
+    var from: Int
+    /** -1 for every lane of the arm. */
+    var fromLane: Int = -1
+    var to: Int
+    var toLane: Int = -1
+    var allowed: Bool = true
+}
+
+/** A car that turns back needs so much from side to side, in metres, between the middles of the two lanes. */
+inline fin turningRoom: Double = 9.75
+/**
+ * And so much of the node ahead of it beyond the half of that: half its width, and as it goes no narrower a circle than
+ * about 6 m at a walking pace, it swings out ahead by up to 2 m where the lanes are nearer than that.
+ */
+inline fin turningAhead: Double = 3.0
+
+/** Half the width that a car needs on its way around a corner, in metres. */
+inline fin carHalf: Double = 1.1
+/** No car turns sharply in less than a circle of this radius, in metres; sharply is by more than so many radians. */
+inline fin leastCircle: Double = 4.0
+inline fin sharpTurn: Double = 1.9
+
+/**
+ * All ways across a node with [arms] that lead as [turns] says around its [corners], with what somebody chose by hand.
+ */
+func movementsOf(
+    arms: Array<MovementArm>&
+    turns: NodeTurns&
+    corners: Array<CornerShape>&
+    choices: Array<LaneChoice>&
+    through: Array<Int>& = []
+): Array<Movement> {
+    var made: Array<Movement> = []
+    for from: Int in 0..<arms.size {
+        fin count = arms[from].arriving.size
+        if count == 0 then continue
+        if arms.size == 2 {
+            goAhead(made, arms, turns, from, 1 - from, 0, count, 0, arms[1 - from].leaving.size)
+            // Between the two the median is open, if it is a node with sides of its own.
+            if corners.size > 0 then turnBack(made, arms, from, arms[from].room + arms[1 - from].room * otherRoom)
+            continue
+        }
+        fin ahead = turns.ahead[from]
+        fin inner = arms[from].inner
+        fin outer = arms[from].outer
+        var lefts = 0
+        var rights = 0
+        for to: Int in 0..<arms.size then if arms[to].leaving.size > 0 {
+            if turns.isLeft(from, to) then lefts++
+            if turns.isRight(from, to) then rights++
+        }
+        if ahead >= 0 {
+            // What is there for whoever joins is for them alone, if anybody does.
+            fin joins = turns.ahead[ahead] != from && joinsFrom(turns, from, ahead)
+            fin base = arms[ahead].leaving.size - arms[ahead].joining
+            if joins && arms[ahead].joining > 0
+                then goAhead(made, arms, turns, from, ahead, inner, count - outer, base, arms[ahead].leaving.size)
+            else goAhead(made, arms, turns, from, ahead, inner, count - outer, 0, base)
+        }
+        for to: Int in 0..<arms.size {
+            fin into = arms[to].leaving.size
+            if to == from || to == ahead || into == 0 then continue
+            if turns.isLeft(from, to) {
+                fin last = if inner > 0 then inner else if ahead >= 0 then 1
+                    else if rights > 0 then (count + 1) / 2 else count
+                for lane: Int in 0..<last
+                    then made.add(Movement(from, lane, to, min(lane, into - 1), turns.turn(from, to)))
+            } else {
+                fin first = if outer > 0 then count - outer else if ahead >= 0 then count - 1
+                    else if lefts > 0 then count / 2 else 0
+                for lane: Int in first..<count
+                    then made.add(Movement(from, lane, to, max(into - count + lane, 0), turns.turn(from, to)))
+            }
+        }
+        turnBack(made, arms, from, arms[from].room)
+    }
+    var driven: Array<Movement> = []
+    for one in made {
+        // Behind an island there is one lane.
+        var beside = false
+        for corner in corners then if corner.slip > 0.0 && takesSlip(corner, one) &&
+            (one.fromLane + 1 < arms[one.from].arriving.size || one.toLane + 1 < arms[one.to].leaving.size)
+            then beside = true
+        if beside then continue
+        if absValue(one.turn) < sharpTurn || one.from == one.to ||
+            circleOf(arms, corners, one) >= leastCircle then driven.add(one)
+    }
+    fin all = chosen(driven, arms, turns, choices)
+    if through.size < 2 then return take all
+    var near: Array<Movement> = []
+    fin right = armsBetween(corners, through[0], through[1])
+    for one in all then if besideMedian(through, right, one.from, true) == besideMedian(through, right, one.to, false)
+        then near.add(one)
+    return take near
+}
+
+/** So much of what a node takes of an arm is there for whoever turns back from the other one. */
+inline fin otherRoom: Double = 0.65
+
+/** The arms that come after [first] with the clock, before [last] does. */
+func armsBetween(corners: Array<CornerShape>&, first: Int, last: Int): Array<Int> {
+    var between: Array<Int> = []
+    var at = first
+    for turn: Int in 0..<corners.size {
+        var next = last
+        for corner in corners then if corner.from == at then next = corner.to
+        if next == last then break
+        between.add(next)
+        at = next
+    }
+    return take between
+}
+
+/**
+ * Whether whoever is on arm [i], and comes from there or [arrives] there, is on that side of a median through the node
+ * where the arms on the [right] of its first end are.
+ */
+func besideMedian(through: Array<Int>&, right: Array<Int>&, i: Int, arrives: Bool): Bool {
+    if i != through[0] && i != through[1] then return right.contains(i)
+    // Seen from the node, whoever leaves has the median on the left where one drives on the right.
+    return (i == through[0]) == (arrives != drivesOnTheRight())
+}
+
+/** The curb of a corner: a circle around [middle], which lies behind the curb. */
+pack RoundCurb derives Copy {
+    var middle: PlanPoint = .()
+    var radius: Double = 0.0
+}
+
+/** Whether the way [one] is around [corner], from the arm on its one side to that on the other: to the right. */
+func takesSlip(corner: CornerShape, one: Movement): Bool =
+    corner.from == one.to && corner.to == one.from && one.turn > 0.0
+
+/** The curbs that are on the inner side of the turn [one], from one arm to the next. */
+func curbsInside(corners: Array<CornerShape>&, one: Movement): Array<RoundCurb> {
+    var curbs: Array<RoundCurb> = []
+    // To the right one goes around the right side of the arm one goes to, and all there is until the other.
+    var at = if one.turn > 0.0 then one.to else one.from
+    fin last = if one.turn > 0.0 then one.from else one.to
+    for turn: Int in 0..<corners.size {
+        if at == last then break
+        var next = last
+        for corner in corners then if corner.from == at {
+            next = corner.to
+            // Whoever does not take the lane behind an island goes around the island.
+            if corner.kind == .Round then curbs.add(if corner.slip > 0.0 && !takesSlip(corner, one)
+                then .(corner.nose, islandRound) else .(corner.middle, corner.radius))
+        }
+        at = next
+    }
+    return take curbs
+}
+
+/** How near a car comes to any of [curbs] with its middle, on a circle up to [widest] from [start] to [end]. */
+func clearOf(curbs: Array<RoundCurb>&, start: PlanPoint, ahead: PlanPoint, end: PlanPoint, after: PlanPoint,
+    widest: Double): Double {
+    fin circle = turnCircle(start, ahead, end, after, widest)
+    fin side: Double = if ahead.cross(after) > 0.0 then 1.0 else -1.0
+    fin from = start.plus(ahead, circle.before)
+    fin middle = from.plus(ahead.right, side * circle.radius)
+    fin to = middle.plus(after.right, -side * circle.radius)
+    var clear: Double = 1609.0
+    for curb in curbs {
+        fin off = curb.middle.minus(middle)
+        fin near = if off.dot(ahead) > 0.0 && off.dot(after) < 0.0 then circle.radius - off.length
+            else min(awayFrom(curb.middle, start, from), awayFrom(curb.middle, to, end))
+        clear = min(clear, near - curb.radius)
+    }
+    return clear
+}
+
+/** How far [place] is from what lies between [a] and [b]. */
+func awayFrom(place: PlanPoint, a: PlanPoint, b: PlanPoint): Double {
+    fin whole = b.minus(a)
+    fin long = whole.dot(whole)
+    fin part = if long < 0.000001 then 0.0 else min(max(place.minus(a).dot(whole) / long, 0.0), 1.0)
+    return a.plus(whole, part).distanceTo(place)
+}
+
+/**
+ * The radius of the widest circle from [start] to [end] on which a car keeps off all of [curbs]; a mile where there are
+ * none.
+ */
+func widestCircle(curbs: Array<RoundCurb>&, start: PlanPoint, ahead: PlanPoint, end: PlanPoint,
+    after: PlanPoint): Double {
+    if curbs.size == 0 then return 1609.0
+    var high = turnCircle(start, ahead, end, after, 1609.0).radius
+    if high <= 0.0 then return 1609.0
+    // Where the lane itself is nearer to a curb there is no more to be had than that.
+    fin needed = min(carHalf, clearOf(curbs, start, ahead, end, after, 0.0) - 0.02)
+    if clearOf(curbs, start, ahead, end, after, high) >= needed then return high
+    var low: Double = 0.0
+    for halving: Int in 0..<14 {
+        fin half = (low + high) * 0.5
+        if clearOf(curbs, start, ahead, end, after, half) >= needed then low = half else high = half
+    }
+    return low
+}
+
+/** The radius of the circle that a car drives on the way [one] of [arms]. */
+func circleOf(arms: Array<MovementArm>&, corners: Array<CornerShape>&, one: Movement): Double {
+    fin from = arms[one.from].&
+    fin to = arms[one.to].&
+    fin start = from.place.plus(from.way.right, from.arriving[one.fromLane])
+    fin end = to.place.plus(to.way.right, to.leaving[one.toLane])
+    fin ahead = from.way.scaled(-1.0)
+    return turnCircle(start, ahead, end, to.way, widestCircle(curbsInside(corners, one), start, ahead, end,
+        to.way)).radius
+}
+
+/**
+ * The way around the inner side of a node: along the lane [first] metres to the right of [a] from [cutA] on, around a
+ * circle that keeps off [curbs], and along the lane [last] metres to the right of [b] until [cutB].
+ */
+func laneAround(
+    a: ArmTrack&
+    cutA: Double
+    first: Double
+    b: ArmTrack&
+    cutB: Double
+    last: Double
+    curbs: Array<RoundCurb>&
+): Array<PlanPoint> {
+    var s = cutA
+    var t = cutB
+    var widest: Double = 1609.0
+    // Each lane goes on as its street does, bent or not, until the turn begins; which changes where that is.
+    for round: Int in 0..<4 {
+        fin start = a.at(s, first)
+        fin ahead = a.wayAt(s).scaled(-1.0)
+        fin end = b.at(t, last)
+        fin after = b.wayAt(t)
+        widest = widestCircle(curbs, start, ahead, end, after)
+        fin circle = turnCircle(start, ahead, end, after, widest)
+        if round == 3 || circle.radius <= 0.0 || (circle.before < 1.5 && circle.after < 1.5) then break
+        s = max(s - max(circle.before - 1.0, 0.0), 0.0)
+        t = max(t - max(circle.after - 1.0, 0.0), 0.0)
+    }
+    var points: Array<PlanPoint> = []
+    addLane(points, a, cutA, s, first)
+    var turn = wayAcross(a.at(s, first), a.wayAt(s).scaled(-1.0), b.at(t, last), b.wayAt(t), widest)
+    for i: Int in (if points.size == 0 then 0 else 1)..<turn.size then points.add(turn[i])
+    var rest: Array<PlanPoint> = []
+    addLane(rest, b, t, cutB, last)
+    for i: Int in 1..<rest.size then points.add(rest[i])
+    return take points
+}
+
+/** So often a way that comes too near to an edge is made smooth again after it was moved away. */
+inline fin smoothings: Int = 24
+/** A round that moves no place by more than this many metres is the last but one. */
+inline fin smoothEnough: Double = 0.002
+
+/** How far [at] is from the line [edge], and the way it is to be moved to get away from it, which is to its right. */
+pack EdgeRoom derives (Copy, Clone) {
+    var room: Double = 1609.0
+    var inward: PlanPoint = .()
+}
+
+func roomFrom(edge: Array<PlanPoint>&, at: PlanPoint): EdgeRoom {
+    // In numbers, and not in places: it is asked for every edge at every place of every lane, over and over.
+    var least: Double = 1.0e30
+    var offX: Double = 0.0
+    var offZ: Double = 0.0
+    var wholeX: Double = 1.0
+    var wholeZ: Double = 0.0
+    var inside = true
+    var fromX: Double = 0.0
+    var fromZ: Double = 0.0
+    for i: Int in 0..<edge.size {
+        fin toX = edge[i].x
+        fin toZ = edge[i].z
+        fin wayX = toX - fromX
+        fin wayZ = toZ - fromZ
+        fin hereX = at.x - fromX
+        fin hereZ = at.z - fromZ
+        fromX = toX
+        fromZ = toZ
+        fin long = wayX * wayX + wayZ * wayZ
+        if i == 0 || long < 0.000001 then continue
+        fin part = min(max((hereX * wayX + hereZ * wayZ) / long, 0.0), 1.0)
+        fin x = hereX - wayX * part
+        fin z = hereZ - wayZ * part
+        fin away = x * x + z * z
+        if away >= least then continue
+        least = away
+        offX = x
+        offZ = z
+        wholeX = wayX
+        wholeZ = wayZ
+        inside = wayX * hereZ - wayZ * hereX >= 0.0
+    }
+    if least > 1.0e29 then return .()
+    fin room = sqrt(least)
+    fin side: Double = if inside then 1.0 else -1.0
+    return .(room * side, if room < 0.001 then PlanPoint(wholeX, wholeZ).unit.right
+        else PlanPoint(offX * side / room, offZ * side / room))
+}
+
+/**
+ * Whether one of [points] is in the rectangle around the line [edge], or not more than [reach] from it. Most edges of a
+ * node are far from most ways, and this is sooner said than how far. Its places are nearer to each other than twice
+ * [carHalf], so that a way over an edge has one that is that near.
+ */
+func comesNear(points: Array<PlanPoint>&, edge: Array<PlanPoint>&, reach: Double): Bool {
+    var lowX: Double = 1.0e30
+    var lowZ: Double = 1.0e30
+    var highX: Double = -1.0e30
+    var highZ: Double = -1.0e30
+    for i: Int in 0..<edge.size {
+        lowX = min(lowX, edge[i].x)
+        lowZ = min(lowZ, edge[i].z)
+        highX = max(highX, edge[i].x)
+        highZ = max(highZ, edge[i].z)
+    }
+    for i: Int in 0..<points.size
+        then if points[i].x > lowX - reach && points[i].x < highX + reach && points[i].z > lowZ - reach &&
+            points[i].z < highZ + reach then return true
+    return false
+}
+
+/**
+ * The way along [points] so that a car stays within [edges], the lines that the curbs make around a node, with the
+ * pavement to their right; as far as that can be between its two ends. A lane that would go straight on over the corner
+ * of another street goes around it.
+ */
+func keptWithin(points: Array<PlanPoint>, edges: Array<Array<PlanPoint>>&): Array<PlanPoint> {
+    fin last = points.size - 1
+    if last < 4 then return take points
+    var near: Array<Int> = []
+    var least: Array<Double> = []
+    for i: Int in 0..<edges.size {
+        if !comesNear(points, edges[i], carHalf) then continue
+        // Where its lane itself is nearer to the edge there is no more to be had than that.
+        fin ends = min(roomFrom(edges[i], points[0]).room, roomFrom(edges[i], points[last]).room)
+        fin needed = min(carHalf, ends)
+        for at in points then if roomFrom(edges[i], at).room < needed - 0.02 {
+            near.add(i)
+            least.add(needed)
+            break
+        }
+    }
+    if near.size == 0 then return take points
+    var way: Array<PlanPoint> = take points
+    var round = 0
+    while round <= smoothings {
+        fin were = way.clone()
+        var moved: Double = 0.0
+        // The first two and the last two stay, and with them the way it goes there.
+        for i: Int in 2..<last - 1 {
+            var at = if round == smoothings then were[i] else were[i].scaled(0.5).plus(were[i - 1], 0.25)
+                .plus(were[i + 1], 0.25)
+            for k: Int in 0..<near.size {
+                fin there = roomFrom(edges[near[k]], at)
+                if there.room < least[k] then at = at.plus(there.inward, least[k] - there.room)
+            }
+            moved = max(moved, max(absValue(at.x - were[i].x), absValue(at.z - were[i].z)))
+            way[i] = at
+        }
+        // Where it hardly moves any more it is smooth: the last round only sees to the room.
+        round = if moved < smoothEnough && round < smoothings then smoothings else round + 1
+    }
+    return take way
+}
+
+/** Adds the lane [aside] metres to the right of [track] between [from] and [to] metres from the node. */
+func addLane(points: Array<PlanPoint>!, track: ArmTrack&, from: Double, to: Double, aside: Double) {
+    fin long = absValue(to - from)
+    if long < 0.02 then return
+    fin steps = max(ceil(long / (if track.straight then acrossStep * 2.0 else acrossStep)) as Int, 1)
+    for i: Int in 0..steps then points.add(track.at(from + (to - from) * (i as Double) / (steps as Double), aside))
+}
+
+/** Whether another arm than [from] goes straight on into [to] too, more nearly so, and [from] comes from its right. */
+func joinsFrom(turns: NodeTurns&, from: Int, to: Int): Bool {
+    for other: Int in 0..<turns.ahead.size {
+        if other == from || other == to || turns.ahead[other] != to then continue
+        if absValue(turns.turn(other, to)) < absValue(turns.turn(from, to)) && turns.turn(from, to) > 0.0
+            then return true
+    }
+    return false
+}
+
+/**
+ * Leads the lanes [first] until [last] of arm [from] straight on into the lanes [low] until [high] of arm [to], each
+ * into the one ahead of it. What is left over on either side joins, or parts, there.
+ */
+func goAhead(made: Array<Movement>!, arms: Array<MovementArm>&, turns: NodeTurns&, from: Int, to: Int, first: Int,
+    last: Int, low: Int, high: Int) {
+    fin comes = last - first
+    fin goes = high - low
+    if comes <= 0 || goes <= 0 then return
+    fin turn = turns.turn(from, to)
+    fin pairs = min(comes, goes)
+    var skipFrom = 0
+    var skipTo = 0
+    var least: Double = 1.0e30
+    for shift: Int in 0..(max(comes, goes) - pairs) {
+        fin a = if comes > goes then shift else 0
+        fin b = if comes > goes then 0 else shift
+        var off: Double = 0.0
+        // Seen from the node who comes is on the other side of the middle.
+        for k: Int in 0..<pairs
+            then off += absValue(-arms[from].arriving[first + a + k] - arms[to].leaving[low + b + k])
+        if off > least - 0.001 then continue
+        least = off
+        skipFrom = a
+        skipTo = b
+    }
+    for k: Int in 0..<comes then made.add(Movement(from, first + k, to,
+        low + skipTo + clamp(k - skipFrom, 0, pairs - 1), turn))
+    if arms.size > 2 then return
+    // A road that gets wider opens its lanes from those beside them.
+    for k: Int in 0..<goes then if k < skipTo then made.add(Movement(from, first, to, low + k, turn))
+        else if k >= skipTo + pairs then made.add(Movement(from, last - 1, to, low + k, turn))
+}
+
+/** Turns back from the leftmost lane of arm [from], where the road is wide enough for it. */
+func turnBack(made: Array<Movement>!, arms: Array<MovementArm>&, from: Int, room: Double) {
+    fin arm = arms[from].&
+    for lane: Int in 0..<arm.leaving.size {
+        fin aside = arm.leaving[lane] - arm.arriving[0]
+        if aside < turningRoom then continue
+        if aside * 0.5 + turningAhead <= room
+            then made.add(Movement(from, 0, from, lane, turnedBack()))
+        return
+    }
+}
+
+/** [made] with what somebody chose by hand. */
+func chosen(
+    made: Array<Movement>&
+    arms: Array<MovementArm>&
+    turns: NodeTurns&
+    choices: Array<LaneChoice>&
+): Array<Movement> {
+    var kept: Array<Movement> = []
+    for one in made {
+        var stays = true
+        for choice in choices then if !choice.allowed && choice.from == one.from && choice.to == one.to &&
+            (choice.fromLane < 0 || choice.fromLane == one.fromLane) &&
+            (choice.toLane < 0 || choice.toLane == one.toLane)
+            then stays = false
+        if stays then kept.add(one)
+    }
+    for choice in choices {
+        if !choice.allowed || choice.from < 0 || choice.to < 0 || choice.from >= arms.size || choice.to >= arms.size
+            then continue
+        if choice.fromLane < 0 || choice.fromLane >= arms[choice.from].arriving.size || choice.toLane < 0 ||
+            choice.toLane >= arms[choice.to].leaving.size then continue
+        var there = false
+        for one in kept then if one.from == choice.from && one.fromLane == choice.fromLane && one.to == choice.to &&
+            one.toLane == choice.toLane then there = true
+        if !there then kept.add(Movement(choice.from, choice.fromLane, choice.to, choice.toLane,
+            if choice.from == choice.to then turnedBack() else turns.turn(choice.from, choice.to)))
+    }
+    return take kept
+}
+
+// ── Lines ───────────────────────────────────────────────────────────────
+
+/** Two ways that differ by less than this, in radians, are one, and a car only moves aside between them. */
+inline fin sameWayTurn: Double = 0.12
+
+/** About how far apart the points of a line across a node are, in metres. */
+inline fin acrossStep: Double = 1.0
+
+/**
+ * Straight ahead for [before] metres, around on a circle, and straight on for [after] metres; radius 0 where two ways
+ * do not meet ahead.
+ */
+pack TurnCircle derives (Copy, Clone) {
+    var before: Double = 0.0
+    var radius: Double = 0.0
+    var after: Double = 0.0
+}
+
+/** Beyond the tangent of half of so great an angle, 172 degrees, one comes nearly straight back, and no circle does. */
+inline fin sharpestHalf: Double = 14.1
+
+/** How one turns from the way [ahead] at [start] into the way [after] at [end]: on the widest circle up to [widest]. */
+func turnCircle(start: PlanPoint, ahead: PlanPoint, end: PlanPoint, after: PlanPoint, widest: Double): TurnCircle {
+    fin across = ahead.cross(after)
+    if absValue(across) < 0.0001 then return .()
+    // Where the two ways cross.
+    fin gap = end.minus(start)
+    fin first = gap.cross(after) / across
+    fin second = gap.cross(ahead) / across
+    // The tangent of half the angle between them.
+    fin along = ahead.dot(after)
+    fin half = absValue(across) / max(sqrt(across * across + along * along) + along, 0.000001)
+    if first <= 0.01 || second >= -0.01 || half > sharpestHalf then return .()
+    fin radius = min(min(first, -second) / half, widest)
+    fin used = radius * half
+    return .(first - used, radius, -second - used)
+}
+
+/**
+ * Points in the plan of the way from [start], where one goes [ahead], to [end], where one goes [after]: straight on,
+ * around on the widest circle there is room for and that is at most [widest], and straight on again.
+ */
+func wayAcross(
+    start: PlanPoint
+    ahead: PlanPoint
+    end: PlanPoint
+    after: PlanPoint
+    widest: Double = 1609.0
+): Array<PlanPoint> {
+    fin gap = end.minus(start)
+    fin turn = atan2(ahead.cross(after), ahead.dot(after))
+    var points: Array<PlanPoint> = []
+    if absValue(turn) < sameWayTurn && ahead.dot(gap) > 0.0 {
+        fin steps = max(ceil(gap.length / acrossStep) as Int, 4)
+        for i: Int in 0..steps {
+            fin part: Double = (i as Double) / (steps as Double)
+            fin over = part * part * (3.0 - 2.0 * part)
+            fin one = start.plus(ahead, gap.length * part)
+            fin other = end.plus(after, gap.length * (part - 1.0))
+            points.add(one.plus(other.minus(one), over))
+        }
+        return take points
+    }
+    fin circle = turnCircle(start, ahead, end, after, widest)
+    if circle.radius > 0.0 {
+        fin side: Double = if turn > 0.0 then 1.0 else -1.0
+        fin from = start.plus(ahead, circle.before)
+        addWay(points, start, from)
+        addCircle(points, from.plus(ahead.right, side * circle.radius), ahead.right.scaled(-side), circle.radius, turn)
+        // Its own copy: the list moves while it grows.
+        fin left = points[points.size - 1]
+        addWay(points, left, end)
+        return take points
+    }
+    fin aside = absValue(ahead.cross(gap))
+    if absValue(turn) > 2.6 && aside > turningRoom * 0.5 {
+        // Back: half a circle, and as far ahead as the one lane ends before the other.
+        fin along = ahead.dot(gap)
+        fin side: Double = if ahead.cross(gap) > 0.0 then 1.0 else -1.0
+        fin from = start.plus(ahead, max(along, 0.0))
+        fin to = end.plus(after, min(along, 0.0))
+        addWay(points, start, from)
+        fin middle = from.plus(to.minus(from), 0.5)
+        addCircle(points, middle, from.minus(middle).unit, from.distanceTo(to) * 0.5, side * 3.141592653589793)
+        // Its own copy: the list moves while it grows.
+        fin left = points[points.size - 1]
+        addWay(points, left, end)
+        return take points
+    }
+    // They do not meet ahead: one bends there and back.
+    fin reach = gap.length * 0.39
+    fin steps = max(ceil(gap.length / acrossStep) as Int, 4)
+    fin curve: RoadCurve = .(start, start.plus(ahead, reach), end.plus(after, -reach), end)
+    for i: Int in 0..steps then points.add(curve.pointAt((i as Double) / (steps as Double)))
+    return take points
+}
+
+/** Adds the way around [middle] from where it is [outward] by [turn], to the right if that is more than 0. */
+func addCircle(points: Array<PlanPoint>!, middle: PlanPoint, outward: PlanPoint, radius: Double, turn: Double) {
+    fin steps = max(ceil(radius * absValue(turn) / acrossStep) as Int, 4)
+    fin angle = turn / (steps as Double)
+    fin ahead = cos(angle)
+    fin aside = sin(angle)
+    var x = outward.x
+    var z = outward.z
+    for i: Int in 1..steps {
+        fin was = x
+        x = was * ahead - z * aside
+        z = was * aside + z * ahead
+        points.add(.(middle.x + x * radius, middle.z + z * radius))
+    }
+}
+
+/** Adds the way from [from] straight to [to], with [from] where there is nothing yet. */
+func addWay(points: Array<PlanPoint>!, from: PlanPoint, to: PlanPoint) {
+    if points.size == 0 then points.add(from)
+    fin long = from.distanceTo(to)
+    if long < 0.02 then return
+    fin steps = max(ceil(long / (acrossStep * 2.0)) as Int, 1)
+    for i: Int in 1..steps then points.add(from.plus(to.minus(from), (i as Double) / (steps as Double)))
+}
+
+// ── Who goes first ──────────────────────────────────────────────────────
+
+/** How two ways across a node have to do with each other. */
+enum MeetingKind { Part Join Cross }
+
+/** Two ways across a node that part, join or cross, by their places among all of them. */
+pack MovementMeeting derives (Copy, Clone) {
+    var one: Int
+    var other: Int
+    var kind: MeetingKind
+    /** So many metres from where each begins they meet, or stop being one. */
+    var alongOne: Double = 0.0
+    var alongOther: Double = 0.0
+    /** Who lets the other go first: [one] or [other], or -1 where nobody has to. */
+    var waits: Int = -1
+}
+
+/** The ways across a node, and what they have to do with each other. */
+pack NodeMovements {
+    var ways: Array<Movement> = []
+    /** For each of them its lane in the graph; -1 where one lane goes on into the other without any in between. */
+    var lanes: Array<Int> = []
+    /** Which arms belong to the road that goes first here; none where all are alike. */
+    var first: Array<Int> = []
+    var meetings: Array<MovementMeeting> = []
+}
+
+/**
+ * The arms of the road that goes first at a node: of all pairs that go straight on into each other the one that is
+ * [weights] more than any other arm. None where no road is greater than all others.
+ */
+func firstArms(turns: NodeTurns&, weights: Array<Double>&): Array<Int> {
+    var one = -1
+    var other = -1
+    var best: Double = 0.0
+    for i: Int in 0..<turns.ahead.size {
+        fin k = turns.ahead[i]
+        if k < 0 then continue
+        fin weight = min(weights[i], weights[k])
+        if weight <= best then continue
+        best = weight
+        one = i
+        other = k
+    }
+    if one < 0 then return []
+    for i: Int in 0..<weights.size then if i != one && i != other && weights[i] >= best - 0.001 then return []
+    return [one, other]
+}
+
+/**
+ * Which of two ways that cross or join waits: 1 for [a], 2 for [b], 0 where nobody does. [first] are the arms of the
+ * road that goes first.
+ */
+func whoWaits(a: Movement, b: Movement, turns: NodeTurns&, first: Array<Int>&): Int {
+    if a.from == b.from then return 0
+    fin firstA = first.contains(a.from)
+    fin firstB = first.contains(b.from)
+    if firstA != firstB then return if firstA then 2 else 1
+    // Across those who come toward one, one waits.
+    fin side: Double = if drivesOnTheRight() then 1.0 else -1.0
+    fin acrossA = a.turn * side < -straightThrough
+    fin acrossB = b.turn * side < -straightThrough
+    if absValue(turns.turn(a.from, b.from)) < straightThrough {
+        if acrossA != acrossB then return if acrossA then 1 else 2
+        return 0
+    }
+    if firstA {
+        // Both are of the greater road, which turns here.
+        return if acrossA == acrossB then 0 else if acrossA then 1 else 2
+    }
+    // Of two that are alike the one goes first that comes from the right.
+    return if turns.turn(a.from, b.from) * side > 0.0 then 1 else 2
+}
+
+/** Where the lines [a] and [b], both across one node, cross for the first time; below 0 where they do not. */
+func crossingOf(a: Array<PlanPoint>&, b: Array<PlanPoint>&): PlanPoint {
+    var along: Double = 0.0
+    for i: Int in 1..<a.size {
+        fin way = a[i].minus(a[i - 1])
+        var beside: Double = 0.0
+        for k: Int in 1..<b.size {
+            fin other = b[k].minus(b[k - 1])
+            fin across = way.cross(other)
+            if absValue(across) > 1.0e-9 {
+                fin gap = b[k - 1].minus(a[i - 1])
+                fin s = gap.cross(other) / across
+                fin t = gap.cross(way) / across
+                if s >= 0.0 && s <= 1.0 && t >= 0.0 && t <= 1.0
+                    then return .(along + way.length * s, beside + other.length * t)
+            }
+            beside += other.length
+        }
+        along += way.length
+    }
+    return .(-1.0, -1.0)
+}
+
+/** So far apart, in metres, two ways that part or join are two. */
+inline fin apartFrom: Double = 2.0
+
+/** How far along [a] and [b], which begin at one place, they are [apartFrom] from each other. */
+func partingOf(a: Array<PlanPoint>&, b: Array<PlanPoint>&): PlanPoint {
+    var along: Double = 0.0
+    for i: Int in 1..<a.size {
+        along += a[i].distanceTo(a[i - 1])
+        var least: Double = 1.0e30
+        var beside: Double = 0.0
+        var at: Double = 0.0
+        for k: Int in 0..<b.size {
+            if k > 0 then beside += b[k].distanceTo(b[k - 1])
+            fin off = b[k].distanceTo(a[i])
+            if off >= least then continue
+            least = off
+            at = beside
+        }
+        if least > apartFrom then return .(along, at)
+    }
+    return .(along, along)
+}
+
+/** What the ways [made], along [lines], have to do with each other. */
+func meetingsOf(
+    made: Array<Movement>&
+    lines: Array<Array<PlanPoint>>&
+    turns: NodeTurns&
+    first: Array<Int>&
+    round: Bool = false
+): Array<MovementMeeting> {
+    var found: Array<MovementMeeting> = []
+    for i: Int in 0..<made.size then for k: Int in i + 1..<made.size {
+        fin a = made[i]
+        fin b = made[k]
+        if a.from == b.from && a.fromLane == b.fromLane {
+            fin at = partingOf(lines[i], lines[k])
+            found.add(MovementMeeting(i, k, .Part, at.x, at.z))
+            continue
+        }
+        fin waits = whoWaits(a, b, turns, first)
+        fin who = if waits == 1 then i else if waits == 2 then k else -1
+        if a.to == b.to && a.toLane == b.toLane {
+            fin back = partingOf(turnedPoints(lines[i]), turnedPoints(lines[k]))
+            fin one = max(lengthOf(lines[i]) - back.x, 0.0)
+            fin other = max(lengthOf(lines[k]) - back.z, 0.0)
+            found.add(MovementMeeting(i, k, .Join, one, other, if round then laterOf(i, one, k, other) else who))
+            continue
+        }
+        fin at = crossingOf(lines[i], lines[k])
+        if at.x >= 0.0 then found.add(MovementMeeting(i, k, .Cross, at.x, at.z,
+            if round then laterOf(i, at.x, k, at.z) else who))
+    }
+    return take found
+}
+
+/** At a roundabout whoever is on it goes first: of two ways that meet the one waits that came in last. */
+func laterOf(one: Int, alongOne: Double, other: Int, alongOther: Double): Int =
+    if alongOne < alongOther then one else other
+
+func turnedPoints(points: Array<PlanPoint>&): Array<PlanPoint> {
+    var turned: Array<PlanPoint> = []
+    for i: Int in 1..points.size then turned.add(points[points.size - i])
+    return take turned
+}
+
+func lengthOf(points: Array<PlanPoint>&): Double {
+    var long: Double = 0.0
+    for i: Int in 1..<points.size then long += points[i].distanceTo(points[i - 1])
+    return long
+}
+
+exposed test scope {
+    /** A crossing of four arms, north, east, south and west, with [lanes] each way. */
+    func testCross(lanes: Int): NodeTurns {
+        var turns: NodeTurns = .()
+        fin angles: Array<Double> = [-1.5707963, 0.0, 1.5707963, 3.1415926]
+        for from: Int in 0..<4 {
+            for to: Int in 0..<4 {
+                fin came = angles[from] + 3.141592653589793
+                turns.turns.add(atan2(sin(angles[to] - came), cos(angles[to] - came)))
+            }
+            turns.ahead.add((from + 2) % 4)
+        }
+        return take turns
+    }
+
+    func testMovementArm(comes: Int, goes: Int): MovementArm {
+        var arm: MovementArm = .(room: 12.0, leftEdge: -3.5 * (comes as Double), rightEdge: 3.5 * (goes as Double))
+        for i: Int in 0..<comes then arm.arriving.add(-1.75 - (i as Double) * 3.5)
+        for i: Int in 0..<goes then arm.leaving.add(1.75 + (i as Double) * 3.5)
+        return take arm
+    }
+
+    /** The ways that lead from lane [lane] of arm [from], as "to.lane". */
+    func testLeads(made: Array<Movement>&, from: Int, lane: Int): String {
+        var text = ""
+        for one in made then if one.from == from && one.fromLane == lane then text += " ${one.to}.${one.toLane}"
+        return text
+    }
+}
+
+test "straight on one stays in line, left is from the left and right from the right" {
+    fin turns = testCross(2)
+    fin arms = [testMovementArm(2, 2), testMovementArm(1, 1), testMovementArm(2, 2), testMovementArm(1, 1)]
+    fin made = movementsOf(arms, turns, [], [])
+    // From the north the left is the east.
+    assert testLeads(made, 0, 0) == " 2.0 1.0" panic testLeads(made, 0, 0)
+    assert testLeads(made, 0, 1) == " 2.1 3.0" panic testLeads(made, 0, 1)
+    assert testLeads(made, 1, 0) == " 3.0 0.1 2.0" panic testLeads(made, 1, 0)
+    // With a lane to turn left the others leave it alone.
+    var more = arms.clone()
+    more[0].arriving = [-1.75, -5.25, -8.75]
+    more[0].inner = 1
+    fin parted = movementsOf(more, turns, [], [])
+    assert testLeads(parted, 0, 0) == " 1.0" panic testLeads(parted, 0, 0)
+    assert testLeads(parted, 0, 1) == " 2.0" && testLeads(parted, 0, 2) == " 2.1 3.0" panic testLeads(parted, 0, 1)
+}
+
+test "what somebody connects by hand is there, and what they take away is not" {
+    fin turns = testCross(1)
+    fin arms = [testMovementArm(1, 1), testMovementArm(1, 1), testMovementArm(1, 1), testMovementArm(1, 1)]
+    fin made = movementsOf(arms, turns, [], [LaneChoice(0, 0, 0, 0), LaneChoice(1, to: 2, allowed: false),
+        LaneChoice(2, 5, 1, 0)])
+    assert testLeads(made, 0, 0) == " 2.0 1.0 3.0 0.0" panic testLeads(made, 0, 0)
+    assert testLeads(made, 1, 0) == " 3.0 0.0" panic testLeads(made, 1, 0)
+    assert testLeads(made, 2, 5) == "" panic "there is no such lane"
+}
+
+test "a line across a node begins and ends as its lanes do, and turns as wide as it can" {
+    var tried = 0
+    for turn: Int in -16..16 {
+        fin angle: Double = ((turn * 10) as Double) * 0.017453292519943295
+        fin after: PlanPoint = .(sin(angle), -cos(angle))
+        // Around a crossing 12 m from its middle.
+        fin start: PlanPoint = .(1.75, 12.0)
+        fin end = PlanPoint(after.x * 12.0, after.z * 12.0).plus(after.right, 1.75)
+        fin line = wayAcross(start, .(0.0, -1.0), end, after)
+        assert line[0].distanceTo(start) < 0.001 && line[line.size - 1].distanceTo(end) < 0.001 panic "at its ends"
+        for i: Int in 2..<line.size {
+            fin a = line[i - 1].minus(line[i - 2]).unit
+            fin b = line[i].minus(line[i - 1]).unit
+            fin step = line[i].distanceTo(line[i - 1])
+            assert a.dot(b) > 0.9 || absValue(angle) > 2.5 panic "a kink at ${turn * 10} degrees: ${a.dot(b)}, ${step}"
+        }
+        tried++
+    }
+    assert tried == 33 panic "all of them"
+    fin right = wayAcross(.(1.75, 12.0), .(0.0, -1.0), .(12.0, 1.75), .(1.0, 0.0))
+    var sharpest: Double = 1.0e30
+    for i: Int in 1..<right.size - 1 {
+        fin a = right[i].minus(right[i - 1])
+        fin b = right[i + 1].minus(right[i])
+        fin bend = absValue(atan2(a.cross(b), a.dot(b)))
+        if bend > 0.001 then sharpest = min(sharpest, (a.length + b.length) * 0.5 / bend)
+    }
+    assert sharpest > 9.5 panic "a circle of ${sharpest} m"
+}
+
+test "a greater road goes first, whoever turns across waits, and else who comes from the right goes" {
+    fin turns = testCross(1)
+    fin first = firstArms(turns, [20.0, 14.0, 20.0, 14.0])
+    assert first.size == 2 && first.contains(0) && first.contains(2) panic "from north to south"
+    assert firstArms(turns, [14.0, 14.0, 14.0, 14.0]).size == 0 panic "all are alike"
+    fin fromNorth: Movement = .(0, 0, 2, 0, 0.0)
+    fin fromSouth: Movement = .(2, 0, 0, 0, 0.0)
+    fin left: Movement = .(0, 0, 1, 0, -1.57)
+    fin fromEast: Movement = .(1, 0, 3, 0, 0.0)
+    assert whoWaits(fromNorth, fromEast, turns, [0, 2]) == 2 panic "the lesser road waits"
+    assert whoWaits(left, fromSouth, turns, []) == 1 panic "who turns left waits for who comes"
+    // Whoever comes from the north has the west on the right.
+    assert whoWaits(fromNorth, fromEast, turns, []) == 2 panic "the one from the east has the north on the right"
+    assert whoWaits(fromEast, .(2, 0, 0, 0, 0.0), turns, []) == 2 panic "and the one from the south the east"
+    fin arms = [testMovementArm(1, 1), testMovementArm(1, 1), testMovementArm(1, 1), testMovementArm(1, 1)]
+    fin made = movementsOf(arms, turns, [], [])
+    var lines: Array<Array<PlanPoint>> = []
+    fin ways: Array<PlanPoint> = [.(0.0, -1.0), .(1.0, 0.0), .(0.0, 1.0), .(-1.0, 0.0)]
+    for one in made then lines.add(wayAcross(ways[one.from].scaled(12.0).plus(ways[one.from].right, -1.75),
+        ways[one.from].scaled(-1.0), ways[one.to].scaled(12.0).plus(ways[one.to].right, 1.75), ways[one.to]))
+    var crossing = 0
+    var joining = 0
+    for one in meetingsOf(made, lines, turns, []) {
+        if one.kind == .Cross then crossing++
+        if one.kind == .Join then joining++
+    }
+    // On a crossing of two streets ways cross at 16 places, and at each of its four ends three of them join.
+    assert crossing == 16 && joining == 12 panic "${crossing} cross and ${joining} pairs join"
+}
+
+exposed test scope {
+    /** The corner between the right side of [a], which is the arm [from], and the left side of [b], the arm [to]. */
+    func testCorner(a: MovementArm&, from: Int, b: MovementArm&, to: Int, radius: Double): CornerShape {
+        fin one = a.place.plus(a.way.right, a.rightEdge + radius)
+        fin other = b.place.plus(b.way.right, b.leftEdge - radius)
+        fin middle = one.plus(a.way, other.minus(one).cross(b.way) / a.way.cross(b.way))
+        return .(from, to, .Round, radius, middle)
+    }
+}
+
+test "a lane that would lead over a corner goes around it" {
+    var straight: Array<PlanPoint> = []
+    for i: Int in 0..40 then straight.add(.(i as Double, 0.0))
+    // Two streets to the right of the lane with a round corner between them, first 5 m away and then on the lane.
+    for reach: Int in 0..1 {
+        fin middle: PlanPoint = .(20.0, if reach == 0 then 9.0 else 2.5)
+        // The pavement is to the right of who comes back by the one, around the corner and leaves by the other.
+        var edge: Array<PlanPoint> = []
+        for i: Int in -20..20 {
+            fin angle = (i as Double) * 0.0785398
+            edge.add(middle.plus(.(-sin(angle), -cos(angle)), 4.0))
+        }
+        edge.insert(0, middle.plus(.(4.0, 30.0)))
+        edge.add(middle.plus(.(-4.0, 30.0)))
+        fin way = keptWithin(straight.clone(), [edge.clone()])
+        if reach == 0 {
+            assert way[20].z == 0.0 panic "there is room"
+            continue
+        }
+        assert way[0].z == 0.0 && way[1].z == 0.0 && way[40].z == 0.0 panic "its ends stay"
+        var sharpest: Double = 0.0
+        for i: Int in 1..39 {
+            assert way[i].distanceTo(middle) > 4.0 + carHalf - 0.03 panic "${way[i].x}, ${way[i].z}: on the curb"
+            fin a = way[i].minus(way[i - 1])
+            fin b = way[i + 1].minus(way[i])
+            sharpest = max(sharpest, absValue(atan2(a.cross(b), a.dot(b))))
+        }
+        assert sharpest < 0.3 panic "it turns by ${sharpest} within a metre"
+    }
+}
+
+test "a turn keeps off the curb, and one too sharp for a car is none" {
+    fin a: MovementArm = .([-1.75], [1.75], room: 40.0, place: .(0.0, 40.0), way: .(0.0, 1.0), leftEdge: -3.5,
+        rightEdge: 3.5)
+    fin b: MovementArm = .([-1.75], [1.75], room: 40.0, place: .(40.0, 0.0), way: .(1.0, 0.0), leftEdge: -3.5,
+        rightEdge: 3.5)
+    // From the south to the east, around a corner of 3 m between arms that end 40 m away.
+    fin tight = circleOf([a.clone(), b.clone()], [testCorner(b, 1, a, 0, 3.0)], .(0, 0, 1, 0, 1.5707963))
+    assert tight > 4.75 && tight < 7.0 panic "${tight} m around a corner of 3 m"
+    // From a lane with parked cars beside it into a narrow one, by any angle, past an arm on the way or none: a wheel
+    // comes as near to the curb as it may somewhere, and nowhere nearer.
+    for turned: Int in 2..12 then for between: Int in 0..1 {
+        fin turn: Double = (turned as Double) * 0.2
+        fin way: PlanPoint = .(sin(turn), -cos(turn))
+        fin half: PlanPoint = .(sin(turn * 0.5 + 1.570796), -cos(turn * 0.5 + 1.570796))
+        fin parked: MovementArm = .([-1.75], [1.75], room: 90.0, place: .(0.0, 90.0), way: .(0.0, 1.0),
+            leftEdge: -5.5, rightEdge: 5.5)
+        fin narrow: MovementArm = .([-1.6], [1.6], room: 90.0, place: way.scaled(90.0), way: way, leftEdge: -3.2,
+            rightEdge: 3.2)
+        fin path: MovementArm = .(room: 90.0, place: half.scaled(90.0), way: half, leftEdge: -1.0, rightEdge: 1.0)
+        fin arms = [parked.clone(), narrow.clone(), path.clone()]
+        fin corners: Array<CornerShape> = if between == 1 then [testCorner(narrow, 1, path, 2, 3.0),
+            testCorner(path, 2, parked, 0, 4.0)] else [testCorner(narrow, 1, parked, 0, 4.0)]
+        fin one: Movement = .(0, 0, 1, 0, turn)
+        fin curbs = curbsInside(corners, one)
+        assert curbs.size == corners.size panic "${curbs.size} curbs inside"
+        fin start: PlanPoint = .(1.75, 90.0)
+        fin end = way.scaled(90.0).plus(way.right, 1.6)
+        fin widest = widestCircle(curbs, start, .(0.0, -1.0), end, way)
+        fin points = wayAcross(start.plus(.(0.0, 0.0), 0.0), .(0.0, -1.0), end, way, widest)
+        var nearest: Double = 1000.0
+        for i: Int in 1..<points.size then for curb in curbs
+            then nearest = min(nearest, awayFrom(curb.middle, points[i - 1], points[i]) - curb.radius)
+        fin free = circleOf(arms, [], one)
+        assert nearest > carHalf - 0.05 panic "turning by ${turn} a car comes ${nearest} m from the curb"
+        assert nearest < carHalf + 0.05 || widest > free - 0.01 panic "turning by ${turn} it keeps ${nearest} m off"
+    }
+    fin sharp: PlanPoint = .(sin(0.3), cos(0.3))
+    fin c: MovementArm = .([-1.75], [1.75], room: 40.0, place: sharp.scaled(40.0), way: sharp, leftEdge: -3.5,
+        rightEdge: 3.5)
+    assert circleOf([a.clone(), c.clone()], [testCorner(c, 1, a, 0, 0.5)], .(0, 0, 1, 0, 2.84)) < leastCircle panic
+        "nobody turns back around a nose"
+}

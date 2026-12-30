@@ -72,6 +72,35 @@ pack RoadElevation derives Clone {
     var form: RoadForm = .Automatic
 }
 
+/**
+ * What somebody wants an intersection to be, beside its [RoadNode]. What is not set is left to the solver, and so is
+ * all of it without this component.
+ */
+@Component
+@Inspectable(title: "Road Intersection", serializedName: "RoadIntersection", icon: "waypoints", category: "Roads",
+    order: 37)
+pack RoadIntersection derives Clone {
+    /** How round its corners are, in metres; below 0 for as much as whoever turns there needs. */
+    var radius: Double = -1.0
+    /** What is set at one corner, one street or one lane: see [settingsFrom]. */
+    @Hidden
+    var settings: String = ""
+}
+
+/** Has everybody go round the middle of a node, beside its [RoadNode]. */
+@Component
+@Inspectable(title: "Roundabout", serializedName: "Roundabout", icon: "refresh-cw", category: "Roads", order: 38)
+pack Roundabout derives Clone {
+    /** From its middle to its outer edge, in metres; below 0 for as much as its streets need. */
+    var radius: Double = -1.0
+    /** How many lanes go round; 0 for as many as its streets need. */
+    var lanes: Int = 0
+    /** How wide the paved ring is that long cars roll over with their rear wheels; below 0 for what they need. */
+    var apron: Double = -1.0
+    /** Whether grass grows on its island, or it is paved. */
+    var green: Bool = true
+}
+
 /** What was solved for a street, by [planRoads]. Nobody else writes it. */
 @Component
 @Inspectable(title: "Road Profile", serializedName: "RoadProfile", icon: "activity", category: "Roads", order: 36,
@@ -85,6 +114,15 @@ pack RoadProfile derives Clone {
     var holds: Array<Double> = []
     /** What the heights were solved from: the street itself, and what is at its start and its end. */
     var print: String = ""
+}
+
+/** What was solved for a node, by [planRoads]. Nobody else writes it. */
+@Component
+@Inspectable(title: "Road Patch", serializedName: "RoadPatch", icon: "activity", category: "Roads", order: 39,
+    visible: false, removable: false)
+pack RoadPatch derives Clone {
+    /** How far from the node its pavement goes, in metres. */
+    var reach: Double = 0.0
 }
 
 /** The entity that the nodes and the streets of a scene stand under, so that they are together in its list. */

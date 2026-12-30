@@ -1,0 +1,159 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * The [LaneMap] of a world, wherever its streets are kept, and what of a route over it can be driven now.
+ *
+ * A world that is one scene has all its streets there, so the map is made of them. One that is kept in squares has its
+ * map as a file beside those: it is written whenever somebody saves squares, and made of all of them where the file is
+ * missing, or squares are changed and not saved. Who makes a world up as it is walked puts a map of it into the world,
+ * [LaneMap.given].
+ */
+module engine.roads.worldlanes
+
+import std.container.map
+import engine.core
+import engine.ecs
+import engine.io
+import engine.scene.celldrafts
+import engine.scene.cells
+import engine.scene.io
+import engine.roads.edit::roadLayer
+exposed import engine.roads.lanemap
+import engine.roads.lanes
+import engine.roads.network
+import engine.roads.networklanes
+import engine.roads.types
+
+/** The file with the map of a world, in the folder of its squares of streets. */
+inline fin mapFile: String = "streets.azon"
+
+/** The map of [world], whose loaded [lanes] are up to date; made or read where it is not what the world is now. */
+func laneMap(world: World!, lanes: LaneGraph&): LaneMap& {
+    fin cells = hasResource<CellGrid>(world)
+    fin drafts = if hasResource<CellDrafts>(world) then borrowResource<CellDrafts>(world).revision else 0
+    fin revision = if hasResource<RoadNet>(world) then borrowResource<RoadNet>(world).revision else 0
+    fin stamp = (if cells then drafts * 2 + 1 else revision * 2) as Long
+    if hasResource<LaneMap>(world) {
+        fin now = borrowResource<LaneMap>(world).&
+        if now.given || now.stamp == stamp then return borrowResource<LaneMap>(world)
+    }
+    var map: LaneMap = .()
+    if cells {
+        fin grid = borrowResource<CellGrid>(world).clone()
+        if !hasUnsavedCells(world) then map = mapFrom(fileText("${grid.root}/${grid.folder}/${roadLayer}/${mapFile}"))
+        if map.streets.size == 0 then map = mapOfSquares(world, grid)
+    } else if hasResource<RoadNet>(world) then map = streetMap(borrowResource<RoadNet>(world), lanes)
+    map.stamp = stamp
+    insertResource(world, take map)
+    return borrowResource<LaneMap>(world)
+}
+
+/** Whether [world] may have streets that are not loaded, which only its map knows. */
+func hasFarStreets(world: World!): Bool = hasResource<CellGrid>(world) ||
+    (hasResource<LaneMap>(world) && borrowResource<LaneMap>(world).given)
+
+/** The map of all streets in the squares of [grid], drafted or saved. */
+func mapOfSquares(world: World!, grid: CellGrid&): LaneMap {
+    fin layer = "${grid.folder}/${roadLayer}"
+    var places = readCellPlaces(grid.root, layer)
+    if hasResource<CellDrafts>(world) then for one in borrowResource<CellDrafts>(world).all
+        then if one.layer == layer {
+        var there = false
+        for place in places then if place.column == one.place.column && place.row == one.place.row then there = true
+        if !there then places.add(one.place)
+    }
+    // A world with nothing but the streets: what was solved for them is with them.
+    var alone: World = .()
+    for known in roadTypes(world).known then keepRoadType(alone, known.path, known.type.clone())
+    for place in places {
+        fin text = cellText(world, grid.root, layer, place)
+        if text != "" then readScene(alone, text)
+    }
+    planRoads(alone)
+    if !hasResource<RoadNet>(alone) then return .()
+    var lanes: LaneGraph = .()
+    updateLaneGraph(alone, lanes)
+    return streetMap(borrowResource<RoadNet>(alone), lanes)
+}
+
+/** Keeps the map beside the squares whenever some of them are written. */
+@CellsWritten
+func writeLaneMap(world: World!, grid: CellGrid&, layer: String): Bool {
+    if layer != "${grid.folder}/${roadLayer}" then return true
+    return writeTextFile("${grid.root}/${layer}/${mapFile}", mapText(mapOfSquares(world, grid)))
+}
+
+// ── What can be driven of a route ───────────────────────────────────────
+
+/** The street that lane [number] is of, and whether the lane goes against its curve; -1 where it is across a node. */
+func streetOfLane(lanes: LaneGraph&, number: Int): (Int, Bool) {
+    for i: Int in 0..<lanes.network.streets.size {
+        fin street = lanes.network.streets[i].&
+        for one in street.forward then if one == number then return (i, false)
+        for one in street.backward then if one == number then return (i, true)
+    }
+    return (-1, false)
+}
+
+/**
+ * The lanes from lane [from] on along [route], up to the last street of it that is loaded without a gap before it.
+ * Empty where [from] is not on the route.
+ */
+func lanesAlong(net: RoadNet&, lanes: LaneGraph&, route: MapRoute&, from: Int): Array<Int> {
+    if from < 0 || from >= lanes.lanes.size then return []
+    // Somebody within a node is on the way into the street after it.
+    fin across = streetOfLane(lanes, from).0 < 0 && lanes.lanes[from].next.size > 0
+    fin (row, back) = streetOfLane(lanes, if across then lanes.lanes[from].next[0] else from)
+    if row < 0 || row >= net.segments.size then return []
+    var at = 0
+    while at < route.streets.size && (route.streets[at] != net.segments[row].key || route.backs[at] != back) then at++
+    if at == route.streets.size then return []
+    var open: Array<Bool> = .[lanes.lanes.size]
+    open[from] = true
+    var goals: Array<Int> = []
+    var before = -1
+    for i: Int in at..<route.streets.size {
+        fin here = net.segmentAt.getOrDefault(route.streets[i], -1)
+        if here < 0 || here >= lanes.network.streets.size then break
+        fin ways = if route.backs[i] then lanes.network.streets[here].backward.&
+            else lanes.network.streets[here].forward.&
+        if ways.size == 0 then break
+        if before >= 0 && !openAcross(net, lanes, before, route.backs[i - 1], here, route.backs[i], open) then break
+        goals = ways.clone()
+        for lane in ways then open[lane] = true
+        before = here
+    }
+    return lanes.routeOver(from, goals, open)
+}
+
+/** Opens the lanes that lead from the one street into the other, each driven so; whether their node is loaded. */
+func openAcross(net: RoadNet&, lanes: LaneGraph&, from: Int, fromBack: Bool, to: Int, toBack: Bool,
+    open: Array<Bool>!): Bool {
+    fin node = if fromBack then net.segments[from].startNode else net.segments[from].endNode
+    if node < 0 || node >= lanes.network.nodes.size then return false
+    fin arms = net.nodes[node].arms.&
+    fin there = lanes.network.nodes[node].&
+    var some = false
+    for k: Int in 0..<there.ways.size {
+        fin comes = arms[there.ways[k].from]
+        fin goes = arms[there.ways[k].to]
+        if comes.segment != from || comes.last == fromBack || goes.segment != to || goes.last != toBack then continue
+        some = true
+        if there.laneOf[k] >= 0 then open[there.laneOf[k]] = true
+    }
+    return some
+}

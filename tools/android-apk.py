@@ -64,14 +64,16 @@ for path in sorted((build / "shaders/spirv").rglob("*")):
         assets[path.relative_to(build).as_posix()] = path
 
 # Only bundle known game data. Exclude source trees, build caches and signing keys.
-extensions = set(".azscene .azcol .azmesh .azskin .azanim .azmodel .aztexture .aztex .azmat .azn .azterrain .azheight .azsprite .azmap .azfont .azasset .pgm .png .jpg .jpeg .wav .ogg .mp3 .mod .gltf .glb .obj .ttf .otf".split())
+extensions = set((".azscene .azcol .azmesh .azskin .azanim .azmodel .aztexture .aztex .azmat .azn .azterrain .azheight "
+    ".azland .azlayers .azindex .azcell .azadded .azruntime .azsprite .azmap .azfont .azasset .azon .pgm .png .jpg .jpeg "
+    ".wav .ogg .mp3 .mod .gltf .glb .obj .ttf .otf").split())
 for root, folders, files in os.walk(project):
     folders[:] = sorted(f for f in folders if not f.startswith(".") and f not in ("src", "build", "shaders"))
     for file in sorted(files):
         path = Path(root, file)
         if file.startswith(".") or path.is_symlink() or "\n" in file:
             continue
-        if path.suffix.lower() in extensions or file == "azora.azon":
+        if path.suffix.lower() in extensions:
             assets[path.relative_to(project).as_posix()] = path
 with zipfile.ZipFile(unsigned, "a", compression=zipfile.ZIP_DEFLATED) as apk:
     apk.write(build / "libazora.so", "lib/arm64-v8a/libazora.so")

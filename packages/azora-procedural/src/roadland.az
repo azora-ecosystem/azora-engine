@@ -1,0 +1,222 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * The land of a made world along its streets: as high as they are, and a little lower than their pavement.
+ *
+ * What draws that land may know it at every hundredth metre only. So it is level across the street for as far as that,
+ * and goes over into the hills beyond. Where several streets are near, each counts the more the nearer it is. Between
+ * the places where it is known it may still come out above a street that dips there; a [LandGrid] is cut for them all.
+ */
+module engine.procedural.roadland
+
+import std.math
+import std.traits::Clone
+import engine.math
+import engine.procedural.noise
+import engine.procedural.streets
+import engine.roads.curve
+
+/** The land is that of a street up to the first of these from it, in metres, and what it was from the second on. */
+inline fin roadside: Double = 180.0
+inline fin hillside: Double = 420.0
+
+/** So long are the straight pieces that a street is taken for here, in metres. */
+inline fin landPiece: Double = 60.0
+
+/** Which pieces of street are near a place: those of square k are [items] from [first] k to [first] k + 1. */
+pack RoadLand derives Clone {
+    var left: Double = 0.0
+    var top: Double = 0.0
+    var columns: Int = 0
+    var rows: Int = 0
+    var first: Array<Int> = []
+    var items: Array<Int> = []
+    /** The ends of every piece, and how high the land is there. */
+    var starts: Array<PlanPoint> = []
+    var ends: Array<PlanPoint> = []
+    var startHeights: Array<Double> = []
+    var endHeights: Array<Double> = []
+}
+
+/** What [levelled] needs of the streets of [plan]. */
+func roadLandOf(plan: StreetPlan&): RoadLand {
+    var land: RoadLand = .()
+    for link in plan.links {
+        fin curve = plan.curveOf(link)
+        fin length = measured(curve).length
+        fin low = plan.nodes[link.start].place.y
+        fin high = plan.nodes[link.end].place.y
+        fin pieces = max((length / landPiece + 0.5) as Int, 1)
+        for i: Int in 0..<pieces {
+            fin part = (i as Double) / (pieces as Double)
+            fin next = ((i + 1) as Double) / (pieces as Double)
+            land.starts.add(curve.pointAt(part))
+            land.ends.add(curve.pointAt(next))
+            land.startHeights.add(low + (high - low) * part - streetLift)
+            land.endHeights.add(low + (high - low) * next - streetLift)
+        }
+    }
+    if land.starts.size == 0 then return take land
+    fin (low, high) = boxOf(land.starts)
+    fin (otherLow, otherHigh) = boxOf(land.ends)
+    land.left = min(low.x, otherLow.x) - hillside
+    land.top = min(low.z, otherLow.z) - hillside
+    land.columns = ((max(high.x, otherHigh.x) + hillside - land.left) / hillside) as Int + 1
+    land.rows = ((max(high.z, otherHigh.z) + hillside - land.top) / hillside) as Int + 1
+    // Counted first, and then put in their places.
+    land.first = .[land.columns * land.rows + 1]
+    for i: Int in 0..<land.starts.size then for square in land.squaresOf(i) then land.first[square + 1] += 1
+    for k: Int in 1..<land.first.size then land.first[k] += land.first[k - 1]
+    land.items = .[land.first[land.first.size - 1]]
+    var filled = land.first.clone()
+    for i: Int in 0..<land.starts.size then for square in land.squaresOf(i) {
+        land.items[filled[square]] = i
+        filled[square] += 1
+    }
+    return take land
+}
+
+impl StreetPlan {
+    /** The line of [link], which is straight if it has no handles. */
+    func &.curveOf(link: StreetLink&): RoadCurve {
+        fin start = self.placeOf(link.start)
+        fin end = self.placeOf(link.end)
+        fin third = end.minus(start).scaled(1.0 / 3.0)
+        fin first = if link.startHandle.length > 0.0 then link.startHandle else third
+        fin second = if link.endHandle.length > 0.0 then link.endHandle else third.scaled(-1.0)
+        return .(start, start.plus(first), end.plus(second), end)
+    }
+}
+
+impl RoadLand {
+    /** The squares within [hillside] of piece [i]. */
+    func &.squaresOf(i: Int): Array<Int> {
+        fin a = self.starts[i]
+        fin b = self.ends[i]
+        fin firstColumn = max(((min(a.x, b.x) - self.left) / hillside) as Int - 1, 0)
+        fin lastColumn = min(((max(a.x, b.x) - self.left) / hillside) as Int + 1, self.columns - 1)
+        fin firstRow = max(((min(a.z, b.z) - self.top) / hillside) as Int - 1, 0)
+        fin lastRow = min(((max(a.z, b.z) - self.top) / hillside) as Int + 1, self.rows - 1)
+        var squares: Array<Int> = []
+        for row: Int in firstRow..lastRow then for column: Int in firstColumn..lastColumn
+            then squares.add(row * self.columns + column)
+        return take squares
+    }
+
+    /** The height at ([x], [z]) of land that is [height] high there without the roads. */
+    func &.levelled(height: Double, x: Double, z: Double): Double {
+        if x <= self.left || z <= self.top then return height
+        fin column = ((x - self.left) / hillside) as Int
+        fin row = ((z - self.top) / hillside) as Int
+        if column >= self.columns || row >= self.rows then return height
+        fin square = row * self.columns + column
+        var nearest = hillside
+        var heights: Double = 0.0
+        var weights: Double = 0.0
+        for k: Int in self.first[square]..<self.first[square + 1] {
+            fin i = self.items[k]
+            fin wayX = self.ends[i].x - self.starts[i].x
+            fin wayZ = self.ends[i].z - self.starts[i].z
+            fin fromX = x - self.starts[i].x
+            fin fromZ = z - self.starts[i].z
+            fin part = clamp((fromX * wayX + fromZ * wayZ) / max(wayX * wayX + wayZ * wayZ, 0.0001), 0.0, 1.0)
+            fin offX = fromX - wayX * part
+            fin offZ = fromZ - wayZ * part
+            fin away = sqrt(offX * offX + offZ * offZ)
+            if away >= hillside then continue
+            nearest = min(nearest, away)
+            fin weight = 1.0 / ((away + 1.0) * (away + 1.0) * (away + 1.0) * (away + 1.0))
+            heights += (self.startHeights[i] + (self.endHeights[i] - self.startHeights[i]) * part) * weight
+            weights += weight
+        }
+        if weights == 0.0 then return height
+        return height + (heights / weights - height) * (1.0 - smoothRange(roadside, hillside, nearest))
+    }
+}
+
+/** Land that is known at places [step] metres apart, from ([left], [top]) on, and goes in triangles between them. */
+pack LandGrid derives Clone {
+    var left: Double = 0.0
+    var top: Double = 0.0
+    var step: Double = 1.0
+    var columns: Int = 0
+    var rows: Int = 0
+    var heights: Array<Double> = []
+}
+
+impl LandGrid {
+    /** Lowers what is around [at] until it is no higher than [most] there. */
+    func !.keepBelow(at: PlanPoint, most: Double) {
+        fin x = (at.x - self.left) / self.step
+        fin z = (at.z - self.top) / self.step
+        if x < 0.0 || z < 0.0 || x >= ((self.columns - 1) as Double) || z >= ((self.rows - 1) as Double) then return
+        fin column = x as Int
+        fin row = z as Int
+        fin right = x - (column as Double)
+        fin down = z - (row as Double)
+        fin first = row * self.columns + column
+        fin below = first + self.columns
+        // A square is drawn as two triangles, and whoever draws it chooses which.
+        if right + down < 1.0 then self.lower(first, first + 1, below, right, down, most)
+        else self.lower(below + 1, below, first + 1, 1.0 - right, 1.0 - down, most)
+        if right > down then self.lower(first + 1, first, below + 1, 1.0 - right, down, most)
+        else self.lower(below, below + 1, first, right, 1.0 - down, most)
+    }
+
+    /**
+     * Lowers three corners for the place that is [toSecond] of the way from corner [a] to [b] and [toThird] of it to
+     * [c], the more the nearer they are.
+     */
+    func !.lower(a: Int, b: Int, c: Int, toSecond: Double, toThird: Double, most: Double) {
+        fin own = 1.0 - toSecond - toThird
+        fin over = self.heights[a] * own + self.heights[b] * toSecond + self.heights[c] * toThird - most
+        if over <= 0.0 then return
+        fin each = over / (own * own + toSecond * toSecond + toThird * toThird)
+        self.heights[a] -= each * own
+        self.heights[b] -= each * toSecond
+        self.heights[c] -= each * toThird
+    }
+}
+
+test "the land goes with the street, and is what it was away from it" {
+    var plan: StreetPlan = .()
+    fin first = plan.add(StreetNode("a", .(0.0, 10.0, 0.0)))
+    fin second = plan.add(StreetNode("b", .(300.0, 25.0, 0.0)))
+    plan.link("ab", first, second, countryRoad)
+    fin land = roadLandOf(plan)
+    assert absValue(land.levelled(50.0, 150.0, 0.0) - (17.5 - streetLift)) < 0.05 panic "under it"
+    assert absValue(land.levelled(50.0, 150.0, 100.0) - (17.5 - streetLift)) < 0.5 panic "level beside it"
+    fin between = land.levelled(50.0, 150.0, 300.0)
+    assert between > 19.0 && between < 49.0 panic "${between} m, on the way up into the hills"
+    assert land.levelled(50.0, 150.0, 500.0) == 50.0 && land.levelled(50.0, 9000.0, 0.0) == 50.0 panic "far away"
+    assert RoadLand().levelled(50.0, 0.0, 0.0) == 50.0 panic "without streets"
+}
+
+test "a grid of heights is lowered until it is below a place, and no more than that" {
+    var land: LandGrid = .(0.0, 0.0, 100.0, 3, 3)
+    for i: Int in 0..<9 then land.heights.add(10.0 + ((i * 7) % 5) as Double)
+    fin before = land.heights.clone()
+    land.keepBelow(.(130.0, 40.0), 9.0)
+    // By either of the two triangles that the place may be in.
+    fin first = land.heights[1] * 0.3 + land.heights[2] * 0.3 + land.heights[4] * 0.4
+    fin second = land.heights[1] * 0.6 + land.heights[4] * 0.1 + land.heights[5] * 0.3
+    assert first < 9.0001 && second < 9.0001 && max(first, second) > 8.9 panic "${first} m and ${second} m"
+    assert land.heights[8] == before[8] && land.heights[0] == before[0] panic "far from there it is as it was"
+    fin once = land.heights.clone()
+    land.keepBelow(.(130.0, 40.0), 9.5)
+    assert land.heights == once panic "it was low enough"
+}

@@ -1,0 +1,814 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * A surface over an outline with holes: triangles that use every point of the outline, and points of its own between.
+ *
+ * It is a Delaunay triangulation that keeps to the outline. Every place is put in one after the other, and an edge is
+ * turned wherever that gives rounder triangles; then the edges of the outline are made to be there, and what lies
+ * outside of them goes. Heights inside are evened out between those of the outline: each is the mean of those around
+ * it, weighed so that a slope stays a slope. So nothing inside is lower than all that is around it.
+ */
+module engine.roads.fill
+
+import std.math
+import std.traits::{Copy, Clone}
+import engine.math
+import engine.roads.curve
+
+/** Two places nearer than this are one, in metres. */
+inline fin samePoint: Double = 0.000001
+
+/** How often heights are evened out, and how far each step goes. */
+inline fin evenRounds: Int = 80
+inline fin evenPace: Double = 1.5
+
+/** A surface: places in the plan with their heights, and three of them for each triangle, with the clock. */
+pack FilledPlan derives Clone {
+    var places: Array<PlanPoint> = []
+    var heights: Array<Double> = []
+    var corners: Array<Int> = []
+    /** The first so many places are those of the outline and the holes, in the order they were given. */
+    var given: Int = 0
+    /** Whether all of the outline could be kept; else it runs over itself, and there is nothing. */
+    var whole: Bool = false
+}
+
+/** What is known while places are put in. Side k of a triangle goes from its corner k to the next one. */
+pack Filling {
+    var places: Array<PlanPoint> = []
+    var corners: Array<Int> = []
+    /** The triangle beyond each side, or -1, and whether the side is a part of the outline. */
+    var beyond: Array<Int> = []
+    var fixed: Array<Bool> = []
+    /** A triangle at each place. */
+    var at: Array<Int> = []
+    var last: Int = 0
+    /** Sides that may have to be turned. */
+    var doubts: Array<Int> = []
+}
+
+/** Twice the area of a triangle; above zero if its corners go with the clock, seen from above. */
+func turnOf(a: PlanPoint, b: PlanPoint, c: PlanPoint): Double =
+    (b.x - a.x) * (c.z - a.z) - (b.z - a.z) * (c.x - a.x)
+
+/** Whether [d] is within the circle through three that go with the clock. */
+func withinCircle(a: PlanPoint, b: PlanPoint, c: PlanPoint, d: PlanPoint): Bool {
+    fin ax = a.x - d.x
+    fin az = a.z - d.z
+    fin bx = b.x - d.x
+    fin bz = b.z - d.z
+    fin cx = c.x - d.x
+    fin cz = c.z - d.z
+    fin det = (ax * ax + az * az) * (bx * cz - cx * bz) - (bx * bx + bz * bz) * (ax * cz - cx * az) +
+        (cx * cx + cz * cz) * (ax * bz - bx * az)
+    return det > 0.000000001
+}
+
+/** The side after [side] of the same triangle, and the one before. */
+func nextSide(side: Int): Int = if side % 3 == 2 then side - 2 else side + 1
+func sideBefore(side: Int): Int = if side % 3 == 0 then side + 2 else side - 1
+
+impl Filling {
+    func &.from(side: Int): PlanPoint = self.places[self.corners[side]]
+
+    /** The side of the triangle beyond [side] that is the same edge; -1 for none. */
+    func &.other(side: Int): Int {
+        fin there = self.beyond[side]
+        if there < 0 then return -1
+        fin a = self.corners[side]
+        for k: Int in 0..2 then if self.corners[nextSide(there * 3 + k)] == a &&
+            self.corners[there * 3 + k] == self.corners[nextSide(side)] then return there * 3 + k
+        return -1
+    }
+
+    func !.triangle(a: Int, b: Int, c: Int): Int {
+        fin made = self.corners.size / 3
+        for corner in [a, b, c] {
+            self.corners.add(corner)
+            self.beyond.add(-1)
+            self.fixed.add(false)
+        }
+        return made
+    }
+
+    /** Has triangle [there] know that [me] is beyond the side it had to [was]. */
+    func !.meet(there: Int, was: Int, me: Int) {
+        if there < 0 then return
+        for k: Int in 0..2 then if self.beyond[there * 3 + k] == was {
+            self.beyond[there * 3 + k] = me
+            return
+        }
+    }
+
+    /** The triangle that [p] is in, from [last] on straight there. */
+    func &.find(p: PlanPoint): Int {
+        var here = self.last
+        for step: Int in 0..<self.corners.size + 3 {
+            var goes = -1
+            for turn: Int in 0..2 {
+                // Another side first each time, so that it cannot go round for ever.
+                fin side = here * 3 + (turn + step) % 3
+                if turnOf(self.from(side), self.from(nextSide(side)), p) < 0.0 && self.beyond[side] >= 0 {
+                    goes = self.beyond[side]
+                    break
+                }
+            }
+            if goes < 0 then return here
+            here = goes
+        }
+        return here
+    }
+
+    /** Puts [p] in; its number, or that of the place that is there already. */
+    func !.put(p: PlanPoint): Int {
+        fin t = self.find(p)
+        self.last = t
+        for k: Int in 0..2 then if self.from(t * 3 + k).distanceTo(p) < samePoint then return self.corners[t * 3 + k]
+        fin number = self.places.size
+        self.places.add(p)
+        fin a = self.corners[t * 3]
+        fin b = self.corners[t * 3 + 1]
+        fin c = self.corners[t * 3 + 2]
+        fin overB = self.beyond[t * 3 + 1]
+        fin overC = self.beyond[t * 3 + 2]
+        fin fixedB = self.fixed[t * 3 + 1]
+        fin fixedC = self.fixed[t * 3 + 2]
+        fin second = self.triangle(b, c, number)
+        fin third = self.triangle(c, a, number)
+        self.corners[t * 3 + 2] = number
+        self.beyond[t * 3 + 1] = second
+        self.beyond[t * 3 + 2] = third
+        self.fixed[t * 3 + 1] = false
+        self.fixed[t * 3 + 2] = false
+        self.beyond[second * 3] = overB
+        self.beyond[second * 3 + 1] = third
+        self.beyond[second * 3 + 2] = t
+        self.fixed[second * 3] = fixedB
+        self.beyond[third * 3] = overC
+        self.beyond[third * 3 + 1] = t
+        self.beyond[third * 3 + 2] = second
+        self.fixed[third * 3] = fixedC
+        self.meet(overB, t, second)
+        self.meet(overC, t, third)
+        self.at.add(t)
+        self.at[a] = t
+        self.at[b] = t
+        self.at[c] = second
+        self.doubts.add(t * 3)
+        self.doubts.add(second * 3)
+        self.doubts.add(third * 3)
+        self.settle()
+        return number
+    }
+
+    /** Turns every side in doubt whose two triangles are rounder the other way. */
+    func !.settle() {
+        var rounds = 0
+        while self.doubts.size > 0 && rounds < 100000 {
+            rounds++
+            fin side = self.doubts.removeAt(self.doubts.size - 1)
+            if self.fixed[side] then continue
+            fin other = self.other(side)
+            if other < 0 then continue
+            fin a = self.from(side)
+            fin b = self.from(nextSide(side))
+            fin p = self.from(sideBefore(side))
+            fin d = self.from(sideBefore(other))
+            fin flat = turnOf(a, b, p) < 0.000000001
+            if !flat && !withinCircle(a, b, p, d) then continue
+            if turnOf(p, a, d) <= 0.0 || turnOf(d, b, p) <= 0.0 then continue
+            self.turn(side)
+            // The two sides beyond, seen from the place that was put in.
+            fin t = side / 3
+            fin u = other / 3
+            self.doubts.add(t * 3 + 1)
+            self.doubts.add(u * 3)
+        }
+        self.doubts.clear()
+    }
+
+    /**
+     * Turns the edge at [side] between two triangles: from (a b p) and (b a d) to (p a d) and (d b p), in their places.
+     */
+    func !.turn(side: Int) {
+        fin other = self.other(side)
+        fin t = side / 3
+        fin u = other / 3
+        fin a = self.corners[side]
+        fin b = self.corners[nextSide(side)]
+        fin p = self.corners[sideBefore(side)]
+        fin d = self.corners[sideBefore(other)]
+        fin overBP = self.beyond[nextSide(side)]
+        fin overPA = self.beyond[sideBefore(side)]
+        fin overAD = self.beyond[nextSide(other)]
+        fin overDB = self.beyond[sideBefore(other)]
+        fin fixedBP = self.fixed[nextSide(side)]
+        fin fixedPA = self.fixed[sideBefore(side)]
+        fin fixedAD = self.fixed[nextSide(other)]
+        fin fixedDB = self.fixed[sideBefore(other)]
+        self.write(t, [p, a, d], [overPA, overAD, u], [fixedPA, fixedAD, false])
+        self.write(u, [d, b, p], [overDB, overBP, t], [fixedDB, fixedBP, false])
+        self.meet(overAD, u, t)
+        self.meet(overBP, t, u)
+        self.at[p] = t
+        self.at[a] = t
+        self.at[d] = u
+        self.at[b] = u
+    }
+
+    func !.write(t: Int, corners: Array<Int>, beyond: Array<Int>, fixed: Array<Bool>) {
+        for k: Int in 0..2 {
+            self.corners[t * 3 + k] = corners[k]
+            self.beyond[t * 3 + k] = beyond[k]
+            self.fixed[t * 3 + k] = fixed[k]
+        }
+    }
+
+    /** The side that goes from place [a] to place [b], or -1. */
+    func &.sideFrom(a: Int, b: Int): Int {
+        fin first = self.at[a]
+        var t = first
+        for guard: Int in 0..<self.corners.size {
+            var side = t * 3
+            while side < t * 3 + 3 && self.corners[side] != a then side++
+            if side == t * 3 + 3 then return -1
+            if self.corners[nextSide(side)] == b then return side
+            t = self.beyond[sideBefore(side)]
+            if t < 0 || t == first then return -1
+        }
+        return -1
+    }
+
+    /** Has the edge from place [a] to place [b] be there, and stay; whether it can be. */
+    func !.fix(a: Int, b: Int): Bool {
+        if a == b then return true
+        fin from = self.places[a]
+        fin to = self.places[b]
+        var crossed: Array<Int> = []
+        fin on = self.crossedBy(a, b, crossed)
+        // It runs right through another place: then it is two.
+        if on >= 0 then return self.fix(a, on) && self.fix(on, b)
+        var at = 0
+        while at < crossed.size {
+            if at > 4000 then return false
+            fin p = crossed[at]
+            fin q = crossed[at + 1]
+            at += 2
+            fin side = self.sideFrom(p, q)
+            fin other = if side < 0 then -1 else self.other(side)
+            if other < 0 || self.fixed[side] then return false
+            fin near = self.corners[sideBefore(side)]
+            fin far = self.corners[sideBefore(other)]
+            // Only where the two are a quadrangle without a dent.
+            if turnOf(self.places[near], self.places[p], self.places[far]) <= 0.000000000001 ||
+                turnOf(self.places[far], self.places[q], self.places[near]) <= 0.000000000001 {
+                crossed.add(p)
+                crossed.add(q)
+                continue
+            }
+            self.turn(side)
+            if near == a || near == b || far == a || far == b then continue
+            if (turnOf(from, to, self.places[near]) > 0.0) == (turnOf(from, to, self.places[far]) > 0.0) then continue
+            crossed.add(near)
+            crossed.add(far)
+        }
+        fin side = self.sideFrom(a, b)
+        if side < 0 then return false
+        self.fixed[side] = true
+        fin other = self.other(side)
+        if other >= 0 then self.fixed[other] = true
+        return true
+    }
+
+    /** The edges that lie across the way from [a] to [b], two places each; or the place that the way runs through. */
+    func &.crossedBy(a: Int, b: Int, crossed: Array<Int>!): Int {
+        fin from = self.places[a]
+        fin to = self.places[b]
+        var side = -1
+        fin first = self.at[a]
+        var t = first
+        for guard: Int in 0..<self.corners.size {
+            var k = t * 3
+            while k < t * 3 + 3 && self.corners[k] != a then k++
+            if k == t * 3 + 3 then return -1
+            fin p = self.corners[nextSide(k)]
+            fin q = self.corners[sideBefore(k)]
+            if p == b || q == b then return -1
+            fin beforeIt = turnOf(from, to, self.places[p])
+            if absValue(beforeIt) < 0.000000001 && self.places[p].minus(from).dot(to.minus(from)) > 0.0 then return p
+            if beforeIt < 0.0 && turnOf(from, to, self.places[q]) > 0.0 {
+                side = nextSide(k)
+                break
+            }
+            t = self.beyond[sideBefore(k)]
+            if t < 0 || t == first then break
+        }
+        for guard: Int in 0..<self.corners.size {
+            if side < 0 then return -1
+            crossed.add(self.corners[side])
+            crossed.add(self.corners[nextSide(side)])
+            fin other = self.other(side)
+            if other < 0 then return -1
+            fin far = self.corners[sideBefore(other)]
+            if far == b then return -1
+            fin turn = turnOf(from, to, self.places[far])
+            if absValue(turn) < 0.000000001 {
+                crossed.clear()
+                return far
+            }
+            // Into the next triangle: over the side of it that the way crosses.
+            side = if turn > 0.0 then nextSide(other) else sideBefore(other)
+        }
+        return -1
+    }
+
+    /** How often the outline lies between each triangle and the open: odd within it, even outside and in a hole. */
+    func &.depths(): Array<Int> {
+        fin count = self.corners.size / 3
+        var depth: Array<Int> = []
+        for t: Int in 0..<count then depth.add(-1)
+        // The first places are the corners of the triangle around everything.
+        var level = 0
+        var now: Array<Int> = [self.at[0]]
+        while now.size > 0 {
+            var next: Array<Int> = []
+            var at = 0
+            while at < now.size {
+                fin t = now[at]
+                at++
+                if depth[t] >= 0 then continue
+                depth[t] = level
+                for side: Int in t * 3..t * 3 + 2 {
+                    fin there = self.beyond[side]
+                    if there < 0 || depth[there] >= 0 then continue
+                    if self.fixed[side] then next.add(there) else now.add(there)
+                }
+            }
+            now = take next
+            level++
+        }
+        return take depth
+    }
+}
+
+/** How far [p] is from the way between [a] and [b]. */
+func awayFrom(p: PlanPoint, a: PlanPoint, b: PlanPoint): Double {
+    fin way = b.minus(a)
+    fin long = way.dot(way)
+    fin part = if long < 0.000000000001 then 0.0 else clamp(p.minus(a).dot(way) / long, 0.0, 1.0)
+    return p.distanceTo(a.plus(way, part))
+}
+
+/**
+ * Fills what lies within [outlines]: the first one goes around everything, the others around holes. Each names its
+ * places by where it begins in [places] and where the next one does. Places of its own lie about [spacing] apart.
+ */
+func fillPlan(places: Array<PlanPoint>&, outlines: Array<Int>&, spacing: Double): FilledPlan {
+    var plan: FilledPlan = .(given: places.size)
+    if places.size < 3 then return take plan
+    var low = places[0]
+    var high = places[0]
+    for p in places {
+        low = .(min(low.x, p.x), min(low.z, p.z))
+        high = .(max(high.x, p.x), max(high.z, p.z))
+    }
+    fin wide = max(max(high.x - low.x, high.z - low.z), 1.0) * 20.0
+    fin middle = low.plus(high).scaled(0.5)
+    var work: Filling = .([.(middle.x - wide, middle.z - wide), .(middle.x + wide, middle.z - wide),
+        .(middle.x, middle.z + wide)])
+    work.triangle(0, 1, 2)
+    work.at = [0, 0, 0]
+    var numbers: Array<Int> = []
+    for p in places then numbers.add(work.put(p))
+    for k: Int in 0..<outlines.size {
+        fin first = outlines[k]
+        fin end = if k + 1 < outlines.size then outlines[k + 1] else places.size
+        for i: Int in first..<end
+            then if !work.fix(numbers[i], numbers[if i + 1 == end then first else i + 1]) then return take plan
+    }
+    var depth = work.depths()
+    // Places of its own, in rows, wherever there is room for one.
+    fin row = spacing * 0.866
+    fin rows = ceil((high.z - low.z) / row) as Int
+    fin columns = ceil((high.x - low.x) / spacing) as Int
+    fin outlined = work.corners.size / 3
+    var inner: Array<PlanPoint> = []
+    for r: Int in 1..<max(rows, 1) then for c: Int in 0..columns {
+        fin p: PlanPoint = .(low.x + ((c as Double) + (if r % 2 == 0 then 0.5 else 0.0)) * spacing,
+            low.z + (r as Double) * row)
+        fin t = work.find(p)
+        work.last = t
+        if depth[t] % 2 != 1 then continue
+        var room = true
+        for k: Int in 0..<outlines.size {
+            fin first = outlines[k]
+            fin end = if k + 1 < outlines.size then outlines[k + 1] else places.size
+            for i: Int in first..<end then if room &&
+                awayFrom(p, places[i], places[if i + 1 == end then first else i + 1]) < spacing * 0.6 then room = false
+        }
+        if room then inner.add(p)
+    }
+    assert outlined == work.corners.size / 3 panic "nothing was put in yet"
+    for p in inner then work.put(p)
+    depth = work.depths()
+    // The places in the order they were given: one that was given twice is there twice, and has no triangle once.
+    var named: Array<Int> = []
+    for i: Int in 0..<work.places.size then named.add(-1)
+    for i: Int in 0..<places.size {
+        plan.places.add(places[i])
+        if named[numbers[i]] < 0 then named[numbers[i]] = i
+    }
+    for i: Int in 3..<work.places.size then if named[i] < 0 {
+        named[i] = plan.places.size
+        plan.places.add(work.places[i])
+    }
+    for t: Int in 0..<work.corners.size / 3
+        then if depth[t] % 2 == 1 then for k: Int in 0..2 then plan.corners.add(named[work.corners[t * 3 + k]])
+    plan.whole = true
+    return take plan
+}
+
+/** Lines through a place that ask the outline around it how high it is. */
+inline fin askingLines: Int = 8
+
+/** A circle within an outline, whose edge is 0 high; none without a radius. */
+pack HeightRound derives (Copy, Clone) {
+    var middle: PlanPoint = .()
+    var radius: Double = 0.0
+}
+
+/** A line within an outline that is [start] high at one end and [end] at the other. */
+pack HeightWall derives (Copy, Clone) {
+    var from: PlanPoint
+    var to: PlanPoint
+    var start: Double = 0.0
+    var end: Double = 0.0
+}
+
+/**
+ * About how high [FilledPlan.raise] makes the place [at] inside [outline], which has [heights], for its [bow], without
+ * a triangulation: to the last digit in a circle, and nearly so in what is not one. [otherwise] where it is outside.
+ * Whoever stands within is asked as well: [round] stands for a circle at whose edge it is 0 high, and further in too,
+ * and [walls] for what is narrow.
+ */
+func heightInside(outline: Array<PlanPoint>&, heights: Array<Double>&, at: PlanPoint, bow: Double,
+    otherwise: Double, round: HeightRound = HeightRound(), walls: Array<HeightWall>& = []): Double {
+    fin count = outline.size
+    if count < 3 then return otherwise
+    if round.radius > 0.0 && at.distanceTo(round.middle) <= round.radius then return 0.0
+    // The mean of what every line says: straight on between the heights where it meets the outline.
+    var height: Double = 0.0
+    // Of an ellipse the bow is one over the sum, for two lines at a right angle, of one over how far it is to the edge
+    // the one way, times how far it is the other way. Any two such lines say the same there, and between two straight
+    // edges. Where streets open into each other, lines that lead out through the openings do not find how narrow it is:
+    // the two that find the least room tell.
+    var narrow: Double = 0.0
+    var square: Double = 0.0
+    // In numbers, and not in places: this is asked for many places of every lane.
+    fin angle: Double = 3.141592653589793 / (askingLines as Double)
+    fin turnX: Double = cos(angle)
+    fin turnZ: Double = sin(angle)
+    var wayX: Double = 1.0
+    var wayZ: Double = 0.0
+    for line: Int in 0..<askingLines {
+        // Each line that is not even is at a right angle to the one before it, and the next one a step from that.
+        if line > 0 {
+            fin wasX = wayX
+            fin wasZ = wayZ
+            wayX = if line % 2 == 1 then -wasZ else wasZ * turnX + wasX * turnZ
+            wayZ = if line % 2 == 1 then wasX else wasZ * turnZ - wasX * turnX
+        }
+        var ahead: Double = 1.0e30
+        var behind: Double = 1.0e30
+        var first: Double = 0.0
+        var last: Double = 0.0
+        var crossings = 0
+        var beforeX = outline[count - 1].x - at.x
+        var beforeZ = outline[count - 1].z - at.z
+        var side = wayX * beforeZ - wayZ * beforeX
+        for i: Int in 0..<count {
+            fin nextX = outline[i].x - at.x
+            fin nextZ = outline[i].z - at.z
+            fin other = wayX * nextZ - wayZ * nextX
+            fin part = side / (side - other)
+            fin met = (side <= 0.0) != (other <= 0.0)
+            fin along = wayX * (beforeX + (nextX - beforeX) * part) + wayZ * (beforeZ + (nextZ - beforeZ) * part)
+            beforeX = nextX
+            beforeZ = nextZ
+            side = other
+            if !met then continue
+            fin low = heights[if i == 0 then count - 1 else i - 1]
+            fin there = low + (heights[i] - low) * part
+            if along >= 0.0 {
+                crossings++
+                if along < ahead {
+                    ahead = along
+                    last = there
+                }
+            } else if -along < behind {
+                behind = -along
+                first = there
+            }
+        }
+        if crossings % 2 == 0 || behind > 1.0e29 then return otherwise
+        if round.radius > 0.0 {
+            fin along = wayX * (round.middle.x - at.x) + wayZ * (round.middle.z - at.z)
+            fin beside = wayX * (round.middle.z - at.z) - wayZ * (round.middle.x - at.x)
+            fin half = sqrt(max(round.radius * round.radius - beside * beside, 0.0))
+            if half > 0.0 && along > half && along - half < ahead {
+                ahead = along - half
+                last = 0.0
+            }
+            if half > 0.0 && -along > half && -along - half < behind {
+                behind = -along - half
+                first = 0.0
+            }
+        }
+        for wall in walls {
+            fin near = wayX * (wall.from.z - at.z) - wayZ * (wall.from.x - at.x)
+            fin far = wayX * (wall.to.z - at.z) - wayZ * (wall.to.x - at.x)
+            if (near <= 0.0) == (far <= 0.0) then continue
+            fin part = near / (near - far)
+            fin along = wayX * (wall.from.x + (wall.to.x - wall.from.x) * part - at.x) +
+                wayZ * (wall.from.z + (wall.to.z - wall.from.z) * part - at.z)
+            fin there = wall.start + (wall.end - wall.start) * part
+            if along >= 0.0 && along < ahead {
+                ahead = along
+                last = there
+            }
+            if along < 0.0 && -along < behind {
+                behind = -along
+                first = there
+            }
+        }
+        height += (first * ahead + last * behind) / max(ahead + behind, samePoint)
+        square = (if line % 2 == 0 then 0.0 else square) + 1.0 / max(ahead * behind, samePoint)
+        narrow = max(narrow, square)
+    }
+    return height / (askingLines as Double) + bow / narrow
+}
+
+impl FilledPlan {
+    /**
+     * Raises the places it was given to [heights], and evens out all others between them. With a [bow] the middle is
+     * higher than that, as a street is: it leans outwards by so much more for each metre.
+     */
+    func !.raise(heights: Array<Double>&, bow: Double = 0.0) {
+        self.heights = heights.clone()
+        fin count = self.places.size
+        var sum: Double = 0.0
+        for height in heights then sum += height
+        for i: Int in self.given..<count then self.heights.add(sum / (heights.size as Double))
+        if self.given == count then return
+        // Who is around whom, and how much they count: with these weights a slope stays a slope.
+        var first: Array<Int> = .[count + 1]
+        for corner in self.corners then first[corner + 1] += 2
+        for i: Int in 0..<count then first[i + 1] += first[i]
+        var filed = first.clone()
+        var near: Array<Int> = .[first[count]]
+        var weigh: Array<Double> = .[first[count]]
+        for t: Int in 0..<self.corners.size / 3 then for k: Int in 0..2 {
+            fin a = self.corners[t * 3 + k]
+            fin b = self.corners[t * 3 + (k + 1) % 3]
+            fin c = self.corners[t * 3 + (k + 2) % 3]
+            fin ab = self.places[b].minus(self.places[a])
+            fin ac = self.places[c].minus(self.places[a])
+            // The tangent of half the angle at a.
+            fin half = ab.cross(ac) / max(ab.length * ac.length + ab.dot(ac), 0.000000001)
+            near[filed[a]] = b
+            weigh[filed[a]] = half / max(ab.length, samePoint)
+            near[filed[a] + 1] = c
+            weigh[filed[a] + 1] = half / max(ac.length, samePoint)
+            filed[a] += 2
+        }
+        // How much higher than those around it a place is on something that bows so.
+        var above: Array<Double> = .[count]
+        for i: Int in self.given..<count {
+            var weights: Double = 0.0
+            var squares: Double = 0.0
+            for k: Int in first[i]..<first[i + 1] {
+                fin away = self.places[near[k]].distanceTo(self.places[i])
+                weights += weigh[k]
+                squares += weigh[k] * away * away
+            }
+            if weights > 0.0 then above[i] = bow * 0.5 * squares / weights
+        }
+        for round: Int in 0..<evenRounds then for i: Int in self.given..<count {
+            var weights: Double = 0.0
+            var wanted: Double = 0.0
+            for k: Int in first[i]..<first[i + 1] {
+                weights += weigh[k]
+                wanted += weigh[k] * self.heights[near[k]]
+            }
+            // Over-relaxed but for the last rounds, so that no height is beyond those around it in the end.
+            fin pace: Double = if round > evenRounds - 12 then 1.0 else evenPace
+            if weights > 0.0 then self.heights[i] += (wanted / weights + above[i] - self.heights[i]) * pace
+        }
+    }
+
+    /** The way out of the surface at each place, up: the mean over the triangles there, by their size. */
+    func &.normals(): Array<Vec3> {
+        var normals: Array<Vec3> = []
+        for i: Int in 0..<self.places.size then normals.add(.(0.0, 0.0, 0.0))
+        for t: Int in 0..<self.corners.size / 3 {
+            fin a = self.corners[t * 3]
+            fin b = self.corners[t * 3 + 1]
+            fin c = self.corners[t * 3 + 2]
+            fin u: Vec3 = .(self.places[b].x - self.places[a].x, self.heights[b] - self.heights[a],
+                self.places[b].z - self.places[a].z)
+            fin v: Vec3 = .(self.places[c].x - self.places[a].x, self.heights[c] - self.heights[a],
+                self.places[c].z - self.places[a].z)
+            fin n = v.cross(u)
+            for corner in [a, b, c] then normals[corner] = normals[corner] + n
+        }
+        for i: Int in 0..<normals.size {
+            fin long = normals[i].length
+            normals[i] = if long < 0.000000000001 then .(0.0, 1.0, 0.0) else normals[i] * (1.0 / long)
+        }
+        return take normals
+    }
+
+    /** How much of the plan it covers. */
+    prop &.area: Double {
+        var sum: Double = 0.0
+        for t: Int in 0..<self.corners.size / 3 then sum += turnOf(self.places[self.corners[t * 3]],
+            self.places[self.corners[t * 3 + 1]], self.places[self.corners[t * 3 + 2]]) * 0.5
+        return sum
+    }
+}
+
+/** The area within an outline, above zero if it goes with the clock. */
+func outlineArea(outline: Array<PlanPoint>&): Double {
+    var sum: Double = 0.0
+    for i: Int in 0..<outline.size then sum += outline[i].cross(outline[(i + 1) % outline.size]) * 0.5
+    return sum
+}
+
+test scope {
+    /** Place [i] of [count] on a circle around the middle of the plan. */
+    func testAround(radius: Double, i: Int, count: Int): PlanPoint {
+        fin turn: Double = (i as Double) * 6.283185307179586 / (count as Double)
+        return .(radius * cos(turn), radius * sin(turn))
+    }
+
+    /** That every side of a triangle has another one beyond it, or is a part of the outline. */
+    func testClosed(plan: FilledPlan&, outlines: Array<Int>&) {
+        for t: Int in 0..<plan.corners.size / 3 {
+            assert turnOf(plan.places[plan.corners[t * 3]], plan.places[plan.corners[t * 3 + 1]],
+                plan.places[plan.corners[t * 3 + 2]]) > 0.0 panic "triangle ${t} is turned over"
+            for k: Int in 0..2 {
+                fin a = plan.corners[t * 3 + k]
+                fin b = plan.corners[t * 3 + (k + 1) % 3]
+                var found = false
+                for u: Int in 0..<plan.corners.size
+                    then if plan.corners[u] == b && plan.corners[if u % 3 == 2 then u - 2 else u + 1] == a
+                    then found = true
+                if found then continue
+                assert a < plan.given && b < plan.given panic "a gap inside, from ${a} to ${b}"
+                for o: Int in 0..<outlines.size {
+                    fin end = if o + 1 < outlines.size then outlines[o + 1] else plan.given
+                    // Around a hole the triangles lie on the other side of its edges.
+                    fin one = if o == 0 then a else b
+                    fin after = if one + 1 == end then outlines[o] else one + 1
+                    if one >= outlines[o] && one < end
+                        then assert after == (if o == 0 then b else a) panic "${a} to ${b} is no edge"
+                }
+            }
+        }
+    }
+}
+
+test "an outline with a hole is filled to its edges, and nothing else is" {
+    var places: Array<PlanPoint> = []
+    // A cross with many places in one line, as the ends of streets have them.
+    fin arm: Array<Double> = [-5.0, 20.0, -2.0, 20.0, 0.0, 20.0, 2.0, 20.0, 5.0, 20.0, 5.0, 5.0]
+    for turn: Int in 0..3 then for i: Int in 0..5 {
+        fin x = arm[(5 - i) * 2]
+        fin z = arm[(5 - i) * 2 + 1]
+        places.add(when turn {
+            0 then .(x, z)
+            1 then .(-z, x)
+            2 then .(-x, -z)
+            else .(z, -x)
+        })
+    }
+    fin around = places.size
+    fin whole = outlineArea(places)
+    for i: Int in 0..<24 then places.add(testAround(3.0, i, 24))
+    fin outlines: Array<Int> = [0, around]
+    var plan = fillPlan(places, outlines, 2.5)
+    assert plan.whole && plan.places.size > places.size + 10 panic "${plan.places.size} places"
+    fin hole = 12.0 * 9.0 * sin(6.283185307179586 / 24.0)
+    assert absValue(plan.area - whole + hole) < 0.000001 panic "${plan.area} of ${whole - hole} square metres"
+    testClosed(plan, outlines)
+    // On a slope all of it is on the slope.
+    var heights: Array<Double> = []
+    for p in places then heights.add(3.0 + p.x * 0.05 - p.z * 0.02)
+    plan.raise(heights)
+    for i: Int in 0..<plan.places.size {
+        fin off = plan.heights[i] - 3.0 - plan.places[i].x * 0.05 + plan.places[i].z * 0.02
+        assert absValue(off) < 0.0005 panic "${off} m off the slope"
+    }
+}
+
+test "outlines of any form are filled, and one that runs over itself is not" {
+    var seed: Long = 7
+    for round: Int in 0..<60 {
+        var places: Array<PlanPoint> = []
+        fin count = 5 + round
+        for i: Int in 0..<count {
+            seed = (seed * 1103515245 + 12345) % 2147483648
+            fin far: Double = 6.0 + (((seed / 65536) % 1000) as Double) * 0.03
+            places.add(testAround(far, i, count))
+        }
+        fin plan = fillPlan(places, [0], 3.0)
+        assert plan.whole panic "${count} places could not be filled"
+        assert absValue(plan.area - outlineArea(places)) < 0.000001 panic
+            "${plan.area}, not ${outlineArea(places)} square metres"
+        testClosed(plan, [0])
+    }
+    assert !fillPlan([.(0.0, 0.0), .(10.0, 10.0), .(10.0, 0.0), .(0.0, 10.0)], [0], 3.0).whole panic "it crosses itself"
+}
+
+test "heights inside are between those around them, and so there is no hollow" {
+    var places: Array<PlanPoint> = []
+    var heights: Array<Double> = []
+    for i: Int in 0..<40 {
+        places.add(testAround(14.0, i, 40))
+        heights.add(0.1 * sin((i as Double) * 0.62831853))
+    }
+    var plan = fillPlan(places, [0], 2.5)
+    plan.raise(heights)
+    for i: Int in plan.given..<plan.places.size {
+        var lower = false
+        for t: Int in 0..<plan.corners.size / 3 then for k: Int in 0..2 then if plan.corners[t * 3 + k] == i
+            then for other: Int in 1..2
+            then if plan.heights[plan.corners[t * 3 + (k + other) % 3]] < plan.heights[i] + 0.000001 then lower = true
+        assert lower panic "water stays at ${plan.places[i].x}, ${plan.places[i].z}"
+    }
+    for n in plan.normals() then assert n.y > 0.9 panic "up"
+}
+
+test "where two streets open into each other it is no higher than they are narrow" {
+    var places: Array<PlanPoint> = []
+    var heights: Array<Double> = []
+    // Eight metres wide and sixty long, across each other; the places of one arm, and the same for the next one.
+    for arm: Int in 0..3 then for i: Int in 0..14 {
+        fin along: Double = 4.0 + 26.0 * (if i < 6 then i as Double / 6.0 else if i > 8 then (14 - i) as Double / 6.0
+            else 1.0)
+        fin aside: Double = if i < 6 then -4.0 else if i > 8 then 4.0 else ((i - 7) as Double) * 4.0
+        // The corner after this arm is the first place of the next.
+        if i == 14 then continue
+        places.add(if arm == 0 then .(along, aside) else if arm == 1 then .(-aside, along)
+            else if arm == 2 then .(-along, -aside) else .(aside, -along))
+        heights.add(0.0)
+    }
+    var plan = fillPlan(places, [0], 1.0)
+    assert plan.whole panic "a cross"
+    plan.raise(heights, 0.002)
+    var most: Double = 0.0
+    for i: Int in plan.given..<plan.places.size {
+        fin off = absValue(plan.heights[i] - heightInside(places, heights, plan.places[i], 0.002, -9.0))
+        most = max(most, off)
+    }
+    assert most < 0.03 panic "${most} m off"
+}
+
+test "how high a place is inside is known without the triangles" {
+    for wide: Int in 1..3 {
+        // Ellipses from round to three times as long as wide, with a rim that goes up and down.
+        var places: Array<PlanPoint> = []
+        var heights: Array<Double> = []
+        for i: Int in 0..<40 {
+            fin on = testAround(8.0, i, 40)
+            places.add(.(on.x * (wide as Double), on.z))
+            heights.add(0.1 * sin((i as Double) * 0.31415927))
+        }
+        var plan = fillPlan(places, [0], 1.5)
+        plan.raise(heights, 0.002)
+        var highest: Double = 0.0
+        for i: Int in plan.given..<plan.places.size {
+            fin off = plan.heights[i] - heightInside(places, heights, plan.places[i], 0.002, -9.0)
+            assert absValue(off) < 0.012 panic "${off} m off at ${plan.places[i].x}, ${plan.places[i].z}, ${wide} wide"
+            highest = max(highest, plan.heights[i])
+        }
+        assert highest > 0.08 panic "it is flat: ${highest}"
+        fin outside = heightInside(places, heights, .(8.0 * (wide as Double) + 1.0, 0.3), 0.002, -9.0)
+        assert outside == -9.0 panic "outside it is ${outside}"
+        assert heightInside([], [], .(), 0.002, -9.0) == -9.0 panic "nothing is inside of nothing"
+    }
+}

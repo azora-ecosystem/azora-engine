@@ -1,0 +1,350 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * What a junction is made of, and what it becomes.
+ *
+ * A [JunctionPlan] is all there is to know about it, and a [JunctionSkin] is its surface. Between them are
+ * [RaisedLines]: lines side by side with their heights, as a curb has them, whether around a corner, around the end of
+ * a median or around an island. `engine.roads.junction` makes them.
+ */
+module engine.roads.junctionparts
+
+import std.math
+import std.traits::{Copy, Clone}
+import engine.math
+import engine.scene.ground
+import engine.roads.corners
+import engine.roads.curve
+import engine.roads.fill
+import engine.roads.section
+import engine.roads.solve
+import engine.roads.types
+
+/** The end of a street at a junction, seen from the node. */
+pack JunctionArm derives Clone {
+    /** The street from the node on, and how many metres of it the junction takes. */
+    var curve: RoadCurve
+    var measure: CurveMeasure
+    var cut: Double
+    /** Its strips there from left to right, and how much of them is left of its middle. */
+    var strips: Array<RoadStrip>
+    var left: Double
+    var fall: Double
+    /** Where its middle ends, and which way it leads there, away from the node. */
+    var place: PlanPoint
+    var way: PlanPoint
+    /** How high it is there, and how much it rises for each metre to its right. */
+    var height: Double
+    var tilt: Double = 0.0
+}
+
+/** All that a junction is made of. */
+pack JunctionPlan derives Clone {
+    var middle: Vec3 = .(0.0, 0.0, 0.0)
+    /** How much it rises for each metre to the east and to the south. */
+    var lean: PlanPoint = .()
+    var arms: Array<JunctionArm> = []
+    /** The arms with the clock, and the corner after each of them. */
+    var around: Array<Int> = []
+    var corners: Array<CornerShape> = []
+    /** The two arms whose median goes on through it; none where it is open. */
+    var through: Array<Int> = []
+    /** What is in the middle of a roundabout. */
+    var round: RoundShape = .()
+    /** What the middle is covered with. */
+    var surface: RoadSurface = .Asphalt
+    /** Whether it is held up, with the land below left as it is. */
+    var held: Bool = false
+}
+
+impl JunctionPlan {
+    /** How high the plane is that it lies in. */
+    func &.level(at: PlanPoint): Double =
+        self.middle.y + self.lean.x * (at.x - self.middle.x) + self.lean.z * (at.z - self.middle.z)
+}
+
+/** A corner of the pavement. */
+pack SkinPoint derives Clone {
+    var at: Vec3
+    var normal: Vec3
+}
+
+/** What a [JunctionPlan] becomes. */
+pack JunctionSkin {
+    /** Three corners for each triangle, against the clock as seen from above, and what covers it. */
+    var points: Array<SkinPoint> = []
+    var surfaces: Array<RoadSurface> = []
+    /** Where the pavement ends and the land begins, two places each, with the pavement to the right. */
+    var edges: Array<Vec3> = []
+    /** What covers it right before each of those. */
+    var edgeSurfaces: Array<RoadSurface> = []
+    /** Around all of it with the clock: where the slab of a bridge has its rim, as if nothing rose above the road. */
+    var rim: Array<Vec3> = []
+    /** How the land is cut. */
+    var strips: Array<GroundStrip> = []
+    /** Whether the middle could be filled between its edges. */
+    var whole: Bool = false
+    /** Where a median that goes through it parts what is around its middle: before these places of its outline. */
+    var gaps: Array<Int> = []
+}
+
+/** A [JunctionArm] with its section cut through. */
+pack ArmCut {
+    /** From the node to where the street ends. */
+    var track: ArmTrack
+    var section: CrossSection
+    /** The points where the carriageway has its left and its right edge. */
+    var leftEdge: Int
+    var rightEdge: Int
+    var points: Array<Vec3> = []
+}
+
+func armCut(arm: JunctionArm&): ArmCut {
+    fin section = crossSection(arm.strips, arm.fall, arm.left)
+    fin (first, last) = carriageOf(arm.strips)
+    var cut: ArmCut = .(trackOf(arm.curve, arm.measure, arm.cut), section.clone(),
+        if first > 0 then section.ends[first - 1] else 0, section.begins[last])
+    fin right = arm.way.right
+    for i: Int in 0..<section.points {
+        fin aside = section.asideFirst[i]
+        cut.points.add(.(arm.place.x + right.x * aside, arm.height + section.height(i, 0.0, 0.0) + arm.tilt * aside,
+            arm.place.z + right.z * aside))
+    }
+    return take cut
+}
+
+/**
+ * How much of what a street is higher than the plane of its node, where it ends at [end], is left at [at]: less and
+ * less towards the [middle], and nothing [ring] metres from it, for all of a roundabout lies in one plane.
+ */
+func offLeft(middle: PlanPoint, ring: Double, at: PlanPoint, end: PlanPoint): Double =
+    clamp((at.distanceTo(middle) - ring) / max(end.distanceTo(middle) - ring, 0.01), 0.0, 1.0)
+
+/** How much higher than the plane of its node a street is where it ends. */
+pack EndOff derives (Copy, Clone) {
+    var off: Double = 0.0
+    var end: PlanPoint = .()
+}
+
+func endOff(plan: JunctionPlan&, arm: JunctionArm&): EndOff = .(arm.height - plan.level(arm.place), arm.place)
+
+/** Lines side by side with their heights, and what is between each and the next. */
+pack RaisedLines {
+    var grid: LineGrid
+    var heights: Array<Double> = []
+    var surfaces: Array<RoadSurface> = []
+    var faces: Array<Bool> = []
+}
+
+impl RaisedLines {
+    func &.at(station: Int, line: Int): Vec3 {
+        fin i = station * self.grid.lines + line
+        fin place = self.grid.places[i]
+        return .(place.x, self.heights[i], place.z)
+    }
+
+    func !.put(station: Int, line: Int, at: Vec3&) {
+        fin i = station * self.grid.lines + line
+        self.grid.places[i] = .(at.x, at.z)
+        self.heights[i] = at.y
+    }
+
+    /**
+     * Lets each line go from how high it is at its first station to how high it is at its last one, against the plane
+     * of [plan] and by its own length. Where a strip is not there its two borders are one line, and have one height:
+     * that of the one nearer to the carriageway. At a roundabout what the streets at both ends, [one] and [other], are
+     * off the plane is gone where the ring is.
+     */
+    func !.goOver(plan: JunctionPlan&, one: EndOff = EndOff(), other: EndOff = EndOff()) {
+        fin middle: PlanPoint = .(plan.middle.x, plan.middle.z)
+        fin last = self.grid.stations - 1
+        for line: Int in 0..<self.grid.lines {
+            var from = 0
+            var to = last
+            if line > 0 {
+                while from < last && self.asBefore(from, line) then from++
+                if from > 0 then from--
+                while to > from && self.asBefore(to, line) then to--
+                if to < last then to++
+            }
+            fin first = self.grid.at(from, line)
+            fin second = self.grid.at(to, line)
+            fin low = self.at(from, line).y - plan.level(first) +
+                one.off * (1.0 - offLeft(middle, plan.round.radius, first, one.end))
+            fin high = self.at(to, line).y - plan.level(second) +
+                other.off * (1.0 - offLeft(middle, plan.round.radius, second, other.end))
+            var along: Array<Double> = [0.0]
+            for station: Int in from + 1..to then along.add(along[station - from - 1] +
+                self.grid.at(station, line).distanceTo(self.grid.at(station - 1, line)))
+            for station: Int in from + 1..<to {
+                if line > 0 && self.asBefore(station, line) then continue
+                // Where it stands still it is as it was, to the last digit.
+                fin whole = along[to - from]
+                fin still = if along[station - from] < onePlace then from
+                    else if whole - along[station - from] < onePlace then to else station
+                if still != station {
+                    fin there = self.at(still, line)
+                    self.put(station, line, there)
+                    continue
+                }
+                fin part = eased01(along[station - from] / whole)
+                fin at = self.grid.at(station, line)
+                self.heights[station * self.grid.lines + line] = plan.level(at) + low + (high - low) * part -
+                    one.off * (1.0 - part) * (1.0 - offLeft(middle, plan.round.radius, at, one.end)) -
+                    other.off * part * (1.0 - offLeft(middle, plan.round.radius, at, other.end))
+            }
+        }
+    }
+
+    /** Whether [line] is in the same place as the one before it at [station]; then it is as high from now on. */
+    func !.asBefore(station: Int, line: Int): Bool {
+        if self.grid.at(station, line).distanceTo(self.grid.at(station, line - 1)) > onePlace then return false
+        fin before = self.at(station, line - 1)
+        self.put(station, line, before)
+        return true
+    }
+
+    /**
+     * Has [line] end at [station] where the street does, [at]. The ends of streets are rounded: stations from there on,
+     * by [step], where the line stands still go there with it, or it would come from a hair behind it.
+     */
+    func !.end(station: Int, step: Int, line: Int, at: Vec3) {
+        fin was = self.grid.at(station, line)
+        var i = station
+        while i >= 0 && i < self.grid.stations && self.grid.at(i, line).distanceTo(was) < onePlace {
+            self.put(i, line, at)
+            i += step
+        }
+    }
+
+    /** Has places of a line that are nearly one be one, to the last digit; the first and the last station stay. */
+    func !.tidy() {
+        fin last = self.grid.stations - 1
+        for line: Int in 0..<self.grid.lines then for back: Int in 1..<last {
+            fin next = self.at(last - back + 1, line)
+            if self.grid.at(last - back, line).distanceTo(self.grid.at(last - back + 1, line)) < onePlace
+                then self.put(last - back, line, next)
+        }
+    }
+}
+
+/** However steep a face is, it is lit as one that looks up a little. */
+inline fin leastUp: Double = 0.12
+
+/** Places nearer than this were meant to be one, in metres. */
+inline fin onePlace: Double = 0.00001
+
+func nearlyOne(a: Vec3&, b: Vec3&): Bool =
+    absValue(a.x - b.x) + absValue(a.y - b.y) + absValue(a.z - b.z) < onePlace
+
+impl JunctionSkin {
+    /** Adds a triangle whose corners go against the clock, seen from above. */
+    func !.triangle(surface: RoadSurface, a: SkinPoint, b: SkinPoint, c: SkinPoint) {
+        self.points.add(take a)
+        self.points.add(take b)
+        self.points.add(take c)
+        self.surfaces.add(surface)
+    }
+
+    /** Covers what is between the lines of [lines]. */
+    func !.cover(lines: RaisedLines&) {
+        fin last = lines.grid.stations - 1
+        for line: Int in 0..<lines.grid.lines - 1 {
+            // Where the two are in one place the band between them ends, and another begins.
+            var from = 0
+            for to: Int in 1..last {
+                fin meet = lines.grid.at(to, line).distanceTo(lines.grid.at(to, line + 1)) < samePoint
+                if to < last && !meet then continue
+                self.band(lines, line, from, to)
+                from = to
+            }
+        }
+    }
+
+    /** Covers what is between [line] and the next one, from one station to another. */
+    func !.band(lines: RaisedLines&, line: Int, from: Int, to: Int) {
+        fin inner = lines.grid.line(line, from, to)
+        fin band = bandBetween(inner, lines.grid.line(line + 1, from, to))
+        // In numbers, and not in places: most of what a node costs is spent here.
+        fin stations = to - from + 1
+        var x: Array<Double> = .[stations * 2]
+        var y: Array<Double> = .[stations * 2]
+        var z: Array<Double> = .[stations * 2]
+        // Where a line stands still its stations are one place, which has one normal.
+        var names: Array<Int> = .[stations * 2]
+        for i: Int in 0..<stations * 2 {
+            fin at = (from + i % stations) * lines.grid.lines + line + i / stations
+            x[i] = lines.grid.places[at].x
+            y[i] = lines.heights[at]
+            z[i] = lines.grid.places[at].z
+            fin same = i % stations > 0 &&
+                absValue(x[i] - x[i - 1]) + absValue(y[i] - y[i - 1]) + absValue(z[i] - z[i - 1]) < onePlace
+            names[i] = if same then names[i - 1] else i
+        }
+        var upX: Array<Double> = .[stations * 2]
+        var upY: Array<Double> = .[stations * 2]
+        var upZ: Array<Double> = .[stations * 2]
+        for t: Int in 0..<band.size / 3 {
+            fin a = band[t * 3]
+            fin b = band[t * 3 + 1]
+            fin c = band[t * 3 + 2]
+            fin outX = (y[b] - y[a]) * (z[c] - z[a]) - (z[b] - z[a]) * (y[c] - y[a])
+            fin outY = (z[b] - z[a]) * (x[c] - x[a]) - (x[b] - x[a]) * (z[c] - z[a])
+            fin outZ = (x[b] - x[a]) * (y[c] - y[a]) - (y[b] - y[a]) * (x[c] - x[a])
+            for k: Int in 0..2 {
+                fin name = names[band[t * 3 + k]]
+                upX[name] += outX
+                upY[name] += outY
+                upZ[name] += outZ
+            }
+        }
+        var points: Array<SkinPoint> = []
+        for i: Int in 0..<stations * 2 {
+            fin name = names[i]
+            fin long = sqrt(upX[name] * upX[name] + upY[name] * upY[name] + upZ[name] * upZ[name])
+            points.add(SkinPoint(.(x[i], y[i], z[i]), pavedUnit(upX[name], max(upY[name], long * leastUp), upZ[name])))
+        }
+        for t: Int in 0..<band.size / 3 {
+            for k: Int in 0..2 then self.points.add(points[band[t * 3 + k]].clone())
+            self.surfaces.add(lines.surfaces[line])
+        }
+    }
+}
+
+/** An outline that is being gathered, with its heights. */
+pack RaisedOutline {
+    var places: Array<PlanPoint> = []
+    var heights: Array<Double> = []
+}
+
+impl RaisedOutline {
+    func !.add(at: Vec3&) {
+        fin place: PlanPoint = .(at.x, at.z)
+        fin count = self.places.size
+        if count > 0 && self.places[count - 1].distanceTo(place) < samePoint then return
+        self.places.add(place)
+        self.heights.add(at.y)
+    }
+
+    /** Leaves out the last one if it is the first. */
+    func !.close() {
+        while self.places.size > 1 && self.places[self.places.size - 1].distanceTo(self.places[0]) < samePoint {
+            self.places.removeAt(self.places.size - 1)
+            self.heights.removeAt(self.heights.size - 1)
+        }
+    }
+}

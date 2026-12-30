@@ -1,0 +1,102 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+/**
+ * An intersection for whoever connects its lanes by hand: where they come to it and leave it, and where they would lead
+ * by themselves.
+ */
+module engine.roads.nodelanes
+
+import std.traits::Clone
+import engine.math
+import engine.roads.lanes
+import engine.roads.network
+import engine.roads.networklanes
+import engine.roads.settings
+import engine.roads.types
+
+/** Where a lane of a street comes to a node, or goes from it. */
+pack LaneEnd derives Clone {
+    /** Which of the [NetNode.arms] its street is, and which of the lanes there it is, as a [Movement] counts them. */
+    var arm: Int = 0
+    var lane: Int = 0
+    var arrives: Bool = true
+    /** Its number in the graph. */
+    var number: Int = 0
+    var place: Vec3 = .(0.0, 0.0, 0.0)
+}
+
+impl LaneGraph {
+    /** All ends of lanes at node [i] of [net]. */
+    func &.endsAt(net: RoadNet&, i: Int): Array<LaneEnd> {
+        var ends: Array<LaneEnd> = []
+        for k: Int in 0..<net.nodes[i].arms.size {
+            fin arriving = self.arrivingBy(net.nodes[i].arms[k])
+            fin leaving = self.leavingBy(net.nodes[i].arms[k])
+            for lane: Int in 0..<arriving.size {
+                fin line = self.lanes[arriving[lane]].line.&
+                ends.add(LaneEnd(k, lane, true, arriving[lane], line.pointAt(line.length)))
+            }
+            for lane: Int in 0..<leaving.size
+                then ends.add(LaneEnd(k, lane, false, leaving[lane], self.lanes[leaving[lane]].line.pointAt(0.0)))
+        }
+        return take ends
+    }
+
+    /** The ways across node [i] of [net] that would be there if nobody had chosen any by hand. */
+    func &.plannedAt(net: RoadNet&, types: RoadTypes&, i: Int): Array<Movement> =
+        waysAcross(net.nodes[i], self.movementArms(net, types, net.nodes[i]), [])
+}
+
+/** What the streets at [node] are called in its settings, in the order of its arms. */
+func namesAt(net: RoadNet&, node: NetNode&): Array<String> {
+    var names: Array<String> = []
+    for arm in node.arms then names.add(armName(net.segments[arm.segment].key, arm.last))
+    return take names
+}
+
+test scope {
+    import engine.ecs
+}
+
+test "at a crossing every lane has its end, and what is forbidden is still planned" {
+    var world = testCrossing()
+    planRoads(world)
+    fin at = borrowResource<RoadNet>(world).nodeAt.getOrDefault("m", -1)
+    var lanes: LaneGraph = .()
+    updateLaneGraph(world, lanes)
+    let net = borrowResource<RoadNet>(world)
+    let types = borrowResource<RoadTypes>(world)
+    fin ends = lanes.endsAt(net, at)
+    fin names = namesAt(net, net.nodes[at])
+    var comes = 0
+    for one in ends {
+        if one.arrives then comes++
+        assert one.place.distanceTo(net.nodes[at].place) < net.nodes[at].shape.reach + 1.0 panic
+            "a lane of ${names[one.arm]} ends ${one.place.distanceTo(net.nodes[at].place)} m away"
+    }
+    assert names.size == net.nodes[at].arms.size && comes * 2 == ends.size panic "${comes} of ${ends.size} arrive"
+    fin planned = lanes.plannedAt(net, types, at)
+    assert planned.size == lanes.network.nodes[at].ways.size panic "nobody chose any"
+    fin holder = net.nodes[at].holders[0]
+    fin first = planned[0]
+    storageInsert<RoadIntersection>(ensureStorage<RoadIntersection>(world), holder, .(settings: settingsText(
+        .(links: [LaneLink(names[first.from], first.fromLane, names[first.to], first.toLane, false)]))))
+    updateLaneGraph(world, lanes)
+    let after = borrowResource<RoadNet>(world)
+    assert lanes.network.nodes[at].ways.size == planned.size - 1 panic "one is forbidden"
+    assert lanes.plannedAt(after, borrowResource<RoadTypes>(world), at).size == planned.size panic
+        "and would be there without that"
+}

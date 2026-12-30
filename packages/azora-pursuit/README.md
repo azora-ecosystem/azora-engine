@@ -48,7 +48,7 @@ Whoever has the `Quarry` is chased: a player, or another driver. All of it can b
 | [levels](src/levels.az) | `ChaseLevel` | From how much heat on how many come, and what they may do |
 | [judge](src/judge.az) | | Seen, lost, caught, away; heat by the second and by the hit |
 | [chaselines](src/chaselines.az) | | One line for all after the same quarry: the road it took and is about to take, or its trail off the road |
-| [approach](src/approach.az) | | The shortest way there by the lanes of every road; a search where it was last seen |
+| [approach](src/approach.az) | | The shortest way there by the lanes of every road, and by the map of the whole world where they are not loaded; a search where it was last seen |
 | [roles](src/roles.az) | | Who does what, of what the level allows and the driver can |
 | [tailing](src/tailing.az) | `Tailing` | Stays close behind |
 | [blocking](src/blocking.az) | `Blocking` | Gets before it and slows down |

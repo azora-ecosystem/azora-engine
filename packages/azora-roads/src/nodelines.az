@@ -1,0 +1,209 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+/**
+ * The lines through a node where lanes only part or join: a ramp that leaves a highway or comes to it, a road that
+ * becomes two. There every border of a lane goes on into one of the next street. Where ways cross each other lines end
+ * at the node, as they do on real roads.
+ */
+module engine.roads.nodelines
+
+import std.math
+import std.traits::Clone
+import engine.math
+import engine.roads.corners::{laneThrough, turnedBy}
+import engine.roads.curve
+import engine.roads.junction
+import engine.roads.planning::straightThrough
+import engine.roads.types
+
+/** A line across a node, as seen from above, and the strip that says how it is painted. */
+pack NodeLine derives Clone {
+    var points: Array<PlanPoint> = []
+    var look: RoadStrip = .()
+}
+
+/** The lanes of an arm that is driven one way, and what is painted beside each, from left to right as one drives. */
+pack OneWay {
+    /** How many lanes it has; 0 where it is driven both ways or not at all. */
+    var lanes: Int = 0
+    var leaves: Bool = false
+    /** For each border, from the left of the first lane to the right of the last: how far right of the arm, and how. */
+    var asides: Array<Double> = []
+    var looks: Array<RoadStrip> = []
+}
+
+/** The lanes of [arm], whose end is [cut]. */
+func oneWay(arm: JunctionArm&, cut: ArmCut&): OneWay {
+    var way: OneWay = .()
+    var first = -1
+    var last = -1
+    var leaving = 0
+    for i: Int in 0..<arm.strips.size then if arm.strips[i].use == .Lane {
+        if first < 0 then first = i
+        last = i
+        way.lanes++
+        if arm.strips[i].way == .Forward then leaving++
+    }
+    // Between the lanes there is nothing else, and all of them go one way.
+    if way.lanes == 0 || (leaving != 0 && leaving != way.lanes) || last - first + 1 != way.lanes || first == 0
+        then return .()
+    way.leaves = leaving > 0
+    for k: Int in 0..way.lanes {
+        // Seen from the node, who comes to it has the last strip on the left.
+        fin strip = if way.leaves then first - 1 + k else last - k
+        way.asides.add(cut.section.asideFirst[cut.section.begins[strip]])
+        way.looks.add(arm.strips[strip].clone())
+    }
+    return take way
+}
+
+/** The lines between the lanes of the ring of [plan], painted as those between the lanes of its streets are. */
+func linesAround(plan: JunctionPlan&): Array<NodeLine> {
+    var look: RoadStrip = .(line: .Dashed)
+    for arm in plan.arms {
+        for i: Int in 1..<arm.strips.size then if arm.strips[i].use == .Lane && arm.strips[i - 1].use == .Lane &&
+            arm.strips[i].way == arm.strips[i - 1].way && arm.strips[i - 1].line == .Dashed
+            then look = arm.strips[i - 1].clone()
+    }
+    fin middle: PlanPoint = .(plan.middle.x, plan.middle.z)
+    var lines: Array<NodeLine> = []
+    for lane: Int in 1..<plan.round.lanes {
+        fin away = plan.round.radius - plan.round.width * (lane as Double) / (plan.round.lanes as Double)
+        fin steps = max(ceil(6.283185307179586 * away) as Int, 12)
+        var points: Array<PlanPoint> = []
+        for i: Int in 0..steps
+            then points.add(middle.plus(turnedBy(.(0.0, 1.0), -6.283185307179586 * (i as Double) / (steps as Double)),
+                away))
+        lines.add(NodeLine(take points, look.clone()))
+    }
+    return take lines
+}
+
+/** The lines through the node of [plan]; none where ways cross, but for those around a roundabout. */
+func linesThrough(plan: JunctionPlan&): Array<NodeLine> {
+    if plan.round.radius > 0.0 then return linesAround(plan)
+    var lines: Array<NodeLine> = []
+    if plan.arms.size < 3 || plan.around.size != plan.arms.size then return take lines
+    var cuts: Array<ArmCut> = []
+    var ways: Array<OneWay> = []
+    var comes = 0
+    for i: Int in 0..<plan.arms.size {
+        cuts.add(armCut(plan.arms[i]))
+        ways.add(oneWay(plan.arms[i], cuts[i]))
+        if ways[i].lanes == 0 then return take lines
+        if !ways[i].leaves then comes++
+    }
+    if comes != 1 && comes != plan.arms.size - 1 then return take lines
+    // One arm parts into the others, or they join into it.
+    fin parts = comes == 1
+    var one = 0
+    for i: Int in 0..<plan.around.size then if ways[plan.around[i]].leaves != parts then one = i
+    // The others from left to right, for whoever drives there.
+    var many: Array<Int> = []
+    for i: Int in 1..<plan.around.size {
+        fin k = if parts then one + i else one + plan.around.size - i
+        many.add(plan.around[k % plan.around.size])
+    }
+    fin whole = plan.around[one]
+    // Which border of the one arm is the first of each other one. A lane may lead into two of them.
+    var offsets: Array<Int> = []
+    var before = 0
+    for arm in many {
+        offsets.add(max(min(before, ways[whole].lanes - ways[arm].lanes), 0))
+        before += ways[arm].lanes
+    }
+    for i: Int in 0..<many.size {
+        fin arm = many[i]
+        fin way = ways[arm].&
+        fin goes = plan.arms[arm].way
+        fin on = plan.arms[whole].way.scaled(-1.0)
+        if absValue(atan2(on.cross(goes), on.dot(goes))) > straightThrough then continue
+        for border: Int in 0..way.lanes {
+            fin there = offsets[i] + border
+            if there > ways[whole].lanes || way.looks[border].line == .None then continue
+            // Not across the lanes that lead into another arm.
+            var crosses = false
+            for k: Int in 0..<many.size {
+                if k > i && there > offsets[k] then crosses = true
+                if k < i && there < offsets[k] + ways[many[k]].lanes then crosses = true
+            }
+            if crosses then continue
+            lines.add(NodeLine(laneThrough(cuts[whole].track, plan.arms[whole].cut, ways[whole].asides[there],
+                cuts[arm].track, plan.arms[arm].cut, way.asides[border], 1.0), way.looks[border].clone()))
+        }
+    }
+    return take lines
+}
+
+test scope {
+    /** An arm of [lanes] that leads off at [turn] degrees and is driven away from the node, or to it. */
+    func testLanes(turn: Double, lanes: Int, leaves: Bool, length: Double = 60.0): JunctionArm {
+        fin angle = turn * 0.017453292519943295
+        fin way: PlanPoint = .(cos(angle), sin(angle))
+        fin curve = straightCurve(.(), way.scaled(200.0))
+        var strips: Array<RoadStrip> = [RoadStrip(.Shoulder, 1.0, line: .Solid)]
+        for i: Int in 0..<lanes then strips.add(RoadStrip(.Lane, 3.5, if leaves then .Forward else .Backward,
+            line: if i + 1 < lanes then .Dashed else .Solid))
+        strips.add(RoadStrip(.Shoulder, 1.0))
+        return JunctionArm(curve, measured(curve), length, take strips, (lanes as Double) * 1.75 + 1.0, 0.02,
+            way.scaled(length), way, 0.0)
+    }
+
+    func testPlanOf(arms: Array<JunctionArm>, around: Array<Int>): JunctionPlan =
+        .(arms: take arms, around: take around)
+
+    func testCount(lines: Array<NodeLine>&, line: RoadLine): Int {
+        var count = 0
+        for one in lines then if one.look.line == line then count++
+        return count
+    }
+}
+
+test "the lines of a highway go on where a ramp leaves it, and part before its nose" {
+    // From the west three lanes; two go on to the east, and one to the right.
+    fin plan = testPlanOf([testLanes(180.0, 3, false), testLanes(0.0, 2, true), testLanes(12.0, 1, true)], [0, 1, 2])
+    fin lines = linesThrough(plan)
+    assert lines.size == 5 && testCount(lines, .Dashed) == 1 panic "${lines.size} lines"
+    for one in lines {
+        fin start = one.points[0]
+        fin end = one.points[one.points.size - 1]
+        assert absValue(start.x + 60.0) < 0.001 && end.x > 55.0 panic "from ${start.x} to ${end.x}"
+        if one.look.line == .Dashed then assert absValue(start.z + 1.75) < 0.001 && absValue(end.z) < 0.001 panic
+            "the middle one from ${start.z} to ${end.z}"
+        // None comes back on its way.
+        for i: Int in 1..<one.points.size then assert one.points[i].x > one.points[i - 1].x panic "it turns back"
+    }
+    // The edges of both begin on the border of the third lane.
+    var nose = 0
+    for one in lines then if absValue(one.points[0].z - 1.75) < 0.001 then nose++
+    assert nose == 2 panic "${nose} lines part"
+}
+
+test "where a ramp joins it is the same the other way, and without a lane for it no line crosses its way" {
+    fin plan = testPlanOf([testLanes(0.0, 3, true), testLanes(168.0, 1, false), testLanes(180.0, 2, false)], [0, 1, 2])
+    fin lines = linesThrough(plan)
+    assert lines.size == 5 && testCount(lines, .Dashed) == 1 panic "${lines.size} lines"
+    fin narrow = testPlanOf([testLanes(0.0, 2, true), testLanes(168.0, 1, false), testLanes(180.0, 2, false)],
+        [0, 1, 2])
+    // Neither the right edge of the road nor the left one of the ramp: each lies across the lane of the other.
+    assert linesThrough(narrow).size == 3 panic "${linesThrough(narrow).size} lines without a lane"
+}
+
+test "where ways cross no line does" {
+    fin cross = testPlanOf([testLanes(0.0, 2, true), testLanes(90.0, 1, true), testLanes(180.0, 2, false),
+        testLanes(270.0, 1, false)], [0, 1, 2, 3])
+    assert linesThrough(cross).size == 0 panic "${linesThrough(cross).size} lines"
+}

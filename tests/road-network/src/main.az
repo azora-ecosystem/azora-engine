@@ -51,7 +51,7 @@ import town
 func theLibrary() {
     var world = hills()
     fin all: Array<String> = ["street", "street-one-way", "street-parking", "street-bikes", "avenue", "rural", "gravel",
-        "path", "highway"]
+        "path", "highway", "ramp", "main"]
     var drivable = 0
     for name in all {
         fin row = roadTypeRow(world, "Roads/${name}.azon")
@@ -73,6 +73,8 @@ pack Look {
     /** How far the pavement is from the lanes on it, at most, and how far the land is under it, at least. */
     var off: Double = 0.0
     var clear: Double = 1000.0
+    /** Where the first place without pavement is. */
+    var hole: String = ""
 }
 
 /** Looks at the pavement every 3 m of every lane, and across it. */
@@ -89,7 +91,7 @@ func look(world: World!, lanes: LaneGraph&): Look {
     var seen: Look = .()
     for lane in lanes.lanes then for i: Int in 0..<lane.line.x.size then for across: Int in -1..1 {
         fin way = lane.line.directionFrom(i)
-        // Across a node a turn is as wide as a car: its corners have no radius yet.
+        // Across a node there is room for a car on every way, if not for all of a lane.
         fin aside = (across as Double) * (if lane.kind == .Road then lane.width * 0.5 - 0.1 else 0.95)
         fin x = lane.line.x[i] - way.z * aside
         fin z = lane.line.z[i] + way.x * aside
@@ -97,6 +99,8 @@ func look(world: World!, lanes: LaneGraph&): Look {
         seen.places++
         if !on.found {
             seen.missing++
+            if seen.missing <= 3 then seen.hole += " ${x}, ${z}, ${across} across a lane of ${lane.kind} " +
+                "${lane.turning}, ${i} of ${lane.line.x.size}, ${lane.width} m wide;"
             continue
         }
         if across == 0 then seen.off = max(seen.off, absValue(on.height - lane.line.y[i]))
@@ -120,7 +124,7 @@ func theTown() {
     println("the town: ${lanes.lanes.size > 200} lanes, looked at ${seen.places > 5000}, no pavement at " +
         "${seen.missing}, land over it at ${seen.buried}")
     assert seen.missing == 0 && seen.buried == 0 panic
-        "${seen.missing} of ${seen.places} have no pavement, over ${seen.buried} is land"
+        "${seen.missing} of ${seen.places} have no pavement, over ${seen.buried} is land;${seen.hole}"
     assert seen.off < 0.35 panic "a lane is ${seen.off} m off its pavement, of ${seen.places} places"
 }
 
@@ -138,6 +142,17 @@ pack Traffic {
     var airborne: Int = 0
     var crossed: Int = 0
     var stopped: Int = 0
+    /** Where a car was farthest from its lane. */
+    var place: String = ""
+}
+
+/** A lane where a car is [left] metres before its end, in words. */
+func placeOn(lane: Lane&, left: Double, speed: Double): String {
+    var bend: Double = 0.0
+    for one in lane.line.bend then bend = max(bend, absValue(one))
+    fin at = lane.line.pointAt(lane.line.length + left)
+    return "${-left} m before the end of ${lane.line.length} m of ${lane.kind} ${lane.turning} at ${at.x}, ${at.z}, " +
+        "which bends by up to ${bend}, at ${speed} m/s"
 }
 
 /** Eight cars drive on through the town for a minute; twice, a street before one of them is changed. */
@@ -198,7 +213,12 @@ func theCars(plan: SystemPlan&) {
                 on[k] = lane
                 seen.crossed++
             }
-            if follower.along >= 0.0 then seen.widest = max(seen.widest, follower.distance)
+            // Who is on the street that became another has its lane elsewhere all at once, and goes there.
+            fin moved = k == 0 && ((step >= 1000 && step < 1120) || (step >= 2000 && step < 2120))
+            if !moved && follower.along >= 0.0 && follower.distance > seen.widest {
+                seen.widest = follower.distance
+                seen.place = if lane < 0 then "off its lanes" else placeOn(net.lanes[lane], left, car.speed)
+            }
             seen.driven += car.speed / 60.0
             seen.fastest = max(seen.fastest, car.speed)
             if car.grounded == 0 then seen.airborne++
@@ -206,7 +226,8 @@ func theCars(plan: SystemPlan&) {
     }
     for car in cars then if world.get<Vehicle>(car).speed < 0.5 then seen.stopped++
     println("traffic: in lane ${seen.widest < 1.5}, moving ${seen.driven > 1500.0}, across nodes ${seen.crossed > 30}")
-    assert seen.widest < 1.5 && seen.driven > 1500.0 panic "${seen.widest} m off its lane, ${seen.driven} m driven"
+    assert seen.widest < 1.5 && seen.driven > 1500.0 panic
+        "${seen.widest} m off its lane, ${seen.place}; ${seen.driven} m driven"
     assert seen.airborne < 60 panic "${seen.airborne} steps in the air"
     assert seen.fastest < 34.0 panic "${seen.fastest} m/s is more than any of the streets allows"
     assert seen.crossed > 30 panic "only ${seen.crossed} new lanes"
@@ -269,7 +290,7 @@ func theEdits() {
             assert count == clean && absValue(length - long) < 0.0001 panic "after ${i + 1} edits the lanes are others"
         }
     }
-    // Streets that leave a node almost the same way are not joined well before nodes are really solved; few are so.
+    // Drawn at random, some streets cross between their nodes, and there one lies on the other; few do.
     fin seen = look(world, lanes)
     fin wrong = seen.missing + seen.buried
     println("${rounds} edits: all of it as if laid anew, pavement along the lanes ${wrong * 200 < seen.places}")
