@@ -35,6 +35,19 @@ test "generic keys grow and preserve insertion order at equal times" {
     assert span.valid && span.fromIndex == 4 && span.toIndex == 5 && span.factor == 0.0 panic "step holds"
 }
 
+pack FrameSamples { var samples: Array<Int> }
+
+test "moving keyframes preserves owned samples across growth and insertion" {
+    var track = trackNew<FrameSamples>("samples", 1)
+    for i in 0..<7 {
+        trackKey(track, (6 - i) as Double, FrameSamples([6 - i, i]), .Linear)
+    }
+    for i in 0..<7 {
+        assert trackAt(track, i).value.samples[0] == i panic "sample order"
+        assert trackAt(track, i).value.samples[1] == 6 - i panic "sample retained"
+    }
+}
+
 test "repeat chooses the first crossed event even across several wraps" {
     var clip = animationClip("steps", 1.0, .Repeat)
     clipEvent(clip, 0.875, "late", 8)

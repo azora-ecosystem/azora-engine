@@ -278,7 +278,7 @@ func<T> trackInsert(track: Track<T>!, key: Keyframe<T>): Int {
     if track.count >= track.keys.size {
         fin room = if track.keys.size * 2 > 4 then track.keys.size * 2 else 4
         var grown: Array<Keyframe<T>> = .[room]
-        for i in 0..<track.count then grown[i] = track.keys[i]
+        for i in 0..<track.count then grown[i] = take track.keys[i]
         track.keys = take grown
     }
 
@@ -291,8 +291,8 @@ func<T> trackInsert(track: Track<T>!, key: Keyframe<T>): Int {
         } else scan++
     }
 
-    for i in track.count>..at then track.keys[i + 1] = track.keys[i]
-    track.keys[at] = key
+    for i in track.count>..at then track.keys[i + 1] = take track.keys[i]
+    track.keys[at] = take key
     track.count++
     return at
 }
@@ -300,8 +300,8 @@ func<T> trackInsert(track: Track<T>!, key: Keyframe<T>): Int {
 /** Adds a keyframe at [time] holding [value]. */
 func<T> trackKey(track: Track<T>!, time: Double, value: T, mode: Interpolation): Int = trackInsert<T>(track, .(time, take value, mode))
 
-/** Clamps [index] to the nearest key on a nonempty track. */
-func<T> trackAt(track: Track<T>&, index: Int): Keyframe<T> {
+/** Borrows the nearest key on a nonempty track, clamping [index] to its ends. */
+func<T> trackAt(track: Track<T>&, index: Int): Keyframe<T>&|track| {
     fin safe = when true {
         track.count <= 0 then 0
         index < 0 then 0
@@ -346,8 +346,8 @@ func<T> trackSpanAt(track: Track<T>&, time: Double): TrackSpan {
         if track.keys[middle].time <= time then low = middle else high = middle
     }
 
-    fin start = track.keys[low]
-    fin end = track.keys[high]
+    fin start = track.keys[low].&
+    fin end = track.keys[high].&
     fin span = end.time - start.time
     fin raw = if span <= animEpsilon then 0.0 else (time - start.time) / span
     return .(low, high, easeFactor(raw, start.interpolation), true)
