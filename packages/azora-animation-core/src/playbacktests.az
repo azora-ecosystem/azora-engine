@@ -24,7 +24,11 @@ test "generic keys grow and preserve insertion order at equal times" {
         trackKey(track, (7 - i) as Double, 7 - i, .Linear)
     }
     assert trackKey(track, 3.0, 33, .Step) == 4 panic "tie must follow existing key"
-    assert trackAt(track, 3).value == 3 && trackAt(track, 4).value == 33 panic "stable keys"
+    fin expected: Array<Int> = [0, 1, 2, 3, 33, 4, 5, 6, 7]
+    assert track.count == expected.size panic "one slot per key"
+    for i in 0..<expected.size {
+        assert trackAt(track, i).value == expected[i] panic "stable keys"
+    }
     assert trackAt(track, -1).value == 0 && trackAt(track, 30).value == 7 panic "clamped ends"
     assert trackDuration(track) == 7.0 panic "growth retained final value"
     fin span = trackSpanAt(track, 3.5)
