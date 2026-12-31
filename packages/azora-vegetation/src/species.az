@@ -1,0 +1,180 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0.
+ */
+
+/**
+ * The kinds of trees there are, each by how it grows: how its trunk rises, where its limbs begin and how they are
+ * held, and what leaves and bark it has. `growing.az` makes a tree of these numbers.
+ */
+module engine.vegetation.species
+
+import engine.core
+import engine.scene
+import std.math
+import std.traits::{Copy, Clone}
+
+@SceneEnum
+enum TreeKind: Int {
+    Oak(0) Beech(1) Maple(2) Birch(3) Poplar(4) Ash(5) Willow(6) Hazel(7) Shrub(8) Sapling(9) Spruce(10) Pine(11)
+}
+
+/** How many kinds there are. */
+inline fin treeKinds: Int = 12
+
+/** The kind with [number], from 0 on. */
+func treeKindAt(number: Int): TreeKind = when number {
+    0 then .Oak
+    1 then .Beech
+    2 then .Maple
+    3 then .Birch
+    4 then .Poplar
+    5 then .Ash
+    6 then .Willow
+    7 then .Hazel
+    8 then .Shrub
+    9 then .Sapling
+    10 then .Spruce
+    else .Pine
+}
+
+/** What a leaf looks like, or a bunch of needles. */
+enum LeafShape: Int { Lobed(0) Ovate(1) Palmate(2) Round(3) Heart(4) Feather(5) Lance(6) Small(7) Needle(8) Tuft(9) }
+
+/** How many shapes of leaves there are. */
+inline fin leafShapes: Int = 10
+
+enum BarkLook: Int { Furrowed(0) Smooth(1) White(2) Plates(3) Scales(4) }
+
+/** How many looks of bark there are. */
+inline fin barkLooks: Int = 5
+
+/** The outline of a crown: how far limbs reach at each height of it. */
+enum CrownOutline: Int { Round(0) Oval(1) Column(2) Vase(3) Cone(4) Umbrella(5) }
+
+/** How a kind of tree grows. Lengths are shares of its height where nothing else is said, angles are in radians. */
+pack TreeForm derives (Copy, Clone) {
+    /** How high it usually is, in metres. */
+    var height: Double = 14.0
+    /** The radius of its trunk at breast height. */
+    var girth: Double = 0.017
+    /** Trunks that come from one root, and how far they lean apart. */
+    var stems: Int = 1
+    var splay: Double = 0.0
+    /** Where its crown begins, and how far that reaches to the sides. */
+    var bare: Double = 0.26
+    var reach: Double = 0.32
+    var crown: CrownOutline = .Round
+    /** Limbs of a trunk, how steeply they rise at the foot of the crown and at its top, and how they bend on the way. */
+    var limbs: Int = 34
+    var low: Double = 0.25
+    var high: Double = 1.0
+    var lift: Double = 0.35
+    /** How crooked wood is. */
+    var gnarl: Double = 0.22
+    /** Twigs of a limb, and sprays of leaves at a twig. */
+    var twigs: Int = 6
+    var sprays: Int = 4
+    /** How long a spray is, in metres, and how much it hangs. */
+    var spray: Double = 0.95
+    var hang: Double = 0.25
+    var leaf: LeafShape = .Ovate
+    var bark: BarkLook = .Furrowed
+    /** How much its trunk and its leaves give in the wind, against an oak's. */
+    var limber: Double = 1.0
+    var flutter: Double = 1.0
+    /** Whether it has a trunk that stops a car. */
+    var solid: Bool = true
+}
+
+/** How [kind] grows. */
+func treeForm(kind: TreeKind): TreeForm = when kind {
+    // Wide and full, with strong crooked limbs from low on.
+    .Oak then .(height: 15.0, girth: 0.027, bare: 0.2, reach: 0.44, limbs: 30, low: 0.12, high: 1.05, lift: 0.3,
+        gnarl: 0.42, twigs: 8, sprays: 4, spray: 1.05, leaf: .Lobed, bark: .Furrowed, limber: 0.8)
+    .Beech then .(height: 18.0, girth: 0.02, bare: 0.2, reach: 0.34, crown: .Oval, limbs: 40, low: 0.35, high: 1.1,
+        lift: 0.15, gnarl: 0.18, twigs: 7, sprays: 4, spray: 1.1, hang: 0.3, leaf: .Ovate, bark: .Smooth, limber: 0.9)
+    .Maple then .(height: 14.0, girth: 0.019, bare: 0.23, reach: 0.38, limbs: 34, low: 0.4, high: 1.15, lift: 0.3,
+        gnarl: 0.25, twigs: 7, sprays: 4, spray: 1.05, hang: 0.3, leaf: .Palmate, bark: .Furrowed)
+    // Tall and airy, white, with twigs that hang.
+    .Birch then .(height: 16.0, girth: 0.0115, bare: 0.3, reach: 0.2, crown: .Oval, limbs: 34, low: 0.7, high: 1.1,
+        lift: -0.55, gnarl: 0.16, twigs: 5, sprays: 3, spray: 0.85, hang: 0.9, leaf: .Round, bark: .White, limber: 1.7
+        flutter: 1.6)
+    .Poplar then .(height: 21.0, girth: 0.0135, bare: 0.1, reach: 0.1, crown: .Column, limbs: 60, low: 1.15, high: 1.3,
+        lift: 0.25, gnarl: 0.1, twigs: 4, sprays: 3, spray: 0.9, hang: 0.1, leaf: .Heart, bark: .Furrowed, limber: 1.5
+        flutter: 1.9)
+    // A high crown on a long bare trunk, thin enough to see through.
+    .Ash then .(height: 18.0, girth: 0.014, bare: 0.42, reach: 0.25, crown: .Vase, limbs: 24, low: 0.6, high: 1.2,
+        lift: 0.35, gnarl: 0.24, twigs: 6, sprays: 3, spray: 1.0, hang: 0.35, leaf: .Feather, bark: .Furrowed
+        limber: 1.2, flutter: 1.2)
+    .Willow then .(height: 11.0, girth: 0.027, bare: 0.24, reach: 0.44, limbs: 30, low: 0.7, high: 1.1, lift: -1.15,
+        gnarl: 0.25, twigs: 9, sprays: 5, spray: 1.15, hang: 1.0, leaf: .Lance, bark: .Furrowed, limber: 1.8
+        flutter: 1.3)
+    // Many stems from one root.
+    .Hazel then .(height: 5.0, girth: 0.0085, stems: 7, splay: 0.42, bare: 0.24, reach: 0.24, crown: .Vase, limbs: 11
+        low: 0.55, high: 1.1, lift: 0.1, gnarl: 0.2, twigs: 4, sprays: 3, spray: 0.75, hang: 0.3, leaf: .Ovate
+        bark: .Smooth, limber: 1.6, solid: false)
+    .Shrub then .(height: 1.9, girth: 0.012, stems: 8, splay: 0.75, bare: 0.06, reach: 0.34, crown: .Round, limbs: 8
+        low: 0.4, high: 1.0, lift: 0.15, gnarl: 0.3, twigs: 3, sprays: 3, spray: 0.5, hang: 0.15, leaf: .Small
+        bark: .Smooth, limber: 1.2, solid: false)
+    .Sapling then .(height: 3.6, girth: 0.0075, bare: 0.26, reach: 0.22, crown: .Oval, limbs: 13, low: 0.7, high: 1.15
+        lift: 0.1, gnarl: 0.16, twigs: 3, sprays: 2, spray: 0.55, hang: 0.3, leaf: .Ovate, bark: .Smooth, limber: 2.2
+        flutter: 1.3, solid: false)
+    .Spruce then .(height: 20.0, girth: 0.0145, bare: 0.05, reach: 0.18, crown: .Cone, limbs: 84, low: -0.22, high: 0.6
+        lift: 0.22, gnarl: 0.06, twigs: 7, sprays: 2, spray: 1.0, hang: 0.45, leaf: .Needle, bark: .Scales, limber: 0.9
+        flutter: 0.35)
+    .Pine then .(height: 17.0, girth: 0.0165, bare: 0.5, reach: 0.23, crown: .Umbrella, limbs: 26, low: 0.1, high: 0.9
+        lift: 0.45, gnarl: 0.3, twigs: 6, sprays: 3, spray: 0.95, hang: 0.05, leaf: .Tuft, bark: .Plates, limber: 0.9
+        flutter: 0.4)
+}
+
+/** How far limbs of a crown reach at a share [up] of it, from its foot to its top; 1 where it is widest. */
+func crownAt(outline: CrownOutline, up: Double): Double {
+    fin t = if up < 0.0 then 0.0 else if up > 1.0 then 1.0 else up
+    return when outline {
+        .Round then sqrt(max(0.0, 1.0 - (t * 1.75 - 0.72) * (t * 1.75 - 0.72) / 1.1))
+        .Oval then sin(PI * (0.17 + 0.8 * t))
+        .Column then min(1.0, 0.55 + t * 2.0) * (1.0 - 0.72 * t * t)
+        .Vase then (0.42 + 0.95 * t) * sqrt(max(0.0, 1.0 - t * t * t * 0.92))
+        .Cone then 1.03 - t
+        .Umbrella then sqrt(max(0.0, 1.0 - (t - 0.5) * (t - 0.5) * 2.6))
+    }
+}
+
+/** How far limbs and leaves of a [form] that is [size] times as large reach, lower than [under] metres; 0 for none. */
+func reachBelow(form: TreeForm&, size: Double, under: Double): Double {
+    fin high = form.height * size
+    fin crown = high * (1.0 - form.bare)
+    fin top = min((under - high * form.bare) / crown, 1.0)
+    if top <= 0.0 then return 0.0
+    var widest: Double = 0.0
+    for i: Int in 0..8 then widest = max(widest, crownAt(form.crown, top * (i as Double) / 8.0))
+    return (widest * form.reach + sin(form.splay) * 0.4) * high
+}
+
+/** How far a crown reaches where it is widest. */
+func crownReach(form: TreeForm&, size: Double): Double = (form.reach + sin(form.splay) * 0.4) * form.height * size
+
+test "what hangs low is told from what is high" {
+    fin ash = treeForm(.Ash)
+    assert reachBelow(ash, 1.0, 4.0) == 0.0 panic "the crown of an ash begins above a car"
+    assert reachBelow(ash, 1.0, 40.0) > crownReach(ash, 1.0) * 0.85 panic "all of it"
+    fin spruce = treeForm(.Spruce)
+    assert reachBelow(spruce, 1.0, 4.0) > 3.0 panic "a spruce is widest at its foot"
+}
+
+test "every kind of tree has a crown of some width, and only those with a trunk are run into" {
+    for number: Int in 0..<treeKinds {
+        fin form = treeForm(treeKindAt(number))
+        var widest: Double = 0.0
+        for i: Int in 0..20 {
+            fin wide = crownAt(form.crown, (i as Double) / 20.0)
+            assert wide >= 0.0 && wide < 1.25 panic "Kind ${number} is ${wide} wide at ${i}"
+            widest = max(widest, wide)
+        }
+        assert widest > 0.85 panic "Kind ${number} is at most ${widest} wide"
+        assert form.height > 1.0 && form.reach > 0.05 && form.limbs > 4 panic "Kind ${number} has no crown"
+        assert form.solid == (form.height * form.girth > 0.1) panic "Kind ${number}: a trunk of ${form.height * form.girth} m"
+    }
+}

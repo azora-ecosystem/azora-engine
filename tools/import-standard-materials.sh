@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 # Copies a library of the Engine's materials into a project, leaving what is there already as it is: `standard`, the
-# surfaces of the land and of roads, `decals`, the texture sets for Decal components, or `roads`, the types of roads with
-# the surfaces and the paint they are made of.
+# surfaces of the land and of roads, `decals`, the texture sets for Decal components, `roads`, the types of roads with the
+# surfaces and the paint they are made of, or `tunnels`, what a TunnelInterior is covered with.
 
 ENGINE="$(cd "$(dirname "$0")/.." && pwd)"
-PROJECT="${1:?usage: import-standard-materials.sh PROJECT [standard|decals|roads]}"
+PROJECT="${1:?usage: import-standard-materials.sh PROJECT [standard|decals|roads|tunnels]}"
 LIBRARY="$ENGINE/materials/${2:-standard}"
 
 if [ ! -f "$PROJECT/azora.azon" ]; then
@@ -27,6 +27,7 @@ SHARED = ("asphalt", "grass", "gravel", "soil-forest")
 libraries = {
     "standard": [STANDARD],
     "decals": [("decals", ("Textures/Decals/*/*.aztexture",))],
+    "tunnels": [("tunnels", ("Textures/Tunnels/*/*.aztexture", "Materials/Tunnels/*.az"))],
     "roads": [("roads", ("Roads/*.azon", "Textures/Roads/*/*.aztexture", "Materials/Roads/*.az")),
               ("decals", ("Textures/Decals/paint-*/*.aztexture",)),
               ("standard", tuple(f"{folder}{name}{rest}" for name in SHARED for folder, rest in

@@ -1,0 +1,128 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * What tyres sound like that slide.
+ *
+ * Rubber dragged over asphalt sticks and lets go some hundred times a second: a hoarse tone with its overtones, whose
+ * pitch wanders with what is under it and falls the faster and harder it is dragged. On earth and grass there is no
+ * tone, only what is torn up. On wet ground it hisses more than it cries.
+ *
+ * @since 0.1.0
+ */
+module engine.vehicles.tiresound
+
+import std.math
+import engine.audio.dsp
+import engine.core
+import engine.math::absValue
+
+/** The tyres of one car. */
+pack SquealVoice {
+    var noise: Noise = .(state: 7411)
+    /** How loud each kind is, and what it is on its way to in this block. */
+    var cry: Double = 0.0
+    var tear: Double = 0.0
+    var hiss: Double = 0.0
+    var crying: Double = 0.0
+    var tearing: Double = 0.0
+    var hissing: Double = 0.0
+    /** Two tyres never cry alike: the phases, and how far each is from the pitch by now. */
+    var first: Double = 0.0
+    var second: Double = 0.0
+    var pitch: Double = 900.0
+    var step: Double = 0.0
+    var wander: OnePole = .()
+    var body: Biquad = .()
+    var earth: Biquad = .()
+    var spray: Biquad = .()
+    var ready: Bool = false
+}
+
+impl SquealVoice {
+    /**
+     * What the next [count] samples are of: [hard] and [soft] from 0 to 1, how much of the tyres scrapes over what is
+     * paved and what is not, dragged at [slide] m/s, on ground with [grip] of what it holds dry.
+     */
+    func !.tune(hard: Double, soft: Double, slide: Double, grip: Double, doppler: Double, count: Int, rate: Double) {
+        if !self.ready {
+            self.wander.tune(9.0, rate)
+            self.earth.bandpass(420.0, 0.6, rate)
+            self.spray.highpass(2600.0, 0.7, rate)
+            self.ready = true
+        }
+        fin wet = clamp((1.0 - grip) * 4.0, 0.0, 1.0)
+        fin loud = sqrt(clamp(hard, 0.0, 1.0))
+        fin blocks = 1.0 / (max(count, 1) as Double)
+        self.crying = (loud * 0.17 * (1.0 - 0.75 * wet) - self.cry) * blocks
+        self.hissing = (loud * (0.03 + 0.09 * wet) - self.hiss) * blocks
+        self.tearing = (sqrt(clamp(soft, 0.0, 1.0)) * 0.22 - self.tear) * blocks
+        self.pitch += ((1040.0 - 14.0 * min(slide, 26.0) - 160.0 * loud) * doppler - self.pitch) * 0.35
+        self.step = 2.0 * PI / rate
+        self.body.bandpass(self.pitch * 1.6, 0.9, rate)
+    }
+
+    /** The next sample. */
+    func !.next(): Double {
+        self.cry += self.crying
+        self.hiss += self.hissing
+        self.tear += self.tearing
+        if self.cry + self.hiss + self.tear < 0.00002 then return 0.0
+        fin white = self.noise.white()
+        fin off = self.wander.lowpass(white) * 5.5
+        self.first += self.step * self.pitch * (1.0 + off)
+        self.second += self.step * self.pitch * (1.127 - off * 0.7)
+        if self.first > 2.0 * PI then self.first -= 2.0 * PI
+        if self.second > 2.0 * PI then self.second -= 2.0 * PI
+        // Letting go is sudden, sticking is slow: overtones up to the fourth.
+        fin tone = rasp(self.first) + 0.7 * rasp(self.second)
+        fin cries = self.body.process(tone * (0.75 + 0.5 * white) + 0.35 * white)
+        return cries * self.cry + self.spray.process(white) * self.hiss + self.earth.process(white) * self.tear * 2.2
+    }
+}
+
+func rasp(phase: Double): Double =
+    sin(phase) * 0.6 + sin(phase * 2.0) * 0.38 + sin(phase * 3.0) * 0.22 + sin(phase * 4.0) * 0.12
+
+test "tyres that hold are silent, sliding ones cry on asphalt, tear at grass, and hiss when it is wet" {
+    var levels: Array<Double> = []
+    var bright: Array<Double> = []
+    for part in [(0.0, 0.0, 1.0), (0.8, 0.0, 1.0), (0.3, 0.0, 1.0), (0.0, 0.8, 1.0), (0.8, 0.0, 0.7)] {
+        var voice: SquealVoice = .()
+        var sum: Double = 0.0
+        var steps: Double = 0.0
+        var last: Double = 0.0
+        for block in 0..<40 {
+            voice.tune(part.0 as Double, part.1 as Double, 9.0, part.2 as Double, 1.0, 512, 48000.0)
+            for i in 0..<512 {
+                fin x = voice.next()
+                assert absValue(x) < 1.0 panic "It clips at ${x}"
+                if block > 4 {
+                    sum += x * x
+                    steps += (x - last) * (x - last)
+                }
+                last = x
+            }
+        }
+        levels.add(sqrt(sum / (35.0 * 512.0)))
+        bright.add(if sum > 0.0 then steps / sum else 0.0)
+    }
+    assert levels[0] == 0.0 panic "Silent tyres are at ${levels[0]}"
+    assert levels[1] > 0.02 && levels[1] < 0.3 panic "They cry at ${levels[1]}"
+    assert levels[2] < levels[1] * 0.85 panic "Less of them cries as loud: ${levels[2]}"
+    assert levels[3] > 0.01 && bright[3] < bright[1] panic "Grass is ${levels[3]}, ${bright[3]}"
+    assert bright[4] > bright[1] * 1.5 panic "Wet asphalt is as dull as dry: ${bright[4]}, ${bright[1]}"
+}

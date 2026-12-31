@@ -1,0 +1,205 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0.
+ */
+
+/**
+ * What a kind of road can take: how steep it is, how round its crests and its hollows, how its banks lie.
+ *
+ * A type may say all of that itself, see [RoadGrading]. What it leaves out follows from how fast it is driven, by what
+ * is true everywhere: how far a driver has to see to stop, and how much he may be lifted out of his seat. Nothing here
+ * is the rule of a country.
+ */
+module engine.roads.limits
+
+import std.math
+import std.traits::{Copy, Clone}
+import engine.math
+import engine.roads.section::{carriageOf, isDriven}
+import engine.roads.types
+
+/** The limits of a road; what is made of them is in `engine.roads.profile`. */
+pack RoadLimits derives (Copy, Clone) {
+    /** The most it rises or falls for each metre. */
+    var steepest: Double = 0.1
+    /** How much its slope changes at most in a metre, over a crest and through a hollow: one through the radius. */
+    var crest: Double = 0.002
+    var hollow: Double = 0.002
+    /** How much the banks beside it rise in a cut, and fall from a fill, for each metre. */
+    var cutSlope: Double = 0.5
+    var fillSlope: Double = 0.5
+    /** So wide a bank may be, in metres. */
+    var bank: Double = 24.0
+    /** So high above the land it is a bridge, and so deep below it a tunnel, in metres. */
+    var bridgeFrom: Double = 5.0
+    var tunnelFrom: Double = 14.0
+    /** How much room has to be free above it, in metres. */
+    var clearance: Double = 4.7
+    /** The least radius of its bends in the plan, for its middle, in metres; 0 for none. */
+    var bend: Double = 0.0
+}
+
+/** How the land comes up to a road and falls from it, as it is told whoever cuts it. */
+pack BankRule derives (Copy, Clone) {
+    var cut: Double = 0.5
+    var fill: Double = 0.5
+    /** Farther than this from the road a bank gets steep, in metres. */
+    var reach: Double = 36.0
+    /**
+     * Whether the land under a bridge is as nobody asked for anything, which it was in the first scenes with streets.
+     * Else nothing of it, and of the banks of others, is to be in the way of the bridge.
+     */
+    var saved: Bool = false
+}
+
+/** The banks beside a road of [type]; [saved] as in the first scenes with streets, see [BankRule.saved]. */
+func banksOf(type: RoadType&, saved: Bool): BankRule {
+    fin limits = limitsOf(type)
+    return .(limits.cutSlope, limits.fillSlope, max(BankRule().reach, limits.bank), saved)
+}
+
+/** A road that nobody hurries on is this steep at most, and less by this much for each m/s, down to the last. */
+inline fin steepRoad: Double = 0.135
+inline fin steepLess: Double = 0.0027
+inline fin steepMost: Double = 0.12
+inline fin steepLeast: Double = 0.04
+
+/** For so many seconds nobody brakes yet, and then a car slows down by so many m/s for each second. */
+inline fin brakeAfter: Double = 2.0
+inline fin brakeBy: Double = 4.5
+
+/** The eyes of a driver are so high above the road, and what he has to stop for is so high, in metres. */
+inline fin eyeHeight: Double = 1.1
+inline fin seenHeight: Double = 0.3
+
+/** Nobody is lifted out of his seat or pressed into it by more than so many m/s². */
+inline fin seatPush: Double = 0.5
+
+/** No crest and no hollow is tighter than this radius, in metres, however slowly it is driven. */
+inline fin tightestCrest: Double = 60.0
+
+/** As fast as this at most a road is driven where it comes to a crossing: whoever is there is ready to stop. */
+inline fin crossingSpeed: Double = 8.0
+
+/** How much the slope of a road may change in a metre at a crossing. */
+func slowBend(): Double = 1.0 / hollowRadius(crossingSpeed)
+
+/** How far whoever drives at [speed] goes before he stands. */
+func stoppingWay(speed: Double): Double = brakeAfter * speed + speed * speed / (2.0 * brakeBy)
+
+/** The radius of the tightest crest at [speed]: over it one sees what lies on the road where one can still stop. */
+func crestRadius(speed: Double): Double {
+    fin both = sqrt(eyeHeight) + sqrt(seenHeight)
+    fin way = stoppingWay(speed)
+    return max(way * way / (2.0 * both * both), hollowRadius(speed))
+}
+
+/** And of the tightest hollow. */
+func hollowRadius(speed: Double): Double = max(speed * speed / seatPush, tightestCrest)
+
+/** In the tightest bend the inner wheels of whoever drives are on a circle of this radius, in metres; and on a path. */
+inline fin insideWheels: Double = 6.0
+inline fin insidePath: Double = 1.5
+/** And the inner edge of the road, with its sidewalk, never folds over itself: so much room is left inside. */
+inline fin insideBend: Double = 0.5
+
+/** A bend is seen from so far, in metres. */
+inline fin bendSeen: Double = 140.0
+/** Whoever goes through a bend is pushed aside by no more than so many m/s². */
+inline fin bendPush: Double = 2.2
+
+/**
+ * The radius of the tightest bend of a road of [type], for its middle in the plan. There has to be room inside for the
+ * wheels; and who comes as fast as the road is meant to be driven slows down at ease, by half of [brakeBy], from where
+ * he sees the bend. So a mountain road may have hairpins, and a highway may not.
+ */
+func bendRadius(type: RoadType&): Double {
+    fin half = type.width * 0.5
+    var wheels = false
+    for strip in type.strips then if isDriven(strip) then wheels = true
+    if !wheels then return half + insidePath
+    // The outermost lane on either side, whatever is beside it.
+    fin (first, last) = carriageOf(type.strips)
+    var left: Double = 0.0
+    for i in 0..<first then left += type.strips[i].width
+    var right: Double = 0.0
+    for i: Int in last + 1..<type.strips.size then right += type.strips[i].width
+    fin slowed = max(type.speed * type.speed - brakeBy * bendSeen, 0.0)
+    return max(max(half - min(left, right) + insideWheels, half + insideBend), slowed / bendPush)
+}
+
+/** How steep a road that is driven at [speed] may be. */
+func steepestAt(speed: Double): Double = clamp(steepRoad - steepLess * speed, steepLeast, steepMost)
+
+/** The limits of a road of [type]. */
+func limitsOf(type: RoadType&): RoadLimits {
+    fin own = type.grading
+    fin rule: RoadLimits = .()
+    return .(
+        if own.steepest >= 0.0 then own.steepest else steepestAt(type.speed),
+        1.0 / (if own.crest > 0.0 then own.crest else crestRadius(type.speed)),
+        1.0 / (if own.hollow > 0.0 then own.hollow else hollowRadius(type.speed)),
+        if own.cutSlope > 0.0 then own.cutSlope else rule.cutSlope,
+        if own.fillSlope > 0.0 then own.fillSlope else rule.fillSlope,
+        if own.bank >= 0.0 then own.bank else rule.bank,
+        if own.bridgeFrom > 0.0 then own.bridgeFrom else rule.bridgeFrom,
+        if own.tunnelFrom > 0.0 then own.tunnelFrom else rule.tunnelFrom,
+        if own.clearance > 0.0 then own.clearance else rule.clearance,
+        if own.bend > 0.0 then own.bend else bendRadius(type))
+}
+
+test "the faster a road is driven the flatter and the rounder it is" {
+    var before = limitsOf(.(speed: 0.0))
+    assert before.steepest == steepMost && before.hollow == 1.0 / tightestCrest panic "a path"
+    for speed: Int in 1..60 {
+        fin now = limitsOf(.(speed: speed as Double))
+        assert now.steepest <= before.steepest && now.crest <= before.crest && now.hollow <= before.hollow panic
+            "at ${speed} m/s it may be steeper or tighter than a slower one"
+        assert now.steepest >= steepLeast && now.crest <= now.hollow panic
+            "${speed} m/s: a crest needs more than a hollow"
+        before = now
+    }
+    fin street = limitsOf(.(speed: 13.9))
+    assert absValue(street.steepest - 0.0975) < 0.0005 panic "a street rises ${street.steepest * 100.0} % at most"
+    assert absValue(1.0 / street.crest - 476.0) < 10.0 panic "its crests have a radius of ${1.0 / street.crest} m"
+    assert absValue(1.0 / street.hollow - 386.0) < 2.0 panic "its hollows have a radius of ${1.0 / street.hollow} m"
+}
+
+test "a hairpin fits on a mountain road and not on a highway, and is never tighter than what drives there" {
+    fin lanes = [RoadStrip(.Shoulder, 1.0), RoadStrip(.Lane, 3.5, .Backward), RoadStrip(.Lane, 3.5, .Forward),
+        RoadStrip(.Shoulder, 1.0)]
+    fin rural = limitsOf(.(speed: 25.0, strips: lanes.clone())).bend
+    assert absValue(rural - 9.5) < 0.001 panic "a road of 9 m at 90 km/h: ${rural} m"
+    fin highway = limitsOf(.(speed: 33.333, strips: lanes.clone())).bend
+    assert highway > 200.0 && highway < 240.0 panic "at 120 km/h: ${highway} m"
+    // Of a street only the carriageway needs the room, and the sidewalk must not fold.
+    fin street = limitsOf(testStreet()).bend
+    assert absValue(street - 9.5) < 0.001 panic "a street with sidewalks of 2 m: ${street} m"
+    fin wide = limitsOf(.(speed: 8.0, strips: [RoadStrip(.Sidewalk, 9.0), RoadStrip(.Lane, 3.0),
+        RoadStrip(.Sidewalk, 9.0)])).bend
+    assert wide == 11.0 panic "with sidewalks of 9 m: ${wide} m"
+    fin path = limitsOf(.(speed: 1.4, strips: [RoadStrip(.Sidewalk, 2.4)])).bend
+    assert absValue(path - 2.7) < 0.001 panic "a path: ${path} m"
+    var own = testStreet()
+    own.grading.bend = 60.0
+    assert limitsOf(own).bend == 60.0 panic "what the type says holds"
+}
+
+test "over a crest one sees far enough to stop" {
+    for speed in [10.0 as Double, 20.0 as Double, 33.0 as Double] {
+        fin radius = crestRadius(speed)
+        // The line from the eyes that touches the crest, and goes on to where something of [seenHeight] is hidden.
+        fin sight = sqrt(2.0 * radius * eyeHeight) + sqrt(2.0 * radius * seenHeight)
+        assert sight >= stoppingWay(speed) - 0.01 panic "at ${speed} m/s one sees ${sight} m"
+    }
+}
+
+test "a type says itself what it wants otherwise" {
+    var type: RoadType = .(speed: 25.0)
+    type.grading.steepest = 0.12
+    type.grading.fillSlope = 0.66
+    fin limits = limitsOf(type)
+    assert limits.steepest == 0.12 && limits.fillSlope == 0.66 && limits.cutSlope == 0.5 panic "only that"
+    assert limits.crest == limitsOf(.(speed: 25.0)).crest panic "the rest goes by its speed"
+}

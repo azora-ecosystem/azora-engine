@@ -1,0 +1,237 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * Streets in squares that go with their land: what was solved for them is all that a square needs, whoever comes first,
+ * and a brush reaches as many squares as the streets above it do, whether anybody has them there or not.
+ */
+module shaping
+
+import std.io
+import std.math
+import country
+import engine.core
+import engine.ecs
+import engine.io
+import engine.landscape
+import engine.landscape.drafts
+import engine.landscape.field
+import engine.math
+import engine.roads
+import engine.roads.curve
+import engine.roads.edit
+import engine.roads.following
+import engine.roads.marks
+import engine.roads.nettable
+import engine.roads.network
+import engine.roads.sidewalls
+import engine.roads.sketch
+import engine.roads.solve
+import engine.roads.types
+import engine.scene
+import engine.scene.celldrafts
+import engine.scene.cells
+import engine.scene.ground
+import engine.scene.transforms
+import engine.world.partition
+
+/** The squares of an editor, or of a game, with the streets that go with the land. */
+func shapedCountry(editor: Bool, reach: Double = 5000.0, folder: String = "shaped"): World {
+    var world = country(folder, reach)
+    if editor then insertResource(world, FollowLand())
+    return take world
+}
+
+/** Draws streets that go with the land, holds some of them, has walls beside others, and saves all of it. */
+func theFollowers(): World {
+    var world = shapedCountry(true)
+    streamWorldAround(world, root, .(0.0, 0.0, 0.0))
+    standOnLands(world, root, .(0.0, 0.0, 0.0), -1.0)
+    var dice: Dice = .(23)
+    drawAll(world, dice)
+    var sketch = sketchOf(world)
+    // Nodes at which one street only goes on into the next.
+    for i: Int in 0..<sketch.streets.size then if i % 4 == 0 && measured(sketch.streets[i].curve).length > 120.0
+        then sketch.split(world, i, 0.4)
+    for i: Int in 0..<sketch.streets.size {
+        if sketch.streets[i].gone then continue
+        var marks = sketch.streets[i].marks.clone()
+        fin long = measured(sketch.streets[i].curve).length
+        if long < 60.0 then continue
+        if i % 7 == 1 then marks.addPin(.(long * 0.5, 6.0))
+        if i % 5 == 2 then marks.banks.add(.(long * 0.3, long * 0.7, .Both, .Wall))
+        if !marks.none then sketch.mark(world, i, take marks)
+    }
+    for i: Int in 0..<sketch.nodes.size then if i % 9 == 4 then sketch.raise(world, i, 1.5)
+    var draft: RoadDraft = .()
+    draft.show(world, sketch)
+    draft.finish(world)
+    settle(world)
+    var walls = 0
+    var follow = 0
+    var held = 0
+    var bridges = 0
+    fin net = borrowResource<RoadNet>(world)
+    for one in net.nodes then if one.rule == .Land then follow++ else held++
+    for one in net.segments {
+        walls += one.walls.size
+        for hold in one.heights.holds then if hold == .Bridge then bridges++
+    }
+    assert follow > 20 && held > 2 && walls > 10 && bridges > 0 panic
+        "${follow} nodes go with the land, ${held} do not; ${walls} walls, ${bridges} places on a bridge"
+    assert saveCellDrafts(world, borrowResource<CellGrid>(world).clone()) panic "the squares cannot be written"
+    // A game reads what is written there, and lays the same.
+    var game = shapedCountry(false)
+    streamWorld(game, root, .(0.0, 0.0, 0.0))
+    settle(game)
+    fin same = laid(game) == laid(world)
+    println("streets that go with the land, in squares: held nodes, pins, walls, bridges; a game lays the same ${same}")
+    return take world
+}
+
+/** What of the streets of [world] is not what [clean] has at the same place; empty for nothing. */
+func otherThan(world: World!, clean: World!): String {
+    fin net = borrowResource<RoadNet>(world)
+    fin all = borrowResource<RoadNet>(clean)
+    for one in net.segments then if one.holders.size > 0 && one.solved {
+        fin there = all.segments[all.segmentAt.getOrDefault(one.key, 0)].&
+        if there.key != one.key then return "${one.key} is not in it"
+        if one.heights.heights.size != there.heights.heights.size then return "${one.key} is as long as another"
+        for i in 0..<one.heights.heights.size then if one.heights.heights[i] != there.heights.heights[i]
+            then return "${one.key} at ${i} is ${one.heights.heights[i]} m, not ${there.heights.heights[i]}"
+        if !sameNumbers(wallNumbers(one.walls), wallNumbers(there.walls)) then return "${one.key} has other walls"
+    }
+    return ""
+}
+
+/** Squares that come and go along [path] have the streets of [clean] and write nothing. */
+func theComing(name: String, path: Array<Double>&, clean: World!, before: Array<String>&, editor: Bool) {
+    var world = shapedCountry(editor, 150.0)
+    var frame = 0
+    var looked = 0
+    for stop: Int in 0..<path.size / 2 {
+        var waited = 0
+        while waited < 3 || !worldSettled(world) {
+            walk(world, path[stop * 2], path[stop * 2 + 1], frame)
+            frame++
+            waited++
+            assert waited < 2000 panic "${name}: the squares are never ready"
+            if frame % 4 != 0 then continue
+            fin off = otherThan(world, clean)
+            assert off == "" panic "${name}, stop ${stop}: ${off}"
+            looked++
+        }
+    }
+    assert squaresOf(world, "shaped/roads") == before panic "${name}: somebody only came by, and squares are others"
+    fin who = if editor then "an editor" else "a game"
+    println("${name}, in ${who}: the same heights and walls at every moment ${looked > 10}, and nothing written")
+}
+
+/** What every square of [layer] has, of drafts and files. */
+func squaresOf(world: World!, layer: String): Array<String> {
+    var texts: Array<String> = []
+    for row: Int in 0..<8 then for column: Int in 0..<8
+        then texts.add("${column}-${row}\n${cellText(world, root, layer, .(column, row))}")
+    return take texts
+}
+
+/** A stroke of a brush across the corner of four squares, where the streets follow. */
+func shapeAt(world: World!, x: Double, z: Double, frames: Int, memory: LandMemory!): RoadEdit {
+    let land = ensureStorage<Land>(world)
+    beginShaping(world)
+    for i: Int in 0..<frames {
+        fin at: Point = .(x + (i as Double) * 9.0, naturalLand(world, x + (i as Double) * 9.0, z).height, z)
+        shapeAround(world, at.x, at.z, 46.0)
+        fin box = land.values[0].stamp(memory, groundOf(world), "raise", at, 46.0, 1.6, 1.0, 0.0, .(),
+            .(0.0, 1.0, 0.0))
+        land.values[0].rest(box, groundOf(world))
+        refreshGround(world, .(frame: 100 + i))
+    }
+    return endShaping(world)
+}
+
+/** The streets and nodes that [edit] changed. */
+func changedIn(edit: RoadEdit&): String {
+    var keys = ""
+    for record in edit.after then keys += " ${if record.node then "node " else ""}${record.key}"
+    return keys
+}
+
+/** The same stroke where all squares are there, and where only a few are; and taken back. */
+func theStroke(before: Array<String>&, x: Double, z: Double, folder: String = "shaped") {
+    fin layer = "${folder}/roads"
+    var all = shapedCountry(true, folder: folder)
+    streamWorld(all, root, .(0.0, 0.0, 0.0))
+    settle(all)
+    var allMemory: LandMemory = .()
+    fin whole = shapeAt(all, x, z, 8, allMemory)
+    fin after = squaresOf(all, layer)
+    assert after != before panic "no square is another"
+    var world = shapedCountry(true, 40.0, folder)
+    streamWorld(world, root, .(x, 0.0, z))
+    settle(world)
+    fin there = ensureStorage<PartitionState>(world).values[0].cells.size
+    var memory: LandMemory = .()
+    fin edit = shapeAt(world, x, z, 8, memory)
+    assert edit.after.size == whole.after.size panic "changed there:${changedIn(edit)}, and not:${changedIn(whole)}"
+    fin partly = squaresOf(world, layer)
+    for i: Int in 0..<after.size then assert partly[i] == after[i] panic
+        "square ${i % 8}-${i / 8} is not what it is in the whole world"
+    // Taken back: the land, and the streets with it.
+    let land = ensureStorage<Land>(world)
+    memory.swap(land.values[0], groundOf(world))
+    putRoads(world, edit.after, edit.before)
+    settle(world)
+    fin back = squaresOf(world, layer)
+    for i: Int in 0..<before.size then assert back[i] == before[i] panic "square ${i % 8}-${i / 8} is not what it was"
+    // And once more, and back.
+    memory.swap(land.values[0], groundOf(world))
+    putRoads(world, edit.before, edit.after)
+    settle(world)
+    assert squaresOf(world, layer) == after panic "done again it is something else"
+    println("a stroke at ${x}, ${z} with few squares there ${there < 12}: the same as in the whole world, and undone")
+}
+
+/** One street through all the squares from the west to the east, and nothing else. */
+func theLongOne(): Array<String> {
+    var world = shapedCountry(true, folder: "long")
+    streamWorldAround(world, root, .(0.0, 0.0, 0.0))
+    standOnLands(world, root, .(0.0, 0.0, 0.0), -1.0)
+    fin from: PlanPoint = .(-460.0, 30.0)
+    fin to: PlanPoint = .(460.0, 60.0)
+    drawn(world, .(from.x, 0.0, from.z), .(to.x, 0.0, to.z), straightCurve(from, to), "street")
+    settle(world)
+    assert borrowResource<RoadNet>(world).segments.size == 1 panic "it is one street from its one end to the other"
+    assert saveCellDrafts(world, borrowResource<CellGrid>(world).clone()) panic "the squares cannot be written"
+    return squaresOf(world, "long/roads")
+}
+
+/** All of it. */
+func theShaping() {
+    var clean = theFollowers()
+    fin before = squaresOf(clean, "shaped/roads")
+    fin east = [-400.0 as Double, -100.0, -200.0, -60.0, 0.0, 0.0, 200.0, 50.0, 400.0, 100.0]
+    fin corners = [450.0 as Double, 450.0, -450.0, -450.0, 450.0, -450.0, 0.0, 20.0]
+    theComing("from west to east", east, clean, before, false)
+    theComing("from west to east", east, clean, before, true)
+    theComing("from corner to corner", corners, clean, before, true)
+    theStroke(before, 0.0, 0.0)
+    theStroke(before, -190.0, 200.0)
+    // Between two crossings, where streets only go on into the next.
+    theStroke(before, -110.0, -20.0)
+    // Most squares of this one come when the stroke is over already, with what it was before.
+    theStroke(theLongOne(), 0.0, 45.0, "long")
+}

@@ -1,0 +1,520 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0.
+ */
+
+/**
+ * Trees made of the numbers of their kind (`species.az`): a trunk or several, limbs up to the outline of the crown,
+ * twigs on them, and sprays of leaves on those. One seed is one tree, the same at every [PlantDetail]: from nearby
+ * with all its twigs, farther off with some leaves more to a card, and from afar as a few clumps that face the eye.
+ *
+ * A vertex is eight floats: its place in metres from the foot of the tree; which way it faces, in one number (see
+ * [packedWay]); its place on the picture; how it moves in the wind (its phase, how far its limb swings, and how much
+ * it flutters, or for a clump how large that is), and what it shows (the layer of the picture, and how much light
+ * comes to it between the leaves), each in one number of whole parts of 256.
+ */
+module engine.vegetation.growing
+
+import engine.core
+import engine.io
+import engine.math
+import engine.vegetation.species
+import std.math
+import std.traits::{Copy, Clone}
+
+/** Floats of a vertex. */
+inline fin plantFloats: Int = 8
+
+/** Picture layers a shape of leaf has: a spray and how it lies, a clump and how that lies. Those of bark follow. */
+inline fin layersOfLeaf: Int = 4
+inline fin layersOfBark: Int = 2
+
+/** The first layer of a leaf's pictures, and of a bark's. */
+func leafLayer(leaf: LeafShape): Int = leaf.value * layersOfLeaf
+/** What clumps have for their layer: that of their surface, which nothing else has; their colours are the one below. */
+func clumpLayer(leaf: LeafShape): Int = leafLayer(leaf) + 3
+func barkLayer(bark: BarkLook): Int = leafShapes * layersOfLeaf + bark.value * layersOfBark
+
+/** All picture layers of trees: those of ten leaves, and of five barks. */
+inline fin plantLayers: Int = 50
+
+/** The metres a clump of the largest size is wide. */
+inline fin largestClump: Double = 8.0
+
+/** From how near a tree is seen. */
+enum PlantDetail: Int { Near(0) Middle(1) Far(2) }
+
+inline fin plantDetails: Int = 3
+
+/** Random numbers that are the same everywhere for the same seed. */
+pack PlantChance { var word: Long = 1 }
+
+impl PlantChance {
+    /** From 0 to 1. */
+    func !.next(): Double {
+        self.word = (self.word * 48271) % 2147483647
+        return (self.word as Double) / 2147483647.0
+    }
+
+    /** From -[wide] to [wide]. */
+    func !.around(wide: Double): Double = (self.next() * 2.0 - 1.0) * wide
+    func !.between(low: Double, high: Double): Double = low + (high - low) * self.next()
+}
+
+/** The chance of part [part] of the thing with [seed]: another one for every part. */
+func plantChance(seed: Long, part: Int): PlantChance {
+    fin mixed = (seed * 7919 + (part as Long) * 104729 + 12345) % 2147483646
+    var chance: PlantChance = .((mixed + 2147483646) % 2147483646 + 1)
+    chance.next()
+    chance.next()
+    return take chance
+}
+
+/** Triangles of plants, in memory of their own. */
+pack PlantMesh {
+    var data: Long = 0
+    var room: Int = 0
+    /** Vertices so far; three to a triangle. */
+    var count: Int = 0
+    /** How high it is, and how far it reaches from the middle of its foot. */
+    var top: Double = 0.0
+    var reach: Double = 0.0
+}
+
+impl PlantMesh {
+    dtor .() { if self.data != 0 then azFree(self.data) }
+}
+
+/** A direction in one whole number below 2^24, by the octahedron it points at. */
+func packedWay(way: Vec3&): Double {
+    fin sum = absValue(way.x) + absValue(way.y) + absValue(way.z)
+    if sum < 0.000001 then return 0.0
+    var a = way.x / sum
+    var b = way.z / sum
+    if way.y < 0.0 {
+        fin over = (1.0 - absValue(b)) * (if a < 0.0 then -1.0 else 1.0)
+        b = (1.0 - absValue(a)) * (if b < 0.0 then -1.0 else 1.0)
+        a = over
+    }
+    fin first = clamp(floor((a * 0.5 + 0.5) * 4095.0 + 0.5) as Double, 0.0, 4095.0)
+    fin second = clamp(floor((b * 0.5 + 0.5) * 4095.0 + 0.5) as Double, 0.0, 4095.0)
+    return first * 4096.0 + second
+}
+
+/** Three parts from 0 to 1 in one whole number below 2^24. */
+func packedParts(a: Double, b: Double, c: Double): Double =
+    partOf256(a) * 65536.0 + partOf256(b) * 256.0 + partOf256(c)
+
+func partOf256(value: Double): Double = clamp(floor(value * 255.0 + 0.5) as Double, 0.0, 255.0)
+
+/** What a vertex has besides its place. */
+pack PlantLook derives Clone {
+    var way: Vec3 = .(0.0, 1.0, 0.0)
+    var phase: Double = 0.0
+    var swing: Double = 0.0
+    var flutter: Double = 0.0
+    var layer: Int = 0
+    var shade: Double = 1.0
+}
+
+impl PlantMesh {
+    func !.add(at: Vec3&, u: Double, v: Double, look: PlantLook&) {
+        if self.count >= self.room {
+            fin room = max(self.room * 2, 1536)
+            fin data = azAlloc((room as Long) * plantFloats * 4)
+            if self.data != 0 {
+                azCopy(data, self.data, (self.count as Long) * plantFloats * 4)
+                azFree(self.data)
+            }
+            self.data = data
+            self.room = room
+        }
+        fin to = (self.count as Long) * plantFloats * 4
+        azPokeF32(self.data, to, at.x)
+        azPokeF32(self.data, to + 4, at.y)
+        azPokeF32(self.data, to + 8, at.z)
+        azPokeF32(self.data, to + 12, packedWay(look.way))
+        azPokeF32(self.data, to + 16, u)
+        azPokeF32(self.data, to + 20, v)
+        azPokeF32(self.data, to + 24, packedParts(look.phase, look.swing, look.flutter))
+        azPokeF32(self.data, to + 28, (look.layer as Double) * 256.0 + partOf256(look.shade))
+        self.count++
+        self.top = max(self.top, at.y)
+        self.reach = max(self.reach, hypot(at.x, at.z))
+    }
+}
+
+/** A piece of wood as it is drawn: places along its middle, each with its radius and how far it swings. */
+pack Wood {
+    var at: Array<Vec3> = []
+    var radius: Array<Double> = []
+    var swing: Array<Double> = []
+    /** How far along the picture of the bark each place is. */
+    var along: Array<Double> = []
+}
+
+impl Wood {
+    func !.go(to: Vec3, radius: Double, swing: Double) {
+        fin last = self.at.size - 1
+        self.along.add(if last < 0 then 0.0 else self.along[last] + self.at[last].distanceTo(to))
+        self.at.add(take to)
+        self.radius.add(radius)
+        self.swing.add(swing)
+    }
+
+    /** The place a [share] of the way along it. */
+    func &.placeAt(share: Double): Vec3 {
+        fin where01 = clamp(share, 0.0, 1.0) * ((self.at.size - 1) as Double)
+        fin i = min(where01 as Int, self.at.size - 2)
+        fin part = where01 - (i as Double)
+        return self.at[i] + (self.at[i + 1] - self.at[i]) * part
+    }
+
+    func &.wayAt(share: Double): Vec3 {
+        fin i = min((clamp(share, 0.0, 1.0) * ((self.at.size - 1) as Double)) as Int, self.at.size - 2)
+        return unitOf(self.at[i + 1] - self.at[i])
+    }
+
+    func &.radiusAt(share: Double): Double {
+        fin where01 = clamp(share, 0.0, 1.0) * ((self.at.size - 1) as Double)
+        fin i = min(where01 as Int, self.at.size - 2)
+        return self.radius[i] + (self.radius[i + 1] - self.radius[i]) * (where01 - (i as Double))
+    }
+}
+
+func unitOf(way: Vec3): Vec3 {
+    fin long = way.length
+    return if long < 0.0000001 then .(0.0, 1.0, 0.0) else way / long
+}
+
+/** A way across [way], as level as it can be. */
+func acrossOf(way: Vec3&): Vec3 =
+    if absValue(way.y) > 0.98 then unitOf(way.cross(.(1.0, 0.0, 0.0))) else unitOf(way.cross(.(0.0, 1.0, 0.0)))
+
+impl PlantMesh {
+    /** The bark round [wood], with [sides]. */
+    func !.addWood(wood: Wood&, sides: Int, phase: Double, layer: Int) {
+        fin rings = wood.at.size
+        if rings < 2 then return
+        // As many times round as the picture, a metre wide, fits; a twig shows a strip of it.
+        fin turns: Double = max(0.25, floor(wood.radius[0] * 2.0 * PI / 0.9 + 0.5) as Double)
+        var side = acrossOf(wood.wayAt(0.0))
+        var ring: Array<Vec3> = []
+        for i: Int in 0..<rings {
+            fin way = unitOf(wood.at[min(i + 1, rings - 1)] - wood.at[max(i - 1, 0)])
+            side = unitOf(side - way * side.dot(way))
+            fin up = way.cross(side)
+            var next: Array<Vec3> = []
+            for k: Int in 0..sides {
+                fin angle = (k as Double) / (sides as Double) * 2.0 * PI
+                next.add(side * cos(angle) + up * sin(angle))
+            }
+            if i > 0 then for k: Int in 0..<sides {
+                fin corners = [(i - 1, k), (i, k), (i, k + 1), (i - 1, k), (i, k + 1), (i - 1, k + 1)]
+                for corner in corners {
+                    fin (row, turn) = corner
+                    fin outward = if row == i then next[turn].clone() else ring[turn].clone()
+                    fin look: PlantLook = .(outward.clone(), phase, wood.swing[row], 0.0, layer,
+                        0.55 + 0.45 * clamp(wood.at[row].y * 0.8, 0.0, 1.0))
+                    self.add(wood.at[row] + outward * wood.radius[row], (turn as Double) / (sides as Double) * turns,
+                        wood.along[row], look)
+                }
+            }
+            ring = take next
+        }
+    }
+
+    /**
+     * A card of leaves that grows from [from] along [way], [long] metres, facing [face]; bent along its middle, so
+     * that light falls on its halves in different ways. Its leaves face [look]'s way as much as their own.
+     */
+    func !.addSpray(from: Vec3&, way: Vec3&, face: Vec3&, long: Double, droop: Double, look: PlantLook&) {
+        fin side = unitOf(way.cross(face))
+        fin outward = side.cross(way)
+        fin half = long * 0.5
+        fin tip = from + way * long - Vec3(0.0, droop * long, 0.0)
+        for part: Int in 0..<2 {
+            fin hand: Double = if part == 0 then -1.0 else 1.0
+            fin outer = side * (hand * half) - outward * (half * 0.42)
+            var own = look.clone()
+            own.way = unitOf(look.way * 0.62 + outward * 0.38 + side * (hand * 0.3))
+            fin edge: Double = if part == 0 then 0.0 else 1.0
+            fin quiet = look.flutter * 0.25
+            fin corners: Array<(Vec3, Double, Double, Double)> = [(from + outer, edge, 1.0, quiet),
+                (tip + outer, edge, 0.0, look.flutter), (tip.clone(), 0.5, 0.0, look.flutter), (from.clone(), 0.5, 1.0, quiet)]
+            for k in [0, 1, 2, 0, 2, 3] {
+                own.flutter = corners[k].3
+                self.add(corners[k].0, corners[k].1, corners[k].2, own)
+            }
+        }
+    }
+
+    /** A clump of leaves round [middle], [wide] metres, that the shader turns to whoever looks: [clumpOf] tells it. */
+    func !.addClump(middle: Vec3&, wide: Double, look: PlantLook&) {
+        var own = look.clone()
+        own.flutter = wide / largestClump
+        fin corners: Array<(Double, Double)> = [(0.0, 1.0), (0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 0.0), (1.0, 1.0)]
+        for corner in corners then self.add(middle, corner.0, corner.1, own)
+    }
+}
+
+/** A tree that is growing: what its parts have in common. */
+pack Growth {
+    fin form: TreeForm&
+    fin detail: PlantDetail
+    fin seed: Long
+    /** The middle of its crown, and how far that goes to the sides and up from there. */
+    fin middle: Vec3
+    fin wide: Double
+    fin high: Double
+}
+
+impl Growth {
+    /** How something at [at] in the crown is lit: which way is out of the crown, and how much light comes there. */
+    func &.lookAt(at: Vec3&, phase: Double, swing: Double, layer: Int): PlantLook {
+        fin away: Vec3 = .((at.x - self.middle.x) / self.wide, (at.y - self.middle.y) / self.high,
+            (at.z - self.middle.z) / self.wide)
+        fin far = clamp(away.length, 0.0, 1.0)
+        fin up = clamp(away.y * 0.5 + 0.5, 0.0, 1.0)
+        return .(unitOf(away + Vec3(0.0, 0.25, 0.0)), phase, swing, self.form.flutter * 0.5, layer,
+            (0.34 + 0.66 * far * far) * (0.72 + 0.28 * up))
+    }
+}
+
+/** The tree of [kind] with [seed], as it is seen from [detail]. */
+func grownTree(kind: TreeKind, seed: Long, detail: PlantDetail): PlantMesh {
+    var mesh: PlantMesh = .()
+    fin form = treeForm(kind)
+    fin foot = form.height * form.bare
+    fin growth: Growth = .(form, detail, seed, .(0.0, foot + (form.height - foot) * 0.48, 0.0),
+        max(form.reach + sin(form.splay) * 0.4, 0.05) * form.height, (form.height - foot) * 0.55)
+    for stem: Int in 0..<form.stems then growStem(mesh, growth, stem)
+    if detail == .Far then growClumps(mesh, growth)
+    return take mesh
+}
+
+/** The wood of a trunk, from under the ground to its top. */
+func stemOf(growth: Growth&, stem: Int): Wood {
+    fin form = growth.form
+    var chance = plantChance(growth.seed, 1000 + stem)
+    fin around = ((stem as Double) + chance.next() * 0.6) / (form.stems as Double) * 2.0 * PI
+    fin high = form.height * (if stem == 0 then 1.0 else chance.between(0.68, 0.98))
+    fin lean = form.splay * chance.between(0.55, 1.1)
+    fin radius = form.height * form.girth * (if stem == 0 then 1.0 else 0.85)
+    fin steps = if growth.detail == .Near then 10 else if growth.detail == .Middle then 6 else 3
+    fin aside: Double = if form.stems > 1 then radius * 2.2 else 0.0
+    var wood: Wood = .()
+    // It bends a little one way and a little back, the same whatever its steps are.
+    fin swayX = chance.around(form.gnarl * 0.16)
+    fin swayZ = chance.around(form.gnarl * 0.16)
+    fin turn = chance.next() * 6.28
+    for i: Int in 0..steps {
+        fin t = (i as Double) / (steps as Double)
+        fin y = -0.35 + (high + 0.35) * t
+        fin outward = aside + sin(lean) * high * t * (0.55 + 0.45 * t)
+        fin bow = sin(t * 4.4 + turn) - sin(turn)
+        fin root = if y < 1.4 then 1.0 + 0.85 * exp(-max(y, 0.0) / 0.32) else 1.0
+        wood.go(.(cos(around) * outward + swayX * high * bow * 0.35, y,
+            sin(around) * outward + swayZ * high * bow * 0.35), max(radius * root * (1.0 - 0.93 * t), 0.006), t * t * 0.12)
+    }
+    return take wood
+}
+
+func growStem(mesh: PlantMesh!, growth: Growth&, stem: Int) {
+    fin form = growth.form
+    fin wood = stemOf(growth, stem)
+    fin sides = when growth.detail {
+        .Near then (if form.stems > 1 then 5 else 10)
+        .Middle then (if form.stems > 1 then 3 else 6)
+        .Far then 3
+    }
+    mesh.addWood(wood, sides, 0.0, barkLayer(form.bark))
+    if growth.detail == .Far then return
+    for k: Int in 0..<form.limbs then growLimb(mesh, growth, wood, stem, k)
+}
+
+/** The wood of limb [k] of the trunk [stem], and its phase in the wind. */
+func limbOf(growth: Growth&, trunk: Wood&, stem: Int, k: Int): (Wood, Double) {
+    fin form = growth.form
+    var chance = plantChance(growth.seed, (stem + 1) * 10007 + k)
+    fin up = clamp(((k as Double) + chance.next()) / (form.limbs as Double), 0.0, 0.985)
+    fin share = form.bare + (1.0 - form.bare) * up
+    // A golden angle further round than the one below it.
+    var around = (k as Double) * 2.3999632 + (stem as Double) * 1.7 + chance.around(0.45)
+    var rise = form.low + (form.high - form.low) * up + chance.around(form.gnarl * 0.6)
+    fin reach = crownAt(form.crown, up) * form.reach * form.height * chance.between(0.76, 1.12)
+    // As far as the crown goes to the side there, and no higher than the tree is.
+    fin climbs = max(sin(rise + form.lift * 0.45), 0.02)
+    fin long = max(min(reach / max(cos(rise + form.lift * 0.4), 0.34), form.height * (1.02 - share) / climbs),
+        form.height * 0.03)
+    fin steps = if growth.detail == .Near then 5 else 3
+    fin thick = max(min(trunk.radiusAt(share) * chance.between(0.4, 0.62), long * 0.035), 0.008)
+    var wood: Wood = .()
+    var at = trunk.placeAt(share)
+    fin give = clamp(long / (form.height * 0.45), 0.1, 1.0)
+    fin bendUp = chance.around(form.gnarl)
+    fin bendAside = chance.around(form.gnarl * 1.5)
+    for i: Int in 0..steps {
+        fin t = (i as Double) / (steps as Double)
+        wood.go(at.clone(), max(thick * (1.0 - 0.86 * t), 0.004), 0.12 * share * share + give * t * t * 0.75)
+        fin tilt = rise + (form.lift + bendUp * sin(t * 5.0)) * t
+        fin aside = around + bendAside * sin(t * 4.0 + 0.6)
+        at = at + Vec3(cos(aside) * cos(tilt), sin(tilt), sin(aside) * cos(tilt)) * (long / (steps as Double))
+        // Nothing grows into the ground.
+        if at.y < 0.25 then at.y = 0.25
+    }
+    return (take wood, chance.next())
+}
+
+func growLimb(mesh: PlantMesh!, growth: Growth&, trunk: Wood&, stem: Int, k: Int) {
+    fin form = growth.form
+    fin near = growth.detail == .Near
+    fin (wood, phase) = limbOf(growth, trunk, stem, k)
+    mesh.addWood(wood, if near then 5 else 3, phase, barkLayer(form.bark))
+    var chance = plantChance(growth.seed, (stem + 1) * 20011 + k)
+    fin long = wood.along[wood.along.size - 1]
+    for i: Int in 0..form.twigs {
+        // The last one goes on where the limb ends.
+        fin ends = i == form.twigs
+        fin share: Double = if ends then 1.0 else 0.24 + 0.74 * ((i as Double) + chance.next()) / (form.twigs as Double)
+        fin ahead = wood.wayAt(share)
+        fin hand: Double = if i % 2 == 0 then 1.0 else -1.0
+        fin side = acrossOf(ahead) * hand
+        fin over = side.cross(ahead) * chance.around(0.55)
+        fin apart: Double = if ends then 0.12 else chance.between(0.7, 1.15)
+        fin way = unitOf(ahead * cos(apart) + side * sin(apart) + over - Vec3(0.0, form.hang * 0.45, 0.0))
+        fin from = wood.placeAt(share)
+        fin twig = max(long * 0.36 * (1.0 - share * 0.45) * chance.between(0.7, 1.2), form.spray * 0.35)
+        fin swing = min(share * share * 0.75 * clamp(long / (form.height * 0.45), 0.1, 1.0) + 0.16, 1.0)
+        growTwig(mesh, growth, chance, .(from.clone(), way.clone(), twig, phase, swing))
+    }
+}
+
+/** Where a twig begins, where it goes, how far, and how it moves. */
+pack TwigPlace {
+    var from: Vec3
+    var way: Vec3
+    var long: Double
+    var phase: Double
+    var swing: Double
+}
+
+/** The leaves of a twig: a clump, and from nearby sprays round that and its wood. */
+func growTwig(mesh: PlantMesh!, growth: Growth&, chance: PlantChance!, twig: TwigPlace&) {
+    fin form = growth.form
+    fin near = growth.detail == .Near
+    fin down: Vec3 = .(0.0, -form.hang, 0.0)
+    fin tip = twig.from + twig.way * twig.long + down * (twig.long * 0.3)
+    // The pictures of needles have their twig.
+    if near && form.leaf != .Needle && form.leaf != .Tuft {
+        var wood: Wood = .()
+        wood.go(twig.from.clone(), 0.011, twig.swing * 0.8)
+        wood.go(tip.clone(), 0.005, twig.swing)
+        mesh.addWood(wood, 3, twig.phase, barkLayer(form.bark))
+    }
+    // Clumps are what one sees the crown's depth by; from nearby sprays stand out of them.
+    fin clumps = if near then 2 else 1
+    for i: Int in 0..<clumps {
+        fin along: Double = if near then 0.25 + 0.5 * (i as Double) else 0.55
+        fin inner = twig.from + (tip - twig.from) * along
+        var filling = growth.lookAt(inner, chance.next(), twig.swing, clumpLayer(form.leaf))
+        fin wide: Double = if near then 0.95 else 1.15
+        if near then filling.shade *= 0.85
+        mesh.addClump(inner, form.spray * chance.between(1.25, 1.75) * wide, filling)
+    }
+    if !near then return
+    for i: Int in 0..<form.sprays {
+        fin share = ((i as Double) + 0.7) / (form.sprays as Double)
+        fin from = twig.from + (tip - twig.from) * share
+        fin turn = chance.next() * 6.28
+        fin around: Vec3 = .(cos(turn), chance.around(0.6), sin(turn))
+        fin way = unitOf(twig.way + around * 0.75 + down)
+        // Leaves lie towards the light: the card faces up and out as far as the way it grows lets it.
+        var look = growth.lookAt(from, twig.phase, twig.swing, leafLayer(form.leaf))
+        fin face = unitOf(look.way + Vec3(chance.around(0.7), 0.5 + chance.around(0.5), chance.around(0.7)))
+        look.phase = fractOf(twig.phase + chance.around(0.08) + 1.0)
+        mesh.addSpray(from, way, face, form.spray * chance.between(0.78, 1.2), form.hang * 0.18, look)
+    }
+}
+
+func fractOf(value: Double): Double = value - (floor(value) as Double)
+
+/** The crown from afar: clumps along its outline, as many as cover it. */
+func growClumps(mesh: PlantMesh!, growth: Growth&) {
+    fin form = growth.form
+    fin trunks = form.stems
+    fin tall = form.height * (1.0 - form.bare)
+    fin wide = growth.wide
+    // Clumps are no wider than the crown is.
+    fin side = clamp(sqrt(2.0 * PI * wide * tall * 0.75 * 2.1 / 26.0), 0.5, min(wide * 1.35, largestClump))
+    fin count = clamp((2.0 * PI * wide * tall * 0.75 * 2.1 / (side * side)) as Int, 14, 60)
+    fin first = stemOf(growth, 0)
+    for k: Int in 0..<count {
+        var chance = plantChance(growth.seed, 30011 + k)
+        fin up = ((k as Double) + 0.5) / (count as Double)
+        fin around = (k as Double) * 2.3999632 + chance.around(0.3)
+        fin half = side * 0.5
+        fin reach = max(crownAt(form.crown, up) * (if trunks > 1 then wide else form.reach * form.height) - half * 0.72,
+            wide * 0.06)
+        fin high = clamp(form.height * form.bare + tall * up, half * 0.75, max(form.height - half * 0.72, half * 0.75))
+        fin trunk = first.placeAt(form.bare + (1.0 - form.bare) * up)
+        fin at: Vec3 = .(trunk.x + cos(around) * reach, high, trunk.z + sin(around) * reach)
+        var look = growth.lookAt(at, chance.next(), 0.35, clumpLayer(form.leaf))
+        look.shade = min(look.shade * 1.12, 1.0)
+        mesh.addClump(at, side * chance.between(0.85, 1.15), look)
+    }
+}
+
+test "a tree is the same whenever it grows, has less to it from afar, and keeps its size" {
+    for number: Int in 0..<treeKinds {
+        fin kind = treeKindAt(number)
+        fin form = treeForm(kind)
+        fin near = grownTree(kind, 5, .Near)
+        fin again = grownTree(kind, 5, .Near)
+        fin other = grownTree(kind, 6, .Near)
+        assert near.count == again.count && near.count > 0 && near.count % 3 == 0 panic "Kind ${number} grows anew"
+        var same = true
+        var differs = false
+        for i in 0..<(near.count * plantFloats) {
+            fin here = peekFloat32(near.data, (i * 4) as Long)
+            assert here > -1.0e8 && here < 1.0e8 panic "Kind ${number}: vertex ${i / plantFloats} is nowhere"
+            if here != peekFloat32(again.data, (i * 4) as Long) then same = false
+            if i < other.count * plantFloats && here != peekFloat32(other.data, (i * 4) as Long) then differs = true
+        }
+        assert same && differs panic "Kind ${number}: one seed is one tree"
+        fin middle = grownTree(kind, 5, .Middle)
+        fin far = grownTree(kind, 5, .Far)
+        assert near.count > middle.count * 2 && middle.count > far.count panic
+            "Kind ${number}: ${near.count}, ${middle.count}, ${far.count}"
+        assert near.count < 45000 && far.count < 600 panic "Kind ${number} is too much: ${near.count}, ${far.count}"
+        assert near.top > form.height * 0.9 && near.top < form.height * 1.1 + form.spray * 1.2 panic "Kind ${number} is ${near.top} high"
+        assert middle.top > near.top * 0.85 && middle.top < near.top * 1.2 panic "Kind ${number} from the middle"
+        fin wide = (form.reach + sin(form.splay)) * form.height
+        assert near.reach > wide * 0.6 && near.reach < wide * 2.0 + 1.0 panic "Kind ${number} reaches ${near.reach}"
+    }
+}
+
+test "there is a layer for every picture" {
+    assert plantLayers == leafShapes * layersOfLeaf + barkLooks * layersOfBark panic "${plantLayers} layers"
+    assert barkLayer(.Scales) + layersOfBark == plantLayers panic "The last one is ${barkLayer(.Scales)}"
+}
+
+test "a way comes back out of its number" {
+    var chance = plantChance(3, 1)
+    for i in 0..<200 {
+        fin way = unitOf(.(chance.around(1.0), chance.around(1.0), chance.around(1.0)))
+        fin number = packedWay(way)
+        fin first = floor(number / 4096.0) as Double
+        var x = first / 4095.0 * 2.0 - 1.0
+        var z = (number - first * 4096.0) / 4095.0 * 2.0 - 1.0
+        fin y = 1.0 - absValue(x) - absValue(z)
+        if y < 0.0 {
+            fin over = (1.0 - absValue(z)) * (if x < 0.0 then -1.0 else 1.0)
+            z = (1.0 - absValue(x)) * (if z < 0.0 then -1.0 else 1.0)
+            x = over
+        }
+        fin back = unitOf(.(x, y, z))
+        assert back.distanceTo(way) < 0.002 panic "Way ${i} comes back ${back.distanceTo(way)} off"
+    }
+}

@@ -22,6 +22,8 @@ import engine.ecs
 import engine.math
 import engine.scene
 import engine.roads.curve
+import engine.roads.heightchecks::mostBeyond
+import engine.roads.limits
 import engine.roads.network
 import engine.roads.sketch
 import engine.roads.sketchnodes
@@ -32,7 +34,7 @@ import engine.roads.types
 enum StreetFault: Int {
     /** It is too short for its corners. */
     Short(0)
-    /** Its inner edge would fold over itself. */
+    /** It bends more than its type allows. */
     Tight(1)
     /** No car would get up there. */
     Steep(2)
@@ -57,9 +59,8 @@ pack StreetCheck derives (Copy, Clone) {
 /** The steepest a street can be, in metres of height for each metre: more than of any street there is. */
 inline fin steepestStreet: Double = 0.45
 
-/** So far beyond its nodes a street is clear of the others there, and the room inside its tightest bend, in metres. */
+/** So far beyond its nodes a street is clear of the others there, in metres. */
 inline fin clearOfNode: Double = 2.0
-inline fin insideBend: Double = 0.5
 
 impl StreetCheck {
     /** What is wrong, for whoever draws it. */
@@ -91,7 +92,7 @@ func checkStreets(world: World!, sketch: RoadSketch&): Array<StreetCheck> {
         then if meets[i] && !sketch.nodes[i].gone then checkNode(world, sketch, i, cuts, checks)
     for i in 0..<sketch.streets.size {
         if sketch.streets[i].gone || !sketch.streetChanged(i) then continue
-        checkShape(sketch, i, checks)
+        checkShape(sketch, i, steepestOf(world, sketch, i), checks)
         checkOthers(sketch, i, cuts[i * 2], cuts[i * 2 + 1], checks)
     }
     return take checks
@@ -135,26 +136,33 @@ func nearestAngle(sketch: RoadSketch&, street: Int, node: Int): Double {
     return least
 }
 
-func checkShape(sketch: RoadSketch&, i: Int, checks: Array<StreetCheck>!) {
+/**
+ * How steep street [i] may be drawn: as its type allows and somewhat beyond, if somebody holds both its ends. One that
+ * goes with the land is never steeper than its type allows, whatever the land is like.
+ */
+func steepestOf(world: World!, sketch: RoadSketch&, i: Int): Double {
     fin street = sketch.streets[i].&
-    var tight: StreetCheck = .(i, .Tight, value: 1.0e30, limit: street.half + insideBend)
-    for k: Int in 0..64 {
-        fin part: Double = (k as Double) / 64.0
-        fin bend = absValue(street.curve.bendAt(part))
-        if bend * tight.value <= 1.0 then continue
-        tight.value = 1.0 / bend
-        tight.at = street.curve.pointAt(part)
-    }
-    if tight.value < tight.limit then checks.add(tight)
+    fin start = sketch.nodes[street.start].rule
+    fin end = sketch.nodes[street.end].rule
+    if start == .Land || end == .Land then return 1.0e30
+    if start == .Saved || end == .Saved then return steepestStreet
+    fin row = roadTypeRow(world, street.type)
+    return min(limitsOf(roadTypes(world).known[row].type).steepest * mostBeyond, steepestStreet)
+}
+
+func checkShape(sketch: RoadSketch&, i: Int, steepest: Double, checks: Array<StreetCheck>!) {
+    fin street = sketch.streets[i].&
+    if tooTight(street.curve, street.bend) then checks.add(.(i, .Tight,
+        street.curve.pointAt(sharpestPart(street.curve)), sharpest(street.curve), street.bend))
     fin steep = street.heights.steepest
-    if steep <= steepestStreet then return
+    if steep <= steepest then return
     var at = 0
     for k: Int in 1..<street.heights.heights.size {
         fin rise = absValue(street.heights.heights[k] - street.heights.heights[k - 1]) / max(street.heights.step, 0.001)
         if rise >= steep * 0.999 then at = k
     }
     fin along = ((at as Double) - 0.5) * street.heights.step
-    checks.add(.(i, .Steep, street.curve.pointAt(street.curve.partAt(street.measure, along)), steep, steepestStreet))
+    checks.add(.(i, .Steep, street.curve.pointAt(street.curve.partAt(street.measure, along)), steep, steepest))
 }
 
 /**

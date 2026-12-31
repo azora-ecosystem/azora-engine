@@ -1,0 +1,523 @@
+/**
+ * The sound of a car's or a motorcycle's engine, made the way the engine makes it.
+ *
+ * Every cylinder burns, and what is left of its pressure when the exhaust valve
+ * opens blows out through it: a hard burst under load, a soft one at idle, and
+ * the other way round, inwards, when the fuel is cut. What each lets out runs
+ * down a header of its own length into the pipe of its bank, rings there,
+ * steepens on its way through the pipes as strong waves do, loses its edge in the
+ * chambers of the silencer and leaves through the tail pipe, which pushes the air
+ * the harder the faster its flow changes. Which cylinders share a pipe, and how
+ * evenly they fire, is what tells a V8 from a six, and nothing else here does.
+ *
+ * Beside it stand the breath of the intake, the valve train, a turbocharger and
+ * the fuel that burns in the pipes when the foot leaves the pedal. Nothing is
+ * recorded and nothing repeats.
+ *
+ * [EngineNote] says of a vehicle what engine it has.
+ *
+ * @since 0.1.0
+ */
+module engine.vehicles.motorsound
+
+import std.math
+import std.traits::Clone
+import engine.core
+import engine.io
+import engine.audio.dsp
+import engine.scene
+
+/** How the cylinders of an engine stand, and when they fire. */
+@Experimental(since: "0.1")
+@SceneEnum
+enum EngineLayout: Int {
+    InlineThree(0)
+    InlineFour(1)
+    InlineSix(2)
+    /** Two and two that lie flat and meet late: its uneven headers make it rumble. */
+    FlatFour(3)
+    VSix(4)
+    /** The V8 whose banks fire unevenly: it burbles. */
+    CrossplaneEight(5)
+    /** The V8 whose banks take turns: it screams. */
+    FlatplaneEight(6)
+    VTen(7)
+    VTwelve(8)
+    /** The motorcycle's two that fire at 0 and at 270 degrees. */
+    ParallelTwin(9)
+}
+
+/** What engine a vehicle has, for the ear: whoever has none of these sounds like an ordinary one of its kind. */
+@Experimental(since: "0.1")
+@Component
+@Inspectable(title: "Engine Note", icon: "gamepad-2", category: "Vehicles", order: 43)
+pack EngineNote derives Clone {
+    var layout: EngineLayout = .InlineSix
+    /** How much of the exhaust passes the silencer by: 0 for a quiet car, 1 for an open pipe. */
+    @Range(min: 0.0, max: 1.0, step: 0.05)
+    var open: Double = 0.55
+    /** How much a turbocharger does. */
+    @Range(min: 0.0, max: 1.0, step: 0.05)
+    var turbo: Double = 0.0
+    /** How readily what is left of the fuel burns in the pipes when the foot leaves the pedal. */
+    @Range(min: 0.0, max: 1.0, step: 0.05)
+    var pops: Double = 0.4
+    /** How loud it is beside others. */
+    @Range(min: 0.0, max: 4.0, step: 0.05)
+    var loudness: Double = 1.0
+}
+
+impl EngineNote {
+    /** Whether it tells of the same engine as [other]. */
+    func &.same(other: EngineNote&): Bool = self.layout == other.layout && self.open == other.open &&
+        self.turbo == other.turbo && self.pops == other.pops && self.loudness == other.loudness
+}
+
+/** What an ordinary car, one for sport and a motorcycle have. */
+func ordinaryNote(motorcycle: Bool, sport: Bool): EngineNote =
+    if motorcycle then EngineNote(layout: .ParallelTwin, open: 0.6, pops: 0.35, loudness: 0.75)
+    else if sport then EngineNote()
+    else EngineNote(layout: .InlineFour, open: 0.2, pops: 0.0, loudness: 0.8)
+
+/** When a cylinder fires, in degrees of the crank, into which pipe, and how long after the shortest header, in seconds. */
+pack CylinderPlace {
+    fin fires: Double
+    fin bank: Int
+    fin header: Double
+}
+
+/** The cylinders of [layout] in the order they fire. */
+func cylindersOf(layout: EngineLayout): Array<CylinderPlace> {
+    fin twin = layout == .ParallelTwin
+    fin banks: Array<Int> = when layout {
+        .InlineThree then [0, 0, 0]
+        .InlineFour then [0, 0, 0, 0]
+        // 1 5 3 6 2 4: the front three and the rear three have a pipe each.
+        .InlineSix then [0, 1, 0, 1, 0, 1]
+        .FlatFour then [0, 0, 1, 1]
+        .VSix then [0, 1, 0, 1, 0, 1]
+        // 1 8 4 3 6 5 7 2: twice in a turn one bank fires two times running.
+        .CrossplaneEight then [0, 1, 1, 0, 1, 0, 0, 1]
+        .FlatplaneEight then [0, 1, 0, 1, 0, 1, 0, 1]
+        .VTen then [0, 1, 0, 1, 0, 1, 0, 1, 0, 1]
+        .VTwelve then [0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1]
+        .ParallelTwin then [0, 0]
+    }
+    // Headers of one bank are never quite as long as each other; those of the flat four not at all.
+    fin uneven: Double = when layout {
+        .FlatFour then 0.0021
+        .CrossplaneEight then 0.0008
+        .VSix then 0.0007
+        .InlineFour then 0.00016
+        else 0.0004
+    }
+    fin longer: Array<Double> = [0.0, 0.62, 0.27, 1.0, 0.4, 0.81, 0.13, 0.7, 0.5, 0.92, 0.33, 0.2]
+    var all: Array<CylinderPlace> = []
+    for i in 0..<banks.size {
+        fin fires = if twin then 270.0 * (i as Double) else 720.0 * (i as Double) / (banks.size as Double)
+        all.add(.(fires, banks[i], uneven * longer[i]))
+    }
+    return take all
+}
+
+/** Degrees after the top of the burning stroke at which the exhaust valve opens, and for how many it is open. */
+inline fin valveOpens: Double = 130.0
+inline fin valveStays: Double = 250.0
+/** The same of the intake valve. */
+inline fin intakeOpens: Double = 345.0
+inline fin intakeStays: Double = 240.0
+/** Samples of one line of [MotorVoice.tubes], a power of two, and how many lines there are. */
+inline fin tubeSize: Int = 1024
+inline fin tubeCount: Int = 8
+inline fin cylinderFields: Int = 6
+/** Which is which: the two banks, the long pipe, the four chambers, the tail pipe. */
+inline fin tubeMiddle: Int = 2
+inline fin tubeChamber: Int = 3
+inline fin tubeTail: Int = 7
+
+/** The speeds, in turns a minute, above which a shut throttle cuts the fuel, and below which it comes again. */
+inline fin fuelStops: Double = 1700.0
+inline fin fuelComes: Double = 1350.0
+
+/** One engine, running: everything it has in its pipes, sample by sample. */
+@Experimental(since: "0.1")
+pack MotorVoice {
+    var rate: Double = 48000.0
+    var note: EngineNote = .()
+    /**
+     * For each cylinder [cylinderFields] numbers: when it fires, the length of its header, its pipe, how it differs from
+     * the others, what pressure it still has, and whether its valve is open.
+     */
+    var cylinders: Long = 0
+    var count: Int = 0
+    /** The lines of the pipes, one after the other, and where all of them are written next. */
+    var tubes: Long = 0
+    var at: Int = 0
+    /** How long they are, in samples: there and back for the banks and the tail, one way for the long pipe. */
+    var firstLong: Double = 0.0
+    var secondLong: Double = 0.0
+    var middleLong: Double = 0.0
+    var longA: Double = 0.0
+    var longB: Double = 0.0
+    var longC: Double = 0.0
+    var longD: Double = 0.0
+    var tailLong: Double = 0.0
+    /** What the walls have taken: a slower copy of what comes back in each line. */
+    var firstDull: Double = 0.0
+    var secondDull: Double = 0.0
+    var dullA: Double = 0.0
+    var dullB: Double = 0.0
+    var dullC: Double = 0.0
+    var dullD: Double = 0.0
+    var tailDull: Double = 0.0
+    var wave: Double = 0.0
+    var body: Double = 0.0
+    var bodyLow: Double = 0.0
+    var hush: Biquad = .()
+    var hum: Biquad = .()
+    var honk: Biquad = .()
+    var hiss: Biquad = .()
+    var clicks: Biquad = .()
+    var wall: Biquad = .()
+    var spray: Noise = noise(4241)
+    var chance: Noise = noise(97)
+    /** Degrees of the crank in the 720 of a whole cycle. */
+    var crank: Double = 0.0
+    var turns: Int = 0
+    var rpm: Double = 0.0
+    /** The load and the pedal as they are by now: the air behind the throttle takes a moment. */
+    var load: Double = 0.0
+    var throttle: Double = 0.0
+    var cut: Bool = false
+    /** How uneasily it turns: a slow wandering, and what is left of a jolt of the load. */
+    var wander: Double = 0.0
+    var jolt: Double = 0.0
+    var tick: Double = 0.0
+    /** Fuel that lies in the pipes, what burns of it now, and how the burning fades. */
+    var fuel: Double = 0.0
+    var flame: Double = 0.0
+    var boost: Double = 0.0
+    var whistle: Double = 0.0
+    var sigh: Double = 0.0
+}
+
+/** An engine as [note] has it, standing. */
+@Experimental(since: "0.1")
+func motorVoice(note: EngineNote&, motorcycle: Bool, rate: Double, seed: Long = 7): MotorVoice {
+    var voice: MotorVoice = .(rate: rate, note: note.clone(), spray: noise(4241 + seed), chance: noise(97 + seed * 31))
+    fin places = cylindersOf(note.layout)
+    voice.count = places.size
+    voice.cylinders = sampleBuffer(places.size * cylinderFields)
+    for i in 0..<places.size {
+        fin at = i * cylinderFields
+        setSample(voice.cylinders, at, places[i].fires)
+        setSample(voice.cylinders, at + 1, places[i].header)
+        setSample(voice.cylinders, at + 2, places[i].bank as Double)
+        // No two of them are filled alike.
+        setSample(voice.cylinders, at + 3, 1.0 + 0.05 * voice.chance.white())
+        setSample(voice.cylinders, at + 4, 0.0)
+        setSample(voice.cylinders, at + 5, 0.0)
+    }
+    voice.tubes = sampleBuffer(tubeSize * tubeCount)
+    for i in 0..<tubeSize * tubeCount then setSample(voice.tubes, i, 0.0)
+    // Metres of pipe, at the speed of sound in what is in it: 560 m/s where it is hot, 430 at its end.
+    fin long: Double = if motorcycle then 0.45 else 1.0
+    voice.firstLong = 2.0 * 0.95 * long / 560.0 * rate
+    voice.secondLong = 2.0 * 1.07 * long / 560.0 * rate
+    voice.middleLong = 1.7 * long / 500.0 * rate
+    voice.longA = 0.0019 * long * rate
+    voice.longB = 0.0031 * long * rate
+    voice.longC = 0.0047 * long * rate
+    voice.longD = 0.0068 * long * rate
+    voice.tailLong = 2.0 * 0.55 * long / 430.0 * rate
+    voice.hush.lowpass(1500.0 + 6500.0 * note.open, 0.6, rate)
+    voice.hum.peak(if motorcycle then 190.0 else 105.0, 0.9, 5.0, rate)
+    voice.honk.bandpass(if motorcycle then 620.0 else 330.0, 1.1, rate)
+    voice.hiss.bandpass(2300.0, 0.6, rate)
+    voice.clicks.bandpass(3400.0, 1.8, rate)
+    voice.wall.lowpass(520.0, 0.6, rate)
+    return take voice
+}
+
+/** What line [line] of [tubes] had [back] samples before [at], between samples linearly. */
+inline func tubeRead(tubes: Long, at: Int, line: Int, back: Double): Double {
+    fin whole = back as Int
+    fin part = back - (whole as Double)
+    fin a = azPeekF64(tubes, ((line * tubeSize + ((at - whole) & (tubeSize - 1))) as Long) * 8)
+    fin b = azPeekF64(tubes, ((line * tubeSize + ((at - whole - 1) & (tubeSize - 1))) as Long) * 8)
+    return a + (b - a) * part
+}
+
+inline func tubeWrite(tubes: Long, at: Int, line: Int, x: Double) {
+    azPokeF64(tubes, ((line * tubeSize + at) as Long) * 8, x)
+}
+
+impl MotorVoice {
+    dtor .() {
+        if self.tubes != 0 then azFree(self.tubes)
+        if self.cylinders != 0 then azFree(self.cylinders)
+    }
+
+    /** What is left in a cylinder when its valve opens, in bar above the air outside. */
+    func !.leftPressure(cylinder: Int, limited: Bool): Double {
+        if self.cut || (limited && (self.turns + cylinder) % 2 == 0) then return -0.42 + 0.03 * self.chance.white()
+        // The less there is to burn, the less evenly it burns.
+        fin uneven = 0.045 + 0.13 * (1.0 - self.load) * (1.0 - self.load)
+        fin burnt = 1.15 + 3.2 * self.load * (0.75 + 0.25 * self.load)
+        return burnt * sample(self.cylinders, cylinder * cylinderFields + 3) * (1.0 + uneven * self.chance.white())
+    }
+
+    /**
+     * Adds [frames] samples to [into], on the way from where the last block ended to [rpm], [load] and [throttle].
+     * [limited]: the fuel is cut in every other cylinder. [ahead] is how far the listener is before the engine, from 0
+     * behind the car to 1 before it, and [inside] how much of the body is between: 1 for who sits in it.
+     */
+    func !.render(into: Long, frames: Int, rpm: Double, load: Double, throttle: Double, limited: Bool, ahead: Double = 0.3,
+                  inside: Double = 0.0) {
+        if self.tubes == 0 || frames <= 0 then return
+        fin tubes = self.tubes
+        fin startRpm = if self.rpm > 0.0 then self.rpm else rpm
+        if throttle > 0.02 || rpm < fuelComes then self.cut = false
+        else if rpm > fuelStops && !self.cut {
+            self.cut = true
+            // Off the pedal: what was sprayed and did not burn is in the pipes now.
+            self.fuel = self.note.pops * dspClamp((rpm - 2600.0) / 3000.0, 0.0, 1.0) * (0.4 + self.load)
+            self.sigh = self.boost
+        }
+        // With the pedal down and no push a gear is changed: a little of it burns outside as well.
+        if load <= 0.0 && throttle > 0.3 && self.load > 0.5 && rpm > 3500.0 then self.fuel = max(self.fuel, self.note.pops * 0.35)
+        self.jolt += (load - self.load) * 0.35
+        fin fills = 1.0 - exp(-1.0 / (0.028 * self.rate))
+        fin settles = exp(-1.0 / (0.09 * self.rate))
+        fin blows = 1.0 / (0.0011 * self.rate)
+        fin count = self.count
+        fin cylinders = self.cylinders
+        fin share = 2.4 / sqrt(count as Double)
+        fin fast = dspClamp(rpm / 7000.0, 0.0, 1.6)
+        fin steep = 26.0
+        fin pushes = fast * (0.10 + 0.25 * self.load)
+        // What is quiet beside full load is still there for the ear.
+        fin lifted = 1.0 + 1.6 * (1.0 - self.load) * dspClamp(1.3 - fast * 2.0, 0.0, 1.0)
+        fin open = self.note.open
+        fin outside = 1.0 - inside
+        fin exhaustLoud = (0.55 + 0.45 * (1.0 - ahead)) * (1.0 - 0.72 * inside) * self.note.loudness * 0.37 * lifted
+        fin bayLoud = (0.35 + 0.65 * ahead) * (1.0 + 0.5 * inside) * self.note.loudness * 0.37 * lifted
+        for i in 0..<frames {
+            fin t = ((i + 1) as Double) / (frames as Double)
+            self.load += (load - self.load) * fills
+            self.throttle += (throttle - self.throttle) * fills
+            fin grain = self.spray.white()
+            self.wander += (grain - self.wander) * 0.0004
+            self.jolt *= settles
+            fin speed = max(startRpm + (rpm - startRpm) * t + self.wander * (2600.0 - 1700.0 * self.load) + self.jolt * 40.0, 60.0)
+            fin each = speed * 6.0
+            self.crank += each / self.rate
+            if self.crank >= 720.0 {
+                self.crank -= 720.0
+                self.turns++
+            }
+            // ── What the cylinders let out, and draw in ──
+            var first: Double = 0.0
+            var second: Double = 0.0
+            var drawn: Double = 0.0
+            for c: Int in 0..<count {
+                fin own = c * cylinderFields
+                var angle = self.crank - sample(cylinders, own) - sample(cylinders, own + 1) * each
+                if angle < 0.0 then angle += 720.0
+                fin turned = angle - valveOpens
+                if turned >= 0.0 && turned < valveStays {
+                    if sample(cylinders, own + 5) == 0.0 {
+                        setSample(cylinders, own + 5, 1.0)
+                        setSample(cylinders, own + 4, self.leftPressure(c, limited))
+                        self.tick += 0.7 + 0.3 * grain
+                    }
+                    fin x = turned / valveStays
+                    fin lift = 4.0 * x * (1.0 - x)
+                    // A gap lets out about as much as an open valve: what is left leaves in one burst.
+                    fin wide = min(3.2 * lift, 1.0)
+                    fin has = sample(cylinders, own + 4)
+                    setSample(cylinders, own + 4, has * (1.0 - wide * blows))
+                    // The burst, and then the piston that pushes out what is left.
+                    fin rises = (turned - 50.0) / (valveStays - 50.0)
+                    fin pushed = if rises > 0.0 then 4.0 * rises * (1.0 - rises) * pushes else 0.0
+                    fin flow = wide * (has + pushed)
+                    if sample(cylinders, own + 2) == 0.0 then first += flow else second += flow
+                } else then setSample(cylinders, own + 5, 0.0)
+                fin draws = angle - intakeOpens
+                if draws >= 0.0 && draws < intakeStays {
+                    fin x = draws / intakeStays
+                    fin lift = 4.0 * x * (1.0 - x)
+                    drawn += lift * lift
+                }
+            }
+            // ── The two banks: each rings between its shut valves and where they meet ──
+            fin at = self.at
+            self.firstDull += (tubeRead(tubes, at, 0, self.firstLong) - self.firstDull) * 0.5
+            self.secondDull += (tubeRead(tubes, at, 1, self.secondLong) - self.secondDull) * 0.5
+            tubeWrite(tubes, at, 0, first * share - 0.4 * self.firstDull)
+            tubeWrite(tubes, at, 1, second * share - 0.4 * self.secondDull)
+            fin met = tubeRead(tubes, at, 0, self.firstLong * 0.5) + tubeRead(tubes, at, 1, self.secondLong * 0.5)
+            // ── The long pipe: where the wave is strong it runs ahead of itself and grows steep ──
+            if self.fuel > 0.002 {
+                if self.flame < 0.02 && self.chance.white() > 0.9992 - 0.0012 * self.fuel {
+                    self.flame = (0.5 + 0.5 * dspAbs(self.chance.white())) * (0.5 + self.fuel)
+                    self.fuel *= 0.86
+                }
+                self.fuel *= 0.99998
+            }
+            self.flame *= 0.9965
+            tubeWrite(tubes, at, tubeMiddle, met + self.flame * (0.8 + 1.5 * grain))
+            fin early = dspClamp(self.wave, -1.5, 3.0) * steep
+            self.wave = tubeRead(tubes, at, tubeMiddle, self.middleLong - early)
+            fin strong = self.wave * (1.0 + (0.10 + 0.20 * self.load) * grain)
+            // ── The silencer: four chambers that pass the sound among each other, and the straight way past them ──
+            fin a = tubeRead(tubes, at, tubeChamber, self.longA)
+            fin b = tubeRead(tubes, at, tubeChamber + 1, self.longB)
+            fin c = tubeRead(tubes, at, tubeChamber + 2, self.longC)
+            fin d = tubeRead(tubes, at, tubeChamber + 3, self.longD)
+            self.dullA += (a - self.dullA) * 0.42
+            self.dullB += (b - self.dullB) * 0.36
+            self.dullC += (c - self.dullC) * 0.31
+            self.dullD += (d - self.dullD) * 0.27
+            fin p = self.dullA
+            fin q = self.dullB
+            fin r = self.dullC
+            fin s = self.dullD
+            fin feeds = strong * 0.5
+            fin stays: Double = 0.31
+            tubeWrite(tubes, at, tubeChamber, feeds + stays * (p + q + r + s))
+            tubeWrite(tubes, at, tubeChamber + 1, feeds + stays * (p - q + r - s))
+            tubeWrite(tubes, at, tubeChamber + 2, feeds + stays * (p + q - r - s))
+            tubeWrite(tubes, at, tubeChamber + 3, feeds + stays * (p - q - r + s))
+            fin leaves = strong * open + (p + q + r + s) * (0.62 - 0.3 * open)
+            // ── The tail pipe, open at both ends, and the air it pushes ──
+            self.tailDull += (tubeRead(tubes, at, tubeTail, self.tailLong) - self.tailDull) * 0.6
+            fin tail = leaves - 0.36 * self.tailDull
+            tubeWrite(tubes, at, tubeTail, tail)
+            self.bodyLow += (tail - self.bodyLow) * 0.0042
+            self.body += (tail - self.body) * 0.075
+            fin low = tail - self.bodyLow
+            fin edge = tail - self.body
+            var sound = self.hush.process(self.hum.process(low * 0.30 + edge * (0.9 + 0.5 * open)))
+            // ── The bay: the breath behind the throttle, the valves, the turbocharger ──
+            fin breath = drawn * share * (0.08 + 0.92 * self.throttle) * fast
+            var bay = self.honk.process(breath * (1.0 + 0.35 * grain)) * 0.85
+            bay += self.hiss.process(grain * (0.02 + breath + self.sigh * self.note.turbo * 5.0)) * 0.10
+            bay += self.clicks.process(self.tick) * (0.05 + 0.10 * fast)
+            self.tick = 0.0
+            if self.note.turbo > 0.0 {
+                self.boost += (self.load * fast - self.boost) * (if self.load * fast > self.boost then 0.00005 else 0.00016)
+                self.whistle += 2.0 * PI * (1800.0 + 7600.0 * self.boost) / self.rate
+                if self.whistle > 2.0 * PI then self.whistle -= 2.0 * PI
+                self.sigh *= 0.99988
+                bay += self.note.turbo * sin(self.whistle) * self.boost * 0.05
+            }
+            sound = sound * exhaustLoud + bay * bayLoud
+            // Through the body only what is low comes in.
+            if inside > 0.0 then sound = sound * outside * outside + self.wall.process(sound) * inside * 1.7
+            addSample(into, i, sound)
+            self.at = (at + 1) & (tubeSize - 1)
+        }
+        self.rpm = rpm
+    }
+}
+
+test scope {
+    /** One second of [layout] at [rpm], after one to run in. */
+    func testRun(note: EngineNote, rpm: Double, load: Double, throttle: Double, inside: Double = 0.0): Array<Double> {
+        var voice = motorVoice(note, false, 48000.0)
+        fin block = sampleBuffer(480)
+        var heard: Array<Double> = []
+        for round in 0..<200 {
+            for i in 0..<480 then setSample(block, i, 0.0)
+            voice.render(block, 480, rpm, load, throttle, false, inside: inside)
+            if round >= 100 then for i in 0..<480 then heard.add(sample(block, i))
+        }
+        azFree(block)
+        return take heard
+    }
+
+    /** How much of [heard] is within a few hertz of [hertz]. */
+    func testAt(heard: Array<Double>&, hertz: Double): Double {
+        var most: Double = 0.0
+        for off: Int in -4..4 {
+            var c: Double = 0.0
+            var s: Double = 0.0
+            fin turn = 2.0 * PI * (hertz + (off as Double)) / 48000.0
+            for i in 0..<heard.size {
+                fin window = 0.5 - 0.5 * cos(2.0 * PI * (i as Double) / (heard.size as Double))
+                c += heard[i] * window * cos(turn * (i as Double))
+                s += heard[i] * window * sin(turn * (i as Double))
+            }
+            most = max(most, hypot(c, s) / (heard.size as Double))
+        }
+        return most
+    }
+
+    /** How much of [heard] is at [hertz] and at every [step] above it, up to 900. */
+    func testTone(heard: Array<Double>&, hertz: Double, step: Double): Double {
+        var sum: Double = 0.0
+        var at = hertz
+        while at <= 900.0 {
+            fin one = testAt(heard, at)
+            sum += one * one
+            at += step
+        }
+        return sqrt(sum)
+    }
+
+    func testPower(heard: Array<Double>&): Double {
+        var sum: Double = 0.0
+        for x in heard then sum += x * x
+        return sum / (heard.size as Double)
+    }
+
+    /** How much of it is high: the power of its steps beside its own. */
+    func testEdge(heard: Array<Double>&): Double {
+        var sum: Double = 0.0
+        for i: Int in 1..<heard.size then sum += (heard[i] - heard[i - 1]) * (heard[i] - heard[i - 1])
+        return sum / (heard.size as Double) / testPower(heard)
+    }
+}
+
+test "the note is how often it fires, and an uneven eight burbles below it" {
+    // 3000 turns a minute: half as many firings a second of each cylinder as turns.
+    fin four = testRun(EngineNote(layout: .InlineFour), 3000.0, 0.8, 1.0)
+    fin six = testRun(EngineNote(layout: .InlineSix), 3000.0, 0.8, 1.0)
+    // 100 times a second, 150 times a second, and what is between the tones of each.
+    fin fours = testTone(four, 100.0, 100.0) / testTone(four, 150.0, 100.0)
+    fin sixes = testTone(six, 150.0, 150.0) / testTone(six, 75.0, 150.0)
+    assert fours > 2.0 && sixes > 2.0 panic "four: ${fours}, six: ${sixes}"
+    fin even = testRun(EngineNote(layout: .FlatplaneEight), 3000.0, 0.8, 1.0)
+    fin uneven = testRun(EngineNote(layout: .CrossplaneEight), 3000.0, 0.8, 1.0)
+    fin below = testAt(uneven, 75.0) / testAt(uneven, 200.0)
+    assert below > 2.0 * testAt(even, 75.0) / testAt(even, 200.0) panic "its banks do not take turns: ${below}"
+}
+
+test "it is louder and sharper the more it does, and dull for who sits in it" {
+    fin calm = testRun(EngineNote(), 5000.0, 0.1, 0.1)
+    fin hard = testRun(EngineNote(), 5000.0, 1.0, 1.0)
+    assert testPower(hard) > testPower(calm) * 1.5 panic "louder: ${testPower(hard)}, ${testPower(calm)}"
+    assert testEdge(hard) > testEdge(calm) panic "sharper: ${testEdge(hard)}, ${testEdge(calm)}"
+    fin off = testRun(EngineNote(pops: 0.0), 5000.0, 0.0, 0.0)
+    assert testPower(off) < testPower(hard) * 0.2 panic "without fuel it only breathes: ${testPower(off)}"
+    fin seat = testRun(EngineNote(), 5000.0, 1.0, 1.0, inside: 1.0)
+    assert testEdge(seat) < testEdge(hard) * 0.3 panic "through the body: ${testEdge(seat)}, ${testEdge(hard)}"
+}
+
+test "it stays within bounds whatever is asked of it" {
+    fin block = sampleBuffer(480)
+    fin all: Array<EngineLayout> = [.InlineThree, .InlineFour, .InlineSix, .FlatFour, .VSix, .CrossplaneEight, .FlatplaneEight,
+        .VTen, .VTwelve, .ParallelTwin]
+    for layout in all {
+        var voice = motorVoice(EngineNote(layout, 1.0, 1.0, 1.0), layout == .ParallelTwin, 48000.0)
+        for round in 0..<60 {
+            for i in 0..<480 then setSample(block, i, 0.0)
+            fin wild = round % 3
+            voice.render(block, 480, 15000.0 * ((round * 7 % 10) as Double) / 9.0, if wild == 0 then 1.0 else 0.0,
+                if wild == 2 then 0.0 else 1.0, wild == 1)
+            for i in 0..<480 then assert dspAbs(sample(block, i)) < 6.0 panic "layout ${layout}, round ${round}: ${sample(block, i)}"
+        }
+    }
+    azFree(block)
+}

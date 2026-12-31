@@ -1,0 +1,154 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * What [ArcadeDriftController] holds a drift with: how far the nose is to point beside the way
+ * ([SlipAngleController]), what twists the car there ([YawRateController]), and where its front wheels point meanwhile
+ * ([CountersteeringAssist]). Angles are in radians and to the right.
+ *
+ * @since 0.1.0
+ */
+module engine.vehicles.driftcontrols
+
+import std.math
+import std.traits::Clone
+import engine.core
+import engine.math
+import engine.vehicles.driftsettings
+
+/** What is asked of a car, and how it moves, for one step. */
+pack DriftStep derives Clone {
+    /** The wheel as the player has it, from -1 to 1, to the right; the throttle and the brake from 0 to 1. */
+    var wheel: Double = 0.0
+    var throttle: Double = 0.0
+    var brake: Double = 0.0
+    var handbrake: Bool = false
+    /** How fast it goes along its nose and to its right, in m/s, and how fast it turns. */
+    var ahead: Double = 0.0
+    var aside: Double = 0.0
+    var turning: Double = 0.0
+    /** How many of its wheels are on the ground, out of how many, and how far its roof points up, from -1 to 1. */
+    var grounded: Int = 4
+    var wheels: Int = 4
+    var up: Double = 1.0
+    var mass: Double = 1400.0
+    /** How hard it is to turn, in kg m2, and how far its axles are from its middle. */
+    var inertia: Double = 2700.0
+    var front: Double = 1.3
+    var rear: Double = 1.3
+    /** What its wheels in front and at the back stand on it with, in newtons, and how much of that the ground holds. */
+    var frontLoad: Double = 7000.0
+    var rearLoad: Double = 7000.0
+    var grip: Double = 1.0
+    /** How much of the engine turns the wheels in front. */
+    var frontDrive: Double = 0.4
+    /** How far the front wheels turn, how far they would without help, and where a tyre pushes hardest. */
+    var mostSteer: Double = 0.6
+    var asked: Double = 0.0
+    var peak: Double = 0.144
+    var seconds: Double = 1.0 / 120.0
+}
+
+impl DriftStep {
+    prop &.speed: Double = sqrt(self.ahead * self.ahead + self.aside * self.aside)
+    /** From where it goes to where its nose points. */
+    prop &.slip: Double = if self.speed < 1.0 then 0.0 else atan2(-self.aside, self.ahead)
+    /** What its tyres could twist it with, in N m: both axles pushing the opposite way. */
+    prop &.traction: Double = self.grip * (self.frontLoad * self.front + self.rearLoad * self.rear)
+    /** As fast as the ground lets its way turn at this speed. */
+    prop &.fastestBend: Double = self.grip * (self.frontLoad + self.rearLoad) / self.mass / max(self.speed, 3.0)
+}
+
+/** How far the nose points beside the way, and how far it is to. */
+@Experimental(since: "0.1")
+pack SlipAngleController derives Clone {
+    var now: Double = 0.0
+    var target: Double = 0.0
+}
+
+impl SlipAngleController {
+    /**
+     * Where the nose is to point in a drift to [side], 1 for the right and -1 for the left: the farther the wheel is
+     * over and the throttle down, and the slower the car is; less where the front wheels pull the car.
+     */
+    func &.wanted(settings: DriftSettings&, now: DriftStep&, side: Double): Double {
+        fin fast = clamp((now.speed - settings.leastSpeed) / max(settings.fastSpeed - settings.leastSpeed, 1.0), 0.0, 1.0)
+        var most = settings.angle + (settings.fastAngle - settings.angle) * fast
+        if now.handbrake then most *= settings.handbrakeAngle
+        most *= 1.0 - settings.throttleAngle * (1.0 - now.throttle)
+        most *= 1.0 - 0.3 * max(now.frontDrive - 0.5, 0.0) * 2.0
+        fin over = clamp(now.wheel * side, -1.0, 1.0)
+        fin held = settings.heldAngle
+        // In the middle a part of it stays; all the way against it the nose is as far on the other side.
+        fin share = if over >= 0.0 then held + (1.0 - held) * over else held + (1.0 + held) * over
+        return side * most * share * degreesToRadians
+    }
+
+    /** Takes the target towards [wanted], no faster than the settings say and without a jerk at the end. */
+    func !.follow(settings: DriftSettings&, wanted: Double, seconds: Double) {
+        fin most = settings.swing * degreesToRadians * seconds
+        self.target += clamp((wanted - self.target) * min(seconds * 9.0, 1.0), -most, most)
+    }
+}
+
+/** What twists the car so that it turns as fast as it is to. */
+@Experimental(since: "0.1")
+pack YawRateController derives Clone {
+    /** How fast it turns and is to turn, in radians a second, and what help twists it with for that, in N m. */
+    var now: Double = 0.0
+    var target: Double = 0.0
+    var torque: Double = 0.0
+    /** What the tyres twisted it with in the last step. */
+    var tires: Double = 0.0
+}
+
+impl YawRateController {
+    /**
+     * The help for one step, [share] of it from 0 to 1: what is missing to the target after what the tyres do
+     * themselves, never more than the settings' part of what the tyres could do on this ground with these loads.
+     */
+    func !.hold(settings: DriftSettings&, now: DriftStep&, share: Double) {
+        fin most = settings.twist * now.traction
+        fin missing = now.inertia * (self.target - now.turning) * settings.turnHurry - self.tires
+        self.now = now.turning
+        self.torque = clamp(missing, -most, most) * share
+    }
+}
+
+/** Where the front wheels point in a drift: against the slide, and from there to where the player steers. */
+@Experimental(since: "0.1")
+pack CountersteeringAssist derives Clone {
+    /** Where they point, and how much of that is help, from 0 to 1. */
+    var angle: Double = 0.0
+    var share: Double = 0.0
+}
+
+impl CountersteeringAssist {
+    /**
+     * Turns the wheels for one step. Those of a car that slides point where its front axle goes, and roll; the player's
+     * wheel turns them from there, up to where their tyres pull hardest, so it draws the way round as it does in a bend.
+     */
+    func !.steer(settings: DriftSettings&, now: DriftStep&, helps: Bool) {
+        self.share = clamp(self.share + now.seconds / (if helps then 0.1 else -0.12), 0.0, 1.0)
+        fin along = max(now.ahead, 2.0)
+        fin axle = atan2(now.aside + now.turning * now.front, along)
+        fin rolls = clamp(axle + now.wheel * settings.pull * now.peak, -now.mostSteer, now.mostSteer)
+        fin wanted = now.asked + (rolls - now.asked) * self.share
+        // Without help they are where the player has them.
+        fin most = settings.countersteer * degreesToRadians * now.seconds
+        self.angle = if self.share <= 0.0 then now.asked else self.angle + clamp(wanted - self.angle, -most, most)
+    }
+}

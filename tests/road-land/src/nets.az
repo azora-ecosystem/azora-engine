@@ -1,0 +1,216 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * A land of round hills that is one formula, so that thousands of places are asked for in no time, and nets of streets
+ * on it. It stands in for the sculpted landscape wherever only the heights of streets matter.
+ */
+module nets
+
+import std.math
+import std.traits::{Copy, Clone}
+import engine.core
+import engine.ecs
+import engine.math
+import engine.scene
+import engine.scene.ground
+import engine.scene.landnews
+import engine.roads.curve
+import engine.roads.marks
+import engine.roads.network
+import engine.roads.sidewalls
+import engine.roads.types
+
+/** A street of two lanes with sidewalks, driven at 50 km/h. */
+func plainStreet(): RoadType = .("Street", "Streets", strips: [
+    RoadStrip(.Sidewalk, 2.0, height: 0.15, surface: .Paving)
+    RoadStrip(.Curb, 0.25, height: 0.15, surface: .Curbstone)
+    RoadStrip(.Lane, 3.5, .Backward, line: .Dashed)
+    RoadStrip(.Lane, 3.5, .Forward)
+    RoadStrip(.Curb, 0.25, height: 0.15, surface: .Curbstone)
+    RoadStrip(.Sidewalk, 2.0, height: 0.15, surface: .Paving)
+])
+
+func segmentOf(world: World!, key: String): NetSegment& {
+    fin net = borrowResource<RoadNet>(world)
+    return net.segments[net.segmentAt.getOrDefault(key, -1)]
+}
+
+func nodeOf(world: World!, key: String): NetNode& {
+    fin net = borrowResource<RoadNet>(world)
+    return net.nodes[net.nodeAt.getOrDefault(key, -1)]
+}
+
+/** A node as it was saved before streets went with the land. */
+func savedNode(world: World!, key: String, x: Double, y: Double, z: Double): Entity {
+    fin entity = world.spawn()
+    storageInsert<Transform>(ensureStorage<Transform>(world), entity, .(translation: .(x, y, z)))
+    storageInsert<RoadNode>(ensureStorage<RoadNode>(world), entity, .(key))
+    return entity
+}
+
+/** A round hill, or a hollow, of [height] metres that is over [wide] metres from ([x], [z]). */
+pack Hill derives (Copy, Clone) {
+    var x: Double
+    var z: Double
+    var height: Double
+    var wide: Double
+}
+
+/** A land for tests: [base] metres high, with hills on it. */
+@Resource
+pack Hills {
+    var base: Double = 10.0
+    var rises: Double = 0.0
+    var hills: Array<Hill> = []
+    var told: Array<LandChange> = []
+}
+
+impl Hills {
+    func &.heightAt(x: Double, z: Double): Double {
+        var height = self.base + self.rises * x
+        for hill in self.hills {
+            fin away = sqrt((x - hill.x) * (x - hill.x) + (z - hill.z) * (z - hill.z)) / hill.wide
+            if away < 1.0 then height += hill.height * (1.0 - away * away) * (1.0 - away * away)
+        }
+        // As exact as a land that is saved.
+        return nearestWhole(height * 1024.0) / 1024.0
+    }
+}
+
+@LandSource
+func hillSource(world: World!, x: Double, z: Double): NaturalHeight {
+    if !hasResource<Hills>(world) then return .()
+    var here: NaturalHeight = .()
+    here.found = true
+    here.height = borrowResource<Hills>(world).heightAt(x, z)
+    return here
+}
+
+@LandTeller
+func hillNews(world: World!, news: LandNews!) {
+    if !hasResource<Hills>(world) then return
+    let land = editResource<Hills>(world)
+    for one in land.told then news.tell(one.area.clone(), one.event)
+    land.told = []
+}
+
+/** Puts [hill] on the land of [world], or takes the last one away again. */
+func sculpt(world: World!, hill: Hill, event: LandEvent = .Sculpted) {
+    let land = editResource<Hills>(world)
+    if event == .Undone then land.hills.removeAt(land.hills.size - 1) else land.hills.add(hill)
+    land.told.add(.(.(hill.x - hill.wide, hill.z - hill.wide, hill.x + hill.wide, hill.z + hill.wide), event))
+}
+
+/** A net of [across] times [across] nodes, 120 m from each other, that go with the land of an editor. */
+func field(across: Int): World {
+    var world: World = .()
+    keepRoadType(world, "street", plainStreet())
+    insertResource(world, Hills())
+    insertResource(world, FollowLand())
+    for row: Int in 0..<across then for column: Int in 0..<across {
+        stand(world, "n${row}${column}", (column as Double) * 120.0, (row as Double) * 120.0, .Land)
+        if column > 0 then streetOf(world, "h${row}${column}", "n${row}${column - 1}", "n${row}${column}")
+        if row > 0 then streetOf(world, "v${row}${column}", "n${row - 1}${column}", "n${row}${column}")
+    }
+    return take world
+}
+
+func stand(world: World!, key: String, x: Double, z: Double, level: NodeLevel, y: Double = 10.0): Entity {
+    fin entity = world.spawn()
+    storageInsert<Transform>(ensureStorage<Transform>(world), entity, .(translation: .(x, y, z)))
+    storageInsert<RoadNode>(ensureStorage<RoadNode>(world), entity, .(key))
+    storageInsert<RoadHeight>(ensureStorage<RoadHeight>(world), entity, .(level))
+    return entity
+}
+
+/** Puts node [entity] at height [y], where it is. */
+func putHeight(world: World!, entity: Entity, y: Double) {
+    fin at = storageGet<Transform>(ensureStorage<Transform>(world), entity).translation.clone()
+    putAt(world, entity, .(at.x, y, at.z))
+}
+
+func streetOf(world: World!, key: String, start: String, end: String): Entity {
+    fin entity = world.spawn()
+    storageInsert<RoadSegment>(ensureStorage<RoadSegment>(world), entity, .(key, start, end, "street"))
+    return entity
+}
+
+/** The same nodes, streets, marks and land in a new world, without anything that was solved. */
+func cleanCopy(world: World!): World {
+    var again: World = .()
+    for known in roadTypes(world).known then keepRoadType(again, known.path, known.type.clone())
+    insertResource(again, Hills(borrowResource<Hills>(world).base, borrowResource<Hills>(world).rises,
+        borrowResource<Hills>(world).hills.clone()))
+    insertResource(again, FollowLand())
+    fin net = borrowResource<RoadNet>(world)
+    // The last ones first.
+    for back: Int in 1..net.segments.size {
+        fin segment = net.segments[net.segments.size - back].&
+        if segment.holders.size == 0 then continue
+        fin entity = streetOf(again, segment.key, segment.start, segment.end)
+        storageInsert<RoadSegment>(ensureStorage<RoadSegment>(again), entity, .(segment.key, segment.start,
+            segment.end, segment.type, .(segment.startHandle.x, 0.0, segment.startHandle.z),
+            .(segment.endHandle.x, 0.0, segment.endHandle.z)))
+        if segment.form != .Automatic
+            then storageInsert<RoadElevation>(ensureStorage<RoadElevation>(again), entity, .(segment.form))
+        putMarks(again, entity, segment.marks)
+        // Which of two streets passes over the other is a thing that somebody decided.
+        var profile: RoadProfile = .()
+        profile.over = segment.overText
+        storageInsert<RoadProfile>(ensureStorage<RoadProfile>(again), entity, take profile)
+    }
+    for back: Int in 1..net.nodes.size {
+        fin node = net.nodes[net.nodes.size - back].&
+        if node.holders.size == 0 then continue
+        fin level: NodeLevel = if node.rule == .Land then .Land else .Held
+        stand(again, node.key, node.place.x, node.place.z, level,
+            if node.rule == .Land then 0.0 else node.place.y)
+    }
+    return take again
+}
+
+/** What differs between the heights of [world] and those of [other]; empty for nothing. */
+func differs(world: World!, other: World!): String {
+    fin net = borrowResource<RoadNet>(world)
+    fin there = borrowResource<RoadNet>(other)
+    for node in net.nodes then if node.holders.size > 0 {
+        fin again = there.nodes[there.nodeAt.getOrDefault(node.key, -1)].&
+        if again.place.y != node.place.y then return "node ${node.key}: ${node.place.y} m, not ${again.place.y}"
+        if !sameNumbers(again.grades, node.grades) then return "node ${node.key} leans otherwise"
+    }
+    for segment in net.segments then if segment.holders.size > 0 {
+        fin again = there.segments[there.segmentAt.getOrDefault(segment.key, -1)].&
+        fin walls = wallNumbers(segment.walls)
+        fin others = wallNumbers(again.walls)
+        if !sameNumbers(walls, others) then return "street ${segment.key} has ${segment.walls.size} walls, not " +
+            "${again.walls.size}, ${walls.size} numbers and ${others.size}"
+        if segment.overText != again.overText then return "street ${segment.key} is over ${again.overText}"
+        for i in 0..<segment.heights.heights.size {
+            fin mine = segment.heights.heights[i]
+            if mine != again.heights.heights[i]
+                then return "street ${segment.key}: ${mine} m at ${i}, not ${again.heights.heights[i]}"
+        }
+    }
+    return ""
+}
+
+func allHeights(world: World!): Array<Double> {
+    var heights: Array<Double> = []
+    for segment in borrowResource<RoadNet>(world).segments
+        then for height in segment.heights.heights then heights.add(height)
+    return take heights
+}

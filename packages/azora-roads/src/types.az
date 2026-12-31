@@ -32,7 +32,8 @@
  * }
  * ```
  *
- * What a strip leaves out is as [RoadStrip] says. No size here belongs to a country: a type brings its own.
+ * What a strip leaves out is as [RoadStrip] says. No size here belongs to a country: a type brings its own. How it lies
+ * on the land may be said too, as `"grading": { "steepest": 0.08, "cutSlope": 0.66 }`: see [RoadGrading].
  */
 module engine.roads.types
 
@@ -42,7 +43,7 @@ import std.io
 import std.math
 import std.serializer
 import std.string
-import std.traits::Clone
+import std.traits::{Copy, Clone}
 import engine.core
 import engine.ecs
 import engine.io
@@ -65,6 +66,12 @@ enum RoadLine: Int { None(0) Solid(1) Dashed(2) Double(3) SolidDashed(4) DashedS
 /** The two colours of paint there are for lines. */
 enum LinePaint: Int { White(0) Yellow(1) }
 
+/** The colours a whole strip can be painted in, over what it is covered with. */
+enum RoadCoat: Int { None(0) Red(1) Green(2) }
+
+/** What is painted on a strip again and again, for whoever goes along it: with an arrow it says which way that is. */
+enum RoadSign: Int { None(0) Bicycle(1) Walker(2) Arrow(3) BicycleArrow(4) WalkerArrow(5) }
+
 /** One strip of a road. */
 pack RoadStrip derives Clone {
     var use: StripUse = .Lane
@@ -81,6 +88,36 @@ pack RoadStrip derives Clone {
     /** The painted part of a dashed line and the gap after it, in metres. */
     var dash: Double = 3.0
     var gap: Double = 6.0
+    /** The colour it is painted in all over, and the sign that is painted on it every so many metres. */
+    var coat: RoadCoat = .None
+    var sign: RoadSign = .None
+    var signEvery: Double = 40.0
+    /**
+     * How much of its paint is worn away, from 0 to 1: of its coat, its signs and the lines at both of its borders. A
+     * line between two strips is as worn as the more worn of them. Below 0 for paint that is a little used.
+     */
+    var wear: Double = -1.0
+}
+
+/** How a road lies on the land. What is below 0 goes by how fast it is driven: see `engine.roads.limits`. */
+pack RoadGrading derives (Copy, Clone) {
+    /** The most it rises or falls for each metre. */
+    var steepest: Double = -1.0
+    /** How round its crests and its hollows are at least: the radius of each, in metres, seen from the side. */
+    var crest: Double = -1.0
+    var hollow: Double = -1.0
+    /** How much the banks beside it rise in a cut, and fall from a fill, for each metre. */
+    var cutSlope: Double = -1.0
+    var fillSlope: Double = -1.0
+    /** So wide a bank may be, in metres; where it would be wider there is a wall. */
+    var bank: Double = -1.0
+    /** So high above the land it is a bridge, and so deep below it a tunnel, in metres. */
+    var bridgeFrom: Double = -1.0
+    var tunnelFrom: Double = -1.0
+    /** How much room has to be free above it, in metres. */
+    var clearance: Double = -1.0
+    /** The least radius of its bends in the plan, for its middle, in metres. */
+    var bend: Double = -1.0
 }
 
 /** A kind of road. */
@@ -95,7 +132,11 @@ pack RoadType derives Clone {
     var strips: Array<RoadStrip> = []
     /** What there is to know about it, for whoever chooses or changes it. */
     var notes: String = ""
+    var grading: RoadGrading = .()
 }
+
+/** So far apart signs on a strip are at least, in metres. */
+inline fin closestSigns: Double = 5.0
 
 /** The narrowest and the widest a strip can be. */
 inline fin narrowestStrip: Double = 0.05
@@ -126,7 +167,40 @@ func typePrint(type: RoadType&): Long {
     print.add(round(type.speed * 1000.0) as Long)
     print.add(round(type.fall * 1000.0) as Long)
     for strip in type.strips then addStrip(print, strip)
+    fin grading = type.grading.numbers()
+    for i in 0..<grading.size then if grading[i] >= 0.0 {
+        print.addInt(i)
+        print.add(round(grading[i] * 1000.0) as Long)
+    }
     return print.value
+}
+
+/** What the numbers of a [RoadGrading] are called in a file, in the order of [RoadGrading.numbers]. */
+func gradingNames(): Array<String> = ["steepest", "crest", "hollow", "cutSlope", "fillSlope", "bank",
+    "bridgeFrom", "tunnelFrom", "clearance", "bend"]
+
+impl RoadGrading {
+    /** All of it in a row. */
+    func &.numbers(): Array<Double> = [self.steepest, self.crest, self.hollow, self.cutSlope, self.fillSlope, self.bank,
+        self.bridgeFrom, self.tunnelFrom, self.clearance, self.bend]
+}
+
+/** What [RoadGrading.numbers] says. */
+func gradingFrom(numbers: Array<Double>&): RoadGrading = .(numbers[0], numbers[1], numbers[2], numbers[3], numbers[4],
+    numbers[5], numbers[6], numbers[7], numbers[8], numbers[9])
+
+/** What each number of a [RoadGrading] can be, the least and the most. */
+func gradingRange(i: Int): (Double, Double) = when i {
+    0 then (0.005, 0.5)
+    1 then (5.0, 100000.0)
+    2 then (5.0, 100000.0)
+    3 then (0.1, 4.0)
+    4 then (0.1, 4.0)
+    5 then (0.0, 200.0)
+    6 then (1.0, 100.0)
+    7 then (6.0, 500.0)
+    8 then (2.0, 20.0)
+    else (0.5, 10000.0)
 }
 
 func addStrip(print: Fingerprint!, strip: RoadStrip&) {
@@ -138,6 +212,16 @@ func addStrip(print: Fingerprint!, strip: RoadStrip&) {
     // As a file has them: a number that was written and read again is the same one.
     for value in [strip.width, strip.height, strip.lineWidth, strip.dash, strip.gap]
         then print.add(round(value * 1000.0) as Long)
+    // A strip without any of these has the print that it had before there were any.
+    if strip.coat != .None then print.addInt(100 + strip.coat.value)
+    if strip.sign != .None {
+        print.addInt(200 + strip.sign.value)
+        print.add(round(strip.signEvery * 1000.0) as Long)
+    }
+    if strip.wear >= 0.0 {
+        print.addInt(300)
+        print.add(round(strip.wear * 1000.0) as Long)
+    }
 }
 
 func sameStrip(a: RoadStrip&, b: RoadStrip&): Bool {
@@ -222,6 +306,12 @@ func stripToSerial(value: RoadStrip&): SerialValue ?! SerializationError {
     if value.way != plain.way then fields.add(textField("way", sceneCaseName("${value.way}")))
     if value.height != plain.height then fields.add(try realField("height", value.height))
     if value.surface != plain.surface then fields.add(textField("surface", sceneCaseName("${value.surface}")))
+    if value.coat != plain.coat then fields.add(textField("coat", sceneCaseName("${value.coat}")))
+    if value.sign != plain.sign {
+        fields.add(textField("sign", sceneCaseName("${value.sign}")))
+        if value.signEvery != plain.signEvery then fields.add(try realField("signEvery", value.signEvery))
+    }
+    if value.wear >= 0.0 then fields.add(try realField("wear", value.wear))
     if value.line == .None then return SerialValue.Object(take fields)
     fields.add(textField("line", sceneCaseName("${value.line}")))
     if value.lineWidth != plain.lineWidth then fields.add(try realField("lineWidth", value.lineWidth))
@@ -247,6 +337,11 @@ func stripFromSerial(value: SerialValue&): RoadStrip ?! SerializationError {
     strip.lineWidth = clamp(try realIn(value, "lineWidth", strip.lineWidth), 0.02, 1.0)
     strip.dash = clamp(try realIn(value, "dash", strip.dash), 0.1, 100.0)
     strip.gap = clamp(try realIn(value, "gap", strip.gap), 0.0, 100.0)
+    strip.coat = try coatNamed(try textIn(value, "coat", "None"))
+    strip.sign = try signNamed(try textIn(value, "sign", "None"))
+    strip.signEvery = clamp(try realIn(value, "signEvery", strip.signEvery), closestSigns, 10000.0)
+    fin worn = try realIn(value, "wear", -1.0)
+    strip.wear = if worn < 0.0 then -1.0 else min(worn, 1.0)
     return take strip
 }
 
@@ -262,6 +357,11 @@ func roadTypeToSerial(value: RoadType&): SerialValue ?! SerializationError {
     if value.notes != "" then fields.add(textField("notes", value.notes))
     fields.add(try realField("speed", value.speed))
     fields.add(try realField("fall", value.fall))
+    var grading: ArrayList<SerialField> = .()
+    fin numbers = value.grading.numbers()
+    fin names = gradingNames()
+    for i in 0..<numbers.size then if numbers[i] >= 0.0 then grading.add(try realField(names[i], numbers[i]))
+    if grading.size > 0 then fields.add(SerialField("grading", SerialValue.Object(take grading)))
     fields.add(SerialField("strips", SerialValue.Array(take strips)))
     return SerialValue.Object(take fields)
 }
@@ -274,11 +374,24 @@ func roadTypeFromSerial(value: SerialValue&): RoadType ?! SerializationError {
     type.notes = try textIn(value, "notes", "")
     type.speed = clamp(try realIn(value, "speed", type.speed), 0.0, 200.0)
     type.fall = clamp(try realIn(value, "fall", type.fall), 0.0, 0.1)
+    if hasField(value, "grading") then type.grading = try gradingFromSerial(try serialField(value, "grading"))
     when try serialField(value, "strips") {
         .Array(items) { for i in 0..<items.size then type.strips.add(try stripFromSerial(items[i])) }
         else return .UnexpectedType
     }
     return take type
+}
+
+/** The grading that the standard serializer read as [value]. */
+func gradingFromSerial(value: SerialValue&): RoadGrading ?! SerializationError {
+    var numbers = RoadGrading().numbers()
+    fin names = gradingNames()
+    for i in 0..<numbers.size {
+        fin given = try realIn(value, names[i], -1.0)
+        fin (least, most) = gradingRange(i)
+        numbers[i] = if given < 0.0 then -1.0 else clamp(given, least, most)
+    }
+    return gradingFrom(numbers)
 }
 
 /** A type from the text of its file; without strips where it is not one. */
@@ -354,6 +467,22 @@ func lineNamed(text: String): RoadLine ?! SerializationError {
 func paintNamed(text: String): LinePaint ?! SerializationError {
     for at: Int in 0..<mostCases {
         fin one = (at as? LinePaint) ?? .White
+        if sceneCaseName("${one}") == text then return one
+    }
+    return .UnexpectedType
+}
+
+func coatNamed(text: String): RoadCoat ?! SerializationError {
+    for at: Int in 0..<mostCases {
+        fin one = (at as? RoadCoat) ?? .None
+        if sceneCaseName("${one}") == text then return one
+    }
+    return .UnexpectedType
+}
+
+func signNamed(text: String): RoadSign ?! SerializationError {
+    for at: Int in 0..<mostCases {
+        fin one = (at as? RoadSign) ?? .None
         if sceneCaseName("${one}") == text then return one
     }
     return .UnexpectedType
@@ -481,6 +610,46 @@ test "a type is written and read as it is, with its notes" {
     assert back.strips.size == 6 && typePrint(back) == typePrint(type) panic "${text}"
     assert writeRoadType(back) == text panic "and once more the same"
     assert readRoadType("nothing at all").strips.size == 0 panic "what is no type has no strips"
+}
+
+test "the paint of a strip is written only as far as it has any, and is part of what the street is" {
+    var type = testStreet()
+    fin plain = typePrint(type)
+    fin text = writeRoadType(type)
+    assert !contains(text, "coat") && !contains(text, "sign") && !contains(text, "wear") panic "${text}"
+    type.strips[2].coat = .Red
+    fin red = typePrint(type)
+    type.strips[2].coat = .Green
+    assert red != plain && typePrint(type) != red panic "it is built again in another colour"
+    type.strips[2].sign = .BicycleArrow
+    type.strips[2].signEvery = 25.0
+    fin new = typePrint(type)
+    type.strips[2].wear = 0.0
+    fin fresh = typePrint(type)
+    type.strips[2].wear = 0.4
+    assert fresh != new && typePrint(type) != fresh panic "and when it is more worn"
+    fin back = readRoadType(writeRoadType(type))
+    fin strip = back.strips[2].&
+    assert strip.coat == .Green && strip.sign == .BicycleArrow && strip.signEvery == 25.0 && strip.wear == 0.4 panic
+        "${writeRoadType(type)}"
+    assert back.strips[3].wear < 0.0 panic "the strip beside it says nothing of its wear"
+    // More than all of it cannot be worn away, and signs do not lie on each other.
+    type.strips[2].wear = 7.0
+    type.strips[2].signEvery = 0.01
+    fin tamed = readRoadType(writeRoadType(type))
+    assert tamed.strips[2].wear == 1.0 && tamed.strips[2].signEvery == closestSigns panic "${writeRoadType(tamed)}"
+}
+
+test "how a type lies on the land is written only as far as it says so, and is part of what it is" {
+    var type = testStreet()
+    fin plain = typePrint(type)
+    assert !contains(writeRoadType(type), "grading") panic "it says nothing of it"
+    type.grading.steepest = 0.08
+    type.grading.bridgeFrom = 3.5
+    fin back = readRoadType(writeRoadType(type))
+    assert back.grading.steepest == 0.08 && back.grading.bridgeFrom == 3.5 && back.grading.crest < 0.0 panic
+        "${writeRoadType(type)}"
+    assert typePrint(back) == typePrint(type) && typePrint(type) != plain panic "its streets are built in another way"
 }
 
 test "a type says only what it has to, and what it says has to mean something" {

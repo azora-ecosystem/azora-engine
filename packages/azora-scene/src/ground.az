@@ -26,6 +26,7 @@ import engine.ecs
 import engine.io
 import engine.math
 import engine.math.mat
+import engine.scene.standing
 import engine.scene.terrain
 
 /**
@@ -63,6 +64,8 @@ pack GroundAsk derives Clone {
      * as well, once a frame; without (-1) only what was added, changed or removed is.
      */
     var frame: Int = -1
+    /** Whether what is left of a change for the next frames can stay left: somebody else asks with those. */
+    var patient: Bool = false
 }
 
 /** A line in the plan through (`x`, `z`) that no cut and no bank goes beyond: towards (`dx`, `dz`), 1 m long. */
@@ -71,10 +74,25 @@ pack GroundWall derives Clone {
     var z: Double = 0.0
     var dx: Double = 0.0
     var dz: Double = 0.0
+    /**
+     * Where a bridge begins nothing ends, but what is filled up falls by so much more for each metre beyond the line;
+     * 0 for a line that all ends at, as it does at the mouth of a tunnel.
+     */
+    var spill: Double = 0.0
 }
 
 impl GroundWall {
     prop &.stands: Bool = self.dx != 0.0 || self.dz != 0.0
+
+    /** Whether all ends there. */
+    prop &.ends: Bool = self.stands && self.spill <= 0.0
+
+    /** How far a place is before the line if all ends there; far where nothing does. */
+    func &.mouth(x: Double, z: Double): Double = if self.ends then self.before(x, z) else 1.0e9
+
+    /** How much less is filled up at a place because of a bridge that begins at the line. */
+    func &.spilt(x: Double, z: Double): Double =
+        if self.spill > 0.0 then max(0.0 - self.before(x, z), 0.0) * self.spill else 0.0
 
     /** How far a place is from it, below zero beyond it. */
     func &.before(x: Double, z: Double): Double =
@@ -115,7 +133,20 @@ pack GroundStrip derives Clone {
     var fineBed: Double = 0.35
     /** How much its surface rises for each metre to its right, from edge to edge. */
     var tilt: Double = 0.0
+    /** What [slope] is where the land is filled up to it; 0 for the same. */
+    var fill: Double = 0.0
+    /** Whether land is filled up to it as well as cut. Under a bridge it is only kept below, whoever filled it. */
+    var fills: Bool = true
+    /**
+     * How far from its middle the middle of a wall is to its left, and to its right, that is [wallThick]; 0 for none.
+     * The land goes straight up there, or straight down, and is beyond as nobody asked for anything.
+     */
+    var wallLeft: Double = 0.0
+    var wallRight: Double = 0.0
 }
+
+/** How thick a wall is that holds land, in metres. */
+inline fin wallThick: Double = 0.45
 
 /** A round place on the land, level, with an open middle where `inner` is not zero. */
 pack GroundDisc derives Clone {
@@ -129,6 +160,9 @@ pack GroundDisc derives Clone {
     var bed: Double = 0.35
     var slope: Double = 0.5
 }
+
+/** So much of the room of a tunnel is for what its walls are lined with, at either side, in metres. */
+inline fin tubeLining: Double = 0.3
 
 /**
  * A straight piece of a tunnel: the middle of the surface in it from (`x0`, `y0`, `z0`)
@@ -203,6 +237,9 @@ pack GroundSheet {
     var triangles: Array<PavedTriangle> = []
     /** Which of [triangles] plants grow on, as they do on a green verge; from the first through the last. */
     var greens: Array<Bool> = []
+    /** What stands on it, and everywhere where any of that is. */
+    var walls: Array<StandingWall> = []
+    var walled: GroundArea = .(1.0e30, 1.0e30, -1.0e30, -1.0e30)
     /** Where its strips and tubes may change the land, and where its triangles are. */
     var reach: GroundArea = .(1.0e30, 1.0e30, -1.0e30, -1.0e30)
     var paved: GroundArea = .(1.0e30, 1.0e30, -1.0e30, -1.0e30)
@@ -536,6 +573,14 @@ func closeSheet(sheet: GroundSheet!) {
         print.add(trianglePrint(t))
     }
     for green in sheet.greens then print.addBool(green)
+    for wall in sheet.walls {
+        widen(sheet.walled, areaAround(wall.x0, wall.z0, wall.x1, wall.z1, wall.half))
+        for value in [wall.x0, wall.top0, wall.z0, wall.x1, wall.top1, wall.z1, wall.foot, wall.half]
+            then print.addReal(value)
+        print.addBool(wall.sendsBack)
+    }
+    // Whoever is beside the pavement finds them with it.
+    if sheet.walls.size > 0 && sheet.triangles.size > 0 then widen(sheet.paved, sheet.walled)
     sheet.print = print.value
     if sheet.triangles.size == 0 then return
     let squares: SheetSquares! = sheet.squares
@@ -595,10 +640,9 @@ func fileSheets(layer: GroundLayer!) {
 /** Everything long that [layer] has within reach of [area], in the order it was laid. */
 func stripsNear(layer: GroundLayer&, area: GroundArea&): Array<GroundStrip> {
     var near = ownStripsNear(layer, area)
-    for item in groundNear(layer.sheetGrid, area) {
+    for item in sheetsAt(layer, area) {
         fin sheet = layer.sheets[item].get
-        if areasMeet(sheet.reach, area) then for strip in sheet.strips
-            then if areasMeet(stripArea(strip), area) then near.add(strip.clone())
+        for strip in sheet.strips then if areasMeet(stripArea(strip), area) then near.add(strip.clone())
     }
     return take near
 }
@@ -606,7 +650,7 @@ func stripsNear(layer: GroundLayer&, area: GroundArea&): Array<GroundStrip> {
 /** Every tunnel of [layer] within reach of [area]. */
 func tubesNear(layer: GroundLayer&, area: GroundArea&): Array<GroundTube> {
     var near = ownTubesNear(layer, area)
-    for item in groundNear(layer.sheetGrid, area) {
+    for item in sheetsAt(layer, area) {
         fin sheet = layer.sheets[item].get
         for tube in sheet.tubes then if areasMeet(tubeArea(tube), area) then near.add(tube.clone())
     }
@@ -646,12 +690,20 @@ func ownTubesNear(layer: GroundLayer&, area: GroundArea&): Array<GroundTube> {
 /** Every sheet of [layer] that may have something within reach of [area]; they are only held. */
 func sheetsNear(layer: GroundLayer&, area: GroundArea&): Array<SyncShared<GroundSheet>> {
     var near: Array<SyncShared<GroundSheet>> = []
-    if wideFor(area, layer.sheets.size) {
-        for sheet in layer.sheets then if areasMeet(sheet.get.reach, area) then near.add(sheet.clone())
-        return take near
-    }
-    for item in groundNear(layer.sheetGrid, area) then near.add(layer.sheets[item].clone())
+    for item in sheetsAt(layer, area) then near.add(layer.sheets[item].clone())
     return take near
+}
+
+/** Where those sheets are in [layer], in order. */
+func sheetsAt(layer: GroundLayer&, area: GroundArea&): Array<Int> {
+    var at: Array<Int> = []
+    if wideFor(area, layer.sheets.size) {
+        for i in 0..<layer.sheets.size then if areasMeet(layer.sheets[i].get.reach, area) then at.add(i)
+        return take at
+    }
+    for item in groundNear(layer.sheetGrid, area)
+        then if areasMeet(layer.sheets[item].get.reach, area) then at.add(item)
+    return take at
 }
 
 /** Every triangle of [paving] that is driven on and within [area]. */
@@ -675,8 +727,9 @@ func stripPrint(strip: GroundStrip&): Long {
     var print: Fingerprint = .()
     for value in [strip.x0, strip.y0, strip.z0, strip.x1, strip.y1, strip.z1, strip.rightX, strip.rightZ, strip.left,
         strip.right, strip.fall, strip.blend, strip.bed, strip.fineBed, strip.slope, strip.behind.x, strip.behind.z,
-        strip.behind.dx, strip.behind.dz, strip.ahead.x, strip.ahead.z, strip.ahead.dx, strip.ahead.dz, strip.tilt]
-        then print.addReal(value)
+        strip.behind.dx, strip.behind.dz, strip.ahead.x, strip.ahead.z, strip.ahead.dx, strip.ahead.dz, strip.tilt,
+        strip.fill, strip.wallLeft, strip.wallRight, strip.behind.spill, strip.ahead.spill] then print.addReal(value)
+    print.addBool(strip.fills)
     return print.value
 }
 
@@ -799,7 +852,8 @@ pack GroundGrade {
 }
 
 func gradeForStrip(result: GroundGrade!, x: Double, z: Double, strip: GroundStrip&, clearance: Double) {
-    if !strip.cuts then return
+    // What only keeps land from being filled up is not asked here: nothing else fills it so high.
+    if !strip.cuts || !strip.fills then return
     fin vx = strip.x1 - strip.x0
     fin vz = strip.z1 - strip.z0
     fin length = vx * vx + vz * vz
@@ -904,25 +958,38 @@ pack PlantPlace {
 func groundCovered(ground: Ground&, x: Double, y: Double, z: Double, margin: Double): Bool =
     !plantPlace(ground, x, y, z, margin).grows
 
+/** The room a plant needs that is higher than grass. */
+pack PlantRoom derives (Copy, Clone) {
+    /** How far from it a surface it stands beside has to be. */
+    var margin: Double
+    /** How high it is, and how far around it nothing may be over it as far up as that: no tree grows through a deck. */
+    var tall: Double = 2.0
+    var wide: Double = 0.0
+}
+
 /** [groundCovered], and where on a green strip that was laid there a plant stands. */
-func plantPlace(ground: Ground&, x: Double, y: Double, z: Double, margin: Double): PlantPlace {
+func plantPlace(ground: Ground&, x: Double, y: Double, z: Double, margin: Double): PlantPlace =
+    plantRoom(ground, x, y, z, .(margin))
+
+/** The same for a plant that needs [room]. */
+func plantRoom(ground: Ground&, x: Double, y: Double, z: Double, room: PlantRoom&): PlantPlace {
     fin bucket = groundBucketAt(groundCellOf(x), groundCellOf(z))
     var place: PlantPlace = .()
     for layer in ground.layers {
         if layer.grid.starts.size > 0 {
             for k: Int in layer.grid.starts[bucket]..<layer.grid.starts[bucket + 1]
-            then if stripCovers(layer.strips[layer.grid.items[k]], x, y, z, margin) then return .(grows: false)
+            then if stripCovers(layer.strips[layer.grid.items[k]], x, y, z, room) then return .(grows: false)
         }
         if layer.sheetGrid.starts.size > 0 {
             for k: Int in layer.sheetGrid.starts[bucket]..<layer.sheetGrid.starts[bucket + 1] {
                 fin sheet = layer.sheets[layer.sheetGrid.items[k]].get
                 if !within(sheet.reach, x, z) then continue
                 var covers = false
-                for strip in sheet.strips then if stripCovers(strip, x, y, z, margin) {
+                for strip in sheet.strips then if stripCovers(strip, x, y, z, room) {
                     covers = true
                     break
                 }
-                if covers then plantOnSheet(place, sheet, x, y, z, margin)
+                if covers then plantOnSheet(place, sheet, x, y, z, room)
                 if !place.grows then return take place
             }
         }
@@ -930,8 +997,8 @@ func plantPlace(ground: Ground&, x: Double, y: Double, z: Double, margin: Double
             fin dx = x - disc.x
             fin dz = z - disc.z
             fin away = dx * dx + dz * dz
-            fin outer = disc.radius + margin
-            fin open = disc.inner - margin
+            fin outer = disc.radius + room.margin
+            fin open = disc.inner - room.margin
             fin paved = away < outer * outer && (open <= 0.0 || away > open * open)
             if paved && absValue(y - disc.y) < 2.0 then return .(grows: false)
         }
@@ -940,7 +1007,8 @@ func plantPlace(ground: Ground&, x: Double, y: Double, z: Double, margin: Double
 }
 
 /** Has [place] be what is left of it between the triangles of [sheet]: of the green ones the topmost carries it. */
-func plantOnSheet(place: PlantPlace!, sheet: GroundSheet&, x: Double, y: Double, z: Double, margin: Double) {
+func plantOnSheet(place: PlantPlace!, sheet: GroundSheet&, x: Double, y: Double, z: Double, room: PlantRoom&) {
+    fin margin = if room.tall > 2.0 then max(room.margin, room.wide) else room.margin
     if !within(.(sheet.paved.x0 - margin, sheet.paved.z0 - margin, sheet.paved.x1 + margin, sheet.paved.z1 + margin),
         x, z) then return
     fin firstRow = max(squareIn(z - margin - sheet.paved.z0), 0)
@@ -952,9 +1020,12 @@ func plantOnSheet(place: PlantPlace!, sheet: GroundSheet&, x: Double, y: Double,
         for i in sheet.squares.starts[square]..<sheet.squares.starts[square + 1] {
             fin at = sheet.squares.items[i]
             fin tri = sheet.triangles[at].&
-            if y > most(tri.y0, tri.y1, tri.y2) + 2.0 || y < least(tri.y0, tri.y1, tri.y2) - 2.0 then continue
-            if at >= sheet.greens.size || !sheet.greens[at] {
-                if planDistance(tri, x, z) >= margin then continue
+            fin low = least(tri.y0, tri.y1, tri.y2)
+            fin over = low - 2.0 > y
+            if y > most(tri.y0, tri.y1, tri.y2) + 2.0 || (over && y + room.tall < low) then continue
+            // From below nothing is green.
+            if over || at >= sheet.greens.size || !sheet.greens[at] {
+                if planDistance(tri, x, z) >= (if over then room.wide else room.margin) then continue
                 place.grows = false
                 return
             }
@@ -991,7 +1062,7 @@ func awayFromLine(x0: Double, z0: Double, x1: Double, z1: Double, x: Double, z: 
 func within(area: GroundArea&, x: Double, z: Double): Bool =
     x >= area.x0 && x <= area.x1 && z >= area.z0 && z <= area.z1
 
-func stripCovers(strip: GroundStrip&, x: Double, y: Double, z: Double, margin: Double): Bool {
+func stripCovers(strip: GroundStrip&, x: Double, y: Double, z: Double, room: PlantRoom&): Bool {
     fin dx = strip.x1 - strip.x0
     fin dz = strip.z1 - strip.z0
     fin length = dx * dx + dz * dz
@@ -999,8 +1070,13 @@ func stripCovers(strip: GroundStrip&, x: Double, y: Double, z: Double, margin: D
     fin t = terrainClamp(((x - strip.x0) * dx + (z - strip.z0) * dz) / length, 0.0, 1.0)
     fin px = x - strip.x0 - t * dx
     fin pz = z - strip.z0 - t * dz
-    fin reach = (if px * strip.rightX + pz * strip.rightZ > 0.0 then strip.right else strip.left) + margin
-    return px * px + pz * pz < reach * reach && absValue(y - strip.y0 - t * (strip.y1 - strip.y0)) < 2.0
+    fin toRight = px * strip.rightX + pz * strip.rightZ > 0.0
+    fin wall = if toRight then strip.wallRight else strip.wallLeft
+    fin rise = strip.y0 + t * (strip.y1 - strip.y0) - y
+    if rise <= -2.0 || rise >= max(room.tall, 2.0) then return false
+    fin reach = max(if toRight then strip.right else strip.left, if wall > 0.0 then wall + wallThick else 0.0) +
+        (if rise < 2.0 then room.margin else room.wide)
+    return px * px + pz * pz < reach * reach
 }
 
 // ── Driving on what was laid ────────────────────────────────────────────
@@ -1165,6 +1241,13 @@ func rayOnSheet(sheet: GroundSheet&, origin: Vec3&, direction: Vec3&, entered: D
     fin area = areaAround(origin.x + direction.x * entered, origin.z + direction.z * entered,
         origin.x + direction.x * leaves, origin.z + direction.z * leaves, 0.001)
     if !areasMeet(area, sheet.paved) then return
+    if sheet.walls.size > 0 && areasMeet(area, sheet.walled) then for wall in sheet.walls {
+        fin met = wall.met(origin, direction, limit)
+        if !met.found then continue
+        limit = met.away
+        hit.distance = met.away
+        hit.surface = .(true, origin.y + met.away * direction.y, met.normal.clone(), wall.friction)
+    }
     fin squares = sheet.squares.&
     fin firstRow = max(squareIn(area.z0 - sheet.paved.z0), 0)
     fin lastRow = min(squareIn(area.z1 - sheet.paved.z0), squares.rows - 1)
@@ -1177,6 +1260,22 @@ func rayOnSheet(sheet: GroundSheet&, origin: Vec3&, direction: Vec3&, entered: D
                 then rayOnPaved(sheet.triangles[squares.items[i]], origin, direction, entered, limit, hit)
         }
     }
+}
+
+/** The way out of whatever wall [p] is in, of all that stands on [paving]. */
+func wallsAround(paving: PavedGround&, p: Vec3&): WallContact {
+    var deepest: WallContact = .()
+    if paving.sheetGrid.starts.size == 0 then return take deepest
+    fin bucket = groundBucketAt(groundCellOf(p.x), groundCellOf(p.z))
+    for k: Int in paving.sheetGrid.starts[bucket]..<paving.sheetGrid.starts[bucket + 1] {
+        fin sheet = paving.sheets[paving.sheetGrid.items[k]].get
+        if sheet.walls.size == 0 || !within(sheet.walled, p.x, p.z) then continue
+        for wall in sheet.walls {
+            fin inside = wall.wayOut(p)
+            if inside.found && inside.away > deepest.away then deepest = inside.clone()
+        }
+    }
+    return take deepest
 }
 
 // ── Tests ───────────────────────────────────────────────────────────────
@@ -1280,6 +1379,14 @@ test "plants stand on what is green of a sheet, and keep off the rest of it by t
     fin beside = plantPlace(ground, 10.0, 0.7, 6.1, 0.5)
     assert beside.grows && !beside.raised panic "beside it all is land"
     assert plantPlace(ground, 10.0, -4.0, 4.0, 0.5).grows panic "and far under it"
+    // A tree 6 m high whose crown reaches 2 m to the sides.
+    fin tree: PlantRoom = .(0.5, 6.0, 2.0)
+    assert !plantRoom(ground, 10.0, -4.0, 4.0, tree).grows panic "a tree there would grow through the pavement"
+    assert !plantRoom(ground, 10.0, -4.0, 0.0, tree).grows panic "and through the green, which is above it too"
+    assert !plantRoom(ground, 10.0, -4.0, 7.0, tree).grows panic "beside it its crown would"
+    assert plantRoom(ground, 10.0, -4.0, 7.8, tree).grows panic "not from there on"
+    assert plantRoom(ground, 10.0, -6.0, 4.0, tree).grows panic "and all of it has room farther down"
+    assert plantRoom(ground, 10.0, 0.7, 6.1, tree).grows panic "beside the pavement a crown may be over it"
 }
 
 test "a surface is found from above, by a ray, and not from below" {

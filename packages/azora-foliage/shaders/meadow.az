@@ -1,0 +1,109 @@
+/**
+ * Grass far off, where no blade is seen any more: painted on the land's own triangles, over whatever the land is made of,
+ * wherever grass grows. It is as good and as dry as the blades that stand there would be, the same gusts go over it and
+ * the same light falls on it, so that the last blades shrink into it. Tufts are hills of a pattern that lies on the land;
+ * those too small to be seen from where the eye is are left out, so that nothing flickers.
+ */
+@Execution("GPU")
+module engine.shaders.foliage.meadow
+
+import engine.lighting.photon
+import engine.material.surface
+import engine.shaders.foliage.grassLook
+import engine.shaders.sceneUniforms
+
+inline fin coverSampler = Sampler(.Linear, .ClampToEdge, .Linear)
+
+pack MeadowU {
+    /** From the world to the land's plan, from 0 to 1 each way: the parts for x and for y. */
+    var planX: Float4
+    var planY: Float4
+    /** How far off it begins and where all of it is there, in metres; the share covered where the picture says 1; steepest. */
+    var shape: Float4
+    /** The wind along x and z, and where the air has got to. */
+    var wind: Float4
+}
+
+/** Smooth hills of [cells] metres at [place]: how high from -0.5 to 0.5, and how they rise along x and z. */
+func tufts(place: Float2, cells: Float): Float3 {
+    fin at = place / cells
+    fin low = floor(at) - floor(at / 256.0) * 256.0
+    fin f = fract(at)
+    fin s = f * f * (3.0 - 2.0 * f)
+    fin rise = 6.0 * f * (1.0 - f) / cells
+    fin a = latticeNumber(low)
+    fin b = latticeNumber(low + Float2(1.0, 0.0))
+    fin c = latticeNumber(low + Float2(0.0, 1.0))
+    fin d = latticeNumber(low + Float2(1.0, 1.0))
+    fin across = a - b - c + d
+    return Float3(a + (b - a) * s.x + (c - a) * s.y + across * s.x * s.y - 0.5,
+        rise.x * (b - a + across * s.y), rise.y * (c - a + across * s.x))
+}
+
+@Vertex
+func meadowVertex(id: @VertexIndex UInt, vertices: @ReadOnlyStorage(0) Float, u: @Uniform(1) U3): MaterialVertex {
+    var point = materialMesh(id, vertices, u)
+    // A hair nearer than the land it lies on.
+    point.clip.z *= 1.00003
+    return point
+}
+
+/** How much of the land at a point is hidden by grass that is painted, from 0 to 1. */
+func meadowThere(input: MaterialVertex, u: @Uniform U3, m: @Uniform MeadowU, cover: Texture2D): Float {
+    fin at = Float4(input.world, 1.0)
+    fin level = normalize(input.normal)
+    fin toEye = u.eye.xyz - input.world
+    fin away = length(toEye)
+    fin steep = length(level.xz) / max(level.y, 0.001)
+    fin grown = cover.sample(coverSampler, Float2(dot(m.planX, at), dot(m.planY, at))).r * m.shape.z
+    // The lower the eye, the more blades it looks through.
+    fin through = 1.0 / max(dot(toEye, level) / max(away, 0.001), 0.05)
+    fin there = (1.0 - pow(1.0 - min(grown, 0.999), through)) * smoothstep(m.shape.x, m.shape.y, away) *
+        (1.0 - smoothstep(m.shape.w * 0.85, m.shape.w * 1.05, steep))
+    return there
+}
+
+/** The colour of painted grass at a point. */
+func meadowColor(input: MaterialVertex, u: @Uniform U3, photons: @ReadOnlyStorage Float, baked: @ReadOnlyStorage Float,
+    detailLight: @Constant Float4, spots: @Constant Float4, env: @Constant Float4, m: @Uniform MeadowU,
+    detail: DepthTexture2D, clouds: Texture2D): Float3 {
+    fin world = input.world
+    // What a pixel covers of the land: seen from low down that is long and narrow, and what is told is between the two.
+    fin first = length(dpdx(world.xz))
+    fin second = length(dpdy(world.xz))
+    fin wide = sqrt(max(first, second) * sqrt(max(first * second, 0.0)))
+    fin level = normalize(input.normal)
+    // Tufts, and heaps of them: each as far as it is wider than a pixel or two.
+    var small = Float3(0.0)
+    if wide < 0.45 then small = tufts(world.xz, 0.45) * (1.0 - smoothstep(0.15, 0.45, wide))
+    var large = Float3(0.0)
+    if wide < 1.5 then large = tufts(world.xz + 71.3, 1.5) * (1.0 - smoothstep(0.5, 1.5, wide))
+    if wide < 4.7 then large += tufts(world.xz + 23.9, 4.7) * (1.0 - smoothstep(1.6, 4.7, wide))
+    fin rich = richAt(world.xz)
+    fin strong = 1.0 - exp(-length(m.wind.xy) / 9.0)
+    var gust: Float = 0.0
+    if wide < 4.0 && strong > 0.02 then gust = (gustAt(world.xz, m.wind.zw) - 0.5) * strong * (1.0 - smoothstep(1.0, 4.0, wide))
+    // The lower the eye, the more it sees of the tips alone.
+    fin v = normalize(u.eye.xyz - world)
+    fin t = saturate(mix(0.75, 0.5, saturate(dot(v, level))) + small.x * 0.5 + large.x * 0.35 + gust * 0.15)
+    fin shade = 1.0 + small.x * 0.45 + large.x * 0.3 + gust * 0.12
+    fin albedo = grassColor(t, dryOn(rich) + 0.05, 0.0) * shade
+    if (Int(u.eye.w) & 1) != 0 then return albedo
+
+    fin rise = (small.yz * 0.16 + large.yz * 0.45) * (0.7 + 0.6 * rich)
+    fin n = normalize(level - Float3(rise.x, 0.0, rise.y))
+    fin l = normalize(u.light.xyz)
+    fin p = scenePhotonLight(photons, baked, detail, detailLight, world + l * 0.04, l, u.eye.w, u.sun.xyz)
+    fin sun = p.visibility * cloudShade(env, clouds, world)
+    return grassLit(albedo, t, 0.0, world, n, u.eye.xyz, .(u.light, p, sun, u.fog, u.fogShape), spots, env)
+}
+
+@Fragment
+func meadowFragment(input: MaterialVertex, u: @Uniform(1) U3, photons: @ReadOnlyStorage(2) Float,
+    baked: @ReadOnlyStorage(3) Float, detailLight: @Constant(4) Float4, spots: @Constant(5) Float4,
+    env: @Constant(6) Float4, m: @Uniform(7) MeadowU, cover: @Texture(0) Texture2D,
+    detail: @Texture(30) DepthTexture2D, clouds: @Texture(31) Texture2D): Float4 {
+    fin there = meadowThere(input, u, m, cover)
+    if there < 0.004 then return Float4(0.0)
+    return Float4(meadowColor(input, u, photons, baked, detailLight, spots, env, m, detail, clouds), there)
+}

@@ -1,0 +1,44 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0.
+ */
+
+/** The lens a scene is seen through: how what is far goes out of focus. */
+module engine.render.lens
+
+import engine.ecs
+import engine.gpu
+import engine.platform
+import engine.scene
+
+/**
+ * Depth of field, for the whole scene: all is sharp up to [sharpTo], and what lies behind it is the softer the farther
+ * it is, as behind a lens that is focused there. Half of [blur] is reached at twice that distance, all of it at the
+ * horizon. The first one in the scene counts; a scene without one is sharp everywhere.
+ */
+@Component
+@Inspectable(title: "Depth of Field", serializedName: "DepthOfField", icon: "aperture", category: "Rendering", order: 15)
+pack DepthOfField derives Clone {
+    /** In metres from the eye. */
+    @Range(min: 1.0, max: 2000.0, step: 1.0)
+    var sharpTo: Double = 60.0
+    /** The radius that a point at the horizon is spread over, in percent of the picture's height. 0 for none. */
+    @Range(min: 0.0, max: 2.0, step: 0.05)
+    var blur: Double = 0.2
+}
+
+impl App {
+    /** Has the view that is drawn next be seen through the lens of [world], or through none. */
+    func !.applyLens(world: World!) {
+        self.gpu.sharpTo = 0.0
+        self.gpu.farBlur = 0.0
+        let all = ensureStorage<DepthOfField>(world)
+        for i in 0..<storageLength<DepthOfField>(all) {
+            if !world.isAlive(storageEntityAt<DepthOfField>(all, i)) then continue
+            self.gpu.sharpTo = all.values[i].sharpTo
+            self.gpu.farBlur = all.values[i].blur * 0.01
+            return
+        }
+    }
+}

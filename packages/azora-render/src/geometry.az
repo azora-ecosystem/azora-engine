@@ -120,21 +120,38 @@ func invalidateGeometry(asset: GeometryAsset!) {
     asset.reach = -1.0
 }
 
-/** Make a writable copy on the first edit only. */
+/** The numbers of the mesh [name] that [entity] is drawn with, from memory; none where it is not loaded, or not kept. */
+func loadedVertices(world: World!, entity: Entity, name: String): Array<Double> {
+    let assets = ensureStorage<GeometryAsset>(world)
+    fin own = storageIndexOf<GeometryAsset>(assets,entity)
+    fin at = if own >= 0 && assets.values[own].name == name then own else geometryIndex(world,name)
+    var data: Array<Double> = []
+    if at < 0 || assets.values[at].buffer == 0 then return take data
+    fin from = gfxContents(assets.values[at].buffer)
+    if from == 0 then return take data
+    for i in 0..<(assets.values[at].count*6) then data.add(azPeekF32(from,(i as Long)*4))
+    return take data
+}
+
+/**
+ * Make a writable copy on the first edit only. It comes from what is loaded: an edit happens in the middle of a game,
+ * where nothing may wait for a disk. Only what was never drawn is read from its file.
+ */
 func editGeometry(world: World!, entity: Entity, root: String): Bool {
     let edits = ensureStorage<InstanceGeometry>(world)
     if storageHas<InstanceGeometry>(edits,entity) then return true
     if !storageHas<MeshGeometry>(ensureStorage(world),entity) then return false
     fin name = storageGet<MeshGeometry>(ensureStorage(world),entity).name
     var data: Array<Double> = []
-    if endsWith(name,".azmesh") {
+    if endsWith(name,".azmesh") then data = loadedVertices(world,entity,name)
+    if data.size == 0 && endsWith(name,".azmesh") {
         if !projectAssetPath(name) then return false
         var file = readFile("${root}/${name}")
         defer { file.release() }
         fin bytes = file.size-8
         if bytes <= 0 || bytes > 33554432 || bytes % 72 != 0 || !file.matches(0,"AZM1") then return false
         for i in 0..<(bytes/4) then data.add(azPeekF32(file.data,(8+i*4) as Long))
-    } else {
+    } else if data.size == 0 {
         fin source = geometryIndex(world,name)
         if source < 0 then return false
         data = ensureStorage<GeometryAsset>(world).values[source].vertices.clone()
@@ -142,4 +159,27 @@ func editGeometry(world: World!, entity: Entity, root: String): Bool {
     }
     storageInsert<InstanceGeometry>(edits,entity,.(GeometryAsset(name,take data)))
     return true
+}
+
+test "what is loaded can be edited without reading its file again" {
+    fin device = gfxDevice()
+    fin root = "/tmp/azora-geometry-test"
+    makeFolders(root)
+    var bytes = azAlloc(80)
+    defer { azFree(bytes) }
+    // "AZM1", then the radius.
+    azPoke32(bytes, 0, 0x314D5A41)
+    azPokeF32(bytes, 4, 2.0)
+    for i: Int in 0..<18 then azPokeF32(bytes, (8 + i * 4) as Long, (i as Double) * 0.25)
+    assert writeBinaryFile("${root}/panel.azmesh", bytes, 80) panic "It writes the mesh"
+    var world: World = .()
+    prepareMeshGeometry(world, device, root, "panel.azmesh")
+    fin panel = world.spawn()
+    world.insert(panel, MeshGeometry("panel.azmesh"))
+    // A crash happens in the middle of a frame: nothing may wait for a disk then.
+    assert removeFile("${root}/panel.azmesh") panic "It takes the file away"
+    assert editGeometry(world, panel, root) panic "It needs the file"
+    let edited = world.get<InstanceGeometry>(panel)
+    assert edited.asset.vertices.size == 18 panic "${edited.asset.vertices.size} numbers"
+    for i: Int in 0..<18 then assert edited.asset.vertices[i] == (i as Double) * 0.25 panic "number ${i}"
 }

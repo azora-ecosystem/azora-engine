@@ -40,7 +40,8 @@ impl RoadSketch {
             // Between its ends it lies on the land; without any it goes evenly from the one to the other.
             fin part: Double = ((i + 1) as Double) / (curves.size as Double)
             fin height = if land.found then land.height + lift else from.place.y + (to.place.y - from.place.y) * part
-            fin end: SketchEnd = if i + 1 == curves.size then to.clone() else .(.(curve.end.x, height, curve.end.z))
+            fin end: SketchEnd = if i + 1 == curves.size then to.clone()
+                else .(.(curve.end.x, height, curve.end.z), held: lift != 0.0)
             for piece in self.draw(world, start, end, curve, type) then pieces.add(piece)
             // What it goes on from is there now.
             fin node = self.nodeAt(.(end.place.x, end.place.z), 1.0)
@@ -68,7 +69,8 @@ impl RoadSketch {
                 var at = -1
                 for k: Int in 0..<nodes.size then if nodes[k] == node then at = beside[k]
                 if at < 0 {
-                    at = self.addNode(self.placeBeside(world, streets, sides, node, away))
+                    at = self.addNode(self.placeBeside(world, streets, sides, node, away),
+                        self.nodes[node].rule == .Held)
                     nodes.add(node)
                     beside.add(at)
                 }

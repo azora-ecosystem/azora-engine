@@ -45,6 +45,25 @@ func step(queue: Long, run: ParticleSystem!, pipes: ParticlePipelines&, emitter:
     gfxWaitUntilCompleted(commands)
 }
 
+/** A picture 64 pixels each way that has one depth all over. */
+func evenDepth(device: Long, queue: Long, value: Double): Long {
+    fin descriptor = gfxTexture2D(252, 64, 64, 0)
+    gfxSetUsage(descriptor, 5)
+    gfxSetStorageMode(descriptor, 2)
+    fin depth = gfxCreateTexture(device, descriptor)
+    fin clearing = gfxCommandBuffer(queue)
+    fin pass = gfxRenderPassDescriptor()
+    fin attachment = gfxDepthAttachment(pass)
+    gfxSetTexture(attachment, depth)
+    gfxSetLoadAction(attachment, 2)
+    gfxSetStoreAction(attachment, 1)
+    gfxSetClearDepth(attachment, value)
+    gfxEndEncoding(gfxRenderEncoder(clearing, pass))
+    gfxCommit(clearing)
+    gfxWaitUntilCompleted(clearing)
+    return depth
+}
+
 func main() {
     fin device = gfxDevice()
     fin queue = gfxNewCommandQueue(device)
@@ -112,25 +131,28 @@ func main() {
     }
     gfxRelease(pool)
     report("cameraBoxFollowsEye", inside == 4096, inside as Double)
+    // Up or down as well: from one place to another they are all around it, from its top to its bottom.
+    for high in [-310.0 as Double, 505.0] {
+        view.eyeY = high
+        step(queue, drops, pipes, rain, view, origin)
+        fin moved = readBack(queue, device, drops.particles, 4096 * 32)
+        var around = 0
+        var lower = 0
+        for i in 0..<4096 {
+            fin y = peekFloat32(gfxContents(moved), (i as Long) * 32 + 4) - high
+            if absValue(y) <= 9.01 then around++
+            if y < 0.0 then lower++
+        }
+        gfxRelease(moved)
+        fin named = if high < 0.0 then "Down" else "Up"
+        report("cameraBoxFollowsEye${named}", around == 4096 && lower > 1648 && lower < 2448, lower as Double)
+    }
 
     // GPU collisions: the ground plane y = 0 seen from 10 m above is the depth buffer; falling drops hit it.
-    fin descriptor = gfxTexture2D(252, 64, 64, 0)
-    gfxSetUsage(descriptor, 5)
-    gfxSetStorageMode(descriptor, 2)
-    fin depth = gfxCreateTexture(device, descriptor)
     fin ground = mat4Perspective(60.0, 1.0, 0.1, 100.0)
     // Depth of a point 10 m in front: (m22 * -10 + m23) / 10.
     fin groundDepth = (ground.m22 * -10.0 + ground.m23) / 10.0
-    fin clearing = gfxCommandBuffer(queue)
-    fin pass = gfxRenderPassDescriptor()
-    fin attachment = gfxDepthAttachment(pass)
-    gfxSetTexture(attachment, depth)
-    gfxSetLoadAction(attachment, 2)
-    gfxSetStoreAction(attachment, 1)
-    gfxSetClearDepth(attachment, groundDepth)
-    gfxEndEncoding(gfxRenderEncoder(clearing, pass))
-    gfxCommit(clearing)
-    gfxWaitUntilCompleted(clearing)
+    fin depth = evenDepth(device, queue, groundDepth)
     rain.collision = .Kill
     rain.extent = Vec3(4.0, 12.0, 4.0)
     var falling = particleSystem(device, queue, 4096, true, 2048)
@@ -162,6 +184,56 @@ func main() {
     fin made = azPeek32(gfxContents(splashes.counters), 0)
     fin recorded = azPeek32(gfxContents(falling.counters), 256)
     report("hitsSpawnSplashes", recorded > 0 && made == (if recorded > 2048 then 2048 else recorded) * 4, made as Double)
+
+    // A roof six metres up over what is less than two metres from the middle: under it nothing falls and nothing lands.
+    fin above = azAlloc(64)
+    pokeMat4(above, 0, Mat4(0.0, 0.0, 0.5, 0.0, 0.5, 0.0, 0.0, 0.0, 0.0, -0.005, 0.0, 0.5, 0.0, 0.0, 0.0, 1.0))
+    for height in [6.0 as Double, 0.0] {
+        fin roof = evenDepth(device, queue, 0.5 - height * 0.005)
+        view = downView(block, 0, depth, 1.0 / 60.0, 0.0)
+        view.roofs = roof
+        view.roofSeen = above
+        view.roofSide = 64.0
+        view.roofMetre = 0.005
+        rain.extent = Vec3(4.0, 12.0, 4.0)
+        var kept = particleSystem(device, queue, 4096, true, 2048)
+        var landed = 0
+        var inside = 0
+        for i in 0..<60 {
+            step(queue, kept, pipes, rain, view, origin)
+            fin count = min(azPeek32(gfxContents(kept.counters), 256), 2048)
+            if count == 0 then continue
+            fin events = readBack(queue, device, kept.events, (count as Long) * 32)
+            for k in 0..<count {
+                fin x = peekFloat32(gfxContents(events), (k as Long) * 32)
+                fin z = peekFloat32(gfxContents(events), (k as Long) * 32 + 8)
+                landed++
+                if absValue(x) < 1.95 && absValue(z) < 1.95 then inside++
+            }
+            gfxRelease(events)
+        }
+        fin drops = readBack(queue, device, kept.particles, 4096 * 32)
+        var wrong = 0
+        var dry = 0
+        for i in 0..<4096 {
+            fin at = gfxContents(drops) + (i as Long) * 32
+            fin x = peekFloat32(at, 0)
+            fin y = peekFloat32(at, 4)
+            fin z = peekFloat32(at, 8)
+            fin gone = peekFloat32(at, 12) < 0.0
+            if gone then dry++
+            // Within a hand of an edge either is right.
+            if absValue(absValue(x) - 2.0) < 0.1 || absValue(absValue(z) - 2.0) < 0.1 || absValue(y - height) < 0.1 then continue
+            if gone != (absValue(x) < 2.0 && absValue(z) < 2.0 && y < height) then wrong++
+        }
+        gfxRelease(drops)
+        gfxRelease(roof)
+        fin named = if height > 0.0 then "Roof" else "Ground"
+        fin right = wrong == 0 && (dry > 0) == (height > 0.0)
+        report("under${named}Dry", right, wrong as Double)
+        report("under${named}Landings", landed > 100 && (inside > 0) == (height == 0.0), inside as Double)
+    }
+    azFree(above)
     gfxRelease(depth)
     azFree(block)
 }

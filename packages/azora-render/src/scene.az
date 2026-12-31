@@ -39,6 +39,7 @@ exposed import engine.scene.transforms
 exposed import engine.scene.terrain
 import engine.scene.ground
 exposed import engine.render.lamps
+exposed import engine.render.lens
 exposed import engine.render.land
 import engine.render.slots
 import engine.render.clip
@@ -52,7 +53,7 @@ import engine.atmosphere
 import engine.objc.device
 import engine.io
 
-/** The sun's sharp cascade while it is drawn: what [App.endSunCascade] needs to finish it and give the camera back. */
+/** A depth picture along one way while it is drawn, the sun's or the rain's: what finishes it and gives the camera back. */
 pack SunCascade {
     var open: Bool = false
     var commands: Long = 0
@@ -63,9 +64,14 @@ pack SunCascade {
     var cameraDepth: Long = 0
     var light: Mat4 = mat4Identity()
     var texel: Double = 0.0
-    /** How far along the sun's rays the square reaches, in metres. */
+    /** How many of the sun's cascades were begun. */
+    var drawn: Int = 0
+    /** How far along that way the square reaches, in metres. */
     var reach: Double = 1500.0
 }
+
+/** So much of its half the middle of the sun's far cascade is ahead of the focus. */
+inline fin farAhead: Double = 0.6
 
 /**
  * Which meshes are drawn: all; those that have stood still for a while, which lamps see; those that belong to the
@@ -161,6 +167,9 @@ pack SceneEnvironment derives Clone {
     var shadowSize: Double = 0.0
     var windX: Double = 0.0
     var windZ: Double = 0.0
+    /** How far the air has got since the weather began, in metres: what the wind carries, and its gusts, moves by it. */
+    var driftX: Double = 0.0
+    var driftZ: Double = 0.0
 }
 
 inline fin sceneLightName = "SceneLight"
@@ -179,7 +188,8 @@ func publishSceneEnvironment(world: World!, environment: SceneEnvironment) {
 /**
  * Writes [environment] as the shaders read it, 16 floats: wetness, snow,
  * flash, time; flash colour and shadow strength; the shadow map's centre X and
- * Z, one over its side and 1 when a map is bound; wind X and Z.
+ * Z, one over its side and 1 when a map is bound; wind X and Z, and how far the
+ * air has got along both, which begins again after 1024 m.
  */
 func packSceneEnvironment(environment: SceneEnvironment&, into: Long) {
     azPokeF32(into, 0, environment.wetness)
@@ -196,8 +206,8 @@ func packSceneEnvironment(environment: SceneEnvironment&, into: Long) {
     azPokeF32(into, 44, if environment.shadowTexture != 0 && environment.shadowSize > 0.0 then 1.0 else 0.0)
     azPokeF32(into, 48, environment.windX)
     azPokeF32(into, 52, environment.windZ)
-    azPokeF32(into, 56, 0.0)
-    azPokeF32(into, 60, 0.0)
+    azPokeF32(into, 56, environment.driftX - (floor(environment.driftX / 1024.0) as Double) * 1024.0)
+    azPokeF32(into, 60, environment.driftZ - (floor(environment.driftZ / 1024.0) as Double) * 1024.0)
 }
 
 /**
@@ -349,7 +359,10 @@ impl App {
                     storageGetOrDefault<TerrainHoles>(ensureStorage(world), entity, .()))
                 if self.gpu.layered && !self.gpu.casting
                     then self.gpu.plants.add(.(entity.id, entity.generation, asset, copyMat4(model), spread))
-                else if !self.gpu.casting then drawSceneFoliage(self.gpu,world,entity,asset,model,spread)
+                else if !self.gpu.casting {
+                    self.bindSceneLighting()
+                    drawSceneFoliage(self.gpu,world,entity,asset,model,spread)
+                }
             }
             index++
         }
@@ -540,17 +553,47 @@ impl App {
         self.drawHeightfields(world)
     }
 
-    /** The sharp cascade drawn with the built-in casters and the lands (see [beginSunCascade]). */
+    /** The sharp cascades drawn with the built-in casters and the lands (see [nextSunCascade]). */
     func !.drawDetailShadows(world: World!, meshes: PrimitiveMeshes&) {
-        var cascade = self.beginSunCascade()
-        if !cascade.open then return
-        self.drawSceneCasters(world, meshes)
-        castLands(self, world)
-        self.endSunCascade(cascade)
+        var cascade: SunCascade = .()
+        while self.nextSunCascade(cascade) {
+            self.drawSceneCasters(world, meshes)
+            castLands(self, world)
+        }
     }
 
     /**
-     * Opens the sharp cascade of Virtual Shadows: the scene's depth from the
+     * Begins the next of the sharp cascades of Virtual Shadows: for as long as it answers true, draw what casts a
+     * shadow, the built-in casters and `RenderShadow` systems. The first is near and fine, the second far and coarse
+     * (`AzGpu.detailMap`).
+     */
+    func !.nextSunCascade(cascade: SunCascade!): Bool {
+        if !cascade.open {
+            if cascade.drawn > 0 then return false
+            cascade = self.beginSunCascade()
+            return cascade.open
+        }
+        if cascade.drawn > 1 || self.gpu.farHalf <= self.gpu.detailHalf {
+            self.endSunCascade(cascade)
+            return false
+        }
+        self.tellCascade(cascade, 0)
+        fin side = gfxHeight(self.gpu.detailMap)
+        fin half = self.gpu.farHalf
+        // More of it lies ahead than behind: a camera row's third part says where that is, and nothing in a flat view.
+        fin ahead = cascade.cameraView.&
+        fin far: Vec3 = .(ahead.m30, ahead.m31, ahead.m32)
+        fin shift = half * farAhead / max(far.length, 0.000001)
+        fin focus: Vec3 = .(self.gpu.focusX + far.x * shift, self.gpu.focusY, self.gpu.focusZ + far.z * shift)
+        self.aimCascade(cascade, .(self.gpu.lightX, self.gpu.lightY, self.gpu.lightZ), focus, half, side)
+        self.halfOfPicture(cascade, 1, side)
+        self.gpu.castsFrom = cascade.texel * 1.5
+        cascade.drawn = 2
+        return true
+    }
+
+    /**
+     * Opens the first cascade: the scene's depth from the
      * sun over a square around the focus, in a command buffer of its own that
      * runs before the frame's. Until [endSunCascade], draws go into it
      * (`AzGpu.casting`): the built-in casters and `RenderShadow` systems. The
@@ -567,12 +610,66 @@ impl App {
         fin z: Vec3 = .(self.gpu.lightX, self.gpu.lightY, self.gpu.lightZ)
         // A sun at or below the horizon lights nothing a cascade could shade.
         if z.y <= 0.02 then return take cascade
+        fin focus: Vec3 = .(self.gpu.focusX, self.gpu.focusY, self.gpu.focusZ)
+        fin side = gfxHeight(self.gpu.detailMap)
+        self.aimCascade(cascade, z, focus, self.gpu.detailHalf, side)
+        self.openPicture(cascade, self.gpu.detailMap)
+        self.halfOfPicture(cascade, 0, side)
+        cascade.drawn = 1
+        return take cascade
+    }
+
+    /** Closes the cascade that is open, commits it and gives the frame's encoder and camera back. */
+    func !.endSunCascade(cascade: SunCascade!) {
+        if !cascade.open then return
+        self.tellCascade(cascade, cascade.drawn - 1)
+        // One that was not drawn has nothing in it, wherever one looks.
+        if cascade.drawn < 2 then for word in 0..<20 then azPokeF32(self.gpu.detailLight,
+            sunCascadeBytes + ((word * 4) as Long), 0.0)
+        self.closeDepthPicture(cascade)
+        self.gpu.detailReady = true
+    }
+
+    /** Tells the fragment stages of [cascade], as the one with [number]. */
+    func !.tellCascade(cascade: SunCascade&, number: Int) {
+        fin to = self.gpu.detailLight + (number as Long) * sunCascadeBytes
+        pokeMat4(to, 0, cascade.light)
+        azPokeF32(to, 64, cascade.texel)
+        azPokeF32(to, 68, 1.0 / (gfxHeight(self.gpu.detailMap) as Double))
+        azPokeF32(to, 72, self.gpu.detailStrength)
+        // Two texels of depth: enough that a lit slope does not shade itself.
+        azPokeF32(to, 76, cascade.texel / cascade.reach)
+    }
+
+    /** Has draws go into the left or the right half of the open picture, [side] texels wide, as [cascade] sees them. */
+    func !.halfOfPicture(cascade: SunCascade&, half: Int, side: Long) {
+        gfxSetScissorRect(self.gpu.enc, (half as Long) * side, 0, side, side)
+        // What is culled is culled by the cascade itself, and what is drawn is drawn half as wide and aside.
+        self.gpu.view = copyMat4(cascade.light)
+        fin aside: Double = if half == 0 then -0.5 else 0.5
+        pokeMat4(self.gpu.viewProj, 0, mat4Mul(Mat4(
+            0.5, 0.0, 0.0, aside
+            0.0, 1.0, 0.0, 0.0
+            0.0, 0.0, 1.0, 0.0
+            0.0, 0.0, 0.0, 1.0
+        ), cascade.light))
+    }
+
+    /**
+     * Begins the scene's depth from the way [z] points back to, over [half] metres to each side of [focus], into [map]
+     * and in a command buffer of its own: draws go there (`AzGpu.casting`) until [closeDepthPicture].
+     */
+    func !.openDepthPicture(cascade: SunCascade!, map: Long, z: Vec3&, focus: Vec3&, half: Double) {
+        self.aimCascade(cascade, z, focus, half, gfxWidth(map))
+        self.openPicture(cascade, map)
+    }
+
+    /** What [cascade] sees that looks from the way [z] points back to, over [half] metres round [focus]. */
+    func &.aimCascade(cascade: SunCascade!, z: Vec3&, focus: Vec3&, half: Double, side: Long) {
         fin up = if absValue(z.y) > 0.95 then Vec3(1.0, 0.0, 0.0) else Vec3(0.0, 1.0, 0.0)
         fin x = photonUnit(photonCross(up, z))
         fin y = photonCross(z, x)
-        fin half = self.gpu.detailHalf
-        fin texel = 2.0 * half / (gfxWidth(self.gpu.detailMap) as Double)
-        fin focus: Vec3 = .(self.gpu.focusX, self.gpu.focusY, self.gpu.focusZ)
+        fin texel = 2.0 * half / (side as Double)
         fin cx = (floor(photonDot(x, focus) / texel) as Double) * texel
         fin cy = (floor(photonDot(y, focus) / texel) as Double) * texel
         fin cz = photonDot(z, focus)
@@ -584,15 +681,19 @@ impl App {
             0.0, 0.0, 0.0, 1.0
         )
         cascade.texel = texel
+    }
+
+    /** Has draws go into [map], cleared, as [cascade] sees them, until [closeDepthPicture]. */
+    func !.openPicture(cascade: SunCascade!, map: Long) {
         cascade.commands = gfxCommandBuffer(self.gpu.queue)
         fin pass = gfxRenderPassDescriptor()
         fin depth = gfxDepthAttachment(pass)
-        gfxSetTexture(depth, self.gpu.detailMap)
+        gfxSetTexture(depth, map)
         gfxSetLoadAction(depth, 2)
         gfxSetStoreAction(depth, 1)
         gfxSetClearDepth(depth, 1.0)
         cascade.encoder = gfxRenderEncoder(cascade.commands, pass)
-        // The frame's encoder and camera wait while the sun's view is drawn.
+        // The frame's encoder and camera wait while this view is drawn.
         cascade.frameEncoder = self.gpu.enc
         cascade.cameraView = copyMat4(self.gpu.view)
         cascade.cameraClip = azAlloc(64)
@@ -600,22 +701,26 @@ impl App {
         self.gpu.enc = cascade.encoder
         self.gpu.mode = -1
         self.gpu.casting = true
-        // The shadow map keeps ordinary depth; the camera's is reversed.
+        // These pictures keep ordinary depth; the camera's is reversed.
         cascade.cameraDepth = self.gpu.depthOn
         self.gpu.depthOn = self.gpu.depthLess
         pokeMat4(self.gpu.viewProj, 0, cascade.light)
         self.gpu.view = copyMat4(cascade.light)
         cascade.open = true
-        return take cascade
     }
 
-    /** Closes the cascade [beginSunCascade] opened, commits it and gives the frame's encoder and camera back. */
-    func !.endSunCascade(cascade: SunCascade!) {
-        if !cascade.open then return
+    /** Commits the picture that [openDepthPicture] began and gives the frame's encoder and camera back. */
+    func !.closeDepthPicture(cascade: SunCascade!) {
         self.gpu.casting = false
+        self.gpu.castsFrom = 0.0
         self.gpu.depthOn = cascade.cameraDepth
         gfxEndEncoding(cascade.encoder)
         gfxCommit(cascade.commands)
+        // Under AZORA_GPU_TIMING the frame's GPU time counts this command buffer too.
+        if self.gpu.timing {
+            gfxWaitUntilCompleted(cascade.commands)
+            self.gpu.gpuSeconds += gfxEndTime(cascade.commands) - gfxStartTime(cascade.commands)
+        }
         self.gpu.enc = cascade.frameEncoder
         self.gpu.mode = -1
         self.gpu.meshPipeline = 0
@@ -623,13 +728,6 @@ impl App {
         azFree(cascade.cameraClip)
         cascade.cameraClip = 0
         self.gpu.view = copyMat4(cascade.cameraView)
-        pokeMat4(self.gpu.detailLight, 0, cascade.light)
-        azPokeF32(self.gpu.detailLight, 64, cascade.texel)
-        azPokeF32(self.gpu.detailLight, 68, 1.0 / (gfxWidth(self.gpu.detailMap) as Double))
-        azPokeF32(self.gpu.detailLight, 72, self.gpu.detailStrength)
-        // Two texels of depth: enough that a lit slope does not shade itself.
-        azPokeF32(self.gpu.detailLight, 76, cascade.texel / cascade.reach)
-        self.gpu.detailReady = true
         cascade.open = false
     }
 
@@ -721,6 +819,7 @@ impl App {
             if !sphereInClip(clip, model.m03, model.m13, model.m23, radius) then continue
             fin w = clip.m30*model.m03+clip.m31*model.m13+clip.m32*model.m23+clip.m33
             if !self.gpu.casting && w > radius && radius * spread / w < sceneMeshSmallest then continue
+            if radius < self.gpu.castsFrom then continue
             fin mirrored = turnsInsideOut(model)
             fin row = self.gpu.sceneMeshes.rows[i]
             fin entity = storageEntityAt<Mesh3d>(store, row)
@@ -821,6 +920,7 @@ func drawSceneMovers(app: App!, world: World!) {
         fin asset = one.asset
         fin spread = one.spread
         fin model = copyMat4(one.model)
+        app.bindSceneLighting()
         drawSceneFoliage(app.gpu, world, land, asset, model, spread)
     }
     drawLandPlants(app, world)

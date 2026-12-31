@@ -1,0 +1,48 @@
+@Execution("GPU")
+module project.materials.tunnels.panel
+
+import engine.shaders.sceneUniforms
+import engine.material.surface
+
+// Tunnel wall panels
+// @Material {"albedo":[0.75,0.75,0.72],"textures":["Textures/Tunnels/panel/surface.aztexture"]}
+
+// A tunnel's own metres: x across, y up from its road, z along it from its mouth. The colour's first two parts are where
+// along it the open air is.
+
+@Vertex
+func materialVertex(id: @VertexIndex UInt, vertices: @ReadOnlyStorage(0) Float, u: @Uniform(1) U3): MaterialVertex =
+    materialMesh(id, vertices, u)
+
+@Fragment
+func materialFragment(
+    input: MaterialVertex
+    u: @Uniform(1) U3
+    photons: @ReadOnlyStorage(2) Float
+    baked: @ReadOnlyStorage(3) Float
+    detailLight: @Constant(4) Float4
+    spots: @Constant(5) Float4
+    env: @Constant(6) Float4
+    detail: @Texture(30) DepthTexture2D
+    clouds: @Texture(31) Texture2D
+    base0: @Texture(0) Texture2D
+    normal0: @Texture(1) Texture2D
+    surfaceMap0: @Texture(2) Texture2D
+): Float4 {
+    var context = materialContext(input, u, photons, baked, detailLight, env, detail, clouds)
+    fin p = input.local
+    // Daylight falls in at the mouths, and dies away.
+    fin inside = max(min(p.z - u.color.x, u.color.y - p.z), 0.0)
+    context.ambient *= 0.16 + 0.84 * exp(-inside / 9.0)
+    context.wet *= exp(-inside / 4.0)
+    // The picture is one wall from its foot to its top, which the colour's third part says.
+    fin high = max(u.color.z, 0.5)
+    fin sheet = hashPoint(Float3(floor(p.z / 1.5), floor(p.y / high * 3.0), sign(p.x)))
+    fin film = noiseMask(p * Float3(0.21, 0.6, 0.13))
+    fin tint = Float3(0.9 + 0.1 * sheet) * (0.88 + 0.2 * film)
+    // No two hang quite alike: each shows the lamps a little elsewhere.
+    fin on = normalize(u.model[2].xyz)
+    context.n = normalize(context.n + on * (sheet - 0.5) * 0.035 + Float3(0.0, fract(sheet * 7.0) - 0.5, 0.0) * 0.03)
+    fin surface = alongSlab(context, u, p, base0, normal0, surfaceMap0, Float2(6.0, high), 1.0, tint)
+    return materialColor(surface, input, context, u, spots)
+}

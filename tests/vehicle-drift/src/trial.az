@@ -1,0 +1,159 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/** A car on flat ground, driven as a player does: keys that are up or down, and nothing else. */
+module trial
+
+import std.io
+import std.math
+import engine.core
+import engine.driving.controls
+import engine.ecs
+import engine.landscape.collision
+import engine.math
+import engine.physics.d3
+import engine.scene
+import engine.vehicles
+
+/** Says whether [what] is so; if it is not, what was seen. */
+func check(what: String, so: Bool, seen: String) = println(if so then "${what}: ok" else "${what}: FAILED, ${seen}")
+
+/** A number of a line, to one digit. */
+func shown(value: Double): String = formatDecimal(value, 1)
+
+/** Drives one car, and remembers the most it did since [Trial.watch]. */
+pack Trial {
+    var world: World = .()
+    var car: Entity = ::invalid
+    var ground: Array<CollisionSurface> = []
+    var hands: KeySteering = .()
+    var wheel: Double = 0.0
+    var step: Double = 1.0 / 120.0
+    /** The way and the nose turned so far, in degrees to the right, counted on past a whole turn. */
+    var way: Double = 0.0
+    var nose: Double = 0.0
+    var lastWay: Double = 0.0
+    var lastNose: Double = 0.0
+    var mostSlip: Double = 0.0
+    /** The hardest it was turned faster or slower, in radians a second in a second. */
+    var jerk: Double = 0.0
+    var fastestTurn: Double = 0.0
+    var leastSpeed: Double = 1000.0
+    /** What states it was in, one bit for each. */
+    var seen: Int = 0
+    var changes: Int = 0
+}
+
+/** A car that already goes [kmh], with [setup] and [drift]. */
+func trial(kmh: Double, setup: VehicleSetup = .(sport: true), drift: DriftSettings = .(), step: Double = 1.0 / 120.0): Trial {
+    var run: Trial = .(step: step)
+    fin start = run.world.spawn()
+    run.world.insert(start, PlayerStart())
+    run.world.insert(start, Transform(translation: .(0.0, 1.0, 0.0)))
+    var flat = setup.clone()
+    flat.flatGround = true
+    run.world.insert(start, take flat)
+    run.world.insert(start, ArcadeGrip())
+    run.world.insert(start, drift.clone())
+    run.car = spawnVehicle(run.world, start, run.ground)
+    settleVehicle(run.world, run.car, run.ground, gravity3d())
+    run.push(kmh / 3.6)
+    run.hold(0.8, 0.3, 0.0)
+    run.watch()
+    return take run
+}
+
+impl Trial {
+    /** Has it go [speed] m/s along its nose, with its wheels rolling so. */
+    func !.push(speed: Double) {
+        fin way = vehicleForward(self.world.get<Vehicle>(self.car).yaw)
+        self.world.insert(self.car, velocity3d(way.scale(speed)))
+        fin radius = configuredVehicle(self.world, self.car, .Car).wheelRadius
+        for i in 0..<4 then self.world.edit<Vehicle>(self.car).wheels[i].omega = speed / radius
+    }
+
+    /** Forgets what it did until now. */
+    func !.watch() {
+        self.way = 0.0
+        self.nose = 0.0
+        self.lastWay = self.heading
+        self.lastNose = self.points
+        self.mostSlip = 0.0
+        self.jerk = 0.0
+        self.fastestTurn = 0.0
+        self.leastSpeed = 1000.0
+        self.seen = 0
+        self.changes = 0
+    }
+
+    /** So many [seconds] with these keys: the throttle below 0 is the brake. */
+    func !.hold(seconds: Double, throttle: Double, steer: Double, hand: Bool = false) {
+        for i in 0..<round(seconds / self.step) as Int {
+            fin before = self.turns
+            fin was = self.state
+            self.wheel = self.hands.turned(self.wheel, steer, self.fast, self.step)
+            simulateVehicle(self.world, self.car, self.ground, .(throttle, self.wheel, hand), gravity3d(), self.step)
+            self.way += about(self.heading - self.lastWay)
+            self.nose += about(self.points - self.lastNose)
+            self.lastWay = self.heading
+            self.lastNose = self.points
+            self.mostSlip = max(self.mostSlip, absValue(self.slip))
+            self.jerk = max(self.jerk, absValue(self.turns - before) / self.step)
+            self.fastestTurn = max(self.fastestTurn, absValue(self.turns))
+            self.leastSpeed = min(self.leastSpeed, self.fast)
+            self.seen = self.seen | (1 << self.state.value)
+            if self.state != was then self.changes++
+        }
+    }
+
+    /** The keys that begin a drift to [side]: the wheel over, and the brake touched for a sixth of a second. */
+    func !.tap(side: Double) {
+        self.hold(0.1, 1.0, side)
+        self.hold(0.15, -1.0, side)
+    }
+
+    /** What its tyres could twist it with, with the weight on them now, on ground that leaves [weather] of their grip. */
+    func !.couldTwist(weather: Double): Double {
+        fin config = configuredVehicle(self.world, self.car, .Car)
+        fin wheels = self.world.get<Vehicle>(self.car).wheels.clone()
+        fin front = (wheels[0].load + wheels[1].load) * absValue(config.frontAxle)
+        fin rear = (wheels[2].load + wheels[3].load) * config.rearAxle
+        return (front + rear) * config.tireGrip * weather
+    }
+
+    /** Whether it was in [state] since [watch]. */
+    func &.was(state: DriftState): Bool = (self.seen & (1 << state.value)) != 0
+
+    prop &.state: DriftState = self.control.state
+    prop &.control: ArcadeDriftController =
+        if self.world.has<ArcadeDriftController>(self.car) then self.world.get<ArcadeDriftController>(self.car).clone() else .()
+    prop &.moves: Vec3 = self.world.get<Velocity3D>(self.car).linear.clone()
+    prop &.place: Vec3 = self.world.get<Transform3D>(self.car).position.clone()
+    prop &.fast: Double = hypot(self.moves.x, self.moves.z)
+    /** Where it goes and where its nose points, in degrees. */
+    prop &.heading: Double = atan2(self.moves.x, -self.moves.z) / degreesToRadians
+    prop &.points: Double {
+        fin nose = vehicleForward(self.world.get<Vehicle>(self.car).yaw)
+        return atan2(nose.x, -nose.z) / degreesToRadians
+    }
+    /** From where it goes to where its nose points, in degrees to the right. */
+    prop &.slip: Double = if self.fast < 1.0 then 0.0 else about(self.points - self.heading)
+    /** How fast it turns to the right, in radians a second. */
+    prop &.turns: Double = -self.world.get<Velocity3D>(self.car).angular.y
+}
+
+/** An angle between -180 and 180 degrees. */
+func about(degrees: Double): Double = degrees - 360.0 * floor((degrees + 180.0) / 360.0)

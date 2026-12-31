@@ -1,0 +1,575 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+/**
+ * What is painted where ways cross: crossings for who walks, the lines at which one waits, and the lines of the streets
+ * as far as they go on.
+ *
+ * It is what such places have in common everywhere, and belongs to no country. Where sidewalks lead along both sides of
+ * a street there is a crossing before the node. Who has to let others go first waits at a line; where no street is
+ * greater than the others all do. The lines at the edge of a road go on around its corners, and those of the greater
+ * road go on through the node: whole where no street leads off, in short dashes where one does. At a roundabout one
+ * waits at the ring.
+ */
+module engine.roads.nodemarks
+
+import std.math
+import std.traits::{Copy, Clone}
+import engine.math
+import engine.roads.corners
+import engine.roads.curve
+import engine.roads.junction
+import engine.roads.nodelines
+import engine.roads.rounds::solveRound
+import engine.roads.section
+import engine.roads.solve
+import engine.roads.types
+
+// ── What it looks like ──────────────────────────────────────────────────
+
+/** How deep a crossing is, in metres, and how deep at least: where there is less room there is none. */
+inline fin crossingDepth: Double = 3.0
+inline fin leastCrossing: Double = 2.0
+/** Its bars are about so far apart from middle to middle, and half as wide. */
+inline fin barsEvery: Double = 1.0
+
+/** How wide the line is at which one waits, how far before the end of the street, and how far before the crossing. */
+inline fin stopWidth: Double = 0.4
+inline fin stopAfter: Double = 0.1
+inline fin beforeCrossing: Double = 0.6
+
+/** Nothing is painted across a street nearer than this to where the edge of the other one goes on, in metres. */
+inline fin clearOfWays: Double = 0.5
+
+/** The dashes of a line that one may drive across, and those of the line before a ring. */
+inline fin crossedDash: Double = 0.5
+inline fin yieldDash: Double = 0.5
+inline fin yieldGap: Double = 0.3
+
+/** A line goes on into one that lies so many metres beside it at most: a lane to wait in moves them by half of it. */
+inline fin goesOnWithin: Double = 2.0
+
+/** What is painted across a street reaches so far beyond its edge at most, in the bend of a corner. */
+inline fin beyondEdge: Double = 8.0
+
+// ── What is where ───────────────────────────────────────────────────────
+
+/** An arm of a node with what is painted across it. All is measured along it, in metres from the node. */
+pack MarkedArm {
+    var cut: ArmCut
+    /** Where it ends. */
+    var ends: Double
+    /** Whether cars drive there. */
+    var driven: Bool = false
+    /** Where the edges of its neighbours go on across it: from there on it is their way. */
+    var near: Double = 0.0
+    /** From where on its own edges are not in the bend of a corner. */
+    var bend: Double = 0.0
+    /** The crossing; none where both are the same. */
+    var crossFrom: Double = 0.0
+    var crossTo: Double = 0.0
+    /** The middle of the line where who comes waits; none where it is 0. */
+    var stop: Double = 0.0
+}
+
+impl MarkedArm {
+    prop &.crosses: Bool = self.crossTo > self.crossFrom
+
+    /** Up to where the lines of its street go on into the node. */
+    prop &.linesEnd: Double = if self.stop > 0.0 then self.stop
+        else if self.crosses then self.crossTo + beforeCrossing * 0.5
+        else self.ends
+
+    /** From where on the lines that go through the node are painted. */
+    prop &.linesOn: Double = if self.crosses then self.crossFrom - beforeCrossing * 0.5 else self.ends
+
+    prop &.left: Double = self.cut.section.asideFirst[self.cut.leftEdge]
+    prop &.right: Double = self.cut.section.asideFirst[self.cut.rightEdge]
+}
+
+/** Whether cars drive on any of [strips]. */
+func isStreet(strips: Array<RoadStrip>&): Bool {
+    for strip in strips then if strip.use == .Lane then return true
+    return false
+}
+
+/** Whether a sidewalk leads along both sides of the carriageway of [strips]. */
+func isWalked(strips: Array<RoadStrip>&): Bool {
+    fin (first, last) = carriageOf(strips)
+    var left = false
+    var right = false
+    for i in 0..<strips.size then if strips[i].use == .Sidewalk {
+        if i < first then left = true
+        if i > last then right = true
+    }
+    return left && right
+}
+
+/** The edges of the carriageway of the node of [plan], one for each of its corners. */
+func edgesOf(plan: JunctionPlan&, arms: Array<MarkedArm>&): Array<Array<PlanPoint>> {
+    var edges: Array<Array<PlanPoint>> = []
+    for corner in plan.corners {
+        fin a = arms[corner.from].&
+        fin b = arms[corner.to].&
+        fin lines = cornerLines(a.cut.track, a.ends, b.cut.track, b.ends, corner, .(a.right, b.left))
+        edges.add(lines.line(0, 0, lines.stations - 1))
+    }
+    return take edges
+}
+
+/** The arms of [plan] with the places of what is painted across them. */
+func markedArms(plan: JunctionPlan&): Array<MarkedArm> {
+    var arms: Array<MarkedArm> = []
+    for arm in plan.arms then arms.add(MarkedArm(armCut(arm), arm.cut, isStreet(arm.strips)))
+    for corner in plan.corners then if corner.kind == .Round {
+        fin a = arms[corner.from].&
+        fin b = arms[corner.to].&
+        fin border: CornerBorder = .(a.right, b.left)
+        fin edges = meeting(a.cut.track, a.right, b.cut.track, b.left)
+        fin round = cornerReach(a.cut.track, b.cut.track, corner, border, 0)
+        if !edges.found || !round.found then continue
+        arms[corner.from].near = max(arms[corner.from].near, edges.first)
+        arms[corner.to].near = max(arms[corner.to].near, edges.second)
+        arms[corner.from].bend = max(arms[corner.from].bend, round.first)
+        arms[corner.to].bend = max(arms[corner.to].bend, round.second)
+    }
+    var streets = 0
+    for arm in arms then if arm.driven then streets++
+    if streets < 3 then return take arms
+    fin ring = plan.round.radius
+    for i in 0..<arms.size {
+        if !arms[i].driven then continue
+        fin waits = ring <= 0.0 && !plan.first.contains(i) && arrives(plan.arms[i].strips)
+        fin line = if waits then stopAfter + stopWidth * 0.5 else 0.0
+        fin near = (if ring > 0.0 then ring else arms[i].near) + clearOfWays
+        if isWalked(plan.arms[i].strips) {
+            // Where its edges are still straight, but no farther from the node than it has to be.
+            fin most = arms[i].ends - (if waits then line + stopWidth * 0.5 + beforeCrossing else stopAfter)
+            fin to = min(most, max(arms[i].bend, near + crossingDepth))
+            fin deep = min(crossingDepth, to - near)
+            if deep >= leastCrossing {
+                arms[i].crossFrom = to - deep
+                arms[i].crossTo = to
+            }
+        }
+        if !waits then continue
+        // Before the crossing, or as near to the other road as one may come.
+        arms[i].stop = min(arms[i].ends - line, stopWidth * 0.5 +
+            (if arms[i].crosses then arms[i].crossTo + beforeCrossing else near))
+    }
+    return take arms
+}
+
+/** Whether anybody drives toward the node on [strips]. */
+func arrives(strips: Array<RoadStrip>&): Bool {
+    for strip in strips then if strip.use == .Lane && strip.way != .Forward then return true
+    return false
+}
+
+/** The edge of the carriageway to the right of arm [i], or to its left; empty where it has none. */
+func edgeBeside(plan: JunctionPlan&, edges: Array<Array<PlanPoint>>&, i: Int, right: Bool): Array<PlanPoint> {
+    for k: Int in 0..<plan.corners.size
+        then if (if right then plan.corners[k].from else plan.corners[k].to) == i then return edges[k].clone()
+    return []
+}
+
+/**
+ * How far right of [arm] the carriageway ends, [along] it, to its right or to its left: where [edge] is, or, where that
+ * is nowhere near, where the street has its own.
+ */
+func borderAt(arm: MarkedArm&, along: Double, edge: Array<PlanPoint>&, right: Bool): Double {
+    fin way: Double = if right then 1.0 else -1.0
+    fin own = if right then arm.right else arm.left
+    fin from = arm.cut.track.at(along, own - way * 0.5)
+    fin over = arm.cut.track.wayAt(along).right.scaled(way)
+    var least = beyondEdge
+    var found = false
+    for i in 1..<edge.size {
+        fin side = edge[i].minus(edge[i - 1])
+        fin off = edge[i - 1].minus(from)
+        fin det = over.cross(side)
+        if absValue(det) < 0.000001 then continue
+        fin away = off.cross(side) / det
+        fin part = off.cross(over) / det
+        if away < 0.0 || away > least || part < -0.0001 || part > 1.0001 then continue
+        least = away
+        found = true
+    }
+    return if found then own + way * (least - 0.5) else own
+}
+
+// ── Lines ───────────────────────────────────────────────────────────────
+
+/** The paint of what is across [strips]: as worn as that of their lanes. */
+func acrossLook(strips: Array<RoadStrip>&, wide: Double): RoadStrip =
+    .(.Lane, 0.0, line: .Solid, lineWidth: wide, wear: laneWear(strips))
+
+/** The bars of the crossing of arm [i], as many as fit between the edges of the carriageway. */
+func layCrossing(lines: Array<NodeLine>!, plan: JunctionPlan&, arm: MarkedArm&, i: Int,
+    edges: Array<Array<PlanPoint>>&) {
+    fin left = borderAt(arm, arm.crossFrom, edgeBeside(plan, edges, i, false), false)
+    fin right = borderAt(arm, arm.crossFrom, edgeBeside(plan, edges, i, true), true)
+    fin bars = max(round((right - left) / barsEvery) as Int, 1)
+    fin each = (right - left) / (bars as Double)
+    fin look = acrossLook(plan.arms[i].strips, each * 0.5)
+    for k: Int in 0..<bars {
+        fin aside = left + ((k as Double) + 0.5) * each
+        lines.add(NodeLine([arm.cut.track.at(arm.crossTo, aside), arm.cut.track.at(arm.crossFrom, aside)],
+            look.clone()))
+    }
+}
+
+/** The line at which one waits who comes on arm [i]. */
+func layStop(lines: Array<NodeLine>!, plan: JunctionPlan&, arm: MarkedArm&, i: Int, edges: Array<Array<PlanPoint>>&) {
+    fin span = arriving(plan.arms[i].strips, arm.cut)
+    fin from = if span.x > arm.left + 0.01 then span.x
+        else borderAt(arm, arm.stop, edgeBeside(plan, edges, i, false), false)
+    fin to = if span.z < arm.right - 0.01 then span.z
+        else borderAt(arm, arm.stop, edgeBeside(plan, edges, i, true), true)
+    lines.add(NodeLine([arm.cut.track.at(arm.stop, from), arm.cut.track.at(arm.stop, to)],
+        acrossLook(plan.arms[i].strips, stopWidth)))
+}
+
+/** From where to where, right of its middle, one comes to the node on an arm with [strips]. */
+func arriving(strips: Array<RoadStrip>&, cut: ArmCut&): PlanPoint {
+    var from: Double = 1.0e9
+    var to: Double = -1.0e9
+    for i in 0..<strips.size {
+        if (strips[i].use != .Lane && strips[i].use != .Bike) || strips[i].way == .Forward then continue
+        fin span = stripSpan(cut.section, i)
+        from = min(from, span.x)
+        to = max(to, span.z)
+    }
+    return .(from, to)
+}
+
+/** From where to where strip [i] of [section] lies. */
+func stripSpan(section: CrossSection&, i: Int): PlanPoint = .(
+    if i == 0 then section.asideFirst[0] else section.asideFirst[section.ends[i - 1]],
+    if i < section.begins.size then section.asideFirst[section.begins[i]] else section.asideFirst[section.points - 1])
+
+/** The line before the ring at which one waits who comes on arm [i]. */
+func layYield(lines: Array<NodeLine>!, plan: JunctionPlan&, arm: MarkedArm&, i: Int,
+    edges: Array<Array<PlanPoint>>&) {
+    if !arm.driven || !arrives(plan.arms[i].strips) then return
+    fin away = plan.round.radius + stopWidth * 0.5
+    if away >= arm.ends then return
+    fin span = arriving(plan.arms[i].strips, arm.cut)
+    fin from = if span.x > arm.left + 0.01 then span.x
+        else borderAt(arm, away, edgeBeside(plan, edges, i, false), false)
+    fin to = if span.z < arm.right - 0.01 then span.z
+        else borderAt(arm, away, edgeBeside(plan, edges, i, true), true)
+    // Along the ring, and not straight across the street.
+    fin middle: PlanPoint = .(plan.middle.x, plan.middle.z)
+    fin steps = max(ceil((to - from) / 0.5) as Int, 2)
+    var points: Array<PlanPoint> = []
+    for k: Int in 0..steps {
+        fin aside = from + (to - from) * (k as Double) / (steps as Double)
+        fin off = arm.cut.track.at(away, aside).minus(middle)
+        points.add(middle.plus(off.unit, away))
+    }
+    var look = acrossLook(plan.arms[i].strips, stopWidth)
+    look.line = .Dashed
+    look.dash = yieldDash
+    look.gap = yieldGap
+    lines.add(NodeLine(take points, take look))
+}
+
+/** A line of a street where it ends at its node. */
+pack EndLine derives Clone {
+    /** How far right of the middle it is. */
+    var aside: Double = 0.0
+    var look: RoadStrip = .()
+    /** How one drives on its left and on its right, away from the node. */
+    var left: StripWay = .None
+    var right: StripWay = .None
+}
+
+/** The lines on the carriageway of [arm]: those between its edges, and those along them. */
+func linesOn(arm: MarkedArm&, strips: Array<RoadStrip>&, edge: Bool): Array<EndLine> {
+    var lines: Array<EndLine> = []
+    fin section = arm.cut.section.&
+    for line in section.lines {
+        fin aside = section.asideFirst[line.at]
+        if aside < arm.left - 0.01 || aside > arm.right + 0.01 then continue
+        if (aside < arm.left + 0.01 || aside > arm.right - 0.01) != edge then continue
+        var one: EndLine = .(aside, line.first.clone())
+        for i in 0..<strips.size - 1 then if line.at >= section.begins[i] && line.at <= section.ends[i] {
+            one.left = strips[i].way
+            one.right = strips[i + 1].way
+        }
+        lines.add(take one)
+    }
+    return take lines
+}
+
+/** The line along the right edge of [arm], or along its left one; [RoadLine.None] where it has none. */
+func edgeLine(arm: MarkedArm&, strips: Array<RoadStrip>&, right: Bool): RoadStrip {
+    for line in linesOn(arm, strips, true) then if (line.aside > (arm.left + arm.right) * 0.5) == right
+        then return line.look.clone()
+    return .()
+}
+
+/** [look] as it is where one may drive across it. */
+func crossed(look: RoadStrip&): RoadStrip {
+    var open = look.clone()
+    if look.line == .Dashed then return take open
+    open.line = .Dashed
+    open.dash = crossedDash
+    open.gap = crossedDash
+    return take open
+}
+
+/** Goes on with the lines and the coats of the street of arm [i] as far as nothing is painted across it. */
+func goOnInto(lines: Array<NodeLine>!, plan: JunctionPlan&, arm: MarkedArm&, i: Int) {
+    var end = arm.linesEnd
+    if plan.round.radius > 0.0 && !arm.crosses then end = plan.round.radius + 1.0
+    if arm.ends - end < 0.05 then return
+    fin strips = plan.arms[i].strips.&
+    for k: Int in 0..<strips.size then if strips[k].coat != .None && isDriven(strips[k]) {
+        fin span = stripSpan(arm.cut.section, k)
+        fin aside = (span.x + span.z) * 0.5
+        lines.add(coatLine([arm.cut.track.at(arm.ends, aside), arm.cut.track.at(end, aside)], strips[k]))
+    }
+    for line in linesOn(arm, strips, false)
+        then lines.add(NodeLine([arm.cut.track.at(arm.ends, line.aside), arm.cut.track.at(end, line.aside)],
+            line.look.clone()))
+}
+
+/** The coat of [strip] along [points]. */
+func coatLine(points: Array<PlanPoint>, strip: RoadStrip&): NodeLine {
+    var look = strip.clone()
+    look.line = .Solid
+    look.lineWidth = strip.width
+    return .(take points, take look, true)
+}
+
+/** Goes on with what the greater road of [plan] has on arm [a] and on arm [b] alike. */
+func goThrough(lines: Array<NodeLine>!, plan: JunctionPlan&, arms: Array<MarkedArm>&, a: Int, b: Int) {
+    fin one = arms[a].&
+    fin other = arms[b].&
+    var open = false
+    for i in 0..<arms.size then if i != a && i != b && arms[i].driven then open = true
+    // Coats first: the lines lie on them.
+    fin strips = plan.arms[a].strips.&
+    fin beyond = plan.arms[b].strips.&
+    for i in 0..<strips.size then if strips[i].coat != .None && isDriven(strips[i]) {
+        fin span = stripSpan(one.cut.section, i)
+        for k: Int in 0..<beyond.size then if beyond[k].coat == strips[i].coat && beyond[k].use == strips[i].use {
+            fin there = stripSpan(other.cut.section, k)
+            if absValue(span.x + there.z) > goesOnWithin || absValue(span.z + there.x) > goesOnWithin then continue
+            lines.add(coatLine(laneThrough(one.cut.track, one.ends, (span.x + span.z) * 0.5, other.cut.track,
+                other.ends, (there.x + there.z) * 0.5, 1.0), strips[i]))
+        }
+    }
+    fin far = linesOn(other, beyond, false)
+    for line in linesOn(one, strips, false) {
+        var best = -1
+        var least = goesOnWithin
+        for k: Int in 0..<far.size {
+            fin off = absValue(line.aside + far[k].aside)
+            // What parts who comes from who goes does so on the other side too, seen the other way round.
+            if off > least || far[k].left != turnedWay(line.right) || far[k].right != turnedWay(line.left) then continue
+            least = off
+            best = k
+        }
+        if best < 0 then continue
+        lines.add(NodeLine(laneThrough(one.cut.track, one.linesOn, line.aside, other.cut.track, other.linesOn,
+            far[best].aside, 1.0), if open then crossed(line.look) else line.look.clone()))
+    }
+}
+
+/**
+ * The line along the edge of the greater road, from arm [a] into arm [b], across the streets that lead off on that
+ * side: from where its own edge turns into the first of them to where that of the last one comes back to it.
+ */
+func acrossMouths(lines: Array<NodeLine>!, plan: JunctionPlan&, arms: Array<MarkedArm>&, a: Int, b: Int) {
+    fin one = arms[a].&
+    fin other = arms[b].&
+    fin look = edgeLine(one, plan.arms[a].strips, true)
+    if look.line == .None || edgeLine(other, plan.arms[b].strips, false).line == .None then return
+    var from = one.ends
+    var to = other.ends
+    for corner in plan.corners {
+        if corner.from == a && corner.to == b then return
+        if corner.kind != .Round || (corner.from != a && corner.to != b) then continue
+        fin first = arms[corner.from].&
+        fin last = arms[corner.to].&
+        fin round = cornerReach(first.cut.track, last.cut.track, corner, .(first.right, last.left), 0)
+        if !round.found then continue
+        if corner.from == a then from = min(from, round.first)
+        if corner.to == b then to = min(to, round.second)
+    }
+    lines.add(NodeLine(laneThrough(one.cut.track, from, one.right, other.cut.track, to, other.left, 1.0),
+        crossed(look)))
+}
+
+/** What is painted at the node of [plan], in the order in which it lies on top of each other. */
+func marksAt(plan: JunctionPlan&): Array<NodeLine> {
+    var lines = linesThrough(plan)
+    fin ring = plan.round.radius > 0.0
+    if !plan.marked || plan.arms.size < 3 || plan.around.size != plan.arms.size ||
+        plan.corners.size != plan.arms.size then return take lines
+    // Where lanes only part or join nobody crosses anybody.
+    if lines.size > 0 && !ring then return take lines
+    fin arms = markedArms(plan)
+    fin edges = edgesOf(plan, arms)
+    for i in 0..<arms.size then goOnInto(lines, plan, arms[i], i)
+    if plan.first.size == 2 {
+        goThrough(lines, plan, arms, plan.first[0], plan.first[1])
+        acrossMouths(lines, plan, arms, plan.first[0], plan.first[1])
+        acrossMouths(lines, plan, arms, plan.first[1], plan.first[0])
+    }
+    for k: Int in 0..<plan.corners.size {
+        fin from = plan.corners[k].from
+        fin to = plan.corners[k].to
+        fin look = edgeLine(arms[from], plan.arms[from].strips, true)
+        if look.line == .None || edgeLine(arms[to], plan.arms[to].strips, false).line == .None then continue
+        lines.add(NodeLine(edges[k].clone(), look.clone()))
+    }
+    for i in 0..<arms.size {
+        if arms[i].crosses then layCrossing(lines, plan, arms[i], i, edges)
+        if arms[i].stop > 0.0 then layStop(lines, plan, arms[i], i, edges)
+        if ring then layYield(lines, plan, arms[i], i, edges)
+    }
+    return take lines
+}
+
+test scope {
+    /** A road without sidewalks, with a lane each way and a line at either edge. */
+    func testRural(): RoadType = .("Rural", speed: 90.0, strips: [
+        .(.Shoulder, 0.9, surface: .Gravel), .(.Shoulder, 0.35, line: .Solid),
+        .(.Lane, 3.5, .Backward, line: .Double), .(.Lane, 3.5, .Forward, line: .Solid),
+        .(.Shoulder, 0.35), .(.Shoulder, 0.9, surface: .Gravel)])
+
+    /** The arms of [types], each toward so many degrees from the first axis with the clock. */
+    func testArms(types: Array<RoadType>&, turns: Array<Double>): Array<RoadArm> {
+        var arms: Array<RoadArm> = []
+        for i in 0..<types.size {
+            fin angle = turns[i] * 0.017453292519943295
+            arms.add(testArm(types[i], cos(angle), sin(angle)))
+        }
+        return take arms
+    }
+
+    /** How far from the node the middle of [line] is. */
+    func testAway(line: NodeLine&): Double = between(line.points[0], line.points[line.points.size - 1], 0.5).length
+
+    func testLong(line: NodeLine&): Double = line.points[0].distanceTo(line.points[line.points.size - 1])
+}
+
+test "where streets cross there is a crossing on each, and behind it one waits" {
+    fin street = testStreet()
+    fin arms = testArms([street.clone(), street.clone(), street.clone(), street.clone()], [0.0, 90.0, 180.0, 270.0])
+    fin plan = testPlan(arms, solveNode(arms))
+    fin marked = markedArms(plan)
+    for arm in marked {
+        assert arm.crosses && arm.crossTo - arm.crossFrom >= leastCrossing panic "${arm.crossFrom} to ${arm.crossTo}"
+        assert arm.crossFrom > arm.right && arm.stop > arm.crossTo && arm.stop < arm.ends panic
+            "it waits at ${arm.stop} of ${arm.ends}, and crosses at ${arm.crossFrom}"
+    }
+    var bars = 0
+    var stops = 0
+    for line in marksAt(plan) {
+        fin way = line.points[1].minus(line.points[0]).unit
+        fin away = between(line.points[0], line.points[1], 0.5)
+        // Along the street are the bars, across it is where one waits.
+        fin along = absValue(way.dot(away.unit))
+        if absValue(line.look.lineWidth - stopWidth) < 0.0001 {
+            stops++
+            assert testLong(line) > street.strips[2].width - 0.1 && testLong(line) < marked[0].right + 0.5 panic
+                "${testLong(line)} m to wait at"
+            continue
+        }
+        assert along > 0.8 panic "a bar lies ${along} along its street"
+        // The line between the lanes comes up to where one waits.
+        if line.look.line == .Solid then bars++
+    }
+    fin wide = marked[0].right - marked[0].left
+    assert stops == 4 && bars >= 4 * (wide as Int) && bars <= 4 * (wide as Int + 3) panic
+        "${stops} lines to wait at, ${bars} bars on ${wide} m"
+}
+
+test "the greater road goes first: nobody waits on it, its edge is whole on the one side and open on the other" {
+    fin road = testRural()
+    fin arms = testArms([road.clone(), road.clone(), road.clone()], [0.0, 90.0, 180.0])
+    var plan = testPlan(arms, solveNode(arms))
+    plan.first = [0, 2]
+    fin marked = markedArms(plan)
+    assert marked[0].stop == 0.0 && marked[2].stop == 0.0 && marked[1].stop > 0.0 panic "who waits"
+    assert !marked[0].crosses && !marked[1].crosses panic "nobody walks there"
+    // As near to the greater road as one may come, and not on it.
+    assert marked[1].stop - stopWidth * 0.5 > marked[0].right && marked[1].stop < marked[0].right + 1.5 panic
+        "it waits ${marked[1].stop} m from the middle"
+    var whole = 0
+    var open = 0
+    var round = 0
+    var middle = 0
+    for line in marksAt(plan) {
+        fin first = line.points[0]
+        fin last = line.points[line.points.size - 1]
+        fin through = first.x * last.x < 0.0 && absValue(first.z - last.z) < 0.01
+        if through && first.z < -1.0 && line.look.line == .Solid then whole++
+        if through && first.z > 1.0 && line.look.line == .Dashed then open++
+        if through && absValue(first.z) < 0.01 {
+            middle++
+            assert line.look.line == .Dashed panic "nobody could turn into the side road"
+        }
+        if !through && line.look.line == .Solid && line.look.lineWidth < stopWidth && testLong(line) > 5.0 then round++
+    }
+    assert whole == 1 && open == 1 && middle == 1 && round == 2 panic
+        "${whole} whole, ${open} open, ${middle} in the middle, ${round} round corners"
+}
+
+test "cycle strips keep their coat across a side street" {
+    fin street: RoadType = .("Street", strips: [
+        .(.Sidewalk, 2.0, height: 0.12, surface: .Paving), .(.Curb, 0.15, height: 0.12, surface: .Curbstone),
+        .(.Bike, 1.5, .Backward, coat: .Red), .(.Lane, 3.25, .Backward), .(.Lane, 3.25, .Forward),
+        .(.Bike, 1.5, .Forward, coat: .Red), .(.Curb, 0.15, height: 0.12, surface: .Curbstone),
+        .(.Sidewalk, 2.0, height: 0.12, surface: .Paving)])
+    fin arms = testArms([street.clone(), testStreet(), street.clone()], [0.0, 90.0, 180.0])
+    var plan = testPlan(arms, solveNode(arms))
+    plan.first = [0, 2]
+    var coats = 0
+    for line in marksAt(plan) then if line.isCoat {
+        fin first = line.points[0]
+        fin last = line.points[line.points.size - 1]
+        if first.x * last.x > 0.0 then continue
+        coats++
+        assert line.look.coat == .Red && line.look.lineWidth == 1.5 && absValue(absValue(first.z) - 4.0) < 0.01 &&
+            absValue(first.z - last.z) < 0.01 panic "a coat from ${first.z} to ${last.z}"
+    }
+    assert coats == 2 panic "${coats} coats go on"
+}
+
+test "at a roundabout one waits at the ring, and nothing is painted where nobody wants it" {
+    fin street = testStreet()
+    fin arms = testArms([street.clone(), street.clone(), street.clone()], [0.0, 110.0, 240.0])
+    fin shape = solveRound(arms, .(), .(16.0))
+    fin plan = testPlan(arms, shape, .(), shape.round)
+    var waits = 0
+    for line in marksAt(plan) then if line.look.line == .Dashed && line.look.lineWidth == stopWidth {
+        waits++
+        for at in line.points then assert absValue(at.length - shape.round.radius - stopWidth * 0.5) < 0.01 panic
+            "${at.length} m from the middle of a ring of ${shape.round.radius}"
+    }
+    assert waits == 3 panic "${waits} lines at the ring"
+    fin ring = shape.round.radius
+    for arm in markedArms(plan) then assert arm.stop == 0.0 && (!arm.crosses || arm.crossFrom > ring) panic
+        "a crossing at ${arm.crossFrom}"
+    var bare = plan.clone()
+    bare.marked = false
+    for line in marksAt(bare) then assert line.look.lineWidth < stopWidth panic "a bare one has only its ring"
+}

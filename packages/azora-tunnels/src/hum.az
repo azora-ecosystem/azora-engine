@@ -1,0 +1,204 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0.
+ */
+
+/**
+ * The sound of the fans in a tunnel: the rush of the air, the drone of the blades over it, and a rumble below, louder
+ * the nearer one is and from the side where they hang. The vault carries it farther than the open air would.
+ */
+module engine.tunnels.hum
+
+import std.math
+import std.traits::Clone
+import engine.audio.dsp
+import engine.audio.output
+import engine.core
+import engine.ecs
+import engine.io
+import engine.math
+import engine.tunnels.drawing
+import engine.tunnels.fittings
+import engine.tunnels.interior
+
+/** How many places with fans are heard at once: the nearest. */
+inline fin humVoices: Int = 4
+/** How far a place is heard, and up to which distance it is as loud as it gets, in metres. */
+inline fin humReach: Double = 110.0
+inline fin humNear: Double = 7.0
+/** The drone of the blades of a fan that turns as fast as the component has it, in hertz. */
+inline fin humPitch: Double = 118.0
+/** How long a voice takes to follow, in seconds. */
+inline fin humFollows: Double = 0.06
+
+/** One place with fans, as it is heard. */
+pack HumVoice {
+    /** Which of [Tunnels.fans]; -1 for none. */
+    var fan: Int = -1
+    /** Where each tone is in its turn, 0 to 1. */
+    var first: Double = 0.0
+    var second: Double = 0.37
+    var gain: Double = 0.0
+    var left: Double = 0.0
+    var right: Double = 0.0
+    var noise: Noise = noise(1)
+    var rush: Biquad = .()
+    var deep: OnePole = .()
+    var hiss: OnePole = .()
+}
+
+/** The voices of the fans. */
+@Resource
+pack TunnelHum {
+    var voices: Array<HumVoice> = []
+}
+
+/** How loud a place is that is [away] metres off: all of it up to [humNear], nothing from [humReach] on. */
+func humAt(away: Double): Double {
+    fin near = humNear / max(away, humNear)
+    fin fade = clamp((humReach - away) / (humReach * 0.4), 0.0, 1.0)
+    // Between open air, where it falls with the distance, and a pipe, where it hardly does.
+    return near * sqrt(sqrt(1.0 / near)) * fade * fade * (3.0 - 2.0 * fade)
+}
+
+/** Mixes what is heard of [fans] into [audio]'s block, [volume] loud and with [pitch] times their own pitch. */
+func mixHum(hum: TunnelHum!, audio: AudioOutput!, fans: Array<FanPlace>&, volume: Double, pitch: Double) {
+    fin rate = audio.rate as Double
+    while hum.voices.size < humVoices {
+        var voice: HumVoice = .()
+        voice.noise = noise((7919 * (hum.voices.size + 1)) as Long)
+        voice.rush.bandpass(620.0, 0.55, rate)
+        voice.deep.tune(150.0, rate)
+        voice.hiss.tune(2600.0, rate)
+        hum.voices.add(take voice)
+    }
+    // The nearest places. One that is heard already keeps its voice, so that nothing jumps.
+    var wanted: Array<Int> = []
+    while wanted.size < humVoices {
+        var best = -1
+        var nearest = humReach
+        for i in 0..<fans.size {
+            fin away = audio.distanceTo(fans[i].at.x, fans[i].at.y, fans[i].at.z)
+            if away >= nearest || wanted.contains(i) then continue
+            nearest = away
+            best = i
+        }
+        if best < 0 then break
+        wanted.add(best)
+    }
+    for i in 0..<hum.voices.size {
+        if hum.voices[i].fan >= 0 && !wanted.contains(hum.voices[i].fan) && hum.voices[i].gain < 0.0001
+            then hum.voices[i].fan = -1
+    }
+    for fan in wanted {
+        var free = -1
+        var held = false
+        for i in 0..<hum.voices.size {
+            if hum.voices[i].fan == fan then held = true
+            if hum.voices[i].fan < 0 && free < 0 then free = i
+        }
+        if held || free < 0 then continue
+        hum.voices[free].fan = fan
+        hum.voices[free].gain = 0.0
+    }
+    fin follow = 1.0 - exp(-1.0 / (humFollows * rate))
+    for i in 0..<hum.voices.size {
+        fin fan = hum.voices[i].fan
+        if fan < 0 then continue
+        var loud: Double = 0.0
+        var pan: Double = 0.0
+        var tone: Double = pitch
+        if fan < fans.size && wanted.contains(fan) {
+            fin at = fans[fan].at.&
+            loud = humAt(audio.distanceTo(at.x, at.y, at.z)) * volume
+            // The vault sends some of it round to the other ear.
+            pan = audio.panOf(at.x, at.y, at.z) * 0.6
+            tone = pitch * audio.dopplerRatio(at.x, at.y, at.z, 0.0, 0.0, 0.0)
+        }
+        mixVoice(hum.voices[i], audio, loud, pan, tone, follow)
+        if loud <= 0.0 && hum.voices[i].gain < 0.0001 then hum.voices[i].fan = -1
+    }
+}
+
+/** One voice into the block; its loudness and side go to [loud] and [pan] by [follow] a sample. */
+func mixVoice(voice: HumVoice!, audio: AudioOutput!, loud: Double, pan: Double, tone: Double, follow: Double) {
+    fin rate = audio.rate as Double
+    fin toLeft = equalPowerLeft(pan)
+    fin toRight = equalPowerRight(pan)
+    fin step = humPitch * tone / rate
+    if voice.gain <= 0.0 {
+        voice.left = toLeft
+        voice.right = toRight
+    }
+    for i in 0..<audio.frames {
+        voice.gain += (loud - voice.gain) * follow
+        voice.left += (toLeft - voice.left) * follow
+        voice.right += (toRight - voice.right) * follow
+        // Two fans that never turn quite alike beat against each other.
+        voice.first = (voice.first + step) % 1.0
+        voice.second = (voice.second + step * 1.013) % 1.0
+        fin a = voice.first * 6.2831853
+        fin b = voice.second * 6.2831853
+        fin drone = sin(a) + sin(b) + 0.55 * (sin(a * 2.0) + sin(b * 2.0)) + 0.3 * sin(a * 3.0) + 0.2 * sin(b * 5.0)
+        fin white = voice.noise.white()
+        fin air = voice.rush.process(white) * 1.5 + voice.hiss.lowpass(white) * 0.28 + voice.deep.lowpass(white) * 1.9
+        // The blades cut the air as they pass: the rush swells with them.
+        fin sound = (air * (0.86 + 0.14 * sin(a)) + drone * 0.055) * voice.gain * 0.62
+        addSample(audio.mix, i * 2, sound * voice.left)
+        addSample(audio.mix, i * 2 + 1, sound * voice.right)
+    }
+}
+
+/** The fans of the world's tunnels, as they are heard from where the listener is. */
+@System(phase: .Audio)
+func hearTunnels(audio: AudioOutput!, world: World!) {
+    if audio.frames <= 0 || !audio.placed || !hasResource<Tunnels>(world) then return
+    if !hasResource<TunnelHum>(world) then insertResource(world, TunnelHum())
+    let hum = editResource<TunnelHum>(world)
+    fin tunnels = borrowResource<Tunnels>(world)
+    fin interior = tunnels.interior.&
+    fin usual: TunnelInterior = .()
+    // One that turns slower is lower and softer.
+    fin speed = clamp(interior.fanSpeed / usual.fanSpeed, 0.0, 3.0)
+    mixHum(hum, audio, tunnels.fans, interior.fanVolume * min(speed, 1.4), sqrt(speed))
+}
+
+test scope {
+    /** How loud each ear hears one place with fans that is at x, for a listener at the origin that looks along -z. */
+    func heardFrom(x: Double, volume: Double, pitch: Double = 1.0): Array<Double> {
+        var audio: AudioOutput = .()
+        audio.mix = sampleBuffer(2048)
+        audio.frames = 1024
+        audio.placed = true
+        var hum: TunnelHum = .()
+        fin fans: Array<FanPlace> = [.(0, 0.0, .([0.0], 5.0, 0.7), .(x, 0.0, 0.0))]
+        var ears: Array<Double> = [0.0, 0.0]
+        for round in 0..<40 {
+            for i in 0..<2048 then setSample(audio.mix, i, 0.0)
+            mixHum(hum, audio, fans, volume, pitch)
+            // Half a second for it to come.
+            if round < 24 then continue
+            for i in 0..<1024 {
+                ears[0] += sample(audio.mix, i * 2) * sample(audio.mix, i * 2)
+                ears[1] += sample(audio.mix, i * 2 + 1) * sample(audio.mix, i * 2 + 1)
+            }
+        }
+        azFree(audio.mix)
+        audio.mix = 0
+        return [sqrt(ears[0] / 16384.0), sqrt(ears[1] / 16384.0)]
+    }
+}
+
+test "a fan is heard when one passes it, on its own side, and not from far away" {
+    fin near = heardFrom(6.0, 1.0)
+    fin far = heardFrom(60.0, 1.0)
+    fin gone = heardFrom(140.0, 1.0)
+    assert near[1] > 0.02 && near[1] < 0.5 panic "at 6 m ${near[1]}"
+    assert near[1] > near[0] * 1.3 panic "to the right ${near[1]}, to the left ${near[0]}"
+    assert far[1] < near[1] * 0.35 && far[1] > 0.0005 panic "at 60 m ${far[1]}, at 6 m ${near[1]}"
+    assert gone[0] + gone[1] == 0.0 panic "at 140 m ${gone[1]}"
+    fin half = heardFrom(6.0, 0.5)
+    assert absValue(half[1] / near[1] - 0.5) < 0.05 panic "half as loud gives ${half[1] / near[1]}"
+    assert heardFrom(6.0, 0.0)[1] == 0.0 panic "one that was made silent"
+}

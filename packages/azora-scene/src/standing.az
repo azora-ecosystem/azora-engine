@@ -1,0 +1,120 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0.
+ */
+
+/**
+ * Walls that stand on the land, for whoever drives, walks or looks into them.
+ *
+ * A [StandingWall] is straight, as thick all along, and its top goes evenly from one end to the other. Who lays such
+ * walls puts them on a sheet of the ground (`GroundSheet.walls`), and they are met as the pavement on it is.
+ */
+module engine.scene.standing
+
+import std.math
+import std.traits::{Copy, Clone}
+import engine.core
+import engine.math
+
+/** A wall from one place to another: its top there, and its foot. */
+pack StandingWall derives (Copy, Clone) {
+    var x0: Double
+    var top0: Double
+    var z0: Double
+    var x1: Double
+    var top1: Double
+    var z1: Double
+    var foot: Double
+    /** From its middle to either side, in metres. */
+    var half: Double
+    var friction: Double = 0.8
+    /** Whether nobody is lifted over it however near its top he is: it only ever sends him back. */
+    var sendsBack: Bool = false
+}
+
+/** Where something is met, and which way is out of it; not [found] where nothing is. */
+pack WallContact derives Clone {
+    var found: Bool = false
+    /** How far inside a place is, or how far along a ray the wall begins, in metres. */
+    var away: Double = 0.0
+    var normal: Vec3 = .(0.0, 1.0, 0.0)
+}
+
+impl StandingWall {
+    prop &.length: Double = sqrt((self.x1 - self.x0) * (self.x1 - self.x0) + (self.z1 - self.z0) * (self.z1 - self.z0))
+
+    /** The shortest way out of the wall from [p]. */
+    func &.wayOut(p: Vec3&): WallContact {
+        fin long = self.length
+        if long < 0.001 || p.y < self.foot then return .()
+        fin wayX = (self.x1 - self.x0) / long
+        fin wayZ = (self.z1 - self.z0) / long
+        fin along = (p.x - self.x0) * wayX + (p.z - self.z0) * wayZ
+        if along < 0.0 || along > long then return .()
+        fin aside = (p.z - self.z0) * wayX - (p.x - self.x0) * wayZ
+        if absValue(aside) >= self.half then return .()
+        fin below = self.top0 + (self.top1 - self.top0) * along / long - p.y
+        if below <= 0.0 then return .()
+        fin side: Double = if aside < 0.0 then -1.0 else 1.0
+        fin across = self.half - absValue(aside)
+        return if below < across && !self.sendsBack then .(true, below, .(0.0, 1.0, 0.0))
+            else .(true, across, .(-wayZ * side, 0.0, wayX * side))
+    }
+
+    /** Where a ray from [origin] of [length] metres in unit [direction] comes into the wall from outside. */
+    func &.met(origin: Vec3&, direction: Vec3&, length: Double): WallContact {
+        fin long = self.length
+        if long < 0.001 then return .()
+        fin wayX = (self.x1 - self.x0) / long
+        fin wayZ = (self.z1 - self.z0) / long
+        fin rise = (self.top1 - self.top0) / long
+        fin along = (origin.x - self.x0) * wayX + (origin.z - self.z0) * wayZ
+        fin aside = (origin.z - self.z0) * wayX - (origin.x - self.x0) * wayZ
+        fin alongBy = direction.x * wayX + direction.z * wayZ
+        fin asideBy = direction.z * wayX - direction.x * wayZ
+        // Six planes, each by how far outside of it the ray begins, and how much farther out it is after each metre.
+        fin outside = [-along, along - long, -self.half - aside, aside - self.half,
+            origin.y - self.top0 - rise * along, self.foot - origin.y]
+        fin grows = [-alongBy, alongBy, -asideBy, asideBy, direction.y - rise * alongBy, -direction.y]
+        var first: Double = -1.0
+        var last = length
+        var plane = -1
+        for i in 0..<6 {
+            if outside[i] > 0.0 && grows[i] >= 0.0 then return .()
+            if grows[i] == 0.0 then continue
+            fin at = -outside[i] / grows[i]
+            if grows[i] < 0.0 && at > first {
+                first = at
+                plane = i
+            }
+            if grows[i] > 0.0 then last = min(last, at)
+        }
+        if plane < 0 || first < 0.0 || first > last then return .()
+        fin normal: Vec3 = when plane {
+            0 then .(-wayX, 0.0, -wayZ)
+            1 then .(wayX, 0.0, wayZ)
+            2 then .(wayZ, 0.0, -wayX)
+            3 then .(-wayZ, 0.0, wayX)
+            4 then .(0.0, 1.0, 0.0)
+            else .(0.0, -1.0, 0.0)
+        }
+        return .(true, first, normal.clone())
+    }
+}
+
+test "a wall is met from every side, and nobody stands in it" {
+    // Along x, 10 m long, from 2 m high to 3 m.
+    fin wall: StandingWall = .(0.0, 2.0, 0.0, 10.0, 3.0, 0.0, -1.0, 0.25)
+    fin ahead = wall.met(.(5.0, 1.0, -4.0), .(0.0, 0.0, 1.0), 10.0)
+    assert ahead.found && absValue(ahead.away - 3.75) < 0.0001 && ahead.normal.z < -0.9 panic "from its side"
+    fin above = wall.met(.(5.0, 6.0, 0.1), .(0.0, -1.0, 0.0), 10.0)
+    assert above.found && absValue(above.away - 3.5) < 0.0001 && above.normal.y > 0.9 panic "and from above"
+    assert !wall.met(.(5.0, 1.0, -4.0), .(0.0, 0.0, 1.0), 3.0).found panic "one that ends before it"
+    assert !wall.met(.(5.0, 2.7, -4.0), .(0.0, 0.0, 1.0), 10.0).found panic "one that goes over it"
+    assert !wall.met(.(12.0, 1.0, -4.0), .(0.0, 0.0, 1.0), 10.0).found panic "one that goes past it"
+    fin inside = wall.wayOut(.(5.0, 1.0, 0.2))
+    assert inside.found && absValue(inside.away - 0.05) < 0.0001 && inside.normal.z > 0.9 panic "out by the near side"
+    assert !wall.wayOut(.(5.0, 2.6, 0.0)).found && !wall.wayOut(.(5.0, 1.0, 0.3)).found panic "beside it one is free"
+    assert wall.wayOut(.(5.0, 2.45, 0.0)).normal.y > 0.9 panic "from right under its top it is up"
+}

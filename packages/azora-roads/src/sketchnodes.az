@@ -76,7 +76,9 @@ func meetingAt(world: World!, sketch: RoadSketch&, i: Int, ends: Bool = true): S
         // Asked first, because a type that nobody used yet is only then in the list.
         fin row = roadTypeRow(world, street.type)
         fin type = roadTypes(world).known[row].type.&
-        fin rise = sketch.nodes[street.end].place.y - sketch.nodes[street.start].place.y
+        // One that goes with the land is as high as it is because of what it takes, and not the other way round.
+        fin rise: Double = if sketch.nodes[i].rule != .Saved then 0.0
+            else sketch.nodes[street.end].place.y - sketch.nodes[street.start].place.y
         fin far = if arm.last then street.start else street.end
         fin free = ends && far != i && sketch.arms(far).size <= 2 &&
             meetingAt(world, sketch, far, false).shape.takesNothing

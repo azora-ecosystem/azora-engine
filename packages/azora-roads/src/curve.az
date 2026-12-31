@@ -278,11 +278,106 @@ impl CurveMeasure {
     }
 }
 
+/** Where [curve] bends most, as a part of it: see [RoadCurve.pointAt]. */
+func sharpestPart(curve: RoadCurve&): Double {
+    var part: Double = 0.0
+    var most: Double = -1.0
+    for i in 0..64 {
+        fin here = absValue(curve.bendAt((i as Double) / 64.0))
+        if here <= most then continue
+        most = here
+        part = (i as Double) / 64.0
+    }
+    // The top of a hairpin is short, and may lie between two of those.
+    var step: Double = 1.0 / 128.0
+    for i in 0..<6 {
+        for side in [-1.0 as Double, 1.0 as Double] {
+            fin near = clamp(part + step * side, 0.0, 1.0)
+            fin here = absValue(curve.bendAt(near))
+            if here <= most then continue
+            most = here
+            part = near
+        }
+        step *= 0.5
+    }
+    return part
+}
+
 /** The smallest radius of [curve] in metres; very large for a straight one. */
 func sharpest(curve: RoadCurve&): Double {
-    var bend: Double = 0.0
-    for i in 0..64 then bend = max(bend, absValue(curve.bendAt((i as Double) / 64.0)))
+    fin bend = absValue(curve.bendAt(sharpestPart(curve)))
     return if bend < 0.000001 then 1000000.0 else 1.0 / bend
+}
+
+/** A bend that is tighter than it may be by less than this part is not: places are kept to a millimetre. */
+inline fin nearRadius: Double = 0.985
+
+/** Whether [curve] bends more than a radius of [least] allows. */
+func tooTight(curve: RoadCurve&, least: Double): Bool = least > 0.0 && sharpest(curve) < least * nearRadius
+
+/** What is at [part] of the way from curve [a] to curve [b]. */
+func blended(a: RoadCurve&, b: RoadCurve&, part: Double): RoadCurve = .(between(a.start, b.start, part),
+    between(a.first, b.first, part), between(a.second, b.second, part), between(a.end, b.end, part))
+
+/** [from], bent towards [to] for as far as a radius of [least] allows. */
+func bentTowards(from: RoadCurve&, to: RoadCurve&, least: Double): RoadCurve {
+    var low: Double = 0.0
+    var high: Double = 1.0
+    for i: Int in 0..<16 {
+        fin middle = (low + high) * 0.5
+        if sharpest(blended(from, to, middle)) >= least then low = middle else high = middle
+    }
+    return blended(from, to, low)
+}
+
+/** The curve that leaves the ends of [curve] the same ways and is as round as one can be. */
+func roundest(curve: RoadCurve&): RoadCurve {
+    fin way = curve.wayAt(0.0)
+    fin after = curve.wayAt(1.0)
+    fin arc = joiningCurve(curve.start, way, curve.end, after)
+    fin reach = arc.first.distanceTo(arc.start)
+    var least = reach * 0.4
+    var most = reach * 2.5
+    // Pulled less it bends more at its ends, and pulled more in its middle: the best is between.
+    for i: Int in 0..<24 {
+        fin near = least + (most - least) * 0.382
+        fin far = least + (most - least) * 0.618
+        fin one = sharpest(.(curve.start, curve.start.plus(way, near), curve.end.plus(after, -near), curve.end))
+        fin other = sharpest(.(curve.start, curve.start.plus(way, far), curve.end.plus(after, -far), curve.end))
+        if one < other then least = near else most = far
+    }
+    fin best = (least + most) * 0.5
+    return .(curve.start, curve.start.plus(way, best), curve.end.plus(after, -best), curve.end)
+}
+
+/**
+ * [curve], or where it bends more than a radius of [least] allows the one nearest to it that does not, which leaves its
+ * ends the same ways. Where there is no such curve, because its ends are too near to each other, it is as round as it
+ * can be.
+ */
+func easedCurve(curve: RoadCurve&, least: Double): RoadCurve {
+    if !tooTight(curve, least) then return curve.clone()
+    fin rounder = roundest(curve)
+    if sharpest(rounder) >= least then return bentTowards(rounder, curve, least)
+    return if sharpest(rounder) > sharpest(curve) then rounder else curve.clone()
+}
+
+/**
+ * Where an arc that leaves [start] along [way] ends, if it is to end at [end] and may not bend more than a radius of
+ * [least] allows: there, or at the nearest place to it on the tightest arc.
+ */
+func arcEnd(start: PlanPoint, way: PlanPoint, end: PlanPoint, least: Double): PlanPoint {
+    if !tooTight(arcCurve(start, way, end), least) then return end
+    fin side = way.unit.right.scaled(if way.cross(end.minus(start)) < 0.0 then -1.0 else 1.0)
+    var place = end
+    // One curve is not quite an arc, and less so the further it goes round.
+    for i: Int in 0..<24 {
+        fin radius = least * (1.0 + (i as Double) * 0.05)
+        fin middle = start.plus(side, radius)
+        place = middle.plus(end.minus(middle).unit, radius)
+        if !tooTight(arcCurve(start, way, place), least) then break
+    }
+    return place
 }
 
 /** Where [a] and [b] cross in the plan: the parts of both, one after the other; empty where they do not. */
@@ -407,4 +502,35 @@ test "a joining curve takes over both ways" {
     assert absValue(sharpest(curve) - 20.0) < 1.0 panic "round: ${sharpest(curve)}"
     fin on = joiningCurve(.(0.0, 0.0), .(1.0, 0.0), .(30.0, 0.0), .(1.0, 0.0))
     assert on.pointAt(0.5).distanceTo(.(15.0, 0.0)) < 0.001 && sharpest(on) > 1000.0 panic "straight on"
+}
+
+test "a curve is bent for as far as its radius allows, and leaves its ends the way it did" {
+    // A hairpin between two roads 30 m apart, pulled out so far that it has a point.
+    fin allowed: Double = 13.0
+    fin sharp: RoadCurve = .(.(0.0, 0.0), .(0.0, 40.0), .(30.0, 40.0), .(30.0, 0.0))
+    assert sharpest(sharp) < 9.0 && tooTight(sharp, allowed) panic "it has a radius of ${sharpest(sharp)}"
+    fin eased = easedCurve(sharp, allowed)
+    assert !tooTight(eased, allowed) && sharpest(eased) < allowed + 0.1 panic "no more than needed: ${sharpest(eased)}"
+    assert eased.wayAt(0.0).z > 0.9999 && eased.wayAt(1.0).z < -0.9999 && eased.end.x == 30.0 panic "as it left"
+    fin fine = easedCurve(eased, allowed)
+    assert fine.first.distanceTo(eased.first) == 0.0 panic "once is enough"
+    // Two roads 12 m apart cannot be joined by so round a bend: it is as round as can be.
+    fin narrow: RoadCurve = .(.(0.0, 0.0), .(0.0, 40.0), .(12.0, 40.0), .(12.0, 0.0))
+    fin best = easedCurve(narrow, allowed)
+    assert tooTight(best, allowed) && sharpest(best) > 5.5 && sharpest(best) > sharpest(narrow) panic
+        "between roads 12 m apart: ${sharpest(best)}"
+}
+
+test "an arc ends where its radius allows" {
+    fin north: PlanPoint = .(0.0, -1.0)
+    for x in [3.0 as Double, 9.0 as Double, 20.0 as Double, -9.0 as Double] {
+        for z in [-2.0 as Double, -9.0 as Double, -25.0 as Double] {
+            fin wanted: PlanPoint = .(x, z)
+            fin end = arcEnd(.(0.0, 0.0), north, wanted, 15.0)
+            fin curve = arcCurve(.(0.0, 0.0), north, end)
+            assert !tooTight(curve, 15.0) panic "to ${x}, ${z}: a radius of ${sharpest(curve)}"
+            if !tooTight(arcCurve(.(0.0, 0.0), north, wanted), 15.0)
+                then assert end.distanceTo(wanted) == 0.0 panic "${x}, ${z} was free"
+        }
+    }
 }

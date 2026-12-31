@@ -49,12 +49,17 @@ pack Context {
     var snow: Float
     var flash: Float3
     var sky: Float3
+    /** The way the surface faces, with its relief. */
+    var n: Float3
 }
 
 pack Sample {
     var color: Float3
     var light: Float3
     var f0: Float3
+    /** The way it faces with its own relief, which a lamp shows as the sun does; nothing for the mesh's own. */
+    var faces: Float3
+    var rough: Float
 }
 
 func fresnel(f0: Float3, cosAngle: Float): Float3 {
@@ -82,12 +87,12 @@ func slab(c: Context, colorValue: Float3, roughnessValue: Float, metalValue: Flo
     var lit: Float3 = (diffuse + f * d * vis) * c.nl * (1.0 - c.ambient) * c.lighting.visibility * c.lighting.sunColor + color * (c.ambient * (1.0 - 0.35 * metal) + emission + c.lighting.indirect * (1.0 - metal) + c.flash)
     // A wet surface mirrors the sky's colour at grazing angles.
     lit += c.wet * (1.0 - c.snow) * fresnel(f0, c.nv) * (1.0 - roughness) * (1.0 - roughness) * c.sky * 0.6
-    return .(color, lit, f0)
+    return .(color, lit, f0, c.n, roughness)
 }
 
 func mixSurfaces(a: Sample, b: Sample, mask: Float): Sample {
     fin t: Float = saturate(mask)
-    return .(mix(a.color, b.color, t), mix(a.light, b.light, t), mix(a.f0, b.f0, t))
+    return .(mix(a.color, b.color, t), mix(a.light, b.light, t), mix(a.f0, b.f0, t), mix(a.faces, b.faces, t), mix(a.rough, b.rough, t))
 }
 
 func stackLayers(c: Context, bottom: Sample, top: Sample, mask: Float, thickness: Float): Sample {
@@ -95,7 +100,7 @@ func stackLayers(c: Context, bottom: Sample, top: Sample, mask: Float, thickness
     fin f: Float3 = fresnel(top.f0, c.nv)
     fin transmission: Float3 = exp(-thickness * (1.05 - top.color) / max(c.nv, 0.15))
     fin through: Float3 = bottom.light * transmission * (1.0 - f)
-    fin coated: Sample = .(mix(bottom.color * transmission, top.color, f), mix(through, top.light, 1.0 - transmission * (1.0 - f)), top.f0)
+    fin coated: Sample = .(mix(bottom.color * transmission, top.color, f), mix(through, top.light, 1.0 - transmission * (1.0 - f)), top.f0, top.faces, top.rough)
     return mixSurfaces(bottom, coated, t)
 }
 
@@ -118,7 +123,7 @@ func noiseMask(p: Float3): Float {
 }
 
 func makeContext(n: Float3, l: Float3, v: Float3, h: Float3, ambient: Float, lighting: PhotonLighting, footprint: Float): Context {
-    return .(saturate(dot(n, l)), max(saturate(dot(n, v)), 1e-4), saturate(dot(n, h)), saturate(dot(v, h)), ambient, lighting, l, v, h, footprint, 0.0, 0.0, Float3(0), Float3(0))
+    return .(saturate(dot(n, l)), max(saturate(dot(n, v)), 1e-4), saturate(dot(n, h)), saturate(dot(v, h)), ambient, lighting, l, v, h, footprint, 0.0, 0.0, Float3(0), Float3(0), n)
 }
 
 func altitudeMask(wp: Float3, n: Float3, low: Float, high: Float, variation: Float, slopeWeight: Float): Float {
@@ -270,6 +275,70 @@ func textureSlab(
     return slab(c, col, max(surface.r, 0.04), surface.a, emission)
 }
 
+/**
+ * A texture that has a direction, on a mesh that is long along its own z: across the picture is along the mesh, [tile].x
+ * metres of it, and down the picture is down its walls, [tile].y metres. [p] is the place on the mesh, in its metres.
+ */
+func alongSlab(
+    cValue: Context
+    u: @Uniform U3
+    p: Float3
+    base: Texture2D
+    normals: Texture2D
+    surfaceMap: Texture2D
+    tile: Float2
+    detail: Float
+    tint: Float3
+): Sample {
+    fin right = normalize(u.model[0].xyz)
+    fin up = normalize(u.model[1].xyz)
+    fin on = normalize(u.model[2].xyz)
+    fin n = cValue.n
+    var w: Float3 = max(pow(abs(Float3(dot(n, right), dot(n, up), dot(n, on))), Float3(4)) - 0.025, 0.0)
+    w /= max(w.x + w.y + w.z, 1e-5)
+    fin dx: Float3 = dpdx(p) * cValue.footprint
+    fin dy: Float3 = dpdy(p) * cValue.footprint
+    var color: Float3 = Float3(0.0)
+    var surface: Float4 = Float4(0.0)
+    var bump: Float3 = Float3(0.0)
+    fin per: Float2 = 1.0 / tile
+    if w.x > 0.0 {
+        fin at: Float2 = Float2(p.z, -p.y) * per
+        fin ax: Float2 = Float2(dx.z, -dx.y) * per
+        fin ay: Float2 = Float2(dy.z, -dy.y) * per
+        fin lean: Float2 = normals.sampleGrad(linearRepeatMipLinear, at, ax, ay).xy * 2.0 - 1.0
+        color += base.sampleGrad(linearRepeatMipLinear, at, ax, ay).rgb * w.x
+        surface += surfaceMap.sampleGrad(linearRepeatMipLinear, at, ax, ay) * w.x
+        bump += (on * lean.x - up * lean.y) * w.x
+    }
+    if w.y > 0.0 {
+        fin at: Float2 = Float2(p.z, -p.x) * per
+        fin ax: Float2 = Float2(dx.z, -dx.x) * per
+        fin ay: Float2 = Float2(dy.z, -dy.x) * per
+        fin lean: Float2 = normals.sampleGrad(linearRepeatMipLinear, at, ax, ay).xy * 2.0 - 1.0
+        color += base.sampleGrad(linearRepeatMipLinear, at, ax, ay).rgb * w.y
+        surface += surfaceMap.sampleGrad(linearRepeatMipLinear, at, ax, ay) * w.y
+        bump += (on * lean.x - right * lean.y) * w.y
+    }
+    if w.z > 0.0 {
+        fin at: Float2 = Float2(p.x, -p.y) * per
+        fin ax: Float2 = Float2(dx.x, -dx.y) * per
+        fin ay: Float2 = Float2(dy.x, -dy.y) * per
+        fin lean: Float2 = normals.sampleGrad(linearRepeatMipLinear, at, ax, ay).xy * 2.0 - 1.0
+        color += base.sampleGrad(linearRepeatMipLinear, at, ax, ay).rgb * w.z
+        surface += surfaceMap.sampleGrad(linearRepeatMipLinear, at, ax, ay) * w.z
+        bump += (right * lean.x - up * lean.y) * w.z
+    }
+    fin faces: Float3 = normalize(n + detail * (bump - n * dot(n, bump)))
+    var c = makeContext(faces, cValue.l, cValue.v, cValue.h, cValue.ambient * (0.4 + 0.6 * surface.g), cValue.lighting,
+        cValue.footprint)
+    c.wet = cValue.wet
+    c.snow = cValue.snow
+    c.flash = cValue.flash
+    c.sky = cValue.sky
+    return slab(c, pow(color, Float3(2.2)) * tint, max(surface.r, 0.04), surface.a, 0.0)
+}
+
 func scatterSlab(
     c: Context
     wp: Float3
@@ -351,7 +420,8 @@ func materialColor(
     spots: @Constant Float4
 ): Float4 {
     if (Int(u.eye.w) & 1) != 0 then return Float4(pow(saturate(surface.color), Float3(0.454545)), 1.0)
-    fin local = localLights(spots, input.world, normalize(input.normal), context.v, surface.color, surface.f0)
+    fin local = lampsOn(spots, input.world, normalize(input.normal), normalize(surface.faces), context.v, surface.color,
+        surface.f0, surface.rough)
     fin fog = heightFog(u.eye.xyz, input.world, u.fog.w, u.fogShape)
     return Float4(pow(saturate(mix(surface.light + local, context.sky, fog)), Float3(0.454545)), 1.0)
 }

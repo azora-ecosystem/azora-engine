@@ -180,8 +180,10 @@ func again(world: World!, solved: Bool): World {
         fin i = storageLength<RoadSegment>(streets) - back
         fin one = other.spawn()
         storageInsert<RoadSegment>(ensureStorage<RoadSegment>(other), one, streets.values[i].clone())
-        if solved then storageInsert<RoadProfile>(ensureStorage<RoadProfile>(other), one,
-            profileOf(world, storageEntityAt<RoadSegment>(streets, i)))
+        fin from = storageEntityAt<RoadSegment>(streets, i)
+        // Which of two streets passes over the other was decided when they first crossed, and is not to be solved.
+        if solved then passSolved(world, from, other, one)
+        else storageInsert<RoadProfile>(ensureStorage<RoadProfile>(other), one, .(over: profileOf(world, from).over))
     }
     for i: Int in 0..<storageLength<RoadNode>(nodes) {
         fin one = other.spawn()

@@ -1,0 +1,134 @@
+@Execution("GPU")
+module engine.shaders.worldmap
+
+/**
+ * A map on the screen: its streets and areas, and what moves on it. Both are cut off at the rounded panel they are in.
+ *
+ * The block is twelve times four floats: the screen's width and height, pixels in a metre and how wide the edge of a
+ * street is; where the middle of the panel is in the world, and the cosine and sine of how far the map is turned; the
+ * middle of the panel on the screen and half its size; the radius of its corners, the least half width of a street,
+ * how much of the map is seen, and nothing; and the eight colours.
+ */
+
+pack MapPoint {
+    @Position
+    var place: Float4
+    @Location(0)
+    var color: Float4
+    /** How far from the middle of its line it is, and where the line ends, in pixels. */
+    @Location(1)
+    var across: Float2
+}
+
+/** Where a place in the world is on the screen, in pixels from the middle of the panel. */
+func onPanel(x: Float, z: Float, block: @Constant Float4): Float2 {
+    return turnedToPanel((Float2(x, z) - block[1].xy) * block[0].z, block)
+}
+
+/** A way in the world, east and south, as it goes on the panel, right and down. */
+func turnedToPanel(way: Float2, block: @Constant Float4): Float2 {
+    return Float2(way.x * block[1].z - way.y * block[1].w, way.x * block[1].w + way.y * block[1].z)
+}
+
+func onScreen(at: Float2, block: @Constant Float4): Float4 {
+    fin pixel = at + block[2].xy
+    return Float4(pixel.x / block[0].x * 2.0 - 1.0, 1.0 - pixel.y / block[0].y * 2.0, 0.0, 1.0)
+}
+
+/** How much of a pixel is within the panel. */
+func insidePanel(pixel: Float2, block: @Constant Float4): Float {
+    fin radius = block[3].x
+    fin q = abs(pixel - block[2].xy) - block[2].zw + radius
+    fin d = length(max(q, Float2(0.0))) + min(max(q.x, q.y), 0.0) - radius
+    return clamp(0.5 - d, 0.0, 1.0)
+}
+
+/**
+ * A corner, eight floats: where it is, the way it goes outward, half the width of its line in metres, the side of the
+ * line it is on, which colour it has, and how much of that. A line is a pixel wider than it is seen, for its edge.
+ */
+@Vertex
+func mapVertex(id: @VertexIndex UInt, corners: @ReadOnlyStorage(0) Float, block: @Constant(1) Float4): MapPoint {
+    fin k = Int(id) * 8
+    fin style = Int(corners[k + 6] + 0.5)
+    var wide = corners[k + 4] * block[0].z
+    // Streets stay wide enough to be seen, and their edge is around that.
+    if style >= 3 then wide = max(wide, block[3].y)
+    if style == 3 then wide += block[0].w
+    wide = max(wide, 0.5)
+    fin turned = turnedToPanel(Float2(corners[k + 2], corners[k + 3]), block)
+    fin at = onPanel(corners[k], corners[k + 1], block) + turned * (wide + 1.0)
+    var color = block[4 + style]
+    color.w *= corners[k + 7] * block[3].z
+    return MapPoint(onScreen(at, block), color, Float2(corners[k + 5] * (wide + 1.0), wide))
+}
+
+@Fragment
+func mapFragment(input: MapPoint, block: @Constant(1) Float4): Float4 {
+    fin cover = clamp(input.across.y - abs(input.across.x) + 0.5, 0.0, 1.0) * insidePanel(input.place.xy, block)
+    if cover <= 0.0 then discardFragment()
+    return Float4(input.color.rgb, input.color.a * cover)
+}
+
+pack MarkPoint {
+    @Position
+    var place: Float4
+    @Location(0)
+    var color: Float4
+    /** Where it is in the mark, in pixels from its middle, turned as the mark is. */
+    @Location(1)
+    var at: Float2
+    /** Its radius in pixels, and which symbol it is. */
+    @Location(2)
+    var look: Float2
+}
+
+/**
+ * One corner of the square around a mark, twelve floats: where it is; its radius, in metres where the twelfth is 1 and
+ * else in pixels; the symbol; its colour; which way it goes, east and south; and whether it waits at the edge of the
+ * panel while it is beyond.
+ */
+@Vertex
+func markVertex(id: @VertexIndex UInt, mark: @InstanceIndex UInt, marks: @ReadOnlyStorage(0) Float,
+    block: @Constant(1) Float4): MarkPoint {
+    fin k = Int(mark) * 12
+    fin radius = marks[k + 2] * (if marks[k + 11] > 0.5 then block[0].z else 1.0)
+    var middle = onPanel(marks[k], marks[k + 1], block)
+    if marks[k + 10] > 0.5 {
+        fin room = block[2].zw - radius - 4.0
+        middle = clamp(middle, -room, room)
+    }
+    fin side = Float2(if (id & 1) == 0 then -1.0 else 1.0, if (id & 2) == 0 then -1.0 else 1.0)
+    fin at = side * (radius + 3.0)
+    // Which way it goes on the panel, whose map may be turned; in the mark itself that way is up.
+    fin way = turnedToPanel(Float2(marks[k + 8], marks[k + 9]), block)
+    fin own = Float2(at.y * way.x - at.x * way.y, -dot(at, way))
+    fin tint = Float4(marks[k + 4], marks[k + 5], marks[k + 6], marks[k + 7] * block[3].z)
+    return MarkPoint(onScreen(middle + at, block), tint, own, Float2(radius, marks[k + 3]))
+}
+
+@Fragment
+func markFragment(input: MarkPoint, block: @Constant(1) Float4): Float4 {
+    fin radius = input.look.x
+    fin inside = insidePanel(input.place.xy, block)
+    if inside <= 0.0 then discardFragment()
+    if input.look.y > 1.5 {
+        // An area: faint within, and a line around it.
+        fin d = length(input.at) - radius
+        fin line = clamp(1.7 - abs(d + 1.2), 0.0, 1.0)
+        fin fill = clamp(0.5 - d, 0.0, 1.0) * 0.2
+        return Float4(input.color.rgb, input.color.a * max(line, fill) * inside)
+    }
+    var d = length(input.at) - radius
+    if input.look.y > 0.5 {
+        // An arrow: two edges from its tip, and a notch in its back.
+        fin p = Float2(abs(input.at.x), input.at.y) / radius
+        fin edge = dot(p - Float2(0.0, -1.0), Float2(0.928, -0.371))
+        fin back = dot(p - Float2(0.72, 0.8), Float2(-0.437, 0.899))
+        d = max(edge, back) * radius
+    }
+    fin body = clamp(0.5 - d, 0.0, 1.0)
+    fin around = clamp(2.2 - d, 0.0, 1.0)
+    if around <= 0.0 then discardFragment()
+    return Float4(mix(Float3(0.02, 0.03, 0.05), input.color.rgb, body), input.color.a * around * inside)
+}

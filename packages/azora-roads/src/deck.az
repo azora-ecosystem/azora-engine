@@ -28,6 +28,7 @@ import std.traits::Clone
 import engine.core
 import engine.math
 import engine.scene.ground
+import engine.scene.standing
 import engine.roads
 
 /** How thick the slab is, and how high and how wide a parapet, in metres. */
@@ -83,6 +84,41 @@ func deckBetween(faces: Array<DeckFace>!, a: DeckCut&, b: DeckCut&) {
     fin far = deckRing(b)
     for i in 0..<near.size - 1 then faces.add(DeckFace(near[i].clone(), far[i].clone(), far[i + 1].clone(),
         near[i + 1].clone(), i < slabFirst || i >= slabLast))
+}
+
+/**
+ * How thick a parapet is for whoever drives into it, in metres. It is met at the face that is seen and is so much
+ * thicker outwards, where there is nothing but air: nobody gets to its far side within one step of the game.
+ */
+inline fin parapetSolid: Double = 1.6
+
+/** Has nobody go through the parapet from [a] to [b], on the edge of the pavement; [asideA] and [asideB] lead away. */
+func standParapet(sheet: GroundSheet!, a: Vec3&, b: Vec3&, asideA: Vec3&, asideB: Vec3&) {
+    if absValue(b.x - a.x) + absValue(b.z - a.z) < 0.001 then return
+    fin near = raisedBy(a, parapetHeight).add(asideA.scale(parapetSolid * 0.5))
+    fin far = raisedBy(b, parapetHeight).add(asideB.scale(parapetSolid * 0.5))
+    sheet.walls.add(StandingWall(near.x, near.y, near.z, far.x, far.y, far.z, min(a.y, b.y) - deckDepth,
+        parapetSolid * 0.5, sendsBack: true))
+}
+
+/** Has nobody go through the walls of the last tunnel of [sheet]: they are met where its lining is. */
+func standTunnel(sheet: GroundSheet!) {
+    fin tube = sheet.tubes[sheet.tubes.size - 1].clone()
+    fin right: Vec3 = .(tube.rightX, 0.0, tube.rightZ)
+    fin a: Vec3 = .(tube.x0, tube.y0, tube.z0)
+    fin b: Vec3 = .(tube.x1, tube.y1, tube.z1)
+    for aside in [-tube.left + tubeLining - parapetSolid * 0.5, tube.right - tubeLining + parapetSolid * 0.5] {
+        fin near = raisedBy(a.add(right.scale(aside)), tube.height)
+        fin far = raisedBy(b.add(right.scale(aside)), tube.height)
+        sheet.walls.add(StandingWall(near.x, near.y, near.z, far.x, far.y, far.z, min(a.y, b.y) - tube.bed,
+            parapetSolid * 0.5, sendsBack: true))
+    }
+}
+
+/** The same along the side of a crossing from [a] to [b], which has the crossing to its right: see [rimFaces]. */
+func standRim(sheet: GroundSheet!, a: Vec3&, b: Vec3&) {
+    fin aside = pavedUnit(b.z - a.z, 0.0, a.x - b.x)
+    standParapet(sheet, a, b, aside, aside)
 }
 
 /** Closes a deck where it begins at [cut], or where it ends if [last]. */

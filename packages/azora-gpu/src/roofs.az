@@ -1,0 +1,41 @@
+module engine.gpu.roofs
+
+/**
+ * What keeps the weather off: a depth picture along the way that rain and snow come down, over a square around the eye.
+ * What lies farther along that way than the picture says is under a roof or a bridge, in a tunnel or in a car.
+ *
+ * It costs a drawing of the scene, so it is made only in frames that ask for it ([ask]); `App.beginRoofs` draws it.
+ */
+pack RoofPicture {
+    /** The picture, made when it is first asked for. */
+    var map: Long = 0
+    /** Its clip transform as shaders read it, 64 bytes. */
+    var seen: Long = 0
+    /** Whether there is a picture to read, and whether another is wanted this frame. */
+    var ready: Bool = false
+    var asked: Bool = false
+    /** What it is drawn around, and which way it looks: the way things fall. */
+    var eyeX: Double = 0.0
+    var eyeY: Double = 0.0
+    var eyeZ: Double = 0.0
+    var fallX: Double = 0.0
+    var fallY: Double = -1.0
+    var fallZ: Double = 0.0
+}
+
+/** How far the picture goes to each side of the eye, and along the way things fall to either side of it, in metres. */
+inline fin roofHalf: Double = 140.0
+inline fin roofReach: Double = 400.0
+/** Its pixels each way: one is fourteen centimetres, which the roof of a car has a dozen of across. */
+inline fin roofSide: Long = 2048
+
+/** Asks for the picture around ([x], [y], [z]) for what falls at ([fallX], [fallY], [fallZ]) m/s. */
+func RoofPicture!.ask(x: Double, y: Double, z: Double, fallX: Double, fallY: Double, fallZ: Double) {
+    self.asked = true
+    self.eyeX = x
+    self.eyeY = y
+    self.eyeZ = z
+    self.fallX = fallX
+    self.fallY = fallY
+    self.fallZ = fallZ
+}

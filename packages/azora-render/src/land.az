@@ -12,8 +12,8 @@
  * covers four of the finer one. From the coarsest on, a column gives way to the four in it
  * where its surface is off by more than [landTolerance] on the screen, and only once all
  * four have their triangles: so what is seen has no holes while the land is read, cut or
- * sculpted. A column's triangles are made again when its land is another, a few in a frame,
- * and until then the old ones are drawn.
+ * sculpted. A column's triangles are made again when its land is another, beside the game or
+ * a few in a frame, and until then the old ones are drawn.
  */
 module engine.render.land
 
@@ -23,14 +23,17 @@ import engine.core
 import engine.ecs
 import engine.foliage.gpu
 import engine.foliage.land
+import engine.foliage.meadow
 import engine.gpu
 import engine.gpu.draw
 import engine.io
 import engine.landscape.block
 import engine.landscape.brushes
+import engine.landscape.cutters
 import engine.landscape.field
 import engine.landscape.grading
 import engine.landscape.land
+import engine.landscape.meshing
 import engine.landscape.plants
 import engine.landscape.surface
 import engine.math
@@ -40,13 +43,18 @@ import engine.platform
 import engine.render.clip
 import engine.render.look
 import engine.scene
+import engine.scene.landnews
 import engine.scene.transforms
 
 /** How far a surface may be off where it is drawn, in screen points. */
 inline fin landTolerance: Double = 1.0
 
-/** Nodes whose triangles are made in one frame, once a land was drawn before. */
+/** Nodes whose triangles are made in one frame, once a land was drawn before, where no threads make them. */
 inline fin landBuilds: Int = 8
+
+/** So many threads make triangles at once, and so many columns each of them gets. */
+inline fin mostMeshers: Int = 4
+inline fin mesherColumns: Int = 12
 
 /** Frames that triangles nobody draws are kept, for whoever turns back. */
 inline fin landKeeps: Int = 240
@@ -89,8 +97,74 @@ pack LandColumn {
     /** How often its triangles were made. */
     var builds: Int = 0
     var fresh: Bool = false
-    /** The frame that last wanted it. */
+    /** The frame that last wanted it, and the one that first found it old. */
     var frame: Int = 0
+    var since: Int = 0
+    /** Whether a thread has it now. */
+    var away: Bool = false
+    /** Whether it still shows the land as it was before the ground that it is cut for now: see [LandMeshes.caught]. */
+    var due: Bool = false
+    /** What it shows instead as soon as nobody is due any more, and whether that is there. */
+    var next: Array<LandNode> = []
+    var ready: Bool = false
+}
+
+impl LandColumn {
+    /** Whether [nodes] are what it should be made of. */
+    func &.isAs(nodes: Array<LandNode>&): Bool {
+        if nodes.size != self.rows.size then return false
+        for i in 0..<self.rows.size
+            then if nodes[i].row != self.rows[i] || nodes[i].print != self.prints[i] then return false
+        return true
+    }
+
+    /** Whether its triangles are of what it should be. */
+    func &.isAsItShould(): Bool = self.made && self.isAs(self.nodes)
+
+    /** Whether somebody has to make triangles for it. */
+    func &.asks(): Bool = !self.fresh && !self.away && !(self.ready && self.isAs(self.next))
+
+    /** Shows [next]. What did not change has no triangles there: they are the ones it has. */
+    func !.show() {
+        var nodes: Array<LandNode> = []
+        while self.next.size > 0 {
+            var node = self.next.removeAt(self.next.size - 1)
+            fin old = if node.count < 0 then self.nodeOf(node.row, node.print) else -1
+            nodes.insert(0, if old >= 0 then self.nodes.removeAt(old) else take node)
+        }
+        self.nodes = take nodes
+        self.ready = false
+        self.made = true
+        self.builds++
+        self.fresh = self.isAsItShould()
+    }
+
+    /** The place in [nodes] of the one in [row] with [print]; -1 for none. */
+    func &.nodeOf(row: Int, print: Long): Int {
+        for i in 0..<self.nodes.size then if self.nodes[i].row == row && self.nodes[i].print == print then return i
+        return -1
+    }
+}
+
+/** Columns whose triangles are being made beside the game. */
+pack MeshTask {
+    var job: MeshJob^
+    /** Whether they are of another land. */
+    var overtaken: Bool = false
+    /** Those that were [LandColumn.due], by [columnKey]. */
+    var due: Array<Long> = []
+}
+
+/** [mesh] on the GPU, for the node in [row] with [print]. */
+func landNode(device: Long, row: Int, print: Long, mesh: SurfaceMesh): LandNode {
+    var node: LandNode = .(row, print)
+    node.count = mesh.indexCount()
+    if node.count == 0 then return take node
+    node.vertices = gfxUploadBuffer(device, mesh.vertices.at, mesh.vertices.used, 0)
+    node.indices = gfxUploadBuffer(device, mesh.indices.at, mesh.indices.used, 0)
+    node.low = mesh.low.clone()
+    node.high = mesh.high.clone()
+    return take node
 }
 
 /** The triangles of a land; they are its entity's, and go with it. */
@@ -107,6 +181,15 @@ pack LandMeshes {
     var wanted: Array<Int> = []
     var frame: Int = 0
     var room: NodeRoom = .()
+    /** What threads are making. */
+    var tasks: Array<MeshTask> = []
+    /** The [Land.caught] that is drawn, or will be once nothing is [lagging]. */
+    var caught: Long = 0
+    var lagging: Bool = false
+}
+
+impl LandMeshes {
+    dtor .() { for one in self.tasks then while !one.job[0].ready { } }
 }
 
 /** From where a land is seen, in its own metres; and how many screen points a metre has at a distance of one. */
@@ -160,10 +243,9 @@ impl LandMeshes {
             column.prints.add(nodePrint(field, a, b, c))
             column.error = higher(column.error, nodeError(field, a, b, c))
         }
-        column.fresh = column.made && column.nodes.size == column.rows.size
-        if column.fresh then for i in 0..<column.rows.size
-            then if column.nodes[i].row != column.rows[i] || column.nodes[i].print != column.prints[i]
-                then column.fresh = false
+        fin was = column.fresh
+        column.fresh = column.isAsItShould()
+        if was && !column.fresh then column.since = self.frame
         return at
     }
 
@@ -174,29 +256,132 @@ impl LandMeshes {
         var built = 0
         var nodes: Array<LandNode> = []
         for i in 0..<column.rows.size {
-            var old = 0
-            while old < column.nodes.size && column.nodes[old].row != column.rows[i] then old++
-            if old < column.nodes.size && column.nodes[old].print == column.prints[i] {
+            fin old = column.nodeOf(column.rows[i], column.prints[i])
+            if old >= 0 {
                 nodes.add(column.nodes.removeAt(old))
                 continue
             }
-            fin mesh = meshNode(field, column.a, column.rows[i], column.c, self.room)
             built++
-            var node: LandNode = .(column.rows[i], column.prints[i])
-            node.count = mesh.indexCount()
-            if node.count > 0 {
-                node.vertices = gfxUploadBuffer(device, mesh.vertices.at, mesh.vertices.used, 0)
-                node.indices = gfxUploadBuffer(device, mesh.indices.at, mesh.indices.used, 0)
-                node.low = mesh.low.clone()
-                node.high = mesh.high.clone()
-            }
-            nodes.add(take node)
+            nodes.add(landNode(device, column.rows[i], column.prints[i],
+                meshNode(field, column.a, column.rows[i], column.c, self.room)))
         }
         column.nodes = take nodes
         column.made = true
         column.builds++
         column.fresh = true
+        column.due = false
+        column.ready = false
         return built
+    }
+
+    /** Hands the columns that are wanted to threads that are free: first what is missing, then what is old longest. */
+    func !.handOut(land: Land&, view: LandView&) {
+        if self.tasks.size >= mostMeshers || self.wanted.size == 0 then return
+        var wanted: Array<Int> = []
+        for at in self.wanted then if self.columns[at].asks() then wanted.add(at)
+        fin aways = self.turns(land, view, wanted)
+        fin most = (mostMeshers - self.tasks.size) * mesherColumns
+        var orders: Array<MeshOrder> = []
+        var due: Array<Long> = []
+        fin order = nearestFirst(aways)
+        for i in 0..<min(order.size, most) {
+            let column: LandColumn! = self.columns[wanted[order[i]]]
+            var one: MeshOrder = .(column.level, column.a, column.c, column.rows.clone(), column.prints.clone())
+            for k: Int in 0..<column.rows.size
+                then if column.nodeOf(column.rows[k], column.prints[k]) < 0 then one.missing.add(k)
+            orders.add(take one)
+            column.away = true
+            if column.due then due.add(columnKey(column.level, column.a, column.c))
+            if orders.size < mesherColumns && i + 1 < min(order.size, most) then continue
+            var levels: Array<Field> = []
+            for level in land.levels then levels.add(level.cut.clone())
+            self.tasks.add(.(alloc^ MeshJob(take orders, take levels, done: alloc^ 0), due: take due))
+            meshBeside(self.tasks[self.tasks.size - 1].job)
+            orders = []
+            due = []
+        }
+    }
+
+    /** Takes over the triangles that threads are done with. */
+    func !.takeMade(device: Long) {
+        var i = 0
+        while i < self.tasks.size {
+            if !self.tasks[i].job[0].ready {
+                i++
+                continue
+            }
+            var task = self.tasks.removeAt(i)
+            if task.overtaken then continue
+            let job: MeshJob! = task.job[0]
+            // From the last one on, so that what is taken out moves nothing.
+            for back: Int in 1..job.orders.size {
+                fin order = job.orders[job.orders.size - back].clone()
+                fin key = columnKey(order.level, order.a, order.c)
+                fin at = self.known.getOrDefault(key, -1)
+                var nodes: Array<LandNode> = []
+                for k: Int in 1..order.rows.size {
+                    fin row = order.rows.size - k
+                    if order.missing.contains(row) {
+                        nodes.insert(0, landNode(device, order.rows[row], order.prints[row],
+                            job.made.removeAt(job.made.size - 1)))
+                        continue
+                    }
+                    if at < 0 then continue
+                    // What stays as it is waits at its place until the others are shown.
+                    nodes.insert(0, .(order.rows[row], order.prints[row], count: -1))
+                }
+                if at < 0 then continue
+                let column: LandColumn! = self.columns[at]
+                column.away = false
+                column.next = take nodes
+                column.ready = true
+                // What was changed again meanwhile has waited since then only.
+                column.since = self.frame
+                if !task.due.contains(key) then column.show()
+            }
+        }
+    }
+
+    /**
+     * How soon each of [wanted] has its turn, the lowest first: what is not there at all, then what has been old for
+     * the longest time, so that a brush that goes on keeps nobody waiting, and of those the nearest.
+     */
+    func &.turns(land: Land&, view: LandView&, wanted: Array<Int>&): Array<Double> {
+        var turns: Array<Double> = []
+        for at in wanted {
+            fin column = self.columns[at].&
+            fin away = self.awayFrom(land, view, column.level, column.a, column.c)
+            turns.add(if column.made then away - ((self.frame - column.since) as Double) * 1.0e6 else away - 1.0e12)
+        }
+        return take turns
+    }
+
+    /**
+     * Once all of [land] is cut for a ground that changed, those that show it as it was are due. It lags as long as
+     * one of them that is drawn is.
+     */
+    func !.lookBehind(land: Land&) {
+        if land.caught != self.caught {
+            self.caught = land.caught
+            for at in self.wanted {
+                let column: LandColumn! = self.columns[at]
+                column.due = true
+                column.ready = false
+            }
+        }
+        self.lagging = false
+        for i in 0..<self.columns.size then if self.columns[i].due {
+            let column: LandColumn! = self.columns[i]
+            if column.fresh || column.frame != self.frame then column.due = false
+        }
+        // One that was looked at only to find finer ones is not drawn, and nobody may ever make it.
+        for at in self.chosen then if self.columns[at].due && !self.columns[at].ready then self.lagging = true
+        if self.lagging then return
+        for i in 0..<self.columns.size then if self.columns[i].ready {
+            let column: LandColumn! = self.columns[i]
+            column.due = false
+            column.show()
+        }
     }
 
     /** Chooses what of column ([a], [c]) of [level] is drawn; false if nothing that covers it is ready. */
@@ -252,25 +437,30 @@ impl LandMeshes {
             self.columns.clear()
             self.known.clear()
             self.id = land.file.id
+            for i in 0..<self.tasks.size {
+                let task: MeshTask! = self.tasks[i]
+                task.overtaken = true
+            }
         }
         self.frame++
         fin first = self.columns.size == 0
+        self.takeMade(device)
+        // Before anything is chosen: what is chosen afterwards is drawn in this very picture.
+        if self.frame % 60 == 0 then self.dropUnused()
         self.chooseAll(land, view)
-        var left = if first then 1000000 else landBuilds
-        while self.wanted.size > 0 && left > 0 {
-            var aways: Array<Double> = []
-            for at in self.wanted {
-                fin column = self.columns[at].&
-                // What is not there at all comes before what is only old.
-                aways.add(self.awayFrom(land, view, column.level, column.a, column.c) +
-                    (if column.made then 0.0 else -1.0e9))
+        self.lookBehind(land)
+        if cutsBeside && !first then self.handOut(land, view)
+        else {
+            var left = if first then 1000000 else landBuilds
+            while self.wanted.size > 0 && left > 0 {
+                fin wanted = self.wanted.clone()
+                for i in nearestFirst(self.turns(land, view, wanted))
+                    then if left > 0 then left -= max(self.make(land, wanted[i], device), 1)
+                self.chooseAll(land, view)
             }
-            fin wanted = self.wanted.clone()
-            for i in nearestFirst(aways) then if left > 0 then left -= max(self.make(land, wanted[i], device), 1)
-            self.chooseAll(land, view)
+            self.lookBehind(land)
         }
         self.sortChosen(land, view)
-        if self.frame % 60 == 0 then self.dropUnused()
     }
 
     func !.chooseAll(land: Land&, view: LandView&) {
@@ -316,15 +506,23 @@ impl LandMeshes {
         self.chosen.clear()
     }
 
-    /** Draws what was chosen, as far as [clip] shows it; how many triangles that were. */
-    func &.draw(app: App!, clip: Mat4&, model: Mat4&, color: Rgba&, pipeline: Long): Int {
+    /**
+     * Draws what was chosen, as far as [clip] shows it, but for what is all nearer to [eye] than [beyond] metres; how many
+     * triangles that were.
+     */
+    func &.draw(app: App!, clip: Mat4&, model: Mat4&, color: Rgba&, pipeline: Long, eye: Vec3& = .(0.0, 0.0, 0.0), beyond: Double = 0.0): Int {
         var drawn = 0
+        fin inverse = mat4Inverse(model)
+        fin from = inverse.transformPoint(eye)
+        // In the land's own metres.
+        fin near = beyond * length(inverse.m00, inverse.m10, inverse.m20)
         fin casting = app.gpu.casting
         if !casting then beginMeshCulling(app.gpu.enc, model)
         for at in self.chosen then for node in self.columns[at].nodes {
             if node.count == 0 ||
                 !boxInClip(clip, node.low.x, node.low.y, node.low.z, node.high.x, node.high.y, node.high.z)
                 then continue
+            if near > 0.0 && farthestIn(node.low, node.high, from) < near then continue
             app.drawMeshPipeline(.(node.vertices, 0), model, color.r, color.g, color.b, pipeline,
                 indices: node.indices, indexCount: node.count, cullBack: false)
             drawn += node.count / 3
@@ -333,6 +531,10 @@ impl LandMeshes {
         return drawn
     }
 }
+
+/** How far the farthest corner of the box from [low] to [high] is from [from]. */
+func farthestIn(low: Point&, high: Point&, from: Vec3&): Double =
+    length(higher(from.x - low.x, high.x - from.x), higher(from.y - low.y, high.y - from.y), higher(from.z - low.z, high.z - from.z))
 
 /** The views of the frame being drawn, for each of which the lands are kept ready. */
 @Resource
@@ -378,6 +580,15 @@ func prepareLands(app: App!, world: World!) {
         let mesh: LandMeshes! = meshes.values[storageIndexOf<LandMeshes>(meshes, entity)]
         mesh.prepare(lands.values[i], .(at.x, at.y, at.z, spread), app.gpu.device)
     }
+}
+
+/** Tells whether a land is not to be seen yet as it is cut; see [LandNews.cutting]. */
+@LandTeller
+func drawnLands(world: World!, news: LandNews!) {
+    let meshes = ensureStorage<LandMeshes>(world)
+    for i in 0..<storageLength<LandMeshes>(meshes)
+        then if meshes.values[i].lagging && visibleInWorld(world, storageEntityAt<LandMeshes>(meshes, i))
+        then news.cutting = true
 }
 
 /** Draws the lands as [prepareLands] chose them; how many triangles that were. */
@@ -452,10 +663,33 @@ func drawLands(app: App!, world: World!) {
     if !app.gpu.casting && !app.gpu.layered then drawLandPlants(app, world)
 }
 
+/**
+ * The grass on them that is too far off for blades, on their own triangles: after the streets and the blades, which hide
+ * much of it, and before all that is laid on the land.
+ */
+@System(phase: .RenderOpaque, order: -28, editor: true)
+func paintMeadows(app: App!, world: World!) {
+    if app.gpu.casting || app.gpu.layered then return
+    let lands = ensureStorage<Land>(world)
+    let meshes = ensureStorage<LandMeshes>(world)
+    fin eye = viewEye(app)
+    for i in 0..<storageLength<Land>(lands) {
+        fin entity = storageEntityAt<Land>(lands, i)
+        if !lands.values[i].exists || !storageHas<LandMeshes>(meshes, entity) || !visibleInWorld(world, entity) then continue
+        fin model = worldMatrix(world, entity)
+        fin meadow = startMeadow(app.gpu, world, entity, landPlan(lands.values[i], model))
+        if meadow.pipeline == 0 then continue
+        fin clip = mat4Mul(copyMat4(app.gpu.view), copyMat4(model))
+        app.gpu.terrainTriangles += meshes.values[storageIndexOf<LandMeshes>(meshes, entity)].draw(app, clip, model,
+            .(1.0, 1.0, 1.0, 1.0), meadow.pipeline, eye, meadow.beyond)
+    }
+}
+
 /** The grass and the trees on them. */
 func drawLandPlants(app: App!, world: World!) {
     let lands = ensureStorage<Land>(world)
     fin spread = viewSpread(app)
+    app.bindSceneLighting()
     for i in 0..<storageLength<Land>(lands) {
         fin entity = storageEntityAt<Land>(lands, i)
         if !lands.values[i].exists || !visibleInWorld(world, entity) then continue
@@ -473,6 +707,11 @@ test scope {
             then brushField(field, if i % 2 == 0 then "raise" else "dig", .((i * 40 - 220) as Double, 0.0, 10.0),
             26.0, 6.0, 1.0, 0.0, .(), .(0.0, 1.0, 0.0))
         return landFrom(1, "Hills", testRoot, take field)
+    }
+
+    /** Whatever threads make of [meshes] is there at the next frame. */
+    func waitForThreads(meshes: LandMeshes!) {
+        for one in meshes.tasks then while !one.job[0].ready { }
     }
 
     /** Whether the chosen columns cover every square of the finest plan, each once. */
@@ -516,6 +755,22 @@ test "every square of the plan is drawn once, near ones finer" {
     assert covers(meshes, land) && meshes.chosen.size < fine panic "From high up it takes less"
 }
 
+test "what nobody looks at any more is let go of, and no picture is without its land" {
+    var land = testLand()
+    var meshes: LandMeshes = .()
+    meshes.prepare(land, .(-200.0, 8.0, 10.0, 900.0), 0)
+    fin before = meshes.columns.size
+    var most = before
+    // Off to where all that was seen near is far, and on for as long as it takes until that is dropped.
+    for i in 0..<landKeeps + 130 {
+        meshes.prepare(land, .(200.0, 8.0, 10.0, 900.0), 0)
+        waitForThreads(meshes)
+        assert covers(meshes, land) panic "Picture ${i} shows ${meshes.chosen.size} columns of the land"
+        most = max(most, meshes.columns.size)
+    }
+    assert meshes.columns.size < most panic "All of ${most} columns are kept"
+}
+
 test "after a stroke the old triangles stay until the new are made" {
     var land = testLand()
     var meshes: LandMeshes = .()
@@ -528,6 +783,7 @@ test "after a stroke the old triangles stay until the new are made" {
     while (meshes.wanted.size > 0 || frames == 0) && frames < 100 {
         meshes.prepare(land, view, 0)
         assert covers(meshes, land) panic "A hole after ${frames} frames"
+        waitForThreads(meshes)
         frames++
     }
     assert frames > 1 && frames < 100 panic "It took ${frames} frames"
@@ -536,6 +792,52 @@ test "after a stroke the old triangles stay until the new are made" {
         for i in 0..<column.nodes.size then assert column.nodes[i].print ==
             nodePrint(land.levels[column.level].cut, column.a, column.rows[i], column.c) panic "Old triangles are left"
     }
+}
+
+test "a brush that goes on keeps nobody from being drawn as he is" {
+    var land = testLand()
+    var meshes: LandMeshes = .()
+    fin view: LandView = .(-200.0, 8.0, 10.0, 900.0)
+    meshes.prepare(land, view, 0)
+    var memory: LandMemory = .()
+    // Something far off is another once, and then the brush works at the eye, on more than is made in a frame.
+    land.stamp(memory, .(), "raise", .(150.0, 0.0, 10.0), 20.0, 4.0, 1.0, 0.0, .(), .(0.0, 1.0, 0.0))
+    land.caught++
+    var frames = 0
+    while (meshes.lagging || frames == 0) && frames < 60 {
+        land.stamp(memory, .(), "raise", .(-200.0, 0.0, 10.0), 90.0, 0.2, 1.0, 0.0, .(), .(0.0, 1.0, 0.0))
+        meshes.prepare(land, view, 0)
+        waitForThreads(meshes)
+        frames++
+    }
+    assert frames < 12 && meshes.wanted.size > 0 panic "After ${frames} frames it is still as it was"
+    for at in meshes.chosen {
+        fin column = meshes.columns[at].&
+        // The coarsest look at the land for hundreds of metres around them.
+        if column.level < 2 && meshes.awayFrom(land, view, column.level, column.a, column.c) > 200.0
+            then assert column.fresh panic "What is far off is old"
+    }
+}
+
+test "what is not drawn any more keeps nobody waiting" {
+    var land = testLand()
+    var meshes: LandMeshes = .()
+    // Even ground is seen in one large piece from as near as this.
+    fin view: LandView = .(0.0, 12.0, 190.0, 900.0)
+    meshes.prepare(land, view, 0)
+    var memory: LandMemory = .()
+    for i: Int in -3..3 then land.stamp(memory, .(), "raise", .((i as Double) * 70.0, 0.0, 200.0), 20.0, 5.0, 1.0,
+        0.0, .(), .(0.0, 1.0, 0.0))
+    land.caught++
+    var frames = 0
+    while (meshes.wanted.size > 0 || frames == 0) && frames < 100 {
+        meshes.prepare(land, view, 0)
+        waitForThreads(meshes)
+        frames++
+    }
+    meshes.prepare(land, view, 0)
+    assert meshes.wanted.size == 0 && frames < 100 panic "It is never made"
+    assert !meshes.lagging panic "All that is drawn is as it is cut, and still somebody has to wait"
 }
 
 test "a land that is still on its way has no holes" {

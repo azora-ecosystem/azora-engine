@@ -209,6 +209,7 @@ func putVehicle(world: World!, vehicle: Entity, position: Vec3, yaw: Double) {
     state.gear = 1
     state.wheels = freshWheels(config)
     rememberPose(state, at + Vec3(0.0, config.centerOfMassDrop, 0.0), facing, true)
+    if world.has<ArcadeDriftController>(vehicle) then world.insert(vehicle, ArcadeDriftController())
     world.insert(vehicle, take state)
     world.insert(vehicle, Transform3D(at.clone(), .(0.0, yaw, 0.0), .(1.0, 1.0, 1.0)))
     world.insert(vehicle, velocity3d(.(0.0, 0.0, 0.0)))

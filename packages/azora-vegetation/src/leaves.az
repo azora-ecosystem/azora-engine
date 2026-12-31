@@ -1,0 +1,569 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0.
+ */
+
+/**
+ * The pictures trees are covered with, painted here leaf by leaf: a spray of each shape of leaf as it grows on a twig,
+ * a clump of many of them as they are seen from afar, and the bark.
+ *
+ * A picture has two parts of four bytes a texel: its colour and how much is there, and its surface: how that leans to
+ * the right and to the foot of the picture, how much light comes through it (of bark, how rough it is), and how open
+ * it lies to the light. Pictures of leaves have their twig's end at the top; those of bark go on at every border.
+ */
+module engine.vegetation.leaves
+
+import engine.core
+import engine.io
+import engine.math
+import engine.vegetation.growing
+import engine.vegetation.species
+import std.math
+import std.traits::Clone
+
+/** Two parts of one picture, in memory of their own. */
+pack PlantPicture {
+    var texels: Int
+    var colors: Long = 0
+    var surface: Long = 0
+}
+
+impl PlantPicture {
+    dtor .() {
+        if self.colors != 0 then azFree(self.colors)
+        if self.surface != 0 then azFree(self.surface)
+    }
+
+    /** The bytes of one part. */
+    prop &.bytes: Long = (self.texels as Long) * (self.texels as Long) * 4
+}
+
+/** A colour as it is seen, from 0 to 1 each. */
+pack Tone derives Clone {
+    var r: Double
+    var g: Double
+    var b: Double
+}
+
+impl Tone {
+    func &.times(share: Double): Tone = .(self.r * share, self.g * share, self.b * share)
+    func &.towards(other: Tone&, share: Double): Tone = .(self.r + (other.r - self.r) * share,
+        self.g + (other.g - self.g) * share, self.b + (other.b - self.b) * share)
+}
+
+func emptyPicture(texels: Int, tone: Tone&): PlantPicture {
+    var picture: PlantPicture = .(texels)
+    picture.colors = azAlloc(picture.bytes)
+    picture.surface = azAlloc(picture.bytes)
+    // What is not there has the leaves' colour too: smaller copies of the picture mix it in at their edges.
+    for i: Int in 0..<(texels * texels) {
+        fin at = (i as Long) * 4
+        pokeTone(picture.colors, at, tone, 0.0)
+        azPoke8(picture.surface, at, 128)
+        azPoke8(picture.surface, at + 1, 128)
+        azPoke8(picture.surface, at + 2, 128)
+        azPoke8(picture.surface, at + 3, 255)
+    }
+    return take picture
+}
+
+func byteOf(value: Double): Int = clamp(floor(value * 255.0 + 0.5) as Int, 0, 255)
+
+func pokeTone(data: Long, at: Long, tone: Tone&, share: Double) {
+    azPoke8(data, at, byteOf(tone.r))
+    azPoke8(data, at + 1, byteOf(tone.g))
+    azPoke8(data, at + 2, byteOf(tone.b))
+    azPoke8(data, at + 3, byteOf(share))
+}
+
+func readPart(data: Long, at: Long): Double = (azPeek8(data, at) as Double) / 255.0
+
+/** How far half of a leaf goes to the side at [along] from its foot to its tip, as a share of its length. */
+func leafHalf(shape: LeafShape, along: Double): Double {
+    if along <= 0.0 || along >= 1.0 then return 0.0
+    return when shape {
+        .Lobed then 0.27 * powr(sin(PI * powr(along, 1.2)), 0.6) * (1.0 + 0.3 * cos(along * 26.0))
+        .Ovate then 0.31 * powr(sin(PI * powr(along, 0.82)), 0.85)
+        .Round then 0.36 * powr(sin(PI * powr(along, 0.62)), 0.9)
+        .Heart then 0.46 * min(along * 6.0, 1.0) * powr(1.0 - along, 0.75)
+        .Feather then 0.17 * sin(PI * powr(along, 0.8))
+        .Lance then 0.085 * sin(PI * powr(along, 0.75))
+        .Small then 0.34 * sin(PI * along)
+        else 0.05
+    }
+}
+
+/** Places along a leaf, or directions round the middle of a palmate one, that its outline is known at. */
+inline fin outlineSteps: Int = 256
+
+/** The outline of a leaf of [shape], worked out once for all that are painted. */
+func leafOutline(shape: LeafShape): Array<Double> {
+    var outline: Array<Double> = .[outlineSteps + 2]
+    for i: Int in 0..outlineSteps {
+        fin share = (i as Double) / (outlineSteps as Double)
+        outline[i] = if shape == .Palmate then palmateReach((share - 0.5) * 2.0 * PI) else leafHalf(shape, share)
+    }
+    return take outline
+}
+
+/** How far a palmate leaf goes from its middle towards [angle], of which 0 is its tip: five points and some teeth. */
+func palmateReach(angle: Double): Double {
+    fin off = absValue(angle)
+    // The points lie at these angles, the outer ones shorter.
+    fin points: Array<(Double, Double)> = [(0.0, 0.58), (0.85, 0.54), (1.75, 0.4)]
+    var far: Double = 0.17
+    for point in points {
+        fin beside = absValue(off - point.0)
+        far = max(far, point.1 * (1.0 - beside * 1.15) + 0.045 * cos(beside * 19.0) * min(beside * 6.0, 1.0))
+    }
+    return far
+}
+
+/** How far inside a leaf with [outline] the place [along], [aside] of its middle is; below zero outside. */
+func insideLeaf(palmate: Bool, outline: Array<Double>&, along: Double, aside: Double): Double {
+    if !palmate {
+        if along <= 0.0 || along >= 1.0 then return -1.0
+        return min(outline[(along * (outlineSteps as Double)) as Int] - absValue(aside), min(along, 1.0 - along) + 0.02)
+    }
+    fin dx = along - 0.4
+    fin far = hypot(dx, aside)
+    if far > 0.62 then return -1.0
+    return outline[((atan2(aside, dx) / (2.0 * PI) + 0.5) * (outlineSteps as Double)) as Int] - far
+}
+
+/** A leaf to paint: its foot, which way it goes (0 to the right, a quarter to the foot of the picture), how long. */
+pack LeafPlace derives Clone {
+    var x: Double
+    var y: Double
+    var angle: Double
+    var long: Double
+    /** How bright it is, and how it leans. */
+    var light: Double = 1.0
+    var leanX: Double = 0.0
+    var leanY: Double = 0.0
+}
+
+impl PlantPicture {
+    /** Lays [share] of a texel's colour and surface over what is there. */
+    func !.lay(x: Int, y: Int, share: Double, tone: Tone&, leanX: Double, leanY: Double, through: Double, open: Double) {
+        if share <= 0.003 || x < 0 || y < 0 || x >= self.texels || y >= self.texels then return
+        fin at = ((y * self.texels + x) as Long) * 4
+        fin had = readPart(self.colors, at + 3)
+        // Where nothing was yet, all of the colour is the new one's.
+        fin part: Double = if had < 0.02 then 1.0 else share
+        fin under: Tone = .(readPart(self.colors, at), readPart(self.colors, at + 1), readPart(self.colors, at + 2))
+        pokeTone(self.colors, at, under.towards(tone, part), had + (1.0 - had) * share)
+        fin over = [leanX * 0.5 + 0.5, leanY * 0.5 + 0.5, through, open]
+        for k: Int in 0..<4 {
+            fin was = readPart(self.surface, at + (k as Long))
+            azPoke8(self.surface, at + (k as Long), byteOf(was + (over[k] - was) * part))
+        }
+    }
+
+    /** Paints a leaf with [outline]; see [leafOutline]. */
+    func !.paintLeaf(palmate: Bool, outline: Array<Double>&, leaf: LeafPlace&, tone: Tone&) {
+        fin size = self.texels as Double
+        fin long = leaf.long * size
+        fin toX = cos(leaf.angle)
+        fin toY = sin(leaf.angle)
+        fin wide = long * (if palmate then 0.62 else 0.46) + 1.0
+        fin footX = leaf.x * size
+        fin footY = leaf.y * size
+        fin tipX = footX + toX * long
+        fin tipY = footY + toY * long
+        fin x0 = max(floor(min(footX, tipX) - wide) as Int, 0)
+        fin y0 = max(floor(min(footY, tipY) - wide) as Int, 0)
+        fin x1 = min(floor(max(footX, tipX) + wide) as Int, self.texels - 1)
+        fin y1 = min(floor(max(footY, tipY) + wide) as Int, self.texels - 1)
+        for y: Int in y0..y1 {
+            for x: Int in x0..x1 {
+                fin dx = (x as Double) + 0.5 - footX
+                fin dy = (y as Double) + 0.5 - footY
+                fin along = (dx * toX + dy * toY) / long
+                fin aside = (dy * toX - dx * toY) / long
+                fin inside = insideLeaf(palmate, outline, along, aside)
+                fin share = clamp(inside * long + 0.5, 0.0, 1.0)
+                if share <= 0.0 then continue
+                fin off = absValue(aside)
+                // A light rib along its middle, finer ones from it to the edge, and a darker rim.
+                fin rib = clamp(1.0 - off * long / 1.1, 0.0, 1.0) * 0.3
+                fin veins = max(cos((along - off * 0.8) * 52.0), 0.0) * 0.07
+                fin rim = clamp(1.0 - inside * 14.0, 0.0, 1.0) * 0.12
+                fin bright = leaf.light * (0.96 + rib + veins - rim)
+                fin fold: Double = if aside < 0.0 then -0.34 else 0.34
+                self.lay(x, y, share, tone.times(bright), leaf.leanX - toY * fold, leaf.leanY + toX * fold,
+                    1.0 - rib * 1.5, clamp(leaf.light * 0.85, 0.0, 1.0))
+            }
+        }
+    }
+
+    /** Paints a straight stroke [wide] texels across: a twig, or a needle. */
+    func !.paintStroke(x0: Double, y0: Double, x1: Double, y1: Double, wide: Double, tone: Tone&, through: Double) {
+        fin size = self.texels as Double
+        fin ax = x0 * size
+        fin ay = y0 * size
+        fin bx = x1 * size
+        fin by2 = y1 * size
+        fin long = max(hypot(bx - ax, by2 - ay), 0.001)
+        fin toX = (bx - ax) / long
+        fin toY = (by2 - ay) / long
+        for y: Int in (floor(min(ay, by2) - wide) as Int)..(floor(max(ay, by2) + wide) as Int) {
+            for x: Int in (floor(min(ax, bx) - wide) as Int)..(floor(max(ax, bx) + wide) as Int) {
+                fin dx = (x as Double) + 0.5 - ax
+                fin dy = (y as Double) + 0.5 - ay
+                fin along = clamp(dx * toX + dy * toY, 0.0, long)
+                fin away = hypot(dx - toX * along, dy - toY * along)
+                fin share = clamp(wide * 0.5 - away + 0.5, 0.0, 1.0)
+                if share <= 0.0 then continue
+                fin aside = clamp((dy * toX - dx * toY) / max(wide * 0.5, 0.5), -1.0, 1.0)
+                self.lay(x, y, share, tone.times(1.05 - 0.25 * absValue(aside)), -toY * aside * 0.7, toX * aside * 0.7,
+                    through, 0.9)
+            }
+        }
+    }
+}
+
+/** The colour of a leaf of [shape] in summer. */
+func leafTone(shape: LeafShape): Tone = when shape {
+    .Lobed then .(0.36, 0.46, 0.17)
+    .Ovate then .(0.37, 0.51, 0.19)
+    .Palmate then .(0.38, 0.52, 0.2)
+    .Round then .(0.47, 0.58, 0.24)
+    .Heart then .(0.42, 0.54, 0.24)
+    .Feather then .(0.39, 0.52, 0.21)
+    .Lance then .(0.49, 0.58, 0.32)
+    .Small then .(0.33, 0.45, 0.18)
+    .Needle then .(0.22, 0.34, 0.2)
+    .Tuft then .(0.31, 0.42, 0.23)
+}
+
+inline fin twigRed: Double = 0.33
+
+/** How long a leaf is on the picture of a spray. */
+func leafLong(shape: LeafShape): Double = when shape {
+    .Lobed then 0.105
+    .Palmate then 0.115
+    .Ovate then 0.09
+    .Round then 0.07
+    .Heart then 0.082
+    .Feather then 0.07
+    .Lance then 0.15
+    .Small then 0.08
+    else 0.07
+}
+
+/** A leaf in one of the greens a tree has at the same time. */
+func toneOf(shape: LeafShape, chance: PlantChance!): Tone {
+    fin tone = leafTone(shape)
+    fin warm = chance.around(0.055)
+    fin light = chance.between(0.86, 1.14)
+    return .((tone.r + warm) * light, (tone.g + warm * 0.4) * light, (tone.b - warm * 0.3) * light)
+}
+
+/** A spray of leaves of [shape] as it grows on the end of a twig, from the foot of the picture to its top. */
+func paintedSpray(shape: LeafShape, texels: Int): PlantPicture {
+    var picture = emptyPicture(texels, leafTone(shape).times(0.8))
+    var chance = plantChance(77, shape.value)
+    if shape == .Needle || shape == .Tuft {
+        paintNeedles(picture, shape, chance)
+        return take picture
+    }
+    fin wood: Tone = .(twigRed, 0.27, 0.2)
+    // The twig, and where smaller ones leave it.
+    var x: Double = 0.5
+    var y: Double = 0.99
+    var angle = -PI / 2.0
+    fin parts = 9
+    var leaves: Array<LeafPlace> = []
+    fin long = leafLong(shape)
+    for i: Int in 0..<parts {
+        fin t = (i as Double) / (parts as Double)
+        fin toX = x + cos(angle) * 0.077
+        fin toY = y + sin(angle) * 0.077
+        picture.paintStroke(x, y, toX, toY, (3.4 - 2.2 * t) * (texels as Double) / 256.0, wood, 0.0)
+        for hand: Int in 0..<2 {
+            fin way: Double = if hand == 0 then -1.0 else 1.0
+            fin aside = angle + way * chance.between(0.7, 1.15)
+            fin far = (0.42 - 0.3 * absValue(t - 0.25)) * chance.between(0.8, 1.1)
+            var sx = toX
+            var sy = toY
+            var turn = aside
+            fin steps = 4
+            for k: Int in 0..<steps {
+                fin ex = sx + cos(turn) * far / (steps as Double)
+                fin ey = sy + sin(turn) * far / (steps as Double)
+                picture.paintStroke(sx, sy, ex, ey, 1.2 * (texels as Double) / 256.0, wood, 0.0)
+                for leafHand: Int in 0..<2 {
+                    fin leafWay: Double = if leafHand == 0 then -1.0 else 1.0
+                    leaves.add(.(ex, ey, turn + leafWay * chance.between(0.35, 1.15), long * chance.between(0.75, 1.15)))
+                }
+                sx = ex
+                sy = ey
+                turn += chance.around(0.22) - way * 0.05
+            }
+            leaves.add(.(sx, sy, turn, long * chance.between(0.8, 1.1)))
+        }
+        x = toX
+        y = toY
+        angle += chance.around(0.13)
+    }
+    leaves.add(.(x, y, angle, long))
+    paintLeaves(picture, shape, leaves, chance)
+    return take picture
+}
+
+/** Paints [leaves] in a chance order, the lower ones darker. */
+func paintLeaves(picture: PlantPicture!, shape: LeafShape, leaves: Array<LeafPlace>!, chance: PlantChance!) {
+    // A shuffled deck: which leaf is above which is not told by where they grow.
+    for i: Int in 0..<leaves.size {
+        fin j = i + (chance.next() * ((leaves.size - i) as Double)) as Int
+        if j >= leaves.size || j == i then continue
+        fin kept = leaves[i].clone()
+        leaves[i] = leaves[j].clone()
+        leaves[j] = kept
+    }
+    fin outline = leafOutline(shape)
+    fin palmate = shape == .Palmate
+    for i: Int in 0..<leaves.size {
+        fin height = (i as Double) / (leaves.size as Double)
+        var leaf = leaves[i].clone()
+        leaf.light = 0.58 + 0.5 * height
+        leaf.leanX = chance.around(0.38)
+        leaf.leanY = chance.around(0.38)
+        if shape != .Feather {
+            picture.paintLeaf(palmate, outline, leaf, toneOf(shape, chance))
+            continue
+        }
+        // One leaf of an ash is a rib with small ones on both sides of it.
+        fin tone = toneOf(shape, chance)
+        for k: Int in 0..<9 {
+            fin at = ((k / 2) as Double) * 0.034 + 0.012
+            fin aside: Double = if k == 8 then 0.0 else if k % 2 == 0 then -0.95 else 0.95
+            var small = leaf.clone()
+            small.x = leaf.x + cos(leaf.angle) * at
+            small.y = leaf.y + sin(leaf.angle) * at
+            small.angle = leaf.angle + aside
+            picture.paintLeaf(palmate, outline, small, tone)
+        }
+    }
+}
+
+/** Twigs of a spruce, set with short needles all along, or of a pine, with tufts of long ones at their ends. */
+func paintNeedles(picture: PlantPicture!, shape: LeafShape, chance: PlantChance!) {
+    fin size = picture.texels as Double
+    fin wood: Tone = .(0.3, 0.22, 0.15)
+    fin tuft = shape == .Tuft
+    // The twig with side twigs left and right; a spruce's are many and lie flat.
+    var twigs: Array<(Double, Double, Double, Double)> = [(0.5, 1.0, -PI / 2.0, 0.93)]
+    fin pairs = if tuft then 5 else 8
+    for i: Int in 0..<pairs {
+        fin t = ((i as Double) + 0.5) / (pairs as Double)
+        for hand: Int in 0..<2 {
+            fin way: Double = if hand == 0 then -1.0 else 1.0
+            twigs.add((0.5, 1.0 - 0.86 * t, -PI / 2.0 + way * chance.between(0.7, 0.95),
+                (if tuft then 0.36 else 0.44) * (1.05 - t * 0.7) * chance.between(0.85, 1.1)))
+        }
+    }
+    for twig in twigs {
+        fin (x, y, angle, long) = twig
+        fin toX = x + cos(angle) * long
+        fin toY = y + sin(angle) * long
+        picture.paintStroke(x, y, toX, toY, 2.0 * size / 256.0, wood, 0.0)
+        fin needles = ((if tuft then 95.0 else 150.0) * long) as Int + 12
+        for k: Int in 0..<needles {
+            // A pine has them near the end of the twig, a spruce everywhere.
+            fin share: Double = if tuft then 1.0 - 0.45 * chance.next() * chance.next() else chance.next()
+            fin way: Double = if k % 2 == 0 then -1.0 else 1.0
+            fin turn = angle + way * (if tuft then chance.next() * 1.25 else chance.between(0.45, 1.1))
+            fin far = (if tuft then 0.155 else 0.058) * chance.between(0.7, 1.15) * (if tuft then 1.0 else 1.1 - share * 0.4)
+            fin fromX = x + cos(angle) * long * share
+            fin fromY = y + sin(angle) * long * share
+            fin light = 0.62 + 0.55 * (k as Double) / (needles as Double)
+            picture.paintStroke(fromX, fromY, fromX + cos(turn) * far, fromY + sin(turn) * far, 1.5 * size / 256.0,
+                toneOf(shape, chance).times(light), 0.55)
+        }
+    }
+}
+
+/** A clump of a crown: many small leaves of [shape], thick in its middle and ragged at its edge. */
+func paintedClump(shape: LeafShape, texels: Int): PlantPicture {
+    var picture = emptyPicture(texels, leafTone(shape).times(0.75))
+    var chance = plantChance(91, shape.value)
+    fin needles = shape == .Needle || shape == .Tuft
+    // Some rounds of leaves within the picture, each with its own light.
+    var leaves: Array<LeafPlace> = []
+    fin rounds = 11
+    fin small: Double = if needles then 0.062 else if shape == .Lance then 0.085 else max(leafLong(shape) * 0.45, 0.05)
+    for i: Int in 0..<rounds {
+        fin turn = (i as Double) * 2.3999632
+        fin far = 0.3 * sqrt((i as Double) / (rounds as Double))
+        fin middleX = 0.5 + cos(turn) * far
+        fin middleY = 0.5 + sin(turn) * far
+        fin wide = chance.between(0.13, 0.19)
+        for k: Int in 0..<(if needles then 70 else 58) {
+            fin around = chance.next() * 2.0 * PI
+            fin away = wide * sqrt(chance.next())
+            leaves.add(.(middleX + cos(around) * away, middleY + sin(around) * away, chance.next() * 2.0 * PI,
+                small * chance.between(0.75, 1.25)))
+        }
+    }
+    if needles {
+        for i: Int in 0..<leaves.size {
+            fin leaf = leaves[i].&
+            fin light = 0.55 + 0.55 * (i as Double) / (leaves.size as Double)
+            // Small twigs that hang a little.
+            picture.paintStroke(leaf.x, leaf.y, leaf.x + cos(leaf.angle) * leaf.long, leaf.y +
+                absValue(sin(leaf.angle)) * leaf.long, 2.6 * (texels as Double) / 256.0,
+                toneOf(shape, chance).times(light), 0.4)
+        }
+        return take picture
+    }
+    // From there the small leaves of an ash are one.
+    paintLeaves(picture, if shape == .Feather then .Ovate else shape, leaves, chance)
+    return take picture
+}
+
+/** Smooth noise that goes on at the borders of a picture: [across] and [down] cells of it, at a place from 0 to 1. */
+func wrappedNoise(x: Double, y: Double, across: Int, down: Int, salt: Int): Double {
+    fin px = x * (across as Double)
+    fin py = y * (down as Double)
+    fin cx = floor(px) as Int
+    fin cy = floor(py) as Int
+    fin fx = px - (cx as Double)
+    fin fy = py - (cy as Double)
+    fin sx = fx * fx * (3.0 - 2.0 * fx)
+    fin sy = fy * fy * (3.0 - 2.0 * fy)
+    fin top = cellNoise(cx, cy, across, down, salt) * (1.0 - sx) + cellNoise(cx + 1, cy, across, down, salt) * sx
+    fin foot = cellNoise(cx, cy + 1, across, down, salt) * (1.0 - sx) +
+        cellNoise(cx + 1, cy + 1, across, down, salt) * sx
+    return top * (1.0 - sy) + foot * sy
+}
+
+func cellNoise(x: Int, y: Int, across: Int, down: Int, salt: Int): Double {
+    fin cx = ((x % across) + across) % across
+    fin cy = ((y % down) + down) % down
+    var word = ((cx as Long) * 374761393 + (cy as Long) * 668265263 + (salt as Long) * 1442695040) % 2147483647
+    if word < 0 then word += 2147483647
+    word = (word * 48271) % 2147483647
+    word = ((word ^ (word >> 11)) * 48271) % 2147483647
+    return (word as Double) / 2147483647.0
+}
+
+/** How far out the bark of [look] stands at a place of its picture, 0 to 1. */
+func barkHeight(look: BarkLook, x: Double, y: Double): Double {
+    fin rough = wrappedNoise(x, y, 24, 24, 5) * 0.6 + wrappedNoise(x, y, 60, 60, 6) * 0.4
+    return when look {
+        .Furrowed then furrows(x, y) * 0.8 + rough * 0.2
+        .Smooth then 0.62 + (wrappedNoise(x, y, 5, 14, 1) - 0.5) * 0.3 + (rough - 0.5) * 0.14
+        .White then 0.7 + (rough - 0.5) * 0.1 - lenticel(x, y) * 0.35
+        .Plates then clamp(plateEdge(x + (rough - 0.5) * 0.05, y, 7, 4) * 4.0, 0.0, 1.0) * 0.6 + rough * 0.2 +
+            clamp(plateEdge(x, y, 17, 15) * 3.0, 0.0, 1.0) * 0.2
+        .Scales then clamp(plateEdge(x + (rough - 0.5) * 0.04, y, 13, 10) * 3.4, 0.0, 1.0) * 0.6 + rough * 0.3
+    }
+}
+
+/** The long plates of an old trunk and the cracks between them. */
+func furrows(x: Double, y: Double): Double {
+    fin bent = x + (wrappedNoise(x, y, 5, 4, 1) - 0.5) * 0.12 + (wrappedNoise(x, y, 16, 12, 2) - 0.5) * 0.03
+    return clamp(plateEdge(bent, y, 11, 4) * 2.6, 0.0, 1.0) * 0.72 + clamp(plateEdge(bent, y, 26, 11) * 2.2, 0.0, 1.0) * 0.28
+}
+
+/** The short dark lines across a birch, 0 to 1. */
+func lenticel(x: Double, y: Double): Double {
+    fin lines = wrappedNoise(x, y, 7, 46, 11)
+    fin patches = wrappedNoise(x, y, 4, 5, 12)
+    return max(clamp((lines - 0.8) * 9.0, 0.0, 1.0), clamp((patches - 0.8) * 9.0, 0.0, 1.0))
+}
+
+/** How far from the border between two plates of bark a place is, in plates. */
+func plateEdge(x: Double, y: Double, across: Int, down: Int): Double {
+    fin px = x * (across as Double)
+    fin py = y * (down as Double)
+    fin cx = floor(px) as Int
+    fin cy = floor(py) as Int
+    var first: Double = 9.0
+    var second: Double = 9.0
+    for j: Int in -1..1 then for i: Int in -1..1 {
+        fin ax = ((cx + i) as Double) + 0.15 + 0.7 * cellNoise(cx + i, cy + j, across, down, 21) - px
+        fin ay = ((cy + j) as Double) + 0.15 + 0.7 * cellNoise(cx + i, cy + j, across, down, 22) - py
+        fin away = hypot(ax, ay)
+        if away < first {
+            second = first
+            first = away
+        } else if away < second {
+            second = away
+        }
+    }
+    return second - first
+}
+
+func barkTone(look: BarkLook, x: Double, y: Double, height: Double): Tone {
+    fin patch = wrappedNoise(x, y, 5, 5, 31)
+    return when look {
+        .Furrowed then Tone(0.2, 0.17, 0.14).towards(.(0.47, 0.43, 0.37), height).towards(.(0.42, 0.45, 0.33),
+            clamp(patch * 2.0 - 1.1, 0.0, 0.5))
+        .Smooth then Tone(0.4, 0.4, 0.37).towards(.(0.57, 0.57, 0.53), clamp(height * 1.2 - 0.2, 0.0, 1.0)).towards(
+            .(0.42, 0.47, 0.36), clamp(patch * 2.0 - 1.2, 0.0, 0.4))
+        .White then Tone(0.86, 0.85, 0.81).towards(.(0.72, 0.69, 0.63), patch * 0.6).towards(.(0.13, 0.12, 0.11),
+            lenticel(x, y))
+        .Plates then Tone(0.17, 0.12, 0.09).towards(.(0.58, 0.38, 0.26), height).towards(.(0.45, 0.38, 0.32), patch * 0.6)
+        .Scales then Tone(0.19, 0.15, 0.12).towards(.(0.44, 0.37, 0.31), height).towards(.(0.36, 0.36, 0.3), patch * 0.4)
+    }
+}
+
+func paintedBark(look: BarkLook, texels: Int): PlantPicture {
+    var picture = emptyPicture(texels, .(0.4, 0.35, 0.3))
+    fin size = texels as Double
+    var heights: Array<Double> = .[texels * texels]
+    for y: Int in 0..<texels then for x: Int in 0..<texels
+        then heights[y * texels + x] = barkHeight(look, ((x as Double) + 0.5) / size, ((y as Double) + 0.5) / size)
+    fin deep: Double = if look == .Smooth || look == .White then 1.6 else 3.2
+    for y: Int in 0..<texels {
+        for x: Int in 0..<texels {
+            fin here = heights[y * texels + x]
+            fin right = heights[y * texels + (x + 1) % texels]
+            fin below = heights[(y + 1) % texels * texels + x]
+            fin at = ((y * texels + x) as Long) * 4
+            pokeTone(picture.colors, at, barkTone(look, ((x as Double) + 0.5) / size, ((y as Double) + 0.5) / size, here),
+                1.0)
+            azPoke8(picture.surface, at, byteOf(clamp((here - right) * deep, -1.0, 1.0) * 0.5 + 0.5))
+            azPoke8(picture.surface, at + 1, byteOf(clamp((here - below) * deep, -1.0, 1.0) * 0.5 + 0.5))
+            azPoke8(picture.surface, at + 2, byteOf(0.92 - here * 0.15))
+            azPoke8(picture.surface, at + 3, byteOf(0.35 + 0.65 * here))
+        }
+    }
+    return take picture
+}
+
+test scope {
+    /** The share of [picture] that is covered. */
+    func covered(picture: PlantPicture&): Double {
+        var sum: Double = 0.0
+        fin count = picture.texels * picture.texels
+        for i: Int in 0..<count then sum += readPart(picture.colors, (i as Long) * 4 + 3)
+        return sum / (count as Double)
+    }
+}
+
+test "a spray has gaps between its leaves, a clump fewer of them, and bark has none" {
+    for number: Int in 0..<treeKinds {
+        fin form = treeForm(treeKindAt(number))
+        fin spray = covered(paintedSpray(form.leaf, 128))
+        assert spray > 0.22 && spray < 0.8 panic "Kind ${number}: a spray covers ${spray}"
+        fin clump = covered(paintedClump(form.leaf, 128))
+        assert clump > 0.3 && clump < 0.85 panic "Kind ${number}: a clump covers ${clump}"
+        assert covered(paintedBark(form.bark, 64)) == 1.0 panic "Kind ${number} has holes in its bark"
+    }
+}
+
+test "bark goes on where its picture ends" {
+    for look in [BarkLook.Furrowed, .Smooth, .White, .Plates, .Scales] {
+        for i: Int in 0..<40 {
+            fin along = (i as Double) / 40.0
+            fin across = absValue(barkHeight(look, 0.00001, along) - barkHeight(look, 0.99999, along))
+            fin down = absValue(barkHeight(look, along, 0.00001) - barkHeight(look, along, 0.99999))
+            assert across < 0.02 && down < 0.02 panic "Look ${look.value} breaks by ${across} and ${down} at ${along}"
+        }
+    }
+}

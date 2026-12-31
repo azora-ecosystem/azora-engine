@@ -37,6 +37,28 @@ enum RoadForm: Int {
     Tunnel(3)
 }
 
+/** What the height of a node comes from. */
+@SceneEnum
+enum NodeLevel: Int {
+    /** The land: the node goes with it, as far as its streets can be driven then. */
+    Land(0)
+    /** Somebody: it stays where it was put, and its streets go there. */
+    Held(1)
+}
+
+/** What a mark on a street says of the bank beside it. */
+@SceneEnum
+enum BankKind: Int {
+    /** A wall holds the land there, whether or not a bank would do. */
+    Wall(0)
+    /** The land goes on as a bank there, however wide that is. */
+    Bank(1)
+}
+
+/** One side of a street, seen from its start to its end. */
+@SceneEnum
+enum RoadSide: Int { Left(0) Right(1) Both(2) }
+
 /** A place where streets begin, end or meet; its [Transform] says where, and how high. */
 @Component
 @Inspectable(title: "Road Node", serializedName: "RoadNode", icon: "waypoints", category: "Roads", order: 33)
@@ -101,6 +123,54 @@ pack Roundabout derives Clone {
     var green: Bool = true
 }
 
+/**
+ * Where a node has its height from, beside its [RoadNode]. One without this has the height that it was saved with,
+ * until the land under it is sculpted.
+ */
+@Component
+@Inspectable(title: "Road Height", serializedName: "RoadHeight", icon: "mountain", category: "Roads", order: 40)
+pack RoadHeight derives Clone {
+    var level: NodeLevel = .Land
+}
+
+/** Holds the height of a street at one place of it. It stands under the entity of the street. */
+@Component
+@Inspectable(title: "Height Pin", serializedName: "HeightPin", icon: "map-pin", category: "Roads", order: 41)
+pack HeightPin derives Clone {
+    /** How far along the street, in metres from its start. */
+    @Range(min: 0.0, max: 100000.0, step: 0.1)
+    var along: Double = 0.0
+    /** How high its surface is there, in the world. */
+    var height: Double = 0.0
+}
+
+/** Keeps the heights of a stretch of a street as they were given. It stands under the entity of the street. */
+@Component
+@Inspectable(title: "Height Lock", serializedName: "HeightLock", icon: "lock", category: "Roads", order: 42)
+pack HeightLock derives Clone {
+    /** From how far to how far along the street, in metres from its start. */
+    @Range(min: 0.0, max: 100000.0, step: 0.1)
+    var from: Double = 0.0
+    @Range(min: 0.0, max: 100000.0, step: 0.1)
+    var to: Double = 0.0
+    /** The heights there, in even steps from the one to the other. */
+    @Hidden
+    var heights: Array<Double> = []
+}
+
+/** Says how the land ends beside a stretch of a street. It stands under the entity of the street. */
+@Component
+@Inspectable(title: "Road Bank", serializedName: "RoadBank", icon: "fence", category: "Roads", order: 43)
+pack RoadBank derives Clone {
+    /** From how far to how far along the street, in metres from its start. */
+    @Range(min: 0.0, max: 100000.0, step: 0.1)
+    var from: Double = 0.0
+    @Range(min: 0.0, max: 100000.0, step: 0.1)
+    var to: Double = 0.0
+    var side: RoadSide = .Both
+    var kind: BankKind = .Wall
+}
+
 /** What was solved for a street, by [planRoads]. Nobody else writes it. */
 @Component
 @Inspectable(title: "Road Profile", serializedName: "RoadProfile", icon: "activity", category: "Roads", order: 36,
@@ -112,8 +182,22 @@ pack RoadProfile derives Clone {
     /** How high it is, in even steps along it, and what holds it up there: see [heightsFrom]. */
     var heights: Array<Double> = []
     var holds: Array<Double> = []
-    /** What the heights were solved from: the street itself, and what is at its start and its end. */
+    /**
+     * What the heights were solved from: the street itself, and what is at its start and its end; and if it goes with
+     * the land then its limits and what is set along it.
+     */
     var print: String = ""
+    /** The keys of the streets that it passes over without a node, in order. */
+    var over: String = ""
+}
+
+/** Where walls stand beside a street, found by [planRoads]; not there where none does. Nobody else writes it. */
+@Component
+@Inspectable(title: "Road Sides", serializedName: "RoadSides", icon: "activity", category: "Roads", order: 44,
+    visible: false, removable: false)
+pack RoadSides derives Clone {
+    /** See [wallsFrom]. */
+    var walls: Array<Double> = []
 }
 
 /** What was solved for a node, by [planRoads]. Nobody else writes it. */
@@ -123,6 +207,23 @@ pack RoadProfile derives Clone {
 pack RoadPatch derives Clone {
     /** How far from the node its pavement goes, in metres. */
     var reach: Double = 0.0
+}
+
+/** What was solved for the height of a node that has a [RoadHeight], by [planRoads]. Nobody else writes it. */
+@Component
+@Inspectable(title: "Road Level", serializedName: "RoadLevel", icon: "activity", category: "Roads", order: 45,
+    visible: false, removable: false)
+pack RoadLevel derives Clone {
+    /** How high it would be if nobody else had a say, and how low and how high it is for others: see [LevelNode]. */
+    var wish: Double = 0.0
+    var low: Double = 0.0
+    var up: Double = 0.0
+    /** How much each of its streets would rise from it on, for each metre, in the order of their keys. */
+    var grades: Array<Double> = []
+    /** What it takes of each, and how that rises, as far as it comes from the plan and the land: see [WayEnd]. */
+    var ends: Array<Double> = []
+    /** What that was solved from, but for the land. */
+    var print: String = ""
 }
 
 /** The entity that the nodes and the streets of a scene stand under, so that they are together in its list. */

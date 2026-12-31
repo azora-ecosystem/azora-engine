@@ -1,0 +1,223 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0.
+ */
+
+/**
+ * Several streets as one line: a street with all that it goes evenly on into, up to the next crossing or end, in the
+ * order in which somebody drives along them, the way the one goes that was asked for. A [ProfileLine] is what a road is
+ * from the side, and answers which street is meant with a place along it.
+ */
+module engine.roads.profileline
+
+import std.math
+import std.traits::{Copy, Clone}
+import engine.core
+import engine.ecs
+import engine.math
+import engine.scene.ground
+import engine.roads.curve
+import engine.roads.deck::deckDepth
+import engine.roads.limits
+import engine.roads.marks
+import engine.roads.network
+import engine.roads.sketch
+import engine.roads.solve
+import engine.roads.types
+
+/** A street in a [ProfileLine]. */
+pack LinePiece derives Clone {
+    var key: String = ""
+    /** Its place in [RoadNet.segments]. */
+    var segment: Int = -1
+    /** Whether the line goes along it from its end to its start. */
+    var turned: Bool = false
+    /** How far along the line it begins, and how long it is, in metres. */
+    var from: Double = 0.0
+    var length: Double = 0.0
+}
+
+/** A place along a line as the street there knows it. */
+pack LinePlace derives (Copy, Clone) {
+    /** The place in [ProfileLine.pieces]; -1 for none. */
+    var piece: Int = -1
+    /** How far along that street, from its own start. */
+    var along: Double = 0.0
+}
+
+/** A street and all that goes evenly on from it, as one line from one end to the other. */
+pack ProfileLine derives Clone {
+    var pieces: Array<LinePiece> = []
+    var length: Double = 0.0
+}
+
+/** How much earth a street moves, in cubic metres, and how much of it is on bridges and in tunnels, in metres. */
+pack EarthMoved derives (Copy, Clone) {
+    var cut: Double = 0.0
+    var fill: Double = 0.0
+    /** The deepest cut and the highest fill, in metres. */
+    var deepest: Double = 0.0
+    var highest: Double = 0.0
+    var bridged: Double = 0.0
+    var tunnelled: Double = 0.0
+}
+
+/** The line that street [key] of [net] is in: in [sketch], which is of the same world, it is known what goes on. */
+func lineOf(net: RoadNet&, sketch: RoadSketch&, key: String): ProfileLine {
+    fin i = sketch.streetOf(key)
+    if i < 0 then return .()
+    // Back to where the line begins, and from there on.
+    var here = i
+    var node = sketch.streets[i].start
+    var been: Array<Int> = [i]
+    while true {
+        fin before = sketch.goesOnFrom(here, node)
+        if before < 0 || been.contains(before) then break
+        been.add(before)
+        node = if sketch.streets[before].start == node then sketch.streets[before].end
+            else sketch.streets[before].start
+        here = before
+    }
+    var line: ProfileLine = .()
+    var turned = sketch.streets[here].end == node && sketch.streets[here].start != node
+    var there: Array<Int> = []
+    while here >= 0 && !there.contains(here) {
+        fin segment = net.segmentAt.getOrDefault(sketch.streets[here].key, -1)
+        if segment < 0 then break
+        there.add(here)
+        fin long = net.segments[segment].length
+        line.pieces.add(.(sketch.streets[here].key, segment, turned, line.length, long))
+        line.length += long
+        node = if turned then sketch.streets[here].start else sketch.streets[here].end
+        here = sketch.goesOnFrom(here, node)
+        if here >= 0 then turned = sketch.streets[here].start != node
+    }
+    return take line
+}
+
+impl LinePiece {
+    /** How far along its own street is what is [along] the line, and the other way round. */
+    func &.inside(along: Double): Double =
+        if self.turned then self.length - (along - self.from) else along - self.from
+    func &.outside(along: Double): Double = self.from + (if self.turned then self.length - along else along)
+}
+
+impl ProfileLine {
+    /** What is [along] the line, in metres from its start. */
+    func &.at(along: Double): LinePlace {
+        for i: Int in 0..<self.pieces.size {
+            fin piece = self.pieces[i].&
+            if along > piece.from + piece.length && i + 1 < self.pieces.size then continue
+            return .(i, clamp(piece.inside(along), 0.0, piece.length))
+        }
+        return .()
+    }
+
+    /** How high the road is [along] the line. */
+    func &.heightAt(net: RoadNet&, along: Double): Double {
+        fin on = self.at(along)
+        return if on.piece < 0 then 0.0 else net.segments[self.pieces[on.piece].segment].heights.heightAt(on.along)
+    }
+
+    /** Where in the world that is. */
+    func &.placeAt(net: RoadNet&, along: Double): Vec3 {
+        fin on = self.at(along)
+        if on.piece < 0 then return .(0.0, 0.0, 0.0)
+        fin segment = net.segments[self.pieces[on.piece].segment].&
+        fin at = segment.curve.pointAt(segment.curve.partAt(segment.measure, on.along))
+        return .(at.x, segment.heights.heightAt(on.along), at.z)
+    }
+}
+
+/** What the [i]th street of the [RoadNet] of [world] moves of the land; what its banks do is not counted. */
+func earthOf(world: World!, i: Int): EarthMoved {
+    var earth: EarthMoved = .()
+    let types = roadTypes(world)
+    fin net = borrowResource<RoadNet>(world)
+    fin segment = net.segments[i].&
+    fin count = segment.heights.heights.size
+    if count < 2 || segment.typeRow < 0 then return earth
+    fin wide = types.known[segment.typeRow].type.width
+    fin step = segment.heights.step
+    for k: Int in 0..<count {
+        fin along = step * (k as Double)
+        fin at = segment.curve.pointAt(segment.curve.partAt(segment.measure, along))
+        fin land = naturalLand(world, at.x, at.z)
+        fin long = if k == 0 || k == count - 1 then step * 0.5 else step
+        when segment.heights.holdAt(along) {
+            .Bridge { earth.bridged += long }
+            .Tunnel { earth.tunnelled += long }
+            .Ground {
+                if !land.found then continue
+                fin over = segment.heights.heights[k] - land.height
+                if over > 0.0 {
+                    earth.fill += over * long * wide
+                    earth.highest = max(earth.highest, over)
+                } else {
+                    earth.cut -= over * long * wide
+                    earth.deepest = max(earth.deepest, -over)
+                }
+            }
+        }
+    }
+    return earth
+}
+
+/** Where another road crosses a line, how high that is there, and how much room is between the two. */
+pack CrossingRoad derives Clone {
+    var key: String = ""
+    var along: Double = 0.0
+    var height: Double = 0.0
+    /** From the underside of the upper one to the lower one, and what the lower one needs, in metres. */
+    var room: Double = 0.0
+    var needs: Double = 0.0
+}
+
+/** The roads that cross [line] above or below it, without a node. */
+func crossingsOf(world: World!, line: ProfileLine&): Array<CrossingRoad> {
+    var found: Array<CrossingRoad> = []
+    let types = roadTypes(world)
+    fin net = borrowResource<RoadNet>(world)
+    for piece in line.pieces {
+        fin mine = net.segments[piece.segment].&
+        for other in net.segments {
+            if other.holders.size == 0 || !other.solved || other.key == mine.key || other.typeRow < 0 ||
+                !nearEachOther(mine.curve, other.curve, 0.0) then continue
+            // Where they meet in a node they do not pass over each other.
+            if other.start == mine.start || other.start == mine.end || other.end == mine.start ||
+                other.end == mine.end then continue
+            fin at = crossings(mine.curve, other.curve)
+            for n: Int in 0..<at.size / 2 {
+                fin along = mine.curve.distanceTo(mine.measure, at[n * 2])
+                fin here = mine.heights.heightAt(along)
+                fin there = other.heights.heightAt(other.curve.distanceTo(other.measure, at[n * 2 + 1]))
+                fin lower = if there < here then other.typeRow else mine.typeRow
+                found.add(.(other.key, piece.outside(along), there, absValue(there - here) - deckDepth,
+                    limitsOf(types.known[lower].type).clearance))
+            }
+        }
+    }
+    return take found
+}
+
+test "streets that go on into each other are one line, whichever way each was drawn" {
+    var world: World = .()
+    // The second goes the other way, and at the far end two more leave.
+    fin sketch = testSketch(world, [0.0, 0.0, 100.0, 0.0, 180.0, 0.0, 240.0, 40.0, 240.0, -40.0],
+        [0, 1, 2, 1, 2, 3, 2, 4])
+    fin net = borrowResource<RoadNet>(world)
+    for key in ["s0", "s1"] {
+        fin line = lineOf(net, sketch, key)
+        assert line.pieces.size == 2 && absValue(line.length - 180.0) < 0.01 panic "${key}: ${line.pieces.size} pieces"
+        assert line.pieces[0].key == key && !line.pieces[0].turned && line.pieces[1].turned panic
+            "${key}: it goes the way of the one that was asked for"
+        fin on = line.at(130.0)
+        assert on.piece == 1 && absValue(on.along - 50.0) < 0.01 panic "${on.along} m from the start of the second"
+        assert absValue(line.pieces[1].outside(on.along) - 130.0) < 0.01 panic "and back"
+        fin at = line.placeAt(net, 130.0)
+        fin there = if key == "s0" then 130.0 as Double else 50.0
+        assert absValue(at.x - there) < 0.05 && absValue(at.z) < 0.01 panic "${at.x}, ${at.z}"
+    }
+    assert lineOf(net, sketch, "nobody").pieces.size == 0 panic "a street that is not there"
+}

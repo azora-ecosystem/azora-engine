@@ -1,0 +1,272 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * Drifts as racing games have them: a touch of the brake in a bend, and the tail comes out and stays out for as long as
+ * the player steers, at speed and under full throttle.
+ *
+ * ```azora
+ * world.insert(car, DriftSettings())      // and nothing else: the car has it from its next step on
+ * driftOf(world, car)                     // from 0 to 1, for smoke, noise and cameras
+ * ```
+ *
+ * The car stays the body on its tyres that it is. Its speed is never set and it is never turned round: a drift is less
+ * hold to the side at the back, front wheels held against the slide, a twist that is no more than the tyres could give
+ * themselves, and a push along the way for what the slide takes, all of it added to the forces of the same step.
+ *
+ * [ArcadeDriftController] goes from state to state:
+ *
+ * ```
+ * NormalGrip -> DriftInitiation -> ActiveDrift -> DriftRecovery -> NormalGrip
+ *                     ^________________|_______________|
+ * any of the last three, too far round -> Spinout -> DriftRecovery
+ * ```
+ *
+ * It takes more to get into a state than to stay in it, so none is left again in the next step. The step is a function
+ * of the car, the player's hands and the time that a step takes; nothing of it is in memory of its own.
+ *
+ * @since 0.1.0
+ */
+module engine.vehicles.drifting
+
+import std.math
+import std.traits::Clone
+import engine.core
+import engine.ecs
+import engine.math
+import engine.vehicles.driftcontrols
+import engine.vehicles.driftsettings
+
+/** Where a car is in a drift. */
+@Experimental(since: "0.1")
+enum DriftState: Int { NormalGrip(0) DriftInitiation(1) ActiveDrift(2) DriftRecovery(3) Spinout(4) }
+
+/** What a drift changes in one step of a car. */
+pack DriftOrders derives Clone {
+    /** Where the front wheels point, in radians to the right. */
+    var steer: Double = 0.0
+    /** How much the tyres at the back hold to the side, and how much of the brakes there is. */
+    var rearSide: Double = 1.0
+    var brakes: Double = 1.0
+    /** What twists the car to the right, in N m, and what pushes it along its way and to the right of it, in N. */
+    var twist: Double = 0.0
+    var push: Double = 0.0
+    var inward: Double = 0.0
+    /** How much of the engine turns the wheels in front. */
+    var frontDrive: Double = 0.4
+    /** Whether the car is left without stability control. */
+    var loose: Bool = false
+}
+
+/** Drifts a car with [DriftSettings]; it comes by itself with the car's first step. */
+@Experimental(since: "0.1")
+@Component
+pack ArcadeDriftController derives Clone {
+    var state: DriftState = .NormalGrip
+    /** How long it has been in that state, in seconds. */
+    var since: Double = 0.0
+    /** 1 for a drift to the right, -1 for one to the left. */
+    var side: Double = 1.0
+    var slip: SlipAngleController = .()
+    var yaw: YawRateController = .()
+    var counter: CountersteeringAssist = .()
+    /** From 0 to 1, how much there is of all help: none in the air and right after a crash. */
+    var help: Double = 0.0
+    /** How much the tyres at the back hold to the side. */
+    var rearSide: Double = 1.0
+    /** For how long the brake has been down and the wheel in the middle, and since the car was struck. */
+    var braked: Double = 0.0
+    var idle: Double = 0.0
+    var struck: Double = 9.0
+    /** How fast its way turns to the right, in radians a second. */
+    var bend: Double = 0.0
+    /** What the slide took from its speed in the last step, as a force along its way. */
+    var scrub: Double = 0.0
+    var push: Double = 0.0
+    var inward: Double = 0.0
+    /** How it moved at the end of the last step, to know of a blow in between. */
+    var lastX: Double = 0.0
+    var lastZ: Double = 0.0
+}
+
+/** How much [vehicle] drifts, from 0 to 1: for the smoke of its tyres, their noise and the camera. */
+@Experimental(since: "0.1")
+func driftOf(world: World!, vehicle: Entity): Double =
+    if world.has<ArcadeDriftController>(vehicle) then world.get<ArcadeDriftController>(vehicle).intensity else 0.0
+
+/** The state of [vehicle]; one that has never drifted holds the road. */
+@Experimental(since: "0.1")
+func driftStateOf(world: World!, vehicle: Entity): DriftState =
+    if world.has<ArcadeDriftController>(vehicle) then world.get<ArcadeDriftController>(vehicle).state else .NormalGrip
+
+/** A car that points so little beside its way, in radians, does not slide any more; from the other on it does. */
+inline fin straightAgain: Double = 0.06
+inline fin surelyAside: Double = 0.16
+/** The wheel is in the middle within this. */
+inline fin wheelRests: Double = 0.12
+/** After a blow there is no help for the first of these times, in seconds, and all of it after the second. */
+inline fin stunned: Double = 0.3
+inline fin steadyAgain: Double = 0.7
+/** A blow is a change of the speed between two steps by more than this, in m/s. */
+inline fin blowFrom: Double = 1.2
+/** Nobody who drives turns faster than this, in radians a second. */
+inline fin spinning: Double = 3.6
+/** The push along the way is at most this share of what the ground holds. */
+inline fin mostPush: Double = 0.45
+
+impl ArcadeDriftController {
+    /** From 0 to 1, how far the car is in a drift. */
+    prop &.intensity: Double {
+        if self.state == .NormalGrip then return 0.0
+        return clamp(absValue(self.slip.now) / 0.4, 0.0, 1.0) * clamp((1.0 - self.rearSide) * 8.0, 0.0, 1.0)
+    }
+
+    /** Takes [state] up. */
+    func !.enter(state: DriftState) {
+        self.state = state
+        self.since = 0.0
+    }
+
+    /** Whether the player asks for a drift: the wheel is over, and the brake was touched just now or the handbrake is. */
+    func &.asked(settings: DriftSettings&, now: DriftStep&): Bool =
+        now.speed > settings.leastSpeed && absValue(now.wheel) >= settings.leastWheel &&
+        (now.handbrake || (now.brake > 0.2 && self.braked <= settings.brakeWindow))
+
+    /** One step: what the car does now, and what the player asks for, become what is other about it in this step. */
+    func !.step(settings: DriftSettings&, now: DriftStep&): DriftOrders {
+        self.since += now.seconds
+        self.struck += now.seconds
+        self.braked = if now.brake > 0.2 then self.braked + now.seconds else 0.0
+        self.idle = if absValue(now.wheel) < wheelRests then self.idle + now.seconds else 0.0
+        self.slip.now = now.slip
+        self.follow(settings, now)
+        self.hold(settings, now)
+        fin sliding = self.state == .DriftInitiation || self.state == .ActiveDrift
+        return DriftOrders(self.counter.angle, self.rearSide
+            brakes: if sliding && !now.handbrake then 1.0 - (1.0 - settings.brakes) * self.help else 1.0
+            twist: self.yaw.torque, push: self.push, inward: self.inward
+            frontDrive: if now.frontDrive > 0.95 then now.frontDrive
+                else now.frontDrive * (1.0 - settings.rearDrive * self.counter.share)
+            loose: self.state != .NormalGrip)
+    }
+
+    /** Goes from state to state. */
+    func !.follow(settings: DriftSettings&, now: DriftStep&) {
+        fin stands = now.grounded * 4 >= now.wheels * 3 && now.up > 0.5
+        fin drives = stands && now.ahead > 0.0 && self.struck > stunned
+        fin aside = self.slip.now * self.side
+        if self.state != .NormalGrip && self.state != .Spinout && now.speed > 3.0 {
+            fin turned = absValue(self.slip.now) > settings.spins * degreesToRadians
+            if turned || absValue(now.turning) > spinning {
+                self.enter(.Spinout)
+                return
+            }
+        }
+        when self.state {
+            .NormalGrip {
+                if drives && self.asked(settings, now) then self.begin(now)
+            }
+            .DriftInitiation {
+                if !drives || now.speed < settings.leastSpeed * 0.6 || self.idle > settings.patience
+                    then self.enter(.DriftRecovery)
+                else if aside > surelyAside && self.since > settings.handbrakeBegins then self.enter(.ActiveDrift)
+                // Ground that gives the tail no way out: it was a bend with the brakes on.
+                else if self.since > 1.2 then self.enter(.DriftRecovery)
+            }
+            .ActiveDrift {
+                if !drives || now.speed < settings.leastSpeed * 0.6 || self.idle > settings.patience
+                    then self.enter(.DriftRecovery)
+                // Steered against for long enough it has swung over: a drift to the other side.
+                else if aside < -straightAgain && now.wheel * self.side < -wheelRests then self.side = -self.side
+            }
+            .DriftRecovery {
+                fin again = now.wheel * self.side >= settings.leastWheel && aside > surelyAside && now.throttle > 0.3
+                if drives && self.asked(settings, now) then self.begin(now)
+                else if drives && again && self.since < 0.6 && now.speed > settings.leastSpeed then self.enter(.ActiveDrift)
+                else if (absValue(self.slip.now) < straightAgain && self.rearSide > 0.99) || now.speed < 2.0
+                    then self.enter(.NormalGrip)
+            }
+            .Spinout {
+                if now.speed < 2.0 || (absValue(self.slip.now) < 0.35 && absValue(now.turning) < 0.9)
+                    then self.enter(.DriftRecovery)
+            }
+        }
+    }
+
+    /** Begins a drift to where the wheel is. */
+    func !.begin(now: DriftStep&) {
+        self.side = if now.wheel >= 0.0 then 1.0 else -1.0
+        // It begins from where the nose points already.
+        self.slip.target = self.slip.now
+        self.enter(.DriftInitiation)
+    }
+
+    /** What the state asks of the tyres, the front wheels and the help. */
+    func !.hold(settings: DriftSettings&, now: DriftStep&) {
+        fin sliding = self.state == .DriftInitiation || self.state == .ActiveDrift
+        fin helped = sliding || self.state == .DriftRecovery
+        // Its share comes and goes in a tenth of a second, and there is none in the air and after a blow.
+        fin stands = clamp((now.grounded as Double) / (max(now.wheels, 1) as Double) * 4.0 - 2.0, 0.0, 1.0)
+        fin calm = clamp((self.struck - stunned) / (steadyAgain - stunned), 0.0, 1.0)
+        fin most = if helped && now.ahead > 0.0 && now.up > 0.5 then stands * calm else 0.0
+        self.help = min(clamp(self.help + now.seconds / (if helped then 0.1 else -0.15), 0.0, 1.0), most)
+        // The tyres at the back let go, and hold again, over their own time.
+        fin loose = if now.handbrake && sliding then settings.handbrakeGrip else settings.rearGrip
+        fin letsGo = (1.0 - loose) / max(if now.handbrake then settings.handbrakeBegins else settings.begins, 0.02)
+        fin holds = (1.0 - settings.rearGrip) / max(settings.recovers, 0.05)
+        fin side = if sliding then loose else 1.0
+        self.rearSide += clamp(side - self.rearSide, -letsGo * now.seconds, holds * now.seconds)
+        // How far the nose is to point beside the way, and how fast it turns for that.
+        fin fastest = settings.fastestTurn * degreesToRadians
+        fin steers = sliding && self.idle == 0.0
+        if steers {
+            self.slip.follow(settings, self.slip.wanted(settings, now, self.side), now.seconds)
+            fin beside = (self.slip.target - self.slip.now) * settings.angleHurry
+            self.yaw.target = clamp(self.bend + beside, -fastest, fastest)
+        } else {
+            // Let go, the nose stays where it is and the way goes to it, whether that is the end of the drift or not.
+            self.slip.follow(settings, self.slip.now, now.seconds)
+            fin steered = clamp(now.ahead * tan(now.asked) / (now.front + now.rear), -now.fastestBend, now.fastestBend)
+            self.yaw.target = steered - self.slip.now * settings.straightens
+        }
+        self.yaw.hold(settings, now, self.help)
+        self.counter.steer(settings, now, steers && self.help > 0.0)
+        // What the slide takes from the speed comes back in part, as long as the engine is asked for it.
+        fin limit = mostPush * now.grip * (now.frontLoad + now.rearLoad)
+        self.push = if sliding then min(max(self.scrub, 0.0) * settings.keepsSpeed, limit) * now.throttle * self.help else 0.0
+        // The back does not hold the way any more as it did, and a drift would be wider than the bend without one.
+        fin given = (1.0 - self.rearSide) * now.grip * now.rearLoad * settings.holdsBend
+        self.inward = if sliding then given * clamp(now.wheel * self.side, 0.0, 1.0) * self.side * self.help else 0.0
+    }
+
+    /**
+     * What the step made of the car: what its tyres twisted it with to the right, in N m, what they took from its speed
+     * to the side, in N, how fast its way turned, and how it moves over the ground now.
+     */
+    func !.learn(twisted: Double, scrub: Double, bend: Double, x: Double, z: Double, seconds: Double) {
+        fin share = min(seconds * 30.0, 1.0)
+        self.yaw.tires += (twisted - self.yaw.tires) * share
+        self.scrub += (scrub - self.scrub) * share
+        self.bend += (bend - self.bend) * min(seconds * 20.0, 1.0)
+        self.lastX = x
+        self.lastZ = z
+    }
+
+    /** Whether something other than its own step changed how it moves, over the ground at ([x], [z]) m/s. */
+    func !.feel(x: Double, z: Double) {
+        if hypot(x - self.lastX, z - self.lastZ) > blowFrom then self.struck = 0.0
+    }
+}

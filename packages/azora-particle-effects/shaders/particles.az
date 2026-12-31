@@ -44,6 +44,10 @@ pack ParticleU {
     // seed, spawn count, per event, rings (1) or puffs (2)
     var motion: Float4
     // the eye's velocity, events capacity
+    var roofSeen: Float4x4
+    // the clip transform of the picture of what is above
+    var roof: Float4
+    // whether there is one, its pixels each way, clip depth of a metre
 }
 
 func particleHash(xValue: UInt): UInt {
@@ -169,17 +173,28 @@ func depthWorld(px: Float2, z: Float, u: @Uniform ParticleU): Float3 {
     return w.xyz / w.w
 }
 
+/** Whether something is above [at], along the way things fall, by more than [slack] metres. */
+func underRoof(roofs: DepthTexture2D, u: @Uniform ParticleU, at: Float3, slack: Float): Bool {
+    if u.roof.x < 0.5 then return false
+    fin seen: Float4 = u.roofSeen * Float4(at, 1.0)
+    fin px: Float2 = Float2(seen.x * 0.5 + 0.5, 0.5 - seen.y * 0.5) * u.roof.y
+    if any(px < 0.0) || any(px >= u.roof.y) then return false
+    return roofs.read(UInt2(px)) < seen.z - slack * u.roof.z
+}
+
 /**
  * One step of every particle: forces, wind, turbulence, motion; a camera box
  * wraps what leaves it; collisions against the depth the last frame left
  * (where a particle went behind the surface by less than its thickness) record
- * an event, then kill (respawn at the top) or bounce.
+ * an event, then kill (respawn at the top) or bounce. In a camera box what is
+ * under a roof is not there: its age is below zero, and it lands on nothing.
  */
 @Compute(256, 1, 1)
 func particleUpdate(
     p: @Storage(0) Float4
     u: @Uniform(1) ParticleU
     depth: @Texture(0) DepthTexture2D
+    roofs: @Texture(1) DepthTexture2D
     events: @Storage(2) AtomicUInt
     hits: @Storage(3) Float4
     idGrid: @GlobalInvocationId UInt3
@@ -193,7 +208,7 @@ func particleUpdate(
     fin life: Float = abs(b.w)
     fin dt: Float = u.step.x
     if !box && a.w >= life then return
-    a.w += dt
+    a.w = max(a.w, 0.0) + dt
     var v: Float3 = b.xyz
     if b.w < 0.0 {
         // A ring stays where it is.
@@ -218,6 +233,8 @@ func particleUpdate(
     fin key: UInt = UInt(u.counters.x) * 7919 + id * 104729
     if box {
         var rel: Float3 = at - u.eye.xyz
+        // The eye is somewhere else altogether, higher or lower: they go with it, each as high in the box as it was.
+        if abs(rel.y) > u.spawn.z * 1.5 then rel.y -= u.spawn.z * 2.0 * floor(rel.y / (u.spawn.z * 2.0) + 0.5)
         if rel.y < - u.spawn.z {
             spawnParticle(p, id, key, u, true)
             return
@@ -240,10 +257,13 @@ func particleUpdate(
                     fin dy: Float3 = depthWorld(px + Float2(0.5, 2.5), depth.read(UInt2(px + Float2(0.0, 2.0))), u) - hit
                     var n: Float3 = normalize(cross(dy, dx) + Float3(0.0, 1e-6, 0.0))
                     if n.y < 0.0 then n = -n
-                    fin e: UInt = atomicAdd(events[0], 1)
-                    if e < UInt(u.motion.w) {
-                        hits[e * 2] = Float4(hit, length(v))
-                        hits[e * 2 + 1] = Float4(n, 0.0)
+                    // What it landed on is itself in the picture of what is above: that has to be higher by a little.
+                    if !(box && underRoof(roofs, u, hit, 0.3)) {
+                        fin e: UInt = atomicAdd(events[0], 1)
+                        if e < UInt(u.motion.w) {
+                            hits[e * 2] = Float4(hit, length(v))
+                            hits[e * 2 + 1] = Float4(n, 0.0)
+                        }
                     }
                     if u.render.w < 1.5 {
                         if box then spawnParticle(p, id, key, u, true)
@@ -256,7 +276,8 @@ func particleUpdate(
             }
         }
     }
-    p[id * 2] = Float4(at, (if box then fmod(a.w, max(life, 1e-3)) else a.w))
+    if box then a.w = if underRoof(roofs, u, at, 0.05) then -1.0 else fmod(a.w, max(life, 1e-3))
+    p[id * 2] = Float4(at, a.w)
     p[id * 2 + 1] = Float4(v, b.w)
 }
 
@@ -310,7 +331,7 @@ func particleVertex(
     fin b: Float4 = p[iid * 2 + 1]
     fin box: Bool = Int(u.spawn.x) == 3
     fin life: Float = abs(b.w)
-    if iid >= UInt(u.life.z) || (!box && a.w >= life) then return hiddenParticle()
+    if iid >= UInt(u.life.z) || (if box then a.w < 0.0 else a.w >= life) then return hiddenParticle()
     fin t: Float = if box then 0.0 else saturate(a.w / max(life, 1e-4))
     fin size: Float = mix(u.sizes.x, u.sizes.y, t)
     fin at: Float3 = a.xyz

@@ -33,6 +33,7 @@ import engine.lighting.photon
 import engine.gpu.batches
 import engine.gpu.framemem
 import engine.gpu.lampviews
+import engine.gpu.roofs
 import engine.io
 
 
@@ -120,6 +121,12 @@ pack AzGpu {
     /** Optional contrast-limited sharpening and film grade in the final scene resolve. */
     var resolveSharpness: Double = 0.0
     var filmGrade: Double = 0.0
+    /**
+     * Depth of field in the same pass: what is farther than [sharpTo] metres is spread over a radius that grows to
+     * [farBlur] of the picture's height at the horizon. 0 for none; it needs a scene pass ([offscreenScene]).
+     */
+    var sharpTo: Double = 0.0
+    var farBlur: Double = 0.0
     var reflectWater: Bool = false
     var cloudDivisor: Int = 8
     /**
@@ -179,23 +186,29 @@ pack AzGpu {
     /** Gathers each Photon Field sample's bounce light once, when the field is rebuilt. */
     var irradiancePipeline: Long = 0
     /**
-     * The sharp cascade of Virtual Shadows: a depth map seen from the sun over
-     * [detailHalf] metres either side of the view's focus, drawn every frame.
-     * The Photon Field's pages are metres across, so a car under them cast no
-     * shadow it could see; this one's texels are centimetres.
+     * The sharp cascades of Virtual Shadows: depth maps seen from the sun, drawn every frame, side by side in one
+     * texture. The left one has [detailHalf] metres either side of the view's focus in texels of centimetres; the
+     * right one [farHalf] metres round a place farther ahead, in coarser ones. The Photon Field's pages are metres
+     * across, and near by: what stands beyond the cascades casts no shadow one could see.
      */
     var detailMap: Long = 0
     var detailPipeline: Long = 0
-    /** The map's clip transform and its texel size, as the fragment stages read them (buffer 4). */
+    /** The clip transform and the texel size of each cascade, as the fragment stages read them (buffer 4). */
     var detailLight: Long = 0
     var detailReady: Bool = false
     var detailHalf: Double = 40.0
+    /** 0 for no second cascade. */
+    var farHalf: Double = 300.0
     var detailShadowsOnly: Bool = false
+    /** What keeps rain and snow off, in frames that ask for it. */
+    var roofs: RoofPicture = .()
     var mobilePerformance: Bool = false
     /** How dark the cascade's shadow is: the Photon Field's shadow strength. */
     var detailStrength: Double = 0.9
-    /** True while meshes are drawn into [detailMap]: depth only, the sun's view. */
+    /** True while meshes are drawn into [detailMap], [roofs] or a lamp's picture: depth only, not the camera's view. */
     var casting: Bool = false
+    /** While they are: nothing with a smaller radius, in metres, is seen in that picture. */
+    var castsFrom: Double = 0.0
     /** The frame's colour texture: the window's drawable, or the slot an editor shows (Play In Editor). */
     var target: Long = 0
     /** The scene's meshes with their world transforms, gathered once a frame. */
@@ -383,7 +396,8 @@ func gpuInit(scale: Double, mobilePerformance: Bool = false): AzGpu {
     gfxSetBlendingEnabled(ca2, 1)
     gfxSetSourceRGBBlendFactor(ca2, 4)
     gfxSetDestinationRGBBlendFactor(ca2, 5)
-    gfxSetSourceAlphaBlendFactor(ca2, 4)
+    // The picture stays as solid as it was: an edge that covers half a pixel does not let through what is behind it.
+    gfxSetSourceAlphaBlendFactor(ca2, 1)
     gfxSetDestinationAlphaBlendFactor(ca2, 5)
     gfxSetDepthAttachmentPixelFormat(d2, 252)
     fin pipe2d = gfxRenderPipeline(device, d2, Long(0))
@@ -435,8 +449,9 @@ func gpuInit(scale: Double, mobilePerformance: Bool = false): AzGpu {
     }
     gpu.mobilePerformance = mobilePerformance
     fin shadowSide: Long = if mobilePerformance then 768 else detailResolution
-    gpu.detailMap = sceneTexture(device, 252, shadowSide, shadowSide)
-    gpu.detailLight = azAlloc(80)
+    gpu.detailMap = sceneTexture(device, 252, shadowSide * 2, shadowSide)
+    gpu.detailLight = azAlloc(sunCascadeBytes * 2)
+    if mobilePerformance then gpu.farHalf = 0.0
     gpu.environment = azAlloc(64)
     for zero: Int in 0..<16 then azPokeF32(gpu.environment, (zero * 4) as Long, 0.0)
     gpu.whiteTexture = whiteTexel(device)
@@ -505,6 +520,9 @@ func gpuShutdown(gpu: AzGpu!) {
     if gpu.detailPipeline != 0 then gfxRelease(gpu.detailPipeline)
     if gpu.detailMap != 0 then gfxRelease(gpu.detailMap)
     if gpu.detailLight != 0 then azFree(gpu.detailLight)
+    if gpu.roofs.map != 0 then gfxRelease(gpu.roofs.map)
+    if gpu.roofs.seen != 0 then azFree(gpu.roofs.seen)
+    gpu.roofs = .()
     gpu.detailPipeline = 0
     gpu.detailMap = 0
     gpu.detailLight = 0
@@ -771,8 +789,11 @@ func makeVelocityPipeline(device: Long, library: Long): Long {
     return gfxRenderPipeline(device, descriptor, 0)
 }
 
-/** Texels across the sharp shadow cascade. */
+/** Texels across each of the sharp shadow cascades. */
 inline fin detailResolution: Long = 2048
+
+/** The bytes that tell a fragment stage of one of them. */
+inline fin sunCascadeBytes: Long = 80
 
 /** Depth only, with the 3D vertex stage: what a shadow map needs of a mesh. */
 func makeDepthPipeline(device: Long, library: Long, stage: String): Long {
@@ -1069,9 +1090,13 @@ func resolveScenePass(gpu: AzGpu!) {
     azPokeF32(uniforms, 180, if temporal then 0.0 else 1.0)
     azPokeF32(uniforms, 184, gpu.resolveSharpness)
     azPokeF32(uniforms, 188, gpu.filmGrade)
+    azPokeF32(uniforms, 192, gpu.sharpTo)
+    azPokeF32(uniforms, 196, if viewed then gpu.farBlur * (gpu.scenePass.fullHeight as Double) * h / windowH else 0.0)
+    azPokeF32(uniforms, 200, 0.0)
+    azPokeF32(uniforms, 204, 0.0)
     gfxSetRenderPipelineState(resolve, gpu.resolvePipeline)
-    gfxSetVertexBytes(resolve, uniforms, 192, 0)
-    gfxSetFragmentBytes(resolve, uniforms, 192, 0)
+    gfxSetVertexBytes(resolve, uniforms, 208, 0)
+    gfxSetFragmentBytes(resolve, uniforms, 208, 0)
     gfxSetFragmentTexture(resolve, gpu.scenePass.color, 0)
     gfxSetFragmentTexture(resolve, gpu.scenePass.depth, 1)
     gfxSetFragmentTexture(resolve, read, 2)

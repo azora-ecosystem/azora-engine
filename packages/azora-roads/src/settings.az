@@ -84,11 +84,13 @@ pack NodeSettings derives Clone {
     var opening: Double = 0.0
     /** Whether the median goes on through the node, so that nobody crosses it there. */
     var closed: Bool = false
+    /** Whether nothing is painted where the streets meet: no crossing, no line to wait at, and none that goes on. */
+    var bare: Bool = false
 }
 
 impl NodeSettings {
     prop &.plain: Bool = self.corners.size + self.arms.size + self.links.size == 0 && self.opening <= 0.0 &&
-        !self.closed
+        !self.closed && !self.bare
 }
 
 /** What a street is called at a node: a street may begin and end at the same one. */
@@ -165,6 +167,7 @@ func settingsText(settings: NodeSettings&): String {
     addRow(fields, "links", take links)
     addReal(fields, "opening", settings.opening, 0.0)
     if settings.closed then fields.add(SerialField("closed", SerialValue.Bool(true)))
+    if settings.bare then fields.add(SerialField("bare", SerialValue.Bool(true)))
     return encodeSerialValue(SerialValue.Object(take fields), serializerOptions()) catch ""
 }
 
@@ -178,7 +181,7 @@ func wholeIn(value: SerialValue&, name: String, fallback: Int): Int ?! Serializa
 
 func readSettings(value: SerialValue&): NodeSettings ?! SerializationError {
     var settings: NodeSettings = .(opening: clamp(try realIn(value, "opening", 0.0), 0.0, 60.0),
-        closed: try boolIn(value, "closed", false))
+        closed: try boolIn(value, "closed", false), bare: try boolIn(value, "bare", false))
     if hasField(value, "corners") then when try serialField(value, "corners") {
         .Array(items) { for i in 0..<items.size then settings.corners.add(CornerSetting(
             try textIn(items[i], "from", ""), try textIn(items[i], "to", ""),
@@ -283,6 +286,7 @@ func joinedWants(first: NodeWants&, second: NodeWants&): NodeWants {
     for link in more.links then all.links.add(link.clone())
     if all.opening <= 0.0 then all.opening = more.opening
     all.closed = all.closed || more.closed
+    all.bare = all.bare || more.bare
     made.settings = settingsText(all)
     return take made
 }
@@ -327,7 +331,8 @@ func renamedIn(settings: NodeSettings&, was: String, now: String): NodeSettings 
 
 /** [settings] without what is set for [name]: that street is left to the solver again. */
 func withoutArm(settings: NodeSettings&, name: String): NodeSettings {
-    var made: NodeSettings = .(opening: settings.opening, closed: settings.closed)
+    var made: NodeSettings = .(opening: settings.opening, closed: settings.closed,
+        bare: settings.bare)
     for corner in settings.corners
         then if corner.from != name && corner.to != name then made.corners.add(corner.clone())
     for arm in settings.arms then if arm.arm != name then made.arms.add(arm.clone())
@@ -432,7 +437,7 @@ test scope {
     func testSettings(): NodeSettings = .(
         [CornerSetting("a/end", "b/start", 12.5), CornerSetting("b/start", "c/start", -1.0, 4.5)],
         [ArmSetting("a/end", 1, length: 40.0), ArmSetting("c/start", builtOut: true)],
-        [LaneLink("a/end", 0, "b/start", 1), LaneLink("c/start", -1, "a/end", -1, false)], 14.0, true)
+        [LaneLink("a/end", 0, "b/start", 1), LaneLink("c/start", -1, "a/end", -1, false)], 14.0, true, true)
 }
 
 test "what is set is read as it was written, and says nothing of the rest" {
@@ -443,6 +448,7 @@ test "what is set is read as it was written, and says nothing of the rest" {
     assert read.corners[0].radius == 12.5 && read.corners[1].radius == -1.0 && read.corners[1].slip == 4.5 panic text
     assert read.arms[0].waiting == 1 && read.arms[0].turning == -1 && read.arms[1].builtOut panic text
     assert read.links[0].toLane == 1 && !read.links[1].allowed && read.opening == 14.0 && read.closed panic text
+    assert read.bare && withoutArm(read, "a/end").bare panic "nothing is painted there"
     assert settingsText(NodeSettings()) == "" && settingsFrom("").plain panic "nothing is nothing"
     assert settingsFrom("{ what").plain && settingsFrom("[1, 2]").plain panic "and so is what cannot be read"
 }

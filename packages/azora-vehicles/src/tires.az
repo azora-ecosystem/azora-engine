@@ -27,6 +27,8 @@
  * mendTires(world, car)           // as good as new
  * ```
  *
+ * What the weather does to the ground is the same for all of them: [WeatherGrip].
+ *
  * @since 0.1.0
  */
 module engine.vehicles.tires
@@ -38,6 +40,8 @@ import engine.core
 import engine.ecs
 import engine.math
 
+/** The slip at which a tyre pushes hardest, to the side in radians. */
+inline fin tirePeakSlip: Double = 0.144
 /** How much of its grip a tyre without air has left. */
 inline fin flatGrip: Double = 0.5
 /** What a tyre without air adds to the drag of a rolling one, as a share of the weight on it. */
@@ -53,6 +57,15 @@ pack TireAir derives Clone {
     var air: Array<Double> = []
     /** How much of it each loses in a second. */
     var leaks: Array<Double> = []
+}
+
+/**
+ * How well tyres hold the ground as the weather has left it: a resource, 1 for dry, about 0.75 for wet asphalt and 0.3
+ * for snow. Whoever makes the weather writes it; without it the ground is dry.
+ */
+@Experimental(since: "0.1")
+pack WeatherGrip derives Clone {
+    var share: Double = 1.0
 }
 
 /** A tyre of [vehicle] was opened; an event of the world. */
@@ -85,6 +98,18 @@ func dragWith(air: Double): Double = flatDrag * (1.0 - air)
 
 /** How high a wheel stands with so much [air] left, as a part of its radius. */
 func heightWith(air: Double): Double = 1.0 - flatSink * (1.0 - air)
+
+/**
+ * How much a tyre scrapes over the ground, from 0 to 1: what it smokes, squeals and leaves rubber by. [slip] is its slip,
+ * [slide] how fast it is dragged there in m/s, and [load] what is on it, as a part of what stands on it at rest. One
+ * that holds as hard as it can does not scrape yet.
+ */
+func tireScrape(slip: Double, slide: Double, load: Double): Double =
+    clamp((slip / tirePeakSlip - 1.0) / 1.6, 0.0, 1.0) * clamp((slide - 1.5) / 7.0, 0.0, 1.0) * clamp(load, 0.0, 1.4) / 1.4
+
+/** What the weather leaves of the grip of every tyre in [world]. */
+func weatherGrip(world: World&): Double =
+    if hasResource<WeatherGrip>(world) then clamp(borrowResource<WeatherGrip>(world).share, 0.02, 2.0) else 1.0
 
 /** The air of [vehicle], for whoever steps it. */
 func tireAirOf(world: World!, vehicle: Entity): TireAir =

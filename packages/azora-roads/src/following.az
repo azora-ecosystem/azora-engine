@@ -1,0 +1,68 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0.
+ */
+
+/**
+ * Streets on a land that somebody shapes.
+ *
+ * A brush says that it begins with [beginShaping], where it is about to change the land with [shapeAround], and that it
+ * is done with [endShaping]. In between the streets are brought up to date as ever, by [planRoads], as often as
+ * somebody wants to see them. What it answers with at the end is what became of them: whoever takes the stroke back
+ * brings that back as well, with [putRoads].
+ */
+module engine.roads.following
+
+import std.math
+import std.traits::{Copy, Clone}
+import engine.core
+import engine.ecs
+import engine.math
+import engine.scene
+import engine.scene.cells
+import engine.scene.ground
+import engine.scene.landnews
+import engine.scene.transforms
+import engine.roads.curve
+import engine.roads.edit
+import engine.roads.journal
+import engine.roads.marks
+import engine.roads.network
+import engine.roads.sides
+
+/** From now on all that becomes of the streets of [world] is a part of what [endShaping] answers with. */
+func beginShaping(world: World!) {
+    planRoads(world)
+    openJournal(world)
+}
+
+/**
+ * Somebody is about to change the land within [radius] metres of ([x], [z]). Whatever streets are there have to be,
+ * with their squares, before it is another land: how high it was is what says whether one of before went with it.
+ */
+func shapeAround(world: World!, x: Double, z: Double, radius: Double) {
+    if !roadsInCells(world) || !hasResource<RoadJournal>(world) then return
+    fin grid = borrowResource<CellGrid>(world).clone()
+    var places = borrowResource<RoadJournal>(world).opened.clone()
+    fin known = places.size
+    fin wide = radius + besideStreet + farBeside
+    addAlong(places, grid, straightCurve(.(x, z), .(x, z)), wide)
+    if places.size == known then return
+    holdCells(world, shapingName, places)
+    editResource<RoadJournal>(world).opened = places.clone()
+    planRoads(world)
+}
+
+/** Who has the squares there under which the land is shaped. */
+inline fin shapingName: String = "road-shaping"
+
+/** What became of the streets of [world] since [beginShaping]: nothing in it if they are as they were. */
+func endShaping(world: World!): RoadEdit {
+    fin opened = planAll(world)
+    fin shaped = hasResource<RoadJournal>(world) && borrowResource<RoadJournal>(world).opened.size > 0
+    fin edit = editSince(world, closeJournal(world))
+    if opened.size > 0 then leaveCells(world, heightsName)
+    if shaped then leaveCells(world, shapingName)
+    return edit.clone()
+}

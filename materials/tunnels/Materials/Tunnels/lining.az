@@ -1,0 +1,53 @@
+@Execution("GPU")
+module project.materials.tunnels.lining
+
+import engine.shaders.sceneUniforms
+import engine.material.surface
+
+// Tunnel lining
+// @Material {"albedo":[0.4,0.39,0.36],"textures":["Textures/Tunnels/lining/surface.aztexture"]}
+
+// A tunnel's own metres: x across, y up from its road, z along it from its mouth. The colour's first two parts are where
+// along it the open air is.
+
+@Vertex
+func materialVertex(id: @VertexIndex UInt, vertices: @ReadOnlyStorage(0) Float, u: @Uniform(1) U3): MaterialVertex =
+    materialMesh(id, vertices, u)
+
+/** 1 in a groove of [half] metres either way at every [every] metres of [along]; paler where it is finer than a pixel. */
+func groove(along: Float, every: Float, half: Float): Float {
+    fin off = abs(fract(along / every + 0.5) - 0.5) * every
+    fin pixel = max(fwidth(along), 0.0001)
+    return (1.0 - smoothstep(half, half + pixel * 1.5, off)) * saturate(2.0 * half / pixel + 0.1)
+}
+
+@Fragment
+func materialFragment(
+    input: MaterialVertex
+    u: @Uniform(1) U3
+    photons: @ReadOnlyStorage(2) Float
+    baked: @ReadOnlyStorage(3) Float
+    detailLight: @Constant(4) Float4
+    spots: @Constant(5) Float4
+    env: @Constant(6) Float4
+    detail: @Texture(30) DepthTexture2D
+    clouds: @Texture(31) Texture2D
+    base0: @Texture(0) Texture2D
+    normal0: @Texture(1) Texture2D
+    surfaceMap0: @Texture(2) Texture2D
+): Float4 {
+    var context = materialContext(input, u, photons, baked, detailLight, env, detail, clouds)
+    fin p = input.local
+    // Daylight falls in at the mouths, and dies away.
+    fin inside = max(min(p.z - u.color.x, u.color.y - p.z), 0.0)
+    context.ambient *= 0.16 + 0.84 * exp(-inside / 9.0)
+    context.wet *= exp(-inside / 4.0)
+    // The concrete is cast in rings of six metres: a groove where one ends, dust on either side of it.
+    fin ring = groove(p.z, 6.0, 0.03)
+    fin dust = 1.0 - smoothstep(0.0, 0.5, abs(fract(p.z / 6.0 + 0.5) - 0.5) * 6.0)
+    // Broad stains, so that the same picture is not seen again and again.
+    fin stain = noiseMask(p * Float3(0.23, 0.31, 0.11)) * 0.6 + noiseMask(p * Float3(0.7, 0.9, 0.37)) * 0.4
+    fin tint = Float3(0.9 + 0.3 * stain) * (1.0 - 0.18 * dust) * (1.0 - 0.75 * ring)
+    fin surface = alongSlab(context, u, p, base0, normal0, surfaceMap0, Float2(6.0, 6.0), 1.0, tint)
+    return materialColor(surface, input, context, u, spots)
+}

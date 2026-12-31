@@ -1,0 +1,76 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0.
+ */
+
+/**
+ * Making the triangles of a land beside the game: nodes whose surface is another one are worked out on threads of
+ * their own, and whoever draws the land takes them over when they are done.
+ */
+module engine.landscape.meshing
+
+import std.parallelism.sync
+import std.traits::Clone
+import engine.landscape.field
+import engine.landscape.surface
+
+/** The nodes that a column of a level misses, from the lowest up. */
+pack MeshOrder derives Clone {
+    var level: Int
+    var a: Int
+    var c: Int
+    /** What the column is made of: its rows, and the [nodePrint] of each. */
+    var rows: Array<Int> = []
+    var prints: Array<Long> = []
+    /** The places in [rows] of those that are to be made. */
+    var missing: Array<Int> = []
+}
+
+/** Columns to make the triangles of. A thread has its address, so it stays where it is until it is [ready]. */
+pack MeshJob {
+    var orders: Array<MeshOrder> = []
+    /** The levels of the land. Their regions are held, so whoever changes the land meanwhile changes copies. */
+    var levels: Array<Field> = []
+    /** What came out: one node after the other, in the order of [orders] and their [MeshOrder.missing]. */
+    var made: Array<SurfaceMesh> = []
+    /** Becomes 1 once whoever makes them has let go of this. */
+    var done: Int^
+}
+
+impl MeshJob {
+    dtor .() { purge self.done }
+
+    prop &.ready: Bool = atomicLoadWord(self.done) != 0
+
+    func !.run() {
+        fin room: NodeRoom = .()
+        for order in self.orders then for i in order.missing
+            then self.made.add(meshNode(self.levels[order.level], order.a, order.rows[i], order.c, room))
+        atomicAddWord(self.done, 1)
+    }
+}
+
+test "what is made beside the game is what is made at once" {
+    var field = startingField(96, 48, 96, 1.0, bottom: false)
+    var order: MeshOrder = .(0, 1, 1)
+    for b: Int in 0..<nodeCount(field.cellsY) {
+        order.rows.add(b)
+        order.prints.add(nodePrint(field, 1, b, 1))
+        order.missing.add(b)
+    }
+    var job: MeshJob = .(done: alloc^ 0)
+    job.orders.add(take order)
+    job.levels.add(field.clone())
+    job.run()
+    fin room: NodeRoom = .()
+    assert job.ready && job.made.size == nodeCount(field.cellsY) panic "${job.made.size} nodes"
+    var triangles = 0
+    for b: Int in 0..<job.made.size {
+        fin mesh = meshNode(field, 1, b, 1, room)
+        assert mesh.indexCount() == job.made[b].indexCount() && mesh.vertexCount() == job.made[b].vertexCount() panic
+            "node ${b} is another"
+        triangles += mesh.indexCount() / 3
+    }
+    assert triangles > 0 panic "there is a surface"
+}

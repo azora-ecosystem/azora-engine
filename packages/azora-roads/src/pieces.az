@@ -1,0 +1,200 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * What the pavement of streets is built from, and what becomes of it: a [PavedPiece] with its stations, and a
+ * [BuiltTile] with its triangles. `engine.roads.surface` makes the one of the other.
+ */
+module engine.roads.pieces
+
+import std.math
+import std.traits::{Copy, Clone}
+import engine.decals.laid
+import engine.gpu.draw
+import engine.io
+import engine.math
+import engine.scene.ground
+import engine.roads.junction
+import engine.roads.limits
+import engine.roads.section
+import engine.roads.sidewalls
+import engine.roads.solve
+import engine.roads.types
+
+/** A cut across a road: where its middle is, and what is to the right of it. */
+pack RoadStation derives (Copy, Clone) {
+    var x: Double = 0.0
+    var y: Double = 0.0
+    var z: Double = 0.0
+    var rightX: Double = 1.0
+    var rightZ: Double = 0.0
+    /** Metres from where its piece begins, and which part of the piece that is. */
+    var along: Double = 0.0
+    var part: Double = 0.0
+    /** 1 where all steps of its section are gone. */
+    var sunk: Double = 0.0
+    /** How much higher it is for each metre to its right. */
+    var tilt: Double = 0.0
+    var hold: RoadHold = .Ground
+}
+
+/** What a [PavedPiece] is. */
+enum PieceKind: Int { Street(0) Bend(1) Patch(2) }
+
+/** Something of the pavement that is built in one go. */
+pack PavedPiece derives Clone {
+    /** The print of the key of its street or node. */
+    var id: Long = 0
+    var kind: PieceKind = .Street
+    var section: CrossSection = .()
+    var stations: Array<RoadStation> = []
+    /** How far along each line of its section every station is, station by station: in a bend each has a length. */
+    var lineLengths: Array<Double> = []
+    /** The same for the middle of each strip of its section that has a coat or signs. */
+    var coatLengths: Array<Double> = []
+    /** Whether the pavement ends there, and has to be closed. */
+    var opens: Bool = false
+    var closes: Bool = false
+    /** Whether a bridge that begins or ends with it is closed there, because what comes next stands on the ground. */
+    var deckOpens: Bool = false
+    var deckCloses: Bool = false
+    /** The mouth of a tunnel right before it or behind it: see [GroundWall]. */
+    var before: GroundWall = .()
+    var after: GroundWall = .()
+    /** Of a patch: its middle, and the points around it with the clock, seen from above. */
+    var middle: Vec3 = .(0.0, 0.0, 0.0)
+    var rim: Array<RimPoint> = []
+    var strips: Array<GroundStrip> = []
+    /** Or, where streets meet with corners, all there is to know of that. */
+    var junction: JunctionPlan = .()
+    var surface: RoadSurface = .Asphalt
+    /** Whether it is held up, with the land below left as it is. */
+    var held: Bool = false
+    var banks: BankRule = .()
+    /** The walls beside it, and how far along what they are measured by it begins. */
+    var walls: Array<SideWall> = []
+    var begins: Double = 0.0
+    /** The arrows on its lanes. */
+    var arrows: Array<PieceArrow> = []
+    /** The squares it is in, by [tileKey], each once. */
+    var tiles: Array<Long> = []
+    /** Another value for another piece. */
+    var print: Long = 0
+}
+
+/** An arrow on a lane of a [PavedPiece]. */
+pack PieceArrow derives Clone {
+    /** Where its middle is: how far along the piece, and how far right of the middle of the street. */
+    var along: Double = 0.0
+    var aside: Double = 0.0
+    /** Whether it points against the way of the piece. */
+    var turned: Bool = false
+    /** Its picture, and how worn it is: see [RoadStrip.wear]. */
+    var picture: String = ""
+    var wear: Double = -1.0
+}
+
+/** A point on the rim of a patch. */
+pack RimPoint derives (Copy, Clone) {
+    var x: Double
+    var y: Double
+    var z: Double
+    /** Which way the pavement leans there: its normal, but for the 1 m that goes up. */
+    var leanX: Double = 0.0
+    var leanZ: Double = 0.0
+    /** Whether the land begins between it and the next one, and not a street. */
+    var open: Bool = false
+    /** Of a crossing on a bridge: how high the line is there that its slab hangs from, straight from edge to edge. */
+    var line: Double = 0.0
+}
+
+// ── What is built ───────────────────────────────────────────────────────
+
+/** Triangles to draw of one surface: corners with a place and a normal, as [writeMeshVertex] writes them. */
+pack PavedMesh {
+    var surface: Int = 0
+    var data: Long = 0
+    var room: Int = 0
+    var count: Int = 0
+}
+
+impl PavedMesh {
+    dtor .() { if self.data != 0 then azFree(self.data) }
+}
+
+impl PavedMesh {
+    func !.add(at: Vec3&, n: Vec3&) {
+        if self.count == self.room {
+            fin room = max(self.room * 2, 192)
+            fin data = azAlloc((room as Long) * 24)
+            if self.data != 0 {
+                azCopy(data, self.data, (self.count as Long) * 24)
+                azFree(self.data)
+            }
+            self.data = data
+            self.room = room
+        }
+        writeMeshVertex(self.data, (self.count as Long) * 24, at.x, at.y, at.z, n.x, n.y, n.z)
+        self.count++
+    }
+}
+
+/** All there is in one square. */
+pack BuiltTile {
+    var key: Long = 0
+    var sheet: GroundSheet = .()
+    var meshes: Array<PavedMesh> = []
+    var marks: MarkMesh = .()
+    /** The box around what is drawn. */
+    var low: Vec3 = .(0.0, 0.0, 0.0)
+    var high: Vec3 = .(-1.0, 0.0, 0.0)
+}
+
+// ── The skin of a piece ─────────────────────────────────────────────────
+
+/** The way the middle of [piece] goes at station [k], with its rise. */
+func headingAt(piece: PavedPiece&, k: Int): Vec3 {
+    fin here = piece.stations[k]
+    fin before = piece.stations[max(k - 1, 0)]
+    fin after = piece.stations[min(k + 1, piece.stations.size - 1)]
+    fin long = max(after.along - before.along, 0.001)
+    // Its right turned back a quarter.
+    return .(here.rightZ, (after.y - before.y) / long, -here.rightX)
+}
+
+/** The point of the section at [i] on station [k]. */
+func skinAt(piece: PavedPiece&, k: Int, i: Int): Vec3 {
+    fin here = piece.stations[k]
+    fin aside = piece.section.aside(i, here.part)
+    return .(here.x + here.rightX * aside, here.y + piece.section.height(i, here.part, here.sunk) + here.tilt * aside,
+        here.z + here.rightZ * aside)
+}
+
+/** The way out of the pavement between points [i] and [i] + 1 at station [k]. */
+func skinNormal(piece: PavedPiece&, k: Int, i: Int): Vec3 {
+    fin here = piece.stations[k]
+    fin wide = piece.section.aside(i + 1, here.part) - piece.section.aside(i, here.part)
+    fin rise = piece.section.height(i + 1, here.part, here.sunk) - piece.section.height(i, here.part, here.sunk) +
+        here.tilt * wide
+    if absValue(wide) + absValue(rise) < 0.000001 then return .(0.0, 1.0, 0.0)
+    fin across: Vec3 = .(here.rightX * wide, rise, here.rightZ * wide)
+    fin up = across.cross(headingAt(piece, k))
+    return pavedUnit(up.x, up.y, up.z)
+}
+
+/** The middle of the strip of [coat] at station [k]. */
+func coatMiddle(piece: PavedPiece&, k: Int, coat: SectionCoat&): Vec3 =
+    skinAt(piece, k, coat.from).add(skinAt(piece, k, coat.to)).scale(0.5)

@@ -57,6 +57,8 @@ pack AudioOutput {
     var capture: Long = 0
     var captured: Int = 0
     var capturePath: String = ""
+    /** Whether the loudspeakers are left alone: with AZORA_WINDOW_BEHIND=1, for tests on a desk in use. */
+    var silent: Bool = false
     /** The listener: where it is, which way is forward and right, and how fast it moves. */
     var lx: Double = 0.0
     var ly: Double = 0.0
@@ -80,6 +82,7 @@ func audioOutputOpen(rate: Int = 48000): AudioOutput {
     if output.mix == 0 then return take output
     output.engine = openStream(rate, output.mix)
     if output.engine == 0 then return take output
+    output.silent = envVar("AZORA_WINDOW_BEHIND") == "1"
     output.player = azPeek64(output.mix, 0)
     output.format = azPeek64(output.mix, 8)
     fin path = envVar("AZORA_AUDIO_CAPTURE")
@@ -136,8 +139,6 @@ func AudioOutput!.mixMono(source: Long, frames: Int, gain: Double, pan: Double) 
 func AudioOutput!.endBlock() {
     if self.engine == 0 || self.frames <= 0 then return
     self.limiter.process(self.mix, self.frames, 0.95)
-    queueStream(self.player, self.format, self.mix, self.frames)
-    self.scheduled += self.frames as Long
     if self.capture != 0 {
         var frame = 0
         while frame < self.frames && self.captured < captureSeconds * self.rate {
@@ -148,6 +149,10 @@ func AudioOutput!.endBlock() {
             frame++
         }
     }
+    // Queued although nothing is to be heard: a game goes by how much of it was played.
+    if self.silent then for i in 0..<self.frames * 2 then setSample(self.mix, i, 0.0)
+    queueStream(self.player, self.format, self.mix, self.frames)
+    self.scheduled += self.frames as Long
 }
 
 /** Puts the listener at [position] facing [forward]; its velocity comes from where it was [dt] seconds ago. */

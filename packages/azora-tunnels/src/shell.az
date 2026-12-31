@@ -1,0 +1,125 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0.
+ */
+
+/** What a tunnel is made of: its concrete, the panels on its walls, and the portals around its mouths. */
+module engine.tunnels.shell
+
+import std.math
+import engine.math
+import engine.scene.ground
+import engine.tunnels.bores
+import engine.tunnels.shapes
+
+/** How far the panels stand before the concrete, and where the kerb they stand on ends. */
+inline fin panelStand: Double = 0.07
+inline fin kerbHigh: Double = 0.17
+/** How wide the kerbs are that lead along both walls: over the edge of the road, where the land comes up to the wall. */
+inline fin kerbWide: Double = 0.68
+/** How far a portal stands out of the hill, how thick it is, and how far it goes beside and above the vault. */
+inline fin portalOut: Double = 0.5
+inline fin portalThick: Double = 1.4
+inline fin portalAside: Double = 3.2
+inline fin portalAbove: Double = 1.5
+
+/** The concrete of a part: its vault, the kerbs along its walls, and what stands around its mouths. */
+func buildShell(bore: Bore&, portals: Bool): Array<Double> {
+    var made: Array<Double> = []
+    fin inner = boreSection(bore.tube, tubeLining)
+    // Parts that meet in a bend reach into one another.
+    fin z0 = bore.from - (if bore.opens then portalOut else 0.15)
+    fin z1 = bore.to + (if bore.ends then portalOut else 0.15)
+    for i in 0..<vaultSteps + 2 {
+        fin a = inner.point(i)
+        fin b = inner.point(i + 1)
+        // Walls are flat; over the vault the light goes round.
+        fin na = inner.faces(if i == vaultSteps + 1 then vaultSteps + 2 else i)
+        fin nb = inner.faces(if i == 0 then 0 else i + 1)
+        putCorner(made, a.x, a.y, z0, na.x, na.y, 0.0)
+        putCorner(made, b.x, b.y, z0, nb.x, nb.y, 0.0)
+        putCorner(made, b.x, b.y, z1, nb.x, nb.y, 0.0)
+        putCorner(made, a.x, a.y, z0, na.x, na.y, 0.0)
+        putCorner(made, b.x, b.y, z1, nb.x, nb.y, 0.0)
+        putCorner(made, a.x, a.y, z1, na.x, na.y, 0.0)
+    }
+    for side in bothSides {
+        fin wall = inner.middle + side * inner.half
+        fin edge = wall - side * kerbWide
+        putBox(made, min(wall, edge), -0.3, z0, max(wall, edge), kerbHigh, z1)
+    }
+    if bore.opens then buildMouth(made, bore, inner, z0, -1.0, portals)
+    if bore.ends then buildMouth(made, bore, inner, z1, 1.0, portals)
+    return take made
+}
+
+/** What stands around a mouth at [z], which looks out along z by [way]: a frame, and a front wall behind it. */
+func buildMouth(made: Array<Double>!, bore: Bore&, inner: BoreSection&, z: Double, way: Double, portal: Bool) {
+    fin outer = boreSection(bore.tube, -0.35)
+    fin front = z + way * 0.14
+    fin back = z - way * portalThick
+    for i in 0..<vaultSteps + 2 {
+        fin a = inner.point(i)
+        fin b = inner.point(i + 1)
+        fin c = outer.point(i + 1)
+        fin d = outer.point(i)
+        putFace(made, .(a.x, a.y, front), .(b.x, b.y, front), .(c.x, c.y, front), .(d.x, d.y, front), .(0.0, 0.0, way))
+        // Around the frame, and its thickness at the vault itself.
+        fin n = outer.faces(if i == 0 then 0 else i + 1)
+        fin deep = if portal then z else back
+        putFace(made, .(d.x, d.y, front), .(c.x, c.y, front), .(c.x, c.y, deep), .(d.x, d.y, deep), .(-n.x, -n.y, 0.0))
+        fin m = inner.faces(if i == 0 then 0 else i + 1)
+        putFace(made, .(a.x, a.y, front), .(b.x, b.y, front), .(b.x, b.y, z), .(a.x, a.y, z),
+            .(m.x, m.y, 0.0))
+    }
+    if !portal then return
+    fin crown = inner.over(inner.middle)
+    fin top = crown + portalAbove
+    // Over the vault the wall is as many pieces as that has, from it to the top; before the hill and behind.
+    for i: Int in 1..vaultSteps {
+        fin a = outer.point(i)
+        fin b = outer.point(i + 1)
+        putFace(made, .(a.x, a.y, z), .(b.x, b.y, z), .(b.x, top, z), .(a.x, top, z), .(0.0, 0.0, way))
+        putFace(made, .(a.x, a.y, back), .(b.x, b.y, back), .(b.x, top, back), .(a.x, top, back), .(0.0, 0.0, -way))
+    }
+    fin wide = outer.half + portalAside
+    for side in bothSides {
+        fin x0 = outer.middle + side * outer.half
+        fin x1 = outer.middle + side * wide
+        putBox(made, min(x0, x1), -1.5, min(z, back), max(x0, x1), top, max(z, back))
+    }
+    // A coping that lets the water fall clear of the wall.
+    putBox(made, outer.middle - wide - 0.12, top, min(z + way * 0.12, back), outer.middle + wide + 0.12, top + 0.22,
+        max(z + way * 0.12, back))
+}
+
+/** The panels on both walls of a part, up to [high] metres over the road, with the rail that closes them on top. */
+func buildPanels(bore: Bore&, high: Double): Array<Double> {
+    var made: Array<Double> = []
+    if high <= kerbHigh then return take made
+    fin inner = boreSection(bore.tube, tubeLining)
+    fin z0 = bore.from + (if bore.opens then 0.4 else 0.0)
+    fin z1 = bore.to - (if bore.ends then 0.4 else 0.0)
+    if z1 <= z0 then return take made
+    // Straight up to where the vault begins, then as it bends.
+    var steps: Array<Double> = [kerbHigh]
+    if high > inner.spring && inner.spring > kerbHigh then steps.add(inner.spring)
+    fin bent = if high > inner.spring then 6 else 1
+    fin from = steps[steps.size - 1]
+    for k: Int in 1..bent then steps.add(from + (high - from) * (k as Double) / (bent as Double))
+    for side in bothSides {
+        for k in 0..<steps.size - 1 {
+            fin a = wallAt(inner, steps[k], side)
+            fin b = wallAt(inner, steps[k + 1], side)
+            fin n = madeUnit(.(-side * (steps[k + 1] - steps[k]), side * (b.x - a.x), 0.0))
+            putFace(made, .(a.x, a.y, z0), .(a.x, a.y, z1), .(b.x, b.y, z1), .(b.x, b.y, z0), n)
+        }
+        fin edge = wallAt(inner, high, side)
+        putBox(made, min(edge.x, edge.x + side * 0.12), high, z0, max(edge.x, edge.x + side * 0.12), high + 0.04, z1)
+    }
+    return take made
+}
+
+/** A place on the panels of one side, [y] metres over the road. */
+func wallAt(inner: BoreSection&, y: Double, side: Double): Vec2 = .(inner.middle + side * (inner.reach(y) - panelStand), y)

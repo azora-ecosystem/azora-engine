@@ -15,10 +15,16 @@ import engine.vehicles.bodywork
 import engine.landscape.collision
 exposed import engine.physics.d3.fracture
 import engine.vehicles.contacts
+exposed import engine.vehicles.arcadegrip
+exposed import engine.vehicles.driftcontrols
+exposed import engine.vehicles.drifting
+exposed import engine.vehicles.driftsettings
 exposed import engine.vehicles.handling
 exposed import engine.vehicles.tires
 exposed import engine.vehicles.drivetrain
 exposed import engine.vehicles.enginesound
+exposed import engine.vehicles.motorsound
+import engine.vehicles.tiresound
 exposed import engine.vehicles.boat
 exposed import engine.vehicles.aircraft
 import engine.io
@@ -49,6 +55,9 @@ pack VehicleSetup derives Clone {
     var gripScale: Double = 1.0
     @Range(min: 0.25, max: 2.0, step: 0.05)
     var brakeScale: Double = 1.0
+    /** How much of the engine turns the wheels in front: 0 a car driven at the back, 1 in front; below 0 as it comes. */
+    @Range(min: -1.0, max: 1.0, step: 0.05)
+    var frontDrive: Double = -1.0
     /** Chassis tune relative to the selected preset. The spring's static sag
      * is preserved when only the mass changes. */
     @Range(min: 0.6, max: 1.6, step: 0.05)
@@ -174,6 +183,12 @@ pack WheelState derives Clone {
     /** Longitudinal slip ratio, and the larger of it and the slip angle for skid effects. */
     var ratio: Double = 0.0
     var slip: Double = 0.0
+    /** How fast its tyre is dragged over the ground, in m/s, and how much it scrapes there: see `tireScrape`. */
+    var slide: Double = 0.0
+    var scrape: Double = 0.0
+    /** Where it stands on the ground, and whether that is paved. */
+    var at: Vec3 = .(0.0,0.0,0.0)
+    var paved: Bool = false
 }
 
 @Component
@@ -198,6 +213,8 @@ pack Vehicle derives Clone {
     /** The motorcycle's steering head among [parts], -1 for none. */
     var head: Int = -1
     var grounded: Int = 0
+    /** How well its tyres hold the ground they are on: the sideways or lengthwise force a newton on them makes. */
+    var grip: Double = 1.0
     var pedal: Double = 0.0
     var rearSlip: Double = 0.0
     var upsideDown: Double = 0.0
@@ -248,13 +265,13 @@ pack Headlights {
  */
 @Component
 pack VehicleSound {
-    var voice: EngineVoice = .()
+    var voice: MotorVoice = .()
     var horn: HornVoice = .()
     var hornHeld: Bool = false
     var buffer: Long = 0
     var fade: Double = 0.0
     /** The engine being replaced, its last speed, and how much of it is still heard (1 to 0). */
-    var outgoing: EngineVoice = .()
+    var outgoing: MotorVoice = .()
     var outgoingRpm: Double = 0.0
     var handover: Double = 0.0
     /** Where [outgoing] renders before it is mixed in. */
@@ -264,6 +281,7 @@ pack VehicleSound {
     var windFilter: Biquad = .()
     var air: OnePole = .()
     var whine: Double = 0.0
+    var squeal: SquealVoice = .()
 }
 
 /** How long one engine takes to hand over to the next when the vehicle changes kind. */
@@ -271,27 +289,31 @@ inline fin handoverSeconds: Double = 0.25
 
 impl VehicleSound {
     dtor .() {
-        self.voice.release()
-        self.outgoing.release()
         if self.buffer != 0 then azFree(self.buffer)
         if self.scratch != 0 then azFree(self.scratch)
     }
 
-    /** Starts the [motorcycle]'s (or the car's) engine; the one running at [rpm] fades out under it. */
-    func !.handOver(motorcycle: Bool, rpm: Double) {
-        self.outgoing.release()
+    /** Starts the engine that [note] tells of; the one running at [rpm] fades out under it. */
+    func !.handOver(note: EngineNote&, motorcycle: Bool, rpm: Double) {
         self.outgoing = take self.voice
         self.outgoingRpm = rpm
         self.handover = 1.0
-        self.voice = engineVoice(motorcycle, 48000.0)
+        self.voice = motorVoice(note, motorcycle, 48000.0)
         self.horn = hornVoice(motorcycle, 48000.0)
         if self.scratch == 0 then self.scratch = sampleBuffer(audioCapacity)
     }
 }
 
-/** A vehicle's sound at 48 kHz. */
-func vehicleSound(motorcycle: Bool): VehicleSound {
-    var sound = VehicleSound(voice: engineVoice(motorcycle, 48000.0), horn: hornVoice(motorcycle, 48000.0),
+/** What engine [vehicle] has for the ear: as its [EngineNote] says, or an ordinary one. */
+@Experimental(since: "0.1")
+func engineNoteOf(world: World!, vehicle: Entity, motorcycle: Bool): EngineNote {
+    if world.has<EngineNote>(vehicle) then return world.get<EngineNote>(vehicle).clone()
+    return ordinaryNote(motorcycle, world.has<VehicleSetup>(vehicle) && world.get<VehicleSetup>(vehicle).sport)
+}
+
+/** The sound at 48 kHz of a vehicle with the engine of [note]; two of them with the same [seed] sound alike. */
+func vehicleSound(note: EngineNote&, motorcycle: Bool, seed: Long = 7): VehicleSound {
+    var sound = VehicleSound(voice: motorVoice(note, motorcycle, 48000.0, seed), horn: hornVoice(motorcycle, 48000.0),
         buffer: sampleBuffer(audioCapacity), road: pinkNoise(if motorcycle then 61 else 59))
     sound.windFilter.bandpass(1300.0, 0.6, 48000.0)
     sound.air.tune(20000.0, 48000.0)
@@ -402,6 +424,11 @@ func pushBody(motion: BodyMotion!, q: Quat&, config: VehicleSpec&, r: Vec3&, imp
     motion.angular = motion.angular.add(inverseInertia(q,config,r.cross(impulse)))
 }
 
+/** Twists the body by the angular [impulse], in N m s, about the world's axes. */
+func twistBody(motion: BodyMotion!, q: Quat&, config: VehicleSpec&, impulse: Vec3&) {
+    motion.angular = motion.angular.add(inverseInertia(q,config,impulse))
+}
+
 // ── Tyres ───────────────────────────────────────────────────────────────
 
 /**
@@ -419,8 +446,8 @@ func tireLongitudinal(slip: Double): Double = sin(1.65*atan(16.0*slip-0.3*(16.0*
  */
 func tireLateral(angle: Double): Double = sin(1.35*atan(18.0*angle-0.2*(18.0*angle-atan(18.0*angle))))
 
-/** The slip angle (radians) at which [tireLateral] grips hardest. */
-inline fin tirePeakSlip: Double = 0.144
+/** What a tyre that is dragged along without rolling has left of its grip. */
+inline fin lockedGrip: Double = 0.85
 
 
 /**
@@ -671,6 +698,7 @@ func configuredVehicle(world: World!, entity: Entity, kind: VehicleKind): Vehicl
         }
     }
     if kind == .Car {
+        if setup.frontDrive >= 0.0 then tuning.frontDrive = realMinOf(setup.frontDrive,1.0)
         fin mass = vehicleClamp(setup.massScale,0.6,1.6)
         fin stiffness = vehicleClamp(setup.springScale,0.7,1.6)
         fin dampers = mass*sqrt(stiffness)*vehicleClamp(setup.dampingScale,0.5,1.6)
@@ -720,6 +748,10 @@ func configuredVehicle(world: World!, entity: Entity, kind: VehicleKind): Vehicl
     tuning.inertia.x *= length*length
     tuning.inertia.y *= length*length
     tuning.tireGrip *= vehicleClamp(setup.gripScale,0.25,2.0)
+    // Everybody who asks how well the car holds, as a driver before a bend, hears of the help it has.
+    if kind == .Car && storageHas<ArcadeGrip>(ensureStorage(world),entity) {
+        tuning.tireGrip *= vehicleClamp(storageGet<ArcadeGrip>(ensureStorage(world),entity).grip,1.0,2.5)
+    }
     tuning.brakeFront *= brakes
     tuning.brakeRear *= brakes
     return take tuning
@@ -767,10 +799,11 @@ func setVehicleKind(world: World!, entity: Entity, kind: VehicleKind) {
     var lights: Headlights = .(on: headlightsOn(world,entity))
     addVehicleVisuals(world,entity,vehicle,config,lights)
     storageInsert<Headlights>(ensureStorage(world),entity,take lights)
+    fin note = engineNoteOf(world,entity,vehicle.motorcycle)
     let sounds = ensureStorage<VehicleSound>(world)
     fin heard = storageIndexOf<VehicleSound>(sounds,entity)
-    if heard < 0 then storageInsert<VehicleSound>(sounds,entity,vehicleSound(vehicle.motorcycle))
-    else sounds.values[heard].handOver(vehicle.motorcycle,previousRpm)
+    if heard < 0 then storageInsert<VehicleSound>(sounds,entity,vehicleSound(note,vehicle.motorcycle,entity.id as Long))
+    else sounds.values[heard].handOver(note,vehicle.motorcycle,previousRpm)
     fin body = storageGet<Transform3D>(ensureStorage(world),entity)
     fin lift = rideHeight(config)-rideHeight(previous)+0.05
     fin position = body.position.add(.(0.0,lift,0.0))
@@ -817,6 +850,14 @@ func makeVehicle(world: World!, entity: Entity, start: Entity, ground: Array<Col
     if storageHas<VehicleHandling>(ensureStorage(world),start) {
         fin aids = storageGet<VehicleHandling>(ensureStorage(world),start).clone()
         storageInsert<VehicleHandling>(ensureStorage(world),entity,take aids)
+    }
+    if storageHas<ArcadeGrip>(ensureStorage(world),start) {
+        fin grip = storageGet<ArcadeGrip>(ensureStorage(world),start).clone()
+        storageInsert<ArcadeGrip>(ensureStorage(world),entity,take grip)
+    }
+    if storageHas<DriftSettings>(ensureStorage(world),start) {
+        fin drifts = storageGet<DriftSettings>(ensureStorage(world),start).clone()
+        storageInsert<DriftSettings>(ensureStorage(world),entity,take drifts)
     }
     setVehicleKind(world,entity,kind)
 }
@@ -972,6 +1013,37 @@ func simulateVehicle(world: World!, entity: Entity, ground: Array<CollisionSurfa
     }
 }
 
+/** How a car with [DriftSettings] moves at the start of a step, and what its player asks. */
+func driftStepOf(vehicle: Vehicle&, config: VehicleSpec&, raw: DriveInput&, motion: BodyMotion&, forward: Vec3&, right: Vec3&,
+                 up: Vec3&, asked: Double, dt: Double): DriftStep {
+    var now: DriftStep = .(vehicleClamp(raw.steer,-1.0,1.0),vehicleClamp(raw.throttle,0.0,1.0)
+        vehicleClamp(realMaxOf(raw.footBrake,-raw.throttle),0.0,1.0),raw.brake)
+    now.ahead = motion.velocity.dot(forward)
+    now.aside = motion.velocity.dot(right)
+    now.turning = -motion.angular.dot(up)
+    now.grounded = vehicle.grounded
+    now.wheels = config.wheelCount
+    now.up = up.y
+    now.mass = config.mass
+    now.inertia = config.inertia.y
+    now.front = -config.frontAxle
+    now.rear = config.rearAxle
+    // Loads and grip are those of the last step: nothing has touched the ground yet in this one.
+    var front: Double = 0.0
+    var rear: Double = 0.0
+    for i in 0..<config.wheelCount
+        then if frontWheel(config,i) then front += vehicle.wheels[i].load else rear += vehicle.wheels[i].load
+    now.frontLoad = front
+    now.rearLoad = rear
+    now.grip = vehicle.grip
+    now.frontDrive = config.frontDrive
+    now.mostSteer = config.maxSteer
+    now.asked = asked
+    now.peak = tirePeakSlip
+    now.seconds = dt
+    return now
+}
+
 func integrateVehicleStep(world: World!, entity: Entity, ground: Array<CollisionSurface>&, raw: DriveInput&,
                          settings: VehicleHandling&, gravity: Gravity3D&, dt: Double, first: Bool) {
     var vehicle = storageGet<Vehicle>(ensureStorage(world),entity).clone()
@@ -1000,9 +1072,24 @@ func integrateVehicleStep(world: World!, entity: Entity, ground: Array<Collision
     vehicle.pedal = pedalPosition(settings,vehicle.pedal,raw.throttle,forwardSpeed,dt)
     fin demand = cornerThrottle(settings,vehicle.pedal,steerTarget,forwardSpeed)
     fin input = DriveInput(if raw.footBrake > 0.0 then 0.0 else demand,steerTarget,raw.brake,raw.footBrake)
-    fin steerStep = config.steerRate*dt*(if steerTarget*vehicle.steer < 0.0 || absReal(steerTarget) < 0.01 then 1.6 else 1.0)
+    // How the car holds the road of a game, and how it drifts there; without either it is stepped as if there were none.
+    fin arcade = config.wheelCount >= 4 && storageHas<ArcadeGrip>(ensureStorage(world),entity)
+    fin held = storageGetOrDefault<ArcadeGrip>(ensureStorage(world),entity,.())
+    fin drifts = config.wheelCount >= 4 && storageHas<DriftSettings>(ensureStorage(world),entity)
+    fin helped = arcade || drifts
+    fin steerRate = if arcade then 1.0/realMaxOf(held.wheelTime,0.02) else config.steerRate
+    fin steerStep = steerRate*dt*(if steerTarget*vehicle.steer < 0.0 || absReal(steerTarget) < 0.01 then 1.6 else 1.0)
     vehicle.steer += vehicleClamp(steerTarget-vehicle.steer,-steerStep,steerStep)
-    fin steerAngle = vehicle.steer*steeringLimit(config,forwardSpeed)
+    var steerAngle = vehicle.steer*steeringLimit(config,forwardSpeed)
+    var drift: ArcadeDriftController = .()
+    var orders: DriftOrders = .(frontDrive: config.frontDrive)
+    if drifts {
+        fin settings = storageGet<DriftSettings>(ensureStorage(world),entity).clone()
+        drift = storageGetOrDefault<ArcadeDriftController>(ensureStorage(world),entity,.())
+        drift.feel(motion.velocity.x,motion.velocity.z)
+        orders = drift.step(settings,driftStepOf(vehicle,config,raw,motion,forward,right,axisUp,steerAngle,dt))
+        steerAngle = orders.steer
+    }
     var drive: Double = 0.0
     var brake: Double = 0.0
     // The pedal against the gear's direction brakes all the way to a stop
@@ -1015,7 +1102,7 @@ func integrateVehicleStep(world: World!, entity: Entity, ground: Array<Collision
         if !reversing || forwardSpeed > 0.5 then brake = -input.throttle else drive = input.throttle
     }
     if drive < 0.0 && forwardSpeed < -config.reverseSpeed then drive = 0.0
-    brake = realMaxOf(brake,vehicleClamp(input.footBrake,0.0,1.0))
+    brake = realMaxOf(brake,vehicleClamp(input.footBrake,0.0,1.0))*orders.brakes
     // Standing still with no throttle holds the car on its brakes.
     fin holding = input.throttle == 0.0 && absReal(forwardSpeed) < 0.35
     if holding then brake = 1.0
@@ -1024,6 +1111,7 @@ func integrateVehicleStep(world: World!, entity: Entity, ground: Array<Collision
     fin setup = storageGetOrDefault<VehicleSetup>(ensureStorage(world),entity,.())
     fin flat = ground.size == 0 && setup.flatGround
     fin tires = tireAirOf(world,entity)
+    fin weather = weatherGrip(world)
     var contacts: Array<WheelContact> = []
     var i = 0
     vehicle.grounded = 0
@@ -1065,6 +1153,8 @@ func integrateVehicleStep(world: World!, entity: Entity, ground: Array<Collision
         fin length = if hit.hit then hit.t else config.restLength
         vehicle.wheels[i].contact = hit.hit
         vehicle.wheels[i].length = length
+        vehicle.wheels[i].paved = hit.paved || flat
+        if hit.hit then vehicle.wheels[i].at = .(hit.px,hit.py,hit.pz)
         if hit.hit then vehicle.grounded += 1
         contacts.add(WheelContact(hit.clone(),mount.clone(),mount.add(down.scale(length)),heading.clone(),0.0))
         i++
@@ -1109,7 +1199,7 @@ func integrateVehicleStep(world: World!, entity: Entity, ground: Array<Collision
 
     // A handbrake sets the rear contact patches sliding. Only relax yaw
     // control while the driver asks for a drift. Re-engage through the tyres.
-    fin slipDemand = if config.lean || !input.brake then 0.0 else
+    fin slipDemand = if config.lean || !input.brake || helped then 0.0 else
         vehicleClamp(settings.handbrakeSlip,0.0,0.85)*realClamp01((absReal(forwardSpeed)-3.0)/7.0)
     fin slipStep = dt/(if slipDemand > vehicle.rearSlip then 0.12 else vehicleClamp(settings.gripRecovery,0.1,1.0))
     vehicle.rearSlip += vehicleClamp(slipDemand-vehicle.rearSlip,-slipStep,slipStep)
@@ -1119,7 +1209,8 @@ func integrateVehicleStep(world: World!, entity: Entity, ground: Array<Collision
     // a keyboard do not swing the tail round.
     var stabilityWheel = -1
     var stabilityTorque: Double = 0.0
-    if config.wheelCount == 4 && forwardSpeed > 4.0 && vehicle.grounded >= 3 {
+    fin sliding = orders.loose || (helped && absReal(motion.velocity.dot(right)) > absReal(forwardSpeed)*0.12)
+    if config.wheelCount == 4 && forwardSpeed > 4.0 && vehicle.grounded >= 3 && !sliding {
         fin yawRate = motion.angular.dot(axisUp)
         fin reach = 0.9*9.81*config.tireGrip/forwardSpeed
         fin yawLimit = reach*(1.0+vehicle.rearSlip*0.6)
@@ -1133,11 +1224,14 @@ func integrateVehicleStep(world: World!, entity: Entity, ground: Array<Collision
     }
 
     // ── Drivetrain ──
+    fin frontDrive = orders.frontDrive
     var drivenSpin: Double = 0.0
     var drivenCount: Double = 0.0
+    var gripped: Double = 0.0
     i = 0
     while i < config.wheelCount {
-        fin share = if frontWheel(config,i) then config.frontDrive else 1.0-config.frontDrive
+        if contacts[i].hit.hit then gripped += contacts[i].hit.grip*weather*gripWith(tires.left(i))
+        fin share = if frontWheel(config,i) then frontDrive else 1.0-frontDrive
         if share > 0.0 {
             drivenSpin += absReal(vehicle.wheels[i].omega)
             drivenCount += 1.0
@@ -1145,12 +1239,15 @@ func integrateVehicleStep(world: World!, entity: Entity, ground: Array<Collision
         i++
     }
     fin wheelSpeed = if drivenCount > 0.0 then drivenSpin/drivenCount else 0.0
+    if vehicle.grounded > 0 then vehicle.grip = config.tireGrip*gripped/(vehicle.grounded as Double)
 
     // ── Engine and gearbox ──
     fin train = drivetrainSpec(vehicle.motorcycle,config.sport)
     vehicle.gearAge += dt
     vehicle.shifting = realMaxOf(vehicle.shifting-dt,0.0)
-    fin wanted = nextGear(train,vehicle.gear,vehicle.rpm,input.throttle,forwardSpeed,vehicle.gearAge)
+    // Whoever pulls the handbrake to slide has a foot on the clutch, and stays in gear.
+    fin wanted = if input.brake && orders.loose then vehicle.gear else
+        nextGear(train,vehicle.gear,vehicle.rpm,input.throttle,forwardSpeed,vehicle.gearAge)
     if wanted != vehicle.gear {
         vehicle.shifting = train.shiftTime
         vehicle.gear = wanted
@@ -1196,12 +1293,18 @@ func integrateVehicleStep(world: World!, entity: Entity, ground: Array<Collision
     }
 
     // ── Tyres, one wheel at a time so each sees the others' pushes ──
+    fin upright = if arcade then vehicleClamp(held.upright,0.0,0.9) else 0.0
+    fin steady = if arcade then held.steady else 1.0
     vehicle.steps++
+    fin before = motion.velocity.clone()
+    fin turned = -motion.angular.dot(axisUp)
+    fin fast = realMaxOf(before.length,1.0)
+    var scrub: Double = 0.0
     var order = 0
     while order < config.wheelCount {
         i = if vehicle.steps % 2 == 0 then order else config.wheelCount-1-order
         fin front = frontWheel(config,i)
-        fin axleShare = if front then config.frontDrive else 1.0-config.frontDrive
+        fin axleShare = if front then frontDrive else 1.0-frontDrive
         fin perAxle = (if front then frontCount(config) else config.wheelCount-frontCount(config)) as Double
         fin driveTorque = totalTorque*axleShare/perAxle
         fin handbraked = input.brake && !front
@@ -1218,14 +1321,18 @@ func integrateVehicleStep(world: World!, entity: Entity, ground: Array<Collision
         fin load = vehicle.wheels[i].load
         var ratio: Double = 0.0
         var skid: Double = 0.0
+        var slide: Double = 0.0
         if contacts[i].hit.hit && load > 0.0 {
             fin normal: Vec3 = .(contacts[i].hit.nx,contacts[i].hit.ny,contacts[i].hit.nz)
             fin point: Vec3 = .(contacts[i].hit.px,contacts[i].hit.py,contacts[i].hit.pz)
             fin along = (contacts[i].heading.subtract(normal.scale(contacts[i].heading.dot(normal)))).normalized catch forward.clone()
             fin side = along.cross(normal)
             fin arm = point.subtract(position)
-            fin mu = config.tireGrip*contacts[i].hit.grip*gripWith(air)
-            fin limit = stableGrip(mu,if config.lean then 0.0 else settings.rollLimit,config.halfTrack,rideHeight(config))*load
+            fin mu = config.tireGrip*contacts[i].hit.grip*weather*gripWith(air)*(if front then 1.0 else steady)
+            fin limit = stableGrip(mu,if config.lean then 0.0 else settings.rollLimit,config.halfTrack
+                rideHeight(config)*(1.0-upright))*load
+            // To the side a tyre may hold less than along, as those at the back do in a drift.
+            fin across = limit*(if front then 1.0 else orders.rearSide)
             fin massAlong = effectiveMass(q,config,arm,along)
             fin massSide = effectiveMass(q,config,arm,side)
             fin contactVelocity = pointVelocity(motion,arm)
@@ -1241,9 +1348,9 @@ func integrateVehicleStep(world: World!, entity: Entity, ground: Array<Collision
             fin turning = if omega > 0.0 then 1.0 else if omega < 0.0 then -1.0 else if vLong >= 0.0 then 1.0 else -1.0
             fin rolled = omega*radius-vLong
             fin applied = antiLockTorque(brakeTorque,!handbraked && absReal(vLong) > 2.0,rolled,vLong,reference,give,limit,inertia*turning/(dt*radius))
-            fin held = applied > 0.0 && (omega-applied*dt/inertia*turning)*turning <= 0.0
+            fin locked = applied > 0.0 && (omega-applied*dt/inertia*turning)*turning <= 0.0
             var fx: Double = 0.0
-            if held {
+            if locked {
                 // A held wheel moves with the body, so only the body's motion bounds the force.
                 omega = 0.0
                 ratio = -vLong/reference
@@ -1259,18 +1366,24 @@ func integrateVehicleStep(world: World!, entity: Entity, ground: Array<Collision
             fin rollingForce = vehicleClamp(-vLong*massAlong/dt,-dragged*load,dragged*load)
             // Lateral: slip angle through the friction curve, held still when crawling.
             fin angle = atan2(vSide,realMaxOf(absReal(vLong),0.5))
-            var fy = -limit*tireLateral(absReal(angle))*(if vSide > 0.0 then 1.0 else -1.0)
+            var fy = -across*tireLateral(absReal(angle))*(if vSide > 0.0 then 1.0 else -1.0)
             fin stop = absReal(vSide)*massSide/dt
             fy = vehicleClamp(fy,-stop,stop)
             fin crawl = vehicleClamp(1.0-absReal(vLong)/2.5,0.0,1.0)
-            fy = fy*(1.0-crawl) + vehicleClamp(-vSide*massSide/dt,-limit,limit)*crawl
+            fy = fy*(1.0-crawl) + vehicleClamp(-vSide*massSide/dt,-across,across)*crawl
             if !front && vehicle.rearSlip > 0.0 {
                 fin slipAngle = absReal(atan2(motion.velocity.dot(axisRight),realMaxOf(1.0,absReal(forwardSpeed))))
                 fin recovery = realClamp01((slipAngle-0.28)/0.42)
                 fy *= 1.0-vehicle.rearSlip*(1.0-recovery)
             }
-            // The friction circle: both together cannot exceed the grip.
-            fin total = sqrt(fx*fx+fy*fy)
+            // A locked wheel does not steer any more: it is dragged, and pushes against where it goes.
+            fin dragging = sqrt(vLong*vLong+vSide*vSide)
+            if helped && locked && dragging > 2.0 {
+                fx = -limit*lockedGrip*vLong/dragging
+                fy = -across*lockedGrip*vSide/dragging
+            }
+            // The friction ellipse, a circle where a tyre holds the same both ways: together they cannot exceed the grip.
+            fin total = sqrt(fx*fx+(fy*limit/across)*(fy*limit/across))
             if total > limit && total > 0.0 {
                 fx *= limit/total
                 fy *= limit/total
@@ -1278,8 +1391,9 @@ func integrateVehicleStep(world: World!, entity: Entity, ground: Array<Collision
             // Links carry part of the pitch: the longitudinal push acts that share of the way up to the centre of mass.
             fin lifted = arm.add(axisUp.scale(-arm.dot(axisUp)*(if front then config.antiDive else config.antiSquat)))
             pushBody(motion,q,config,lifted,along.scale((fx+rollingForce)*dt))
-            pushBody(motion,q,config,arm,side.scale(fy*dt))
-            if held {
+            pushBody(motion,q,config,arm.add(axisUp.scale(-arm.dot(axisUp)*upright)),side.scale(fy*dt))
+            if fy*side.dot(before) < 0.0 then scrub -= fy*side.dot(before)/fast
+            if locked {
                 // The brake keeps the wheel still until the tyre's torque beats it.
                 if absReal(fx)*radius > applied {
                     omega = (-fx*radius+applied*(if fx > 0.0 then 1.0 else -1.0))*dt/inertia
@@ -1288,6 +1402,7 @@ func integrateVehicleStep(world: World!, entity: Entity, ground: Array<Collision
                 omega -= fx*radius*dt/inertia
             }
             skid = realMaxOf(absReal(ratio),absReal(angle))
+            slide = hypot(vSide,omega*radius-vLong)
         } else {
             omega += liftedTorque(driveTorque,omega,forwardSpeed,radius,inertia,dt)*dt/inertia
             fin brakeStep = (brakeTorque+4.0)*dt/inertia
@@ -1296,11 +1411,30 @@ func integrateVehicleStep(world: World!, entity: Entity, ground: Array<Collision
         vehicle.wheels[i].omega = omega
         vehicle.wheels[i].ratio = ratio
         vehicle.wheels[i].slip = skid
+        vehicle.wheels[i].slide = slide
+        vehicle.wheels[i].scrape = tireScrape(skid,slide,load*(config.wheelCount as Double)/(config.mass*9.81))
         var spin = vehicle.wheels[i].spin + omega*dt
         if spin > 6.283185307179586 then spin -= 6.283185307179586
         if spin < 0.0 then spin += 6.283185307179586
         vehicle.wheels[i].spin = spin
         order++
+    }
+
+    // ── A drift: what its tyres did is known for the next step, and its help acts on the body as they do ──
+    if drifts {
+        fin twisted = (-motion.angular.dot(axisUp)-turned)*config.inertia.y/dt
+        fin level = before.subtract(axisUp.scale(before.dot(axisUp)))
+        var bend: Double = 0.0
+        if vehicle.grounded > 0 then twistBody(motion,q,config,axisUp.scale(-orders.twist*dt))
+        if level.length > 2.0 {
+            fin way = level.scale(1.0/level.length)
+            fin aside = way.cross(axisUp)
+            if vehicle.grounded > 0 {
+                pushBody(motion,q,config,.(0.0,0.0,0.0),way.scale(orders.push*dt).add(aside.scale(orders.inward*dt)))
+            }
+            bend = motion.velocity.dot(aside)/level.length/dt
+        }
+        drift.learn(twisted,scrub,bend,motion.velocity.x,motion.velocity.z,dt)
     }
 
     // ── A two-wheeler stays upright: its lean is drawn, not simulated ──
@@ -1352,7 +1486,7 @@ func integrateVehicleStep(world: World!, entity: Entity, ground: Array<Collision
     // ── Integrate ──
     fin travel = motion.velocity.scale(dt).add(push.scale(0.5))
     var impact = Impact3D()
-    if storageLength<CollisionMesh>(ensureStorage(world)) > 0 {
+    if anythingSolid(world) {
         fin radius = config.bodyHalfWidth
         fin halfHeight = (config.bodyHigh-config.bodyLow)*0.5
         fin front = forward.scale(config.bodyHalfLength-radius)
@@ -1429,6 +1563,13 @@ func integrateVehicleStep(world: World!, entity: Entity, ground: Array<Collision
         storageInsert<Transform>(ensureStorage<Transform>(world),vehicle.parts[vehicle.head],
             Transform(.(0.0,0.48,config.frontAxle+0.06),.(0.0,-vehicle.wheels[0].steer/degreesToRadians,0.0),.(1.0,1.0,1.0)))
     }
+    if drifts {
+        // What stopped it against a wall changed how it moves after its tyres did.
+        drift.feel(motion.velocity.x,motion.velocity.z)
+        drift.lastX = motion.velocity.x
+        drift.lastZ = motion.velocity.z
+        storageInsert<ArcadeDriftController>(ensureStorage(world),entity,drift.clone())
+    }
     rememberPose(vehicle,drawnPosition,drawn,false,first)
     storageInsert<Transform3D>(ensureStorage(world),entity,.(position.clone(),euler.clone(),.(1.0,1.0,1.0)))
     storageInsert<Velocity3D>(ensureStorage(world),entity,.(motion.velocity.clone(),motion.angular.clone()))
@@ -1481,10 +1622,12 @@ func soundHorn(world: World!, vehicle: Entity, held: Bool) {
 /**
  * Renders [frames] samples of [vehicle] - engine (its pitch times [doppler]),
  * tyres on the road, wind, gear whine, horn - into its own buffer, heard
- * through [cutoff] hertz of air, and answers the buffer. While [paused] it
+ * through [cutoff] hertz of air, and answers the buffer. The listener is
+ * [ahead] of it, from 0 behind it to 1 before it, and [inside] it or not. While [paused] it
  * fades to silence in 50 ms, and back when play resumes.
  */
-func renderVehicleSound(world: World!, vehicle: Entity, frames: Int, paused: Bool, doppler: Double, cutoff: Double = 20000.0): Long {
+func renderVehicleSound(world: World!, vehicle: Entity, frames: Int, paused: Bool, doppler: Double, cutoff: Double = 20000.0,
+                        ahead: Double = 0.3, inside: Double = 0.0): Long {
     if !world.isAlive(vehicle) || !storageHas<Vehicle>(ensureStorage(world), vehicle) then return 0
     fin state = storageGet<Vehicle>(ensureStorage(world), vehicle)
     fin motorcycle = state.motorcycle
@@ -1493,14 +1636,18 @@ func renderVehicleSound(world: World!, vehicle: Entity, frames: Int, paused: Boo
     fin throttle = state.throttle
     fin limiter = state.limiter
     fin speed = absReal(state.speed)
+    // Whoever gives it another engine while it runs hears that one from now on.
+    fin told = world.has<EngineNote>(vehicle)
+    fin note = if told then world.get<EngineNote>(vehicle).clone() else EngineNote()
     let sounds = ensureStorage<VehicleSound>(world)
     fin index = storageIndexOf<VehicleSound>(sounds, vehicle)
     if index < 0 then return 0
     let sound: VehicleSound! = sounds.values[index]
+    if told && !sound.voice.note.same(note) then sound.handOver(note, motorcycle, rpm)
     fin count = if frames < audioCapacity then frames else audioCapacity
     fin rate: Double = 48000.0
     for i in 0..<count then setSample(sound.buffer, i, 0.0)
-    sound.voice.render(sound.buffer, count, rpm * doppler, load, throttle, limiter)
+    sound.voice.render(sound.buffer, count, rpm * doppler, load, throttle, limiter, ahead, inside)
     // A replaced engine fades out under the new one, which fades in as it goes.
     if sound.handover > 0.0 {
         for i in 0..<count then setSample(sound.scratch, i, 0.0)
@@ -1513,7 +1660,7 @@ func renderVehicleSound(world: World!, vehicle: Entity, frames: Int, paused: Boo
         sound.handover -= step * (count as Double)
         if sound.handover <= 0.0 {
             sound.handover = 0.0
-            sound.outgoing.release()
+            sound.outgoing = .()
         }
     }
     sound.horn.render(sound.buffer, count, sound.hornHeld)
@@ -1523,6 +1670,16 @@ func renderVehicleSound(world: World!, vehicle: Entity, frames: Int, paused: Boo
     sound.roadFilter.lowpass(180.0 + speed * 28.0, 0.7, rate)
     fin roadGain = vehicleClamp(speed / 40.0, 0.0, 1.0) * 0.10
     fin windGain = vehicleClamp((speed - 15.0) * (speed - 15.0) / 1600.0, 0.0, 1.0) * (if speed > 15.0 then 0.07 else 0.0)
+    // Tyres that scrape squeal on what is paved, and tear at the land beside it.
+    var hard: Double = 0.0
+    var soft: Double = 0.0
+    var dragged: Double = 0.0
+    for wheel in state.wheels {
+        fin part = wheel.scrape / (state.wheels.size as Double) * 2.0
+        if wheel.paved then hard += part else soft += part
+        dragged = realMaxOf(dragged, wheel.slide)
+    }
+    sound.squeal.tune(hard, soft * vehicleClamp(speed / 12.0, 0.0, 1.0), dragged, weatherGrip(world), doppler, count, rate)
     // The gearbox output shaft's teeth (about twenty) whine under load.
     fin whinePitch = speed / (2.0 * PI * config.wheelRadius) * train.finalDrive * 20.0 * doppler
     sound.air.tune(cutoff, rate)
@@ -1532,7 +1689,7 @@ func renderVehicleSound(world: World!, vehicle: Entity, frames: Int, paused: Boo
         var x = sample(sound.buffer, i) + sound.roadFilter.process(rumble) * roadGain + sound.windFilter.process(rumble) * windGain
         sound.whine += 2.0 * PI * whinePitch / rate
         if sound.whine > 2.0 * PI then sound.whine -= 2.0 * PI
-        x += sin(sound.whine) * 0.004 * load
+        x += sin(sound.whine) * 0.004 * load + sound.squeal.next()
         sound.fade = if paused then realMaxOf(sound.fade - fadeStep, 0.0) else realMinOf(sound.fade + fadeStep, 1.0)
         x = sound.air.lowpass(x * sound.fade)
         setSample(sound.buffer, i, x)
@@ -1554,6 +1711,12 @@ func mixVehicleSound(output: AudioOutput!, world: World!, vehicle: Entity, pause
     fin motion = storageGet<Velocity3D>(ensureStorage(world), vehicle).linear.clone()
     fin distance = output.distanceTo(body.x, body.y, body.z)
     fin doppler = output.dopplerRatio(body.x, body.y, body.z, motion.x, motion.y, motion.z)
-    fin sound = renderVehicleSound(world, vehicle, output.frames, paused, doppler, airCutoff(distance))
+    // Behind it the exhaust is heard, before it the engine; and through the body whoever is within it.
+    fin middle = storageGet<Transform>(ensureStorage(world), vehicle).translation.clone()
+    fin off: Vec3 = .(output.lx - middle.x, output.ly - middle.y, output.lz - middle.z)
+    fin away = off.length
+    fin ahead = 0.5 - 0.5 * off.dot(rear) / realMaxOf(away * rear.length, 0.001)
+    fin inside = vehicleClamp((1.2 - away) / 0.25, 0.0, 1.0)
+    fin sound = renderVehicleSound(world, vehicle, output.frames, paused, doppler, airCutoff(distance), ahead, inside)
     if sound != 0 then output.mixMono(sound, output.frames, distanceGain(distance, 4.0), output.panOf(body.x, body.y, body.z))
 }

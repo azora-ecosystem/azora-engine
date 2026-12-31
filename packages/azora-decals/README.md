@@ -19,7 +19,7 @@ The picture falls along the box's own −y, and its foot is towards +z. On a wal
 
 ## Pictures
 
-A decal shows a texture set (`.aztexture`: colour with what it covers, normal, roughness). Twelve come with the Engine: `arrow-ahead`, `arrow-left`, `arrow-right`, `cracks`, `cracks-net`, `crossing`, `dirt`, `leaves`, `oil`, `paint-white`, `paint-yellow`, `tyre-marks`. Azora Studio copies one into the project when it is first picked (**World → Decals…**); all of them at once with
+A decal shows a texture set (`.aztexture`: colour with what it covers, normal, roughness). These come with the Engine: `arrow-ahead`, `arrow-left`, `arrow-right`, `cracks`, `cracks-net`, `crossing`, `dirt`, `leaves`, `oil`, `paint-white`, `paint-yellow`, `tyre-marks`; and for what is painted as a road is made, or left as one drives, `paint-coat`, `paint-bicycle`, `paint-walker`, `paint-arrow`, an arrow `paint-turn-…` for each way that a lane can lead, and `tyre-slide`. Azora Studio copies one into the project when it is first picked (**World → Decals…**); all of them at once with
 
 ```sh
 bash tools/import-standard-materials.sh PROJECT decals
@@ -59,6 +59,8 @@ for triangle in paving then marks.layAlong(triangle, line, .(arrow), place)
 fin drawn = uploadMarks(app.gpu.device, marks)     // keep it
 drawMarks(app, world, drawn)                       // from a RenderOpaque system, its order between -30 and -10
 ```
+
+`MarkLook.wear`, from 0 to 1, takes paint away, first what lasts least: the pictures of paint say so for each texel. `MarkMesh.cover` paints a whole surface piece by piece. Its picture lies still in the world, so it goes on from piece to piece and is not drawn out in a bend.
 
 ## What it does not do
 

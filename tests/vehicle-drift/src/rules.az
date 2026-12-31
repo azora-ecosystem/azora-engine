@@ -1,0 +1,250 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/** What begins a drift and what does not, what holds it, and what ends it. */
+module rules
+
+import std.math
+import engine.core
+import engine.ecs
+import engine.math
+import engine.physics.d3
+import engine.vehicles
+import trial
+
+func beginnings() {
+    for kmh in [50.0 as Double, 90.0, 140.0, 190.0] {
+        var run = trial(kmh)
+        run.tap(1.0)
+        run.hold(0.6, 1.0, 1.0)
+        fin c = run.control
+        check("a touch of the brake at ${shown(kmh)} km/h begins a drift", run.state == .ActiveDrift && run.slip > 12.0,
+            "${run.state} at ${shown(run.slip)} degrees")
+        // A push at the wheels turns a car so fast too: nothing turns it round at once.
+        check("  and does not throw the car round", run.jerk < 16.0 && run.fastestTurn < 3.0,
+            "${shown(run.jerk)} rad/s2, ${shown(run.fastestTurn)} rad/s")
+        check("  the back lets go, the front steers", c.rearSide < 0.8 && c.rearSide > 0.6, "${c.rearSide}")
+    }
+    var lets = trial(90.0)
+    var least: Double = 0.0
+    lets.hold(0.1, 1.0, 1.0)
+    for i in 0..<40 {
+        fin was = lets.control.rearSide
+        lets.hold(1.0 / 120.0, if i < 18 then -1.0 else 1.0, 1.0)
+        least = max(least, was - lets.control.rearSide)
+    }
+    check("the grip at the back goes little by little", least > 0.0 && least < 0.02, "${least} in one step")
+
+    var hand = trial(90.0)
+    var foot = trial(90.0)
+    foot.tap(1.0)
+    foot.hold(0.25, 1.0, 1.0)
+    hand.hold(0.1, 1.0, 1.0)
+    hand.hold(0.4, 1.0, 1.0, true)
+    check("the handbrake begins a harder one", hand.slip > foot.slip * 1.15 && hand.state == .ActiveDrift,
+        "${shown(hand.slip)} and ${shown(foot.slip)} degrees")
+
+    var steered = trial(90.0)
+    steered.hold(1.5, 1.0, 1.0)
+    check("a bend without the brake is a bend", !steered.was(.DriftInitiation) && steered.mostSlip < 8.0, "${steered.mostSlip}")
+    var braked = trial(110.0)
+    braked.hold(1.0, -1.0, 0.0)
+    check("braking straight is braking", !braked.was(.DriftInitiation) && braked.mostSlip < 1.0, "${braked.mostSlip}")
+    var trailed = trial(140.0)
+    trailed.hold(0.8, -1.0, 0.0)
+    trailed.hold(0.4, -1.0, 1.0)
+    check("the wheel long after the brake is no drift", !trailed.was(.DriftInitiation), "${trailed.mostSlip}")
+    var early = trial(90.0)
+    early.hold(0.1, -1.0, 0.0)
+    early.hold(0.3, -1.0, 1.0)
+    check("the wheel right after the brake is one", early.was(.DriftInitiation), "${early.state}")
+    var slow = trial(30.0)
+    slow.hold(0.1, 0.3, 1.0)
+    slow.hold(0.5, -0.4, 1.0, true)
+    check("a slow car does not drift", !slow.was(.DriftInitiation), "${slow.state}")
+    var backwards = trial(0.0)
+    backwards.push(-14.0)
+    backwards.hold(0.5, 0.0, 1.0, true)
+    check("nor does one that goes backwards", !backwards.was(.DriftInitiation), "${backwards.state}")
+}
+
+func lasting() {
+    for kmh in [70.0 as Double, 100.0, 150.0] {
+        var run = trial(kmh)
+        run.tap(1.0)
+        run.hold(1.0, 1.0, 1.0)
+        run.watch()
+        var least: Double = 90.0
+        for i in 0..<30 {
+            run.hold(0.1, 1.0, 1.0)
+            least = min(least, run.slip)
+        }
+        check("at ${shown(kmh)} km/h it lasts with the brake released", run.seen == 1 << DriftState.ActiveDrift.value &&
+            least > 20.0 && run.mostSlip < 45.0, "${run.seen}, ${shown(least)} to ${shown(run.mostSlip)} degrees")
+        check("  and keeps its speed", run.leastSpeed * 3.6 > kmh * 0.8 && run.fast > run.leastSpeed,
+            "${shown(run.leastSpeed * 3.6)} km/h at the least, ${shown(run.fast * 3.6)} at last")
+        check("  and goes round", run.way > 60.0, "${shown(run.way)} degrees")
+        fin slip = run.control.slip
+        check("  at the angle that is asked", absValue(slip.now - slip.target) < 0.09,
+            "${shown(slip.now / degreesToRadians)} for ${shown(slip.target / degreesToRadians)}")
+    }
+
+    // The bend is the player's: half the wheel makes a wider one at a smaller angle, and so does no throttle.
+    var full = trial(100.0)
+    var half = trial(100.0)
+    half.hands = .(standing: 0.0, fast: 0.0)
+    full.tap(1.0)
+    half.tap(1.0)
+    full.hold(0.8, 1.0, 1.0)
+    half.hold(0.8, 1.0, 0.4)
+    full.watch()
+    half.watch()
+    full.hold(1.5, 1.0, 1.0)
+    half.hold(1.5, 1.0, 0.4)
+    check("less wheel makes a wider drift", half.state == .ActiveDrift && half.way < full.way * 0.8 && half.way > 5.0,
+        "${shown(half.way)} and ${shown(full.way)} degrees")
+    check("  at a smaller angle", half.slip < full.slip - 4.0 && half.slip > 8.0, "${shown(half.slip)}, ${shown(full.slip)}")
+
+    // A moment without the wheel, or against it, is a correction.
+    for steer in [0.0 as Double, -0.6] {
+        var run = trial(100.0)
+        run.hands = .(standing: 0.0, fast: 0.0)
+        run.tap(1.0)
+        run.hold(0.8, 1.0, 1.0)
+        run.watch()
+        run.hold(0.2, 1.0, steer)
+        run.hold(0.8, 1.0, 1.0)
+        check("the wheel at ${shown(steer)} for a moment does not end it", run.seen == 1 << DriftState.ActiveDrift.value &&
+            run.slip > 20.0, "${run.seen}, ${shown(run.slip)} degrees")
+    }
+
+    // From one side to the other in one go.
+    for kmh in [70.0 as Double, 110.0] {
+        var run = trial(kmh)
+        run.tap(1.0)
+        run.hold(1.0, 1.0, 1.0)
+        for side in [-1.0 as Double, 1.0, -1.0] {
+            run.watch()
+            run.hold(1.6, 1.0, side)
+            check("at ${shown(kmh)} km/h it swings over to ${shown(side)}", run.slip * side > 18.0 && !run.was(.Spinout) &&
+                !run.was(.NormalGrip) && run.mostSlip < 48.0, "${run.seen}, ${shown(run.slip)}, most ${shown(run.mostSlip)}")
+            check("  without a jerk", run.jerk < 16.0 && run.fastestTurn < 3.2,
+                "${shown(run.jerk)} rad/s2, ${shown(run.fastestTurn)} rad/s")
+        }
+    }
+}
+
+func endings() {
+    for kmh in [60.0 as Double, 90.0, 130.0] {
+        for throttle in [1.0 as Double, 0.0] {
+            var run = trial(kmh)
+            run.tap(1.0)
+            run.hold(1.0, 1.0, 1.0)
+            fin nose = run.nose
+            fin way = run.way
+            run.watch()
+            run.hold(1.6, throttle, 0.0)
+            fin went = run.way
+            fin aside = nose - way
+            check("let go at ${shown(kmh)} km/h, throttle ${shown(throttle)}, it goes where its nose points",
+                went > aside * 0.55 && went < aside * 1.6, "${shown(went)} for ${shown(aside)} degrees")
+            check("  and straight", run.state == .NormalGrip && absValue(run.slip) < 1.5 && absValue(run.turns) < 0.05,
+                "${run.state}, ${shown(run.slip)} degrees, ${run.turns} rad/s")
+            check("  by way of a recovery, once", run.was(.DriftRecovery) && run.changes == 2, "${run.changes} changes")
+            check("  without a snap", run.jerk < 14.0 && run.control.rearSide > 0.999, "${shown(run.jerk)} rad/s2")
+        }
+    }
+    var back = trial(100.0)
+    back.tap(1.0)
+    back.hold(1.0, 1.0, 1.0)
+    var most: Double = 0.0
+    for i in 0..<240 {
+        fin was = back.control.rearSide
+        back.hold(1.0 / 120.0, 1.0, 0.0)
+        most = max(most, back.control.rearSide - was)
+    }
+    check("the grip at the back comes back little by little", most > 0.0 && most < 0.006, "${most} in one step")
+
+    var slowing = trial(70.0)
+    slowing.tap(1.0)
+    slowing.hold(0.6, 1.0, 1.0)
+    slowing.watch()
+    slowing.hold(4.0, -1.0, 1.0)
+    check("one that gets slow ends", slowing.state == .NormalGrip && !slowing.was(.Spinout), "${slowing.state}")
+}
+
+func disturbances() {
+    // Off the ground there is nothing to push against.
+    var air = trial(110.0)
+    air.tap(1.0)
+    air.hold(0.6, 1.0, 1.0)
+    air.world.edit<Velocity3D>(air.car).linear.y = 6.0
+    air.hold(0.3, 1.0, 1.0)
+    fin up = air.control
+    check("in the air nothing helps", air.world.get<Vehicle>(air.car).grounded == 0 && up.yaw.torque == 0.0 && up.push == 0.0,
+        "${air.world.get<Vehicle>(air.car).grounded} wheels, ${up.yaw.torque} N m")
+    air.hold(3.0, 1.0, 0.0)
+    check("  and it lands and drives on", air.state == .NormalGrip && absValue(air.slip) < 2.0, "${air.state}, ${air.slip}")
+
+    // Struck from the side in a drift, as another car does.
+    var struck = trial(100.0)
+    struck.tap(1.0)
+    struck.hold(0.8, 1.0, 1.0)
+    fin side = struck.moves
+    struck.world.edit<Velocity3D>(struck.car).linear = .(side.x * 0.7, 0.0, side.z * 0.7)
+    struck.hold(1.0 / 120.0, 1.0, 1.0)
+    check("a blow stops the help at once", struck.control.help == 0.0 && struck.control.yaw.torque == 0.0, "${struck.control.help}")
+    struck.hold(0.2, 1.0, 1.0)
+    check("  for a while", struck.control.help == 0.0, "${struck.control.help}")
+    struck.hold(0.7, 1.0, 1.0)
+    struck.hold(2.5, 1.0, 0.0)
+    check("  and the car is caught again", struck.state == .NormalGrip && absValue(struck.slip) < 2.0,
+        "${struck.state} ${struck.slip}")
+
+    // Thrown round, it is let go, and stops to spin by itself.
+    var spun = trial(90.0)
+    spun.tap(1.0)
+    spun.hold(0.6, 1.0, 1.0)
+    spun.world.edit<Velocity3D>(spun.car).angular.y = -5.0
+    spun.watch()
+    spun.hold(0.1, 0.0, 0.0)
+    check("one that is thrown round spins", spun.was(.Spinout) && spun.control.yaw.torque == 0.0, "${spun.state}")
+    spun.hold(6.0, 0.0, 0.0)
+    check("  and is itself again after", spun.state == .NormalGrip, "${spun.state}, ${spun.slip}")
+
+    // On wet ground everything takes longer and none of it is more than the ground holds.
+    for grip in [0.75 as Double, 0.45] {
+        var wet = trial(90.0)
+        var dry = trial(90.0)
+        insertResource(wet.world, WeatherGrip(grip))
+        var most: Double = 0.0
+        wet.tap(1.0)
+        dry.tap(1.0)
+        for i in 0..<30 {
+            wet.hold(0.1, 1.0, 1.0)
+            dry.hold(0.1, 1.0, 1.0)
+            most = max(most, absValue(wet.control.yaw.torque) / wet.couldTwist(grip))
+        }
+        check("with ${shown(grip * 100.0)} % of the grip it drifts wider", wet.state == .ActiveDrift && wet.way < dry.way * 0.9 &&
+            wet.way > dry.way * 0.3, "${wet.state}, ${shown(wet.way)} for ${shown(dry.way)} degrees")
+        check("  and does not spin", !wet.was(.Spinout) && wet.mostSlip < 55.0, "${shown(wet.mostSlip)}")
+        check("  nor is it helped by more than the ground holds", most > 0.0 && most < DriftSettings().twist * 1.03,
+            "${most} of what its tyres could")
+        wet.watch()
+        wet.hold(3.0, 0.5, 0.0)
+        check("  and ends", wet.state == .NormalGrip && absValue(wet.slip) < 2.0, "${wet.state}, ${shown(wet.slip)}")
+    }
+}

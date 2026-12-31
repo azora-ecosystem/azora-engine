@@ -1,0 +1,54 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0.
+ */
+
+/** Stretches of a street, by metres along it: those that are left when one is taken out, and those that go together. */
+module engine.roads.stretches
+
+import std.math
+
+/** A stretch of a street. */
+pack Stretch {
+    var from: Double
+    var to: Double
+}
+
+/** Takes what is from [from] to [to] out of [stretches]. */
+func cutOut(stretches: Array<Stretch>&, from: Double, to: Double): Array<Stretch> {
+    var left: Array<Stretch> = []
+    for one in stretches {
+        if one.to <= from || one.from >= to {
+            left.add(Stretch(one.from, one.to))
+            continue
+        }
+        if one.from < from then left.add(Stretch(one.from, from))
+        if one.to > to then left.add(Stretch(to, one.to))
+    }
+    return take left
+}
+
+/** [stretches], which are in no order, with [from] to [to] and without gaps smaller than [gap]; in order. */
+func joined(stretches: Array<Stretch>&, gap: Double): Array<Stretch> {
+    var order: Array<Stretch> = []
+    for one in stretches {
+        var at = order.size
+        while at > 0 && order[at - 1].from > one.from then at--
+        order.insert(at, Stretch(one.from, one.to))
+    }
+    var all: Array<Stretch> = []
+    for one in order {
+        if all.size > 0 && one.from - all[all.size - 1].to <= gap
+            then all[all.size - 1].to = max(all[all.size - 1].to, one.to)
+        else all.add(Stretch(one.from, one.to))
+    }
+    return take all
+}
+
+test "stretches are joined and cut" {
+    fin all = joined([Stretch(20.0, 30.0), Stretch(0.0, 8.0), Stretch(8.0, 16.0), Stretch(60.0, 70.0)], 5.0)
+    assert all.size == 2 && all[0].from == 0.0 && all[0].to == 30.0 && all[1].from == 60.0 panic "${all.size} stretches"
+    fin cut = cutOut(all, 10.0, 65.0)
+    assert cut.size == 2 && cut[0].to == 10.0 && cut[1].from == 65.0 && cut[1].to == 70.0 panic "${cut.size} are left"
+}

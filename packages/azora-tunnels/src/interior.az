@@ -1,0 +1,71 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0.
+ */
+
+/** How the tunnels of a world are fitted. */
+module engine.tunnels.interior
+
+import std.traits::Clone
+import engine.core
+import engine.ecs
+import engine.scene
+
+/**
+ * Builds the insides of all the world's tunnels. The first one in the scene counts; without any, a tunnel is bare rock.
+ * All distances are in metres, measured along a tunnel from the mouth where its road begins.
+ */
+@Component
+@Inspectable(title: "Tunnel Interior", serializedName: "TunnelInterior", icon: "warehouse", category: "Roads", order: 46)
+pack TunnelInterior derives Clone {
+    var enabled: Bool = true
+    /** From one lamp to the next, along the crown. */
+    @Range(min: 1.5, max: 40.0, step: 0.5)
+    var lampEvery: Double = 4.0
+    var lampColor: Rgba = .(0.96, 0.97, 1.0, 1.0)
+    /** How bright the tunnels are; 0 puts the lamps out. */
+    @Range(min: 0.0, max: 4.0, step: 0.05)
+    var brightness: Double = 1.0
+    var fans: Bool = true
+    /** From one place with fans to the next. */
+    @Range(min: 10.0, max: 500.0, step: 5.0)
+    var fanEvery: Double = 50.0
+    /** How many fans hang beside one another; fewer where a tunnel is too narrow for them. */
+    @Range(min: 1.0, max: 4.0, step: 1.0)
+    var fansAcross: Int = 2
+    /** How wide a fan is, and how long. */
+    @Range(min: 0.6, max: 2.2, step: 0.05)
+    var fanSize: Double = 1.4
+    @Range(min: 1.0, max: 6.0, step: 0.1)
+    var fanLength: Double = 3.4
+    /** Turns in a second; 0 for fans that stand still and are not heard. */
+    @Range(min: 0.0, max: 25.0, step: 0.1)
+    var fanSpeed: Double = 2.4
+    /** How loud the fans are. */
+    @Range(min: 0.0, max: 2.0, step: 0.05)
+    var fanVolume: Double = 1.0
+    /** How high the wall panels go; 0 for bare concrete. */
+    @Range(min: 0.0, max: 5.0, step: 0.1)
+    var panelHeight: Double = 3.0
+    /** Cable trays and pipes under the vault. */
+    var cables: Bool = true
+    /** A front wall around each mouth. */
+    var portals: Bool = true
+}
+
+impl TunnelInterior {
+    /** Whether [other] builds the same; how bright, how fast and how loud it is does not count. */
+    func &.buildsAs(other: TunnelInterior&): Bool = self.enabled == other.enabled && self.fans == other.fans &&
+        self.lampEvery == other.lampEvery && self.fanEvery == other.fanEvery && self.fansAcross == other.fansAcross &&
+        self.fanSize == other.fanSize && self.fanLength == other.fanLength && self.panelHeight == other.panelHeight &&
+        self.cables == other.cables && self.portals == other.portals
+}
+
+/** The [TunnelInterior] of a world; one that is not enabled where it has none. */
+func tunnelInterior(world: World!): TunnelInterior {
+    let all = ensureStorage<TunnelInterior>(world)
+    for i in 0..<storageLength<TunnelInterior>(all)
+        then if world.isAlive(storageEntityAt<TunnelInterior>(all, i)) then return all.values[i].clone()
+    return .(enabled: false)
+}

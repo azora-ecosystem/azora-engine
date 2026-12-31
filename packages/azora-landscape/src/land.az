@@ -29,6 +29,7 @@ import engine.math.mat
 import engine.scene
 import engine.scene.cells
 import engine.scene.ground
+import engine.scene.landnews
 import engine.scene.transforms
 import engine.landscape.block
 import engine.landscape.brushes
@@ -57,6 +58,9 @@ inline fin endlessWork: Int = 2147483647
 /** How many threads cut a land that changed under somebody, and how many columns each takes at a time. */
 inline fin mostCutters: Int = 6
 inline fin cutterColumns: Int = 24
+
+/** How many columns under a brush each takes, which is to be seen soon. */
+inline fin shapedColumns: Int = 8
 
 /** How many of them are done before the first is looked at while others are still at it. */
 inline fin mostHeld: Int = 40
@@ -89,6 +93,10 @@ pack LandLevel {
     var cut: Field = .()
     /** Columns of blocks that the ground changed since they were cut, the nearest last: `a + c * blocksX`. */
     var stale: Array<Int> = []
+    /** Columns that somebody shaped while others were still stale: cut again for the new ground when those are done. */
+    var late: Array<Int> = []
+    /** Columns that somebody shaped, and that no thread has yet. */
+    var shaped: Array<Int> = []
 }
 
 /** Columns that are being cut beside the game. */
@@ -98,6 +106,8 @@ pack CutTask {
     var coming: Bool = false
     /** Nobody wants them any more. */
     var overtaken: Bool = false
+    /** Those of its columns that were cut anew meanwhile, or are with somebody who began later. */
+    var gone: Array<Int> = []
 }
 
 /** A region on its way to being ready. */
@@ -134,18 +144,34 @@ pack Land {
     var layout: Long = 0
     var pieces: HashMap<Long, GroundArea> = .()
     var sheets: Array<SyncShared<GroundSheet>> = []
+    /** That ground, and the one that all of it is cut for as long as some of it is stale. */
+    var ground: Ground = .()
+    var shown: Ground = .()
     var task: LandTask = .()
     /** What is being cut beside the game. */
     var cutting: Array<CutTask> = []
+    /** What a brush shaped and is being cut again; the next of it is handed out when all of this is there. */
+    var shaping: Array<CutTask> = []
+    /** Whether everybody who looks at it is patient, and whether only [LandLevel.late] is left to be cut. */
+    var beside: Bool = false
+    var finishing: Bool = false
+    /** How often all of it was cut again for a ground that changed, and whether some of it is still to be. */
+    var caught: Long = 0
+    var behind: Bool = false
     /** Whether there was nothing left to do when it was last looked after, and for whom that was. */
     var settled: Bool = false
     var watched: Long = 0
     /** Whether anybody ever looked: the first to do so finds all he wants ready. */
     var seen: Bool = false
+    /** Where it was sculpted and nobody was told yet. */
+    var news: Array<LandChange> = []
 }
 
 impl Land {
-    dtor .() { for one in self.cutting then while !one.job[0].ready { } }
+    dtor .() {
+        for one in self.cutting then while !one.job[0].ready { }
+        for one in self.shaping then while !one.job[0].ready { }
+    }
 }
 
 // ── Making one ──────────────────────────────────────────────────────────
@@ -264,6 +290,54 @@ func refreshLands(world: World!, root: String, work: Int = landWork) {
     }
 }
 
+/** Where a land is, as far as anybody was told. */
+pack ToldLand {
+    var entity: Entity
+    var frame: LandFrame
+    var area: GroundArea
+}
+
+/** The lands that can be asked for heights, as far as anybody was told. */
+@Resource
+pack ToldLands {
+    var lands: Array<ToldLand> = []
+}
+
+/** See [engine.scene.landnews]: tells what became of every land of [world]. */
+func tellLands(world: World!, news: LandNews!) {
+    var told: ToldLands = if hasResource<ToldLands>(world) then takeResource<ToldLands>(world) else .()
+    let lands = ensureStorage<Land>(world)
+    var known: Array<Bool> = .[told.lands.size]
+    for i in 0..<storageLength<Land>(lands) {
+        fin entity = storageEntityAt<Land>(lands, i)
+        fin seen = visibleInWorld(world, entity)
+        let land: Land! = lands.values[i]
+        if !seen || !land.exists || !land.frame.upright then continue
+        // Without threads a land is cut where everybody sees it, a little in every frame. Then nothing goes along
+        // with a brush before it rests, or the land would lie over the roads all the while.
+        if !cutsBeside || land.staleColumns() > 0 then news.cutting = true
+        var at = -1
+        for k: Int in 0..<known.size then if told.lands[k].entity == entity then at = k
+        if at < 0 || !sameFrame(told.lands[at].frame, land.frame) {
+            // Where it was before is told below.
+            news.tell(land.area(), .Arrived)
+            told.lands.add(.(entity, land.frame.clone(), land.area()))
+        } else {
+            known[at] = true
+        }
+        for one in land.news then news.tell(one.area.clone(), one.event)
+        land.news.clear()
+    }
+    var there: Array<ToldLand> = []
+    for i in 0..<told.lands.size {
+        fin one = told.lands[i].&
+        if i < known.size && !known[i] then news.tell(one.area.clone(), .Left)
+        else there.add(.(one.entity, one.frame.clone(), one.area.clone()))
+    }
+    told.lands = take there
+    insertResource(world, take told)
+}
+
 /** Which land [entity] is; 0 for none. */
 func landOf(sources: Storage<PluginObject>&, entity: Entity): Int {
     fin at = storageIndexOf<PluginObject>(sources, entity)
@@ -308,6 +382,35 @@ impl Land {
         return length(higher(higher(x0 - x, x - x0 - span), 0.0), 0.0, higher(higher(z0 - z, z - z0 - span), 0.0))
     }
 
+    /** Where in the world [x0] to [x1] and [z0] to [z1] of its plan are. */
+    func &.areaOf(x0: Double, z0: Double, x1: Double, z1: Double): GroundArea {
+        var area: GroundArea = .(1.0e30, 1.0e30, -1.0e30, -1.0e30)
+        for corner: Int in 0..<4 {
+            fin x = if (corner & 1) == 0 then x0 else x1
+            fin z = if (corner >> 1) == 0 then z0 else z1
+            area.x0 = lower(area.x0, self.frame.worldX(x, z))
+            area.z0 = lower(area.z0, self.frame.worldZ(x, z))
+            area.x1 = higher(area.x1, self.frame.worldX(x, z))
+            area.z1 = higher(area.z1, self.frame.worldZ(x, z))
+        }
+        return take area
+    }
+
+    /** Where in the world all of it is. */
+    func &.area(): GroundArea {
+        fin field = self.file.field.&
+        return self.areaOf(field.originX, field.originZ, field.originX + (field.cellsX as Double) * field.cell,
+            field.originZ + (field.cellsZ as Double) * field.cell)
+    }
+
+    /** Tells that cells [a0] to [a1] across and [c0] to [c1] down of the finest level are others now. */
+    func !.tell(a0: Int, c0: Int, a1: Int, c1: Int, event: LandEvent) {
+        fin field = self.levels[0].sculpted.&
+        // Heights between two points of the grid come from both.
+        fin area = self.areaOf(field.worldX(a0 - 1), field.worldZ(c0 - 1), field.worldX(a1 + 1), field.worldZ(c1 + 1))
+        self.news.add(.(take area, event))
+    }
+
     /** Follows where it is placed and what stands on it: marks what has to be cut again. */
     func !.settle(frame: LandFrame&, ground: Ground&) {
         if !self.exists then return
@@ -324,6 +427,9 @@ impl Land {
         for area in sheetChanges(self.sheets, sheets) then areas.add(area.clone())
         self.sheets = sheets.clone()
         self.layout = layout
+        if self.staleColumns() == 0 then self.shown = take self.ground
+        self.ground = if layout == 0 then .() else whatCuts(ground)
+        self.finishing = false
         self.settled = false
         for level: Int in 0..<self.levels.size {
             let one: LandLevel! = self.levels[level]
@@ -338,11 +444,20 @@ impl Land {
         for level: Int in 0..<self.levels.size {
             let one: LandLevel! = self.levels[level]
             one.stale.clear()
+            one.late.clear()
+            one.shaped.clear()
             for at: Int in 0..<one.cut.regions.size then if one.cut.regions[at].at != 0
                 then one.cut.regions[at] = one.sculpted.regions[at].clone()
         }
         self.pieces.clear()
         self.sheets.clear()
+        for i in 0..<self.shaping.size {
+            let task: CutTask! = self.shaping[i]
+            task.overtaken = true
+        }
+        self.ground = .()
+        self.shown = .()
+        self.finishing = false
         self.layout = 0
         self.settled = false
         self.revision++
@@ -365,7 +480,9 @@ impl Land {
         if !self.exists then return
         var beside = cutsBeside && work < endlessWork
         for eye in eyes then if !eye.patient then beside = false
+        self.beside = beside
         self.takeCut(wait: !beside)
+        self.takeShaped(wait: !beside)
         fin watches = self.watches(eyes)
         // Whoever moved less than two blocks still has all he needs.
         var print: Long = 1
@@ -383,6 +500,12 @@ impl Land {
             self.ready(near, ground, beside)
         }
         var left = work
+        if !beside then for level: Int in 0..<self.levels.size then if self.levels[level].shaped.size > 0 {
+            fin columns = self.levels[level].shaped.clone()
+            self.levels[level].shaped.clear()
+            self.recut(level, columns, ground)
+        }
+        if beside && self.comingColumns() == 0 then self.finish()
         if beside then self.cutStaleBeside(watches, ground)
         else for level: Int in 0..<self.levels.size then if self.levels[level].stale.size > 0 && left > 0
             then left -= self.cutStale(level, watches, ground, left, everywhere: true)
@@ -398,13 +521,22 @@ impl Land {
             }
             left -= self.proceed(ground, left)
         }
-        self.settled = self.task.level < 0 && self.wish(watches, false).level < 0 && self.staleColumns() == 0
+        if self.comingColumns() == 0 && !beside then self.cutLate(ground)
+        fin behind = self.staleColumns() > 0
+        if !behind then self.finishing = false
+        // Whoever is shaping sees the next of it once everything else is there: until then it would be half of either.
+        if beside && !self.finishing && self.shaping.size == 0 then self.handShaped(ground)
+        if self.behind && !behind then self.caught++
+        self.behind = behind
+        var shaped = self.shaping.size
+        for one in self.levels then shaped += one.shaped.size
+        self.settled = self.task.level < 0 && self.wish(watches, false).level < 0 && !behind && shaped == 0
     }
 
     // ── Beside the game ──
 
-    /** Hands [columns] of [level] to a thread, or only makes the job if it is not to be [begun] yet. */
-    func !.handOut(level: Int, columns: Array<Int>, ground: Ground&, coming: Bool, begun: Bool = true) {
+    /** What a thread needs to cut [columns] of [level] for [ground]. */
+    func &.jobFor(level: Int, columns: Array<Int>, ground: Ground&): CutJob^ {
         fin field = self.levels[level].sculpted.&
         var area: GroundArea = .(1.0e30, 1.0e30, -1.0e30, -1.0e30)
         for column in columns {
@@ -413,9 +545,73 @@ impl Land {
         }
         fin near: Array<GroundPart> = if self.frame.upright then groundParts(ground, area) else []
         fin source = field.clone()
-        self.cutting.add(CutTask(alloc^ CutJob(level, take columns, take source, self.frame.clone(), take near,
-            done: alloc^ 0), coming))
+        return alloc^ CutJob(level, take columns, take source, self.frame.clone(), take near, done: alloc^ 0)
+    }
+
+    /** Hands [columns] of [level] to a thread, or only makes the job if it is not to be [begun] yet. */
+    func !.handOut(level: Int, columns: Array<Int>, ground: Ground&, coming: Bool, begun: Bool = true) {
+        // What is still made of them under a brush is of before.
+        if !coming then for column in columns then self.passBy(level, column)
+        self.cutting.add(CutTask(self.jobFor(level, take columns, ground), coming))
         if begun then cutBeside(self.cutting[self.cutting.size - 1].job)
+    }
+
+    /**
+     * Hands what a brush shaped to threads: all of it, each time that all of the last time is there. So the land goes
+     * on under a brush that does, a step at a time, and nobody waits for it. While others are still being cut for a
+     * ground that changed, it is cut for the one they are seen on, and follows when they are done.
+     */
+    func !.handShaped(ground: Ground&) {
+        fin waits = self.comingColumns() > 0
+        for level: Int in 0..<self.levels.size {
+            if self.levels[level].shaped.size == 0 then continue
+            fin all = self.levels[level].shaped.clone()
+            self.levels[level].shaped.clear()
+            var columns: Array<Int> = []
+            for i in 0..<all.size {
+                self.overtake(level, all[i])
+                let one: LandLevel! = self.levels[level]
+                if waits && !one.late.contains(all[i]) then one.late.add(all[i])
+                columns.add(all[i])
+                if columns.size < shapedColumns && i + 1 < all.size then continue
+                fin job = if waits then self.jobFor(level, take columns, self.shown)
+                    else self.jobFor(level, take columns, ground)
+                columns = []
+                self.shaping.add(CutTask(job))
+                cutBeside(self.shaping[self.shaping.size - 1].job)
+            }
+        }
+    }
+
+    /** Puts what threads made of a brush's work in its place once all of it is there; with [wait] it waits for that. */
+    func !.takeShaped(wait: Bool = false) {
+        for one in self.shaping {
+            while wait && !one.job[0].ready { }
+            if !one.job[0].ready then return
+        }
+        while self.shaping.size > 0 {
+            var done = self.shaping.removeAt(self.shaping.size - 1)
+            if !done.overtaken then self.place(done)
+        }
+    }
+
+    /** What threads make of column [column] of [level] under a brush is not to be put in its place any more. */
+    func !.passBy(level: Int, column: Int) {
+        for i in 0..<self.shaping.size {
+            let task: CutTask! = self.shaping[i]
+            if task.job[0].level == level && task.job[0].columns.contains(column) then task.gone.add(column)
+        }
+    }
+
+    /** Everybody else is cut for the new ground: now threads cut what somebody shaped meanwhile for it too. */
+    func !.finish() {
+        for level: Int in 0..<self.levels.size {
+            let one: LandLevel! = self.levels[level]
+            if one.late.size == 0 then continue
+            self.finishing = true
+            for column in one.late then if !one.stale.contains(column) then one.stale.add(column)
+            one.late.clear()
+        }
     }
 
     /** Has threads that are free cut what is stale, the nearest to [watches] first. */
@@ -456,9 +652,35 @@ impl Land {
         if self.task.next == self.task.columns.size && self.task.away == 0 then self.arrive()
     }
 
+    /** Column [column] of [level] is cut as it has to be now: what threads still make of it is of before. */
+    func !.overtake(level: Int, column: Int) {
+        for i in 0..<self.cutting.size {
+            let task: CutTask! = self.cutting[i]
+            if !task.coming && task.job[0].level == level && task.job[0].columns.contains(column)
+                then task.gone.add(column)
+        }
+    }
+
     /** The region on its way is ready. */
     func !.arrive() {
-        let one: LandLevel! = self.levels[self.task.level]
+        fin level = self.task.level
+        for i in 0..<self.cutting.size {
+            let task: CutTask! = self.cutting[i]
+            if task.coming || task.job[0].level != level then continue
+            fin wide = self.levels[level].cut.blocksX()
+            for column in task.job[0].columns
+                then if self.levels[level].cut.regionOf(column % wide, column / wide) == self.task.at
+                then task.gone.add(column)
+        }
+        for i in 0..<self.shaping.size {
+            let task: CutTask! = self.shaping[i]
+            if task.job[0].level != level then continue
+            fin wide = self.levels[level].cut.blocksX()
+            for column in task.job[0].columns
+                then if self.levels[level].cut.regionOf(column % wide, column / wide) == self.task.at
+                then task.gone.add(column)
+        }
+        let one: LandLevel! = self.levels[level]
         one.cut.regions[self.task.at] = self.task.region.clone()
         self.task = .()
         self.revision++
@@ -493,12 +715,13 @@ impl Land {
                 continue
             }
             var done = self.cutting.removeAt(i)
-            if !done.overtaken then self.place(done.job[0], done.coming)
+            if !done.overtaken then self.place(done)
         }
     }
 
-    func !.place(job: CutJob!, coming: Bool) {
-        if coming {
+    func !.place(task: CutTask!) {
+        let job: CutJob! = task.job[0]
+        if task.coming {
             for i in 0..<job.columns.size then job.place(i, self.task.region)
             self.task.away--
             return
@@ -512,14 +735,8 @@ impl Land {
             fin a = column % wide
             fin c = column / wide
             // One that went is cut when it comes back.
-            if !one.cut.has(a, c) || !one.sculpted.has(a, c) then continue
-            fin at = one.cut.regionOf(a, c)
-            // Somebody sculpted it meanwhile, or it went and came.
-            if one.sculpted.regions[at].at != job.source.regions[at].at {
-                if !one.stale.contains(column) then one.stale.add(column)
-                continue
-            }
-            let region: Region! = one.cut.regions[at]
+            if !one.cut.has(a, c) || !one.sculpted.has(a, c) || task.gone.contains(column) then continue
+            let region: Region! = one.cut.regions[one.cut.regionOf(a, c)]
             region.own()
             job.place(i, region)
         }
@@ -527,11 +744,29 @@ impl Land {
         self.revision++
     }
 
+    /** How many columns are not cut for the ground as it is. */
     func &.staleColumns(): Int {
+        var count = self.comingColumns()
+        for one in self.levels then count += one.late.size
+        return count
+    }
+
+    /** How many of them wait for a thread, or are with one. */
+    func &.comingColumns(): Int {
         var count = 0
         for one in self.levels then count += one.stale.size
         for one in self.cutting then if !one.coming then count += one.job[0].columns.size
         return count
+    }
+
+    /** Everything else is cut for the new ground: so is what somebody shaped meanwhile. */
+    func !.cutLate(ground: Ground&) {
+        for level: Int in 0..<self.levels.size {
+            if self.levels[level].late.size == 0 then continue
+            fin columns = self.levels[level].late.clone()
+            self.levels[level].late.clear()
+            self.recut(level, columns, ground)
+        }
     }
 
     /** Reads and cuts all of the finest level that is within reach of [watches]; what changed of it not if [beside]. */
@@ -631,7 +866,8 @@ impl Land {
             if self.task.level != level || self.task.away > 0 then return 1
         }
         fin first = self.task.next
-        fin end = min(self.task.columns.size, first + work)
+        // Work may be endless: nothing is added to it.
+        fin end = first + min(self.task.columns.size - first, work)
         for i in first..<end {
             fin column = self.task.columns[i]
             fin wide = self.levels[level].sculpted.blocksX()
@@ -732,6 +968,15 @@ impl Land {
         }
         return true
     }
+}
+
+/** What [ground] takes from the land and gives it, without what is only driven on. */
+func whatCuts(ground: Ground&): Ground {
+    var cuts: Ground = .()
+    for layer in ground.layers then if !layer.bare then cuts.layers.add(.(layer.name, layer.strips.clone(),
+        layer.discs.clone(), layer.tubes.clone(), layer.grid.clone(), layer.tubeGrid.clone(), layer.sheets.clone(),
+        layer.sheetGrid.clone(), layout: layer.layout))
+    return take cuts
 }
 
 func lostKey(level: Int, at: Int): Long = (level as Long) * 4294967296 + (at as Long)
@@ -843,11 +1088,56 @@ impl Land {
         }
     }
 
+    /**
+     * Cuts [columns] of [level] anew, which somebody shaped. As long as others are still being cut for the ground,
+     * these stay as those are to be seen, and follow when they do. If everybody who looks at the land is patient,
+     * threads cut those that something on the ground is near to: see [handShaped].
+     */
     func !.recut(level: Int, columns: Array<Int>&, ground: Ground&) {
+        if self.beside {
+            self.recutBeside(level, columns, ground)
+            return
+        }
         fin frame = self.frame.clone()
+        fin known = (if frame.upright then ground.layout else 0) == self.layout
+        fin waits = known && self.comingColumns() > 0
+        for column in columns then self.overtake(level, column)
+        var before: Ground = .()
+        if waits then before = take self.shown
         let one: LandLevel! = self.levels[level]
-        for column in columns then regradeColumn(one.cut, one.sculpted, ground, frame, column, level > 0)
+        for column in columns {
+            if !one.cut.has(column % one.cut.blocksX(), column / one.cut.blocksX()) then continue
+            if waits then regradeColumn(one.cut, one.sculpted, before, frame, column, level > 0)
+            else regradeColumn(one.cut, one.sculpted, ground, frame, column, level > 0)
+            if waits && !one.late.contains(column) then one.late.add(column)
+        }
+        if waits then self.shown = take before
         self.revision++
+        // The land does not know that ground yet, and might never: it may be again what it was before.
+        if known then return
+        for column in columns then if !one.stale.contains(column) then one.stale.add(column)
+        self.settled = false
+    }
+
+    /** [recut] without waiting: where nothing is on the ground, the land is as it was sculpted at once. */
+    func !.recutBeside(level: Int, columns: Array<Int>&, ground: Ground&) {
+        fin waits = self.comingColumns() > 0
+        fin bare: Ground = .()
+        for column in columns {
+            let one: LandLevel! = self.levels[level]
+            fin a = column % one.cut.blocksX()
+            fin c = column / one.cut.blocksX()
+            if !one.cut.has(a, c) || !one.sculpted.has(a, c) then continue
+            fin area = columnArea(one.cut, self.frame, a, c)
+            if self.frame.upright && (anythingNear(ground, area) || waits && anythingNear(self.shown, area)) {
+                if !one.shaped.contains(column) then one.shaped.add(column)
+                continue
+            }
+            regradeColumn(one.cut, one.sculpted, bare, self.frame, column, level > 0)
+            self.passBy(level, column)
+        }
+        self.revision++
+        self.settled = false
     }
 
     /** Stamps a brush on the land, at a place of its own; what it changed. See [brushField]. */
@@ -857,8 +1147,26 @@ impl Land {
         memory.remember(self, centre.x, centre.z, radius)
         let finest: LandLevel! = self.levels[0]
         fin box = brushField(finest.sculpted, tool, centre, radius, amount, falloff, edgeBlend, plane, normal)
+        if box.changed then self.tell(box.lowI, box.lowK, box.highI, box.highK, .Sculpted)
         self.follow(box, ground)
         return box.clone()
+    }
+
+    /** Tells of [columns] of blocks of the finest level, `a + c * blocksX`. */
+    func !.tellColumns(columns: Array<Int>&, event: LandEvent) {
+        if columns.size == 0 then return
+        fin wide = self.levels[0].sculpted.blocksX()
+        var a0 = wide
+        var a1 = 0
+        var c0 = columns[0] / wide
+        var c1 = c0
+        for column in columns {
+            a0 = min(a0, column % wide)
+            a1 = max(a1, column % wide)
+            c0 = min(c0, column / wide)
+            c1 = max(c1, column / wide)
+        }
+        self.tell(a0 * 16, c0 * 16, a1 * 16 + 16, c1 * 16 + 16, event)
     }
 
     /** Ends a stroke whose stamps changed [box]: lets go of samples no surface is near any more. */
@@ -957,7 +1265,9 @@ impl LandMemory {
             one.sculpted.regions[at] = before.clone()
             let kept: KeptRegion! = self.kept[i]
             kept.region = now.clone()
-            land.recut(level, otherColumns(one.sculpted, at, now, before), ground)
+            fin columns = otherColumns(one.sculpted, at, now, before)
+            if level == 0 then land.tellColumns(columns, .Undone)
+            land.recut(level, columns, ground)
         }
     }
 }
@@ -1129,10 +1439,7 @@ impl Land {
             fin at = c * field.regionsX() + a
             if field.regions[at].at == 0 then self.bring(at)
         }
-        fin field = self.levels[0].sculpted.&
-        fin top = field.worldY(field.cellsY)
-        fin hit = field.raycast(x, top, z, 0.0, -1.0, 0.0, top - field.originY)
-        return if hit.found then hit.point.y else beyondLand
+        return self.levels[0].sculpted.highestAt(x, z, beyondLand)
     }
 
     /** Reads region [at] of the finest level now, if it is on disk; it is cut when somebody comes near it. */
@@ -1192,6 +1499,26 @@ test scope {
 
     func landIn(world: World!): Land! = ensureStorage<Land>(world).values[0]
 
+    /** All that the lands of [world] told until now. */
+    func toldOf(world: World!): Array<LandChange> {
+        var news: LandNews = if hasResource<LandNews>(world) then takeResource<LandNews>(world) else .()
+        tellLands(world, news)
+        fin all = news.changes.clone()
+        insertResource(world, take news)
+        return all.clone()
+    }
+
+    /** Waits until threads are done with all that somebody shaped. */
+    func endStroke(world: World!) {
+        for i in 0..<200 {
+            landIn(world).takeCut(wait: true)
+            landIn(world).takeShaped(wait: true)
+            refreshLands(world, landRoot)
+            if landIn(world).settled then return
+        }
+        assert false panic "it never ends"
+    }
+
     func readyRegions(land: Land&, level: Int): Int {
         var count = 0
         for region in land.levels[level].cut.regions then if region.at != 0 then count++
@@ -1216,6 +1543,42 @@ test scope {
         }
         return true
     }
+}
+
+test "a land tells where it was sculpted, where that was taken back, and when it comes and goes" {
+    savedHills(9, 512)
+    var world = worldWith(9)
+    fin entity = storageEntityAt<PluginObject>(ensureStorage<PluginObject>(world), 0)
+    storageInsert<Transform>(ensureStorage<Transform>(world), entity, .(translation: .(1000.0, 5.0, 0.0)))
+    refreshLands(world, landRoot)
+    fin came = toldOf(world)
+    assert came.size == 1 && came[0].event == .Arrived panic "it came, once"
+    assert came[0].area.x0 == 744.0 && came[0].area.x1 == 1256.0 && came[0].area.z0 == -256.0 panic "all of it"
+    var memory: LandMemory = .()
+    fin bare: Ground = .()
+    landIn(world).stamp(memory, bare, "raise", .(40.0, 0.0, -90.0), 10.0, 6.0, 1.0, 0.0, .(), .(0.0, 1.0, 0.0))
+    refreshLands(world, landRoot)
+    fin raised = toldOf(world)
+    assert raised.size == 2 && raised[1].event == .Sculpted panic "the brush, and nothing else"
+    fin area = raised[1].area.&
+    assert areasMeet(area, .(1040.0, -90.0, 1040.0, -90.0)) panic "where it was"
+    assert area.x1 - area.x0 < 40.0 && area.x1 - area.x0 > 18.0 panic "${area.x1 - area.x0} m wide"
+    memory.swap(landIn(world), bare)
+    fin back = toldOf(world)
+    assert back.size == 3 && back[2].event == .Undone && areasMeet(back[2].area, area) panic "taken back"
+    // Roads that cut it are no news.
+    layTestRoad(world, 2.0, 0.0)
+    refreshLands(world, landRoot, endlessWork)
+    assert toldOf(world).size == 3 panic "it told of a road"
+    storageInsert<Transform>(ensureStorage<Transform>(world), entity, .(translation: .(1100.0, 5.0, 0.0)))
+    refreshLands(world, landRoot)
+    fin moved = toldOf(world)
+    assert moved.size == 5 && moved[3].event == .Arrived && moved[4].event == .Left panic "from here to there"
+    assert moved[4].area.x0 == 744.0 && moved[3].area.x0 == 844.0 panic "there is where it is now"
+    world.despawn(entity)
+    refreshLands(world, landRoot)
+    fin gone = toldOf(world)
+    assert gone.size == 6 && gone[5].event == .Left && gone[5].area.x0 == 844.0 panic "gone"
 }
 
 test "a small land is ready as a whole, a large one around who looks" {
@@ -1336,6 +1699,99 @@ test "what is cut beside the game is what is cut at once, whatever is done to th
     assert allCutRight(world) panic "It is another land"
 }
 
+test "whoever needs all of the land gets it, also of a region that is half cut" {
+    savedHills(12, 2048)
+    var world = worldWith(12)
+    layTestRoad(world, 3.0, 10.0)
+    lookAtLand(world, "eye", .(-900.0, 0.0, 0.0), patient: true)
+    refreshLands(world, landRoot)
+    lookAtLand(world, "eye", .(600.0, 0.0, 0.0), patient: true)
+    var halves = 0
+    for i in 0..<400 {
+        refreshLands(world, landRoot)
+        if landIn(world).task.next == 0 then continue
+        halves++
+        refreshLands(world, landRoot, endlessWork)
+        assert landIn(world).task.next >= 0 panic "It goes on at column ${landIn(world).task.next}"
+        assert landIn(world).settled panic "Not all of it is there"
+        break
+    }
+    assert !cutsBeside || halves == 1 panic "No region was ever half cut"
+    refreshLands(world, landRoot)
+    assert allCutRight(world) panic "It is another land"
+}
+
+test "a brush that goes on keeps nobody from cutting what is beside it" {
+    savedHills(14, 512)
+    var world = worldWith(14)
+    lookAtLand(world, "eye", .(0.0, 0.0, 0.0), patient: true)
+    refreshLands(world, landRoot)
+    layTestRoad(world, 1.0, 0.0)
+    fin ground = groundOf(world).clone()
+    refreshLands(world, landRoot)
+    // The brush is on the same region all the while, and changes it every time before threads are done with it.
+    var memory: LandMemory = .()
+    var calls = 0
+    while landIn(world).staleColumns() > 0 {
+        landIn(world).stamp(memory, ground, "raise", .(0.0, 0.0, 0.0), 12.0, 0.1, 1.0, 0.0, .(), .(0.0, 1.0, 0.0))
+        landIn(world).takeCut(wait: true)
+        landIn(world).takeShaped(wait: true)
+        refreshLands(world, landRoot)
+        calls++
+        assert calls < 20 panic "it never ends"
+    }
+    endStroke(world)
+    assert allCutRight(world) panic "it is cut for something else"
+}
+
+test "a brush beside a road is seen while it goes on, and nobody waits for the threads that cut it" {
+    savedHills(15, 512)
+    var world = worldWith(15)
+    layTestRoad(world, 1.0, 0.0)
+    lookAtLand(world, "eye", .(0.0, 0.0, 0.0), patient: true)
+    refreshLands(world, landRoot)
+    endStroke(world)
+    var memory: LandMemory = .()
+    var changes = 0
+    var print = regionPrint(landIn(world).levels[0].cut.regions[0].at)
+    for i in 0..<60 {
+        // Somebody lays the road higher in the middle of the stroke.
+        if i == 25 then layTestRoad(world, 3.0, 0.0)
+        fin ground = groundOf(world).clone()
+        landIn(world).stamp(memory, ground, "raise", .(-40.0 + (i as Double), 0.0, -20.0), 12.0, 0.1, 1.0, 0.0, .(),
+            .(0.0, 1.0, 0.0))
+        assert landIn(world).levels[0].shaped.size > 0 panic "it was cut right here"
+        refreshLands(world, landRoot)
+        // Every now and then threads are done.
+        if i % 3 == 2 then landIn(world).takeCut(wait: true)
+        if i % 3 == 2 then landIn(world).takeShaped(wait: true)
+        fin now = regionPrint(landIn(world).levels[0].cut.regions[0].at)
+        if now != print then changes++
+        print = now
+    }
+    assert changes > 5 panic "it was seen ${changes} times"
+    endStroke(world)
+    assert allCutRight(world) panic "it is cut for something else"
+}
+
+test "what a brush cut for a road that is gone again is cut anew" {
+    savedHills(13, 256)
+    var world = worldWith(13)
+    lookAtLand(world, "feet", .(0.0, 0.0, 0.0), reach: 1000.0)
+    layTestRoad(world, 1.0, 0.0)
+    refreshLands(world, landRoot)
+    // Somebody shapes the land while the road is another one for a moment, and nobody looks at the land in between.
+    fin before = groundOf(world).clone()
+    layTestRoad(world, 5.0, 0.0)
+    fin meanwhile = groundOf(world).clone()
+    var memory: LandMemory = .()
+    landIn(world).stamp(memory, meanwhile, "raise", .(0.0, 0.0, 20.0), 20.0, 1.0, 1.0, 0.0, .(), .(0.0, 1.0, 0.0))
+    layTestRoad(world, 1.0, 0.0)
+    assert groundOf(world).layout == before.layout panic "it is the road of before"
+    refreshLands(world, landRoot)
+    assert allCutRight(world) panic "it is still cut for the other road"
+}
+
 test "what was handed out last lies on top, whoever is done first" {
     savedHills(12, 256)
     var world = worldWith(12)
@@ -1361,6 +1817,31 @@ test "what was handed out last lies on top, whoever is done first" {
     assert landIn(world).cutting.size == 0 panic "Something was left"
     refreshLands(world, landRoot, endlessWork)
     assert allCutRight(world) panic "The older cut lies on the newer one"
+}
+
+test "what threads still make of a brush's work is not put over what was cut for a new road" {
+    savedHills(16, 256)
+    var world = worldWith(16)
+    layTestRoad(world, 9.0, 0.0)
+    lookAtLand(world, "feet", .(0.0, 0.0, 0.0), reach: 100.0, patient: true)
+    refreshLands(world, landRoot)
+    endStroke(world)
+    // Somebody shaped the land beside the road, and the thread that cuts it takes long.
+    fin old = groundOf(world).clone()
+    layTestRoad(world, 2.0, 0.0)
+    fin ground = groundOf(world).clone()
+    let land = landIn(world)
+    land.settle(land.frame.clone(), ground)
+    var columns = land.levels[0].stale.clone()
+    assert columns.size > 0 panic "the road changed nothing"
+    land.shaping.add(CutTask(land.jobFor(0, columns.clone(), old)))
+    land.levels[0].stale.clear()
+    land.handOut(0, take columns, ground, coming: false)
+    land.takeCut(wait: true)
+    land.shaping[0].job[0].run()
+    land.takeShaped()
+    refreshLands(world, landRoot, endlessWork)
+    assert allCutRight(world) panic "it is cut for the road of before"
 }
 
 test "a stroke reaches every level and the cut, can be taken back, and is saved" {

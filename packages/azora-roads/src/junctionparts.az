@@ -30,7 +30,9 @@ import engine.scene.ground
 import engine.roads.corners
 import engine.roads.curve
 import engine.roads.fill
+import engine.roads.limits
 import engine.roads.section
+import engine.roads.sidewalls
 import engine.roads.solve
 import engine.roads.types
 
@@ -69,6 +71,15 @@ pack JunctionPlan derives Clone {
     var surface: RoadSurface = .Asphalt
     /** Whether it is held up, with the land below left as it is. */
     var held: Bool = false
+    var banks: BankRule = .()
+    /** Of every corner: how high the land is beyond the wall around it, where it begins and where it ends. */
+    var lands: Array<PlanPoint> = []
+    /** Whether there is a wall around any. */
+    var walled: Bool = false
+    /** The two arms of the road that goes first here; none where all are alike. */
+    var first: Array<Int> = []
+    /** Whether anything is painted on it: see `engine.roads.nodemarks`. */
+    var marked: Bool = true
 }
 
 impl JunctionPlan {
@@ -96,10 +107,17 @@ pack JunctionSkin {
     var rim: Array<Vec3> = []
     /** How the land is cut. */
     var strips: Array<GroundStrip> = []
+    /** The walls around its corners. */
+    var walls: Array<CornerWall> = []
     /** Whether the middle could be filled between its edges. */
     var whole: Bool = false
     /** Where a median that goes through it parts what is around its middle: before these places of its outline. */
     var gaps: Array<Int> = []
+}
+
+/** A wall around a corner, to the left of whoever goes along it. */
+pack CornerWall derives Clone {
+    var cuts: Array<WallCut> = []
 }
 
 /** A [JunctionArm] with its section cut through. */

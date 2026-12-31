@@ -1,0 +1,95 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0.
+ */
+
+/**
+ * Lines on the land that are equally high all along: a road that goes along one rises nowhere, and needs no earth moved
+ * for it. [contourNear] finds the place on such a line that is nearest to a hand, and [contourLine] the line itself.
+ * Both ask the land as it is without roads.
+ */
+module engine.roads.contour
+
+import std.math
+import std.traits::{Copy, Clone}
+import engine.core
+import engine.ecs
+import engine.math
+import engine.scene.ground
+import engine.roads.curve
+
+/** A place in the plan, if there is one. */
+pack ContourPlace derives (Copy, Clone) {
+    var found: Bool = false
+    var at: PlanPoint = .()
+}
+
+/** How high the land is at a place, and how much it rises there for each metre to the east and to the south. */
+pack LandLean derives (Copy, Clone) {
+    var found: Bool = false
+    var height: Double = 0.0
+    var rise: PlanPoint = .()
+}
+
+/** The land is asked so far to each side for how it leans, in metres. */
+inline fin leanReach: Double = 2.0
+
+/** On land that rises less than this for each metre no line is meant: it would go anywhere. */
+inline fin leastLean: Double = 0.004
+
+/** A line is followed in steps of so many metres, and is as exact as this. */
+inline fin contourStep: Double = 6.0
+inline fin contourExact: Double = 0.02
+
+/** How the land lies at [at], and which way it rises. */
+func leanAt(world: World!, at: PlanPoint): LandLean {
+    fin here = naturalLand(world, at.x, at.z)
+    fin east = naturalLand(world, at.x + leanReach, at.z)
+    fin west = naturalLand(world, at.x - leanReach, at.z)
+    fin south = naturalLand(world, at.x, at.z + leanReach)
+    fin north = naturalLand(world, at.x, at.z - leanReach)
+    if !here.found || !east.found || !west.found || !south.found || !north.found then return .()
+    return .(true, here.height, .((east.height - west.height) / (leanReach * 2.0),
+        (south.height - north.height) / (leanReach * 2.0)))
+}
+
+/** The place near [at] where the land is [height] high, if there is one within [reach] metres. */
+func contourNear(world: World!, at: PlanPoint, height: Double, reach: Double): ContourPlace {
+    var place = at
+    for round: Int in 0..<12 {
+        fin lean = leanAt(world, place)
+        if !lean.found then return .()
+        fin off = height - lean.height
+        if absValue(off) < contourExact then return .(true, place)
+        fin steep = lean.rise.length
+        if steep < leastLean then return .()
+        place = place.plus(lean.rise.unit, clamp(off / steep, -contourStep, contourStep))
+        if place.distanceTo(at) > reach then return .()
+    }
+    return .()
+}
+
+/** The line through [at] on which the land is as high as there, for [far] metres to both sides. */
+func contourLine(world: World!, at: PlanPoint, far: Double): Array<PlanPoint> {
+    fin start = leanAt(world, at)
+    if !start.found || start.rise.length < leastLean then return []
+    var line: Array<PlanPoint> = [at]
+    for side in [1.0 as Double, -1.0] {
+        var place = at
+        var way = start.rise.unit.right.scaled(side)
+        for k: Int in 0..<max(round(far / contourStep) as Int, 1) {
+            fin next = contourNear(world, place.plus(way, contourStep), start.height, contourStep * 2.0)
+            if !next.found then break
+            fin on = next.at.minus(place)
+            // It goes on the way it came; where it turns back the land has a tip or a saddle.
+            if on.dot(way) < contourStep * 0.25 then break
+            way = on.unit
+            place = next.at
+            if side > 0.0 then line.add(place) else line.insert(0, place)
+            // All the way round a hill it is a ring.
+            if k > 3 && place.distanceTo(at) < contourStep then return take line
+        }
+    }
+    return take line
+}

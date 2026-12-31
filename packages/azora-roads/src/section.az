@@ -49,6 +49,15 @@ pack SectionLine derives Clone {
     var last: RoadStrip
 }
 
+/** A strip with paint on it, as [first] where the section begins and as [last] where it ends. */
+pack SectionCoat derives Clone {
+    /** The points of the section that it lies between. */
+    var from: Int
+    var to: Int
+    var first: RoadStrip
+    var last: RoadStrip
+}
+
 /** The points of a section where it begins and where it ends; the same ones for a road of one type. */
 pack CrossSection derives Clone {
     /** Metres to the right of the middle. */
@@ -61,6 +70,8 @@ pack CrossSection derives Clone {
     var surfaces: Array<RoadSurface> = []
     var faces: Array<Bool> = []
     var lines: Array<SectionLine> = []
+    /** The strips that are painted, or have signs on them. */
+    var coats: Array<SectionCoat> = []
     /** The first and the last point of the border on the right of every strip. */
     var begins: Array<Int> = []
     var ends: Array<Int> = []
@@ -202,6 +213,8 @@ func sectionOf(pairs: Array<StripPair>&, fallFirst: Double, fallLast: Double, le
         y += pair.last.width
         section.cover(pair.first.surface, false)
         section.begins.add(section.points)
+        if isPainted(pair.first) || isPainted(pair.last) then section.coats.add(SectionCoat(section.points - 1,
+            section.points, coatedAs(pair.first, pair.begins), coatedAs(pair.last, pair.ends)))
         if i + 1 == pairs.size {
             section.point(x, y, pair.first.height, pair.last.height)
             section.ends.add(section.points - 1)
@@ -211,17 +224,30 @@ func sectionOf(pairs: Array<StripPair>&, fallFirst: Double, fallLast: Double, le
         fin border = section.step(x, y, pair, next)
         section.ends.add(section.points - 1)
         if pair.first.line != .None || pair.last.line != .None {
-            section.lines.add(SectionLine(border, linedAs(pair.first, pair.begins), linedAs(pair.last, pair.ends)))
+            section.lines.add(SectionLine(border, linedAs(pair.first, pair.begins, next.first.wear),
+                linedAs(pair.last, pair.ends, next.last.wear)))
         }
     }
     return take section
 }
 
-/** [strip] with its line, or with none where the strip is not there. */
-func linedAs(strip: RoadStrip&, there: Bool): RoadStrip {
+/** [strip] with its line, or with none where the strip is not there. The strip behind the line is so much [worn]. */
+func linedAs(strip: RoadStrip&, there: Bool, worn: Double): RoadStrip {
     var lined = strip.clone()
     if !there then lined.line = .None
+    // Seen from either end of the road it is as worn.
+    lined.wear = max(strip.wear, worn)
     return take lined
+}
+
+/** Whether something is painted on [strip] itself. */
+func isPainted(strip: RoadStrip&): Bool = strip.coat != .None || strip.sign != .None
+
+/** [strip] with its paint. Where the strip is not there it has no sign: its coat comes to a point, as it does itself. */
+func coatedAs(strip: RoadStrip&, there: Bool): RoadStrip {
+    var coated = strip.clone()
+    if !there then coated.sign = .None
+    return take coated
 }
 
 impl CrossSection {
@@ -273,6 +299,13 @@ func carriageOf(strips: Array<RoadStrip>&): (Int, Int) {
         last = i
     }
     return if first < 0 then (0, strips.size - 1) else (first, last)
+}
+
+/** How worn the lanes of [strips] are: as the most worn of them. */
+func laneWear(strips: Array<RoadStrip>&): Double {
+    var most: Double = -1.0
+    for strip in strips then if strip.use == .Lane then most = max(most, strip.wear)
+    return most
 }
 
 /** From the last strip of the carriageway to the right: that one, and the border. Either end of a corner has such. */
@@ -368,6 +401,8 @@ impl CrossSection {
         for line in self.lines then if line.at >= count
             then kept.add(SectionLine(line.at - count, line.first.clone(), line.last.clone()))
         self.lines = take kept
+        // What a node is filled with has no paint of its own: see `engine.roads.nodemarks`.
+        self.coats = []
         for i in 0..<self.begins.size {
             self.begins[i] -= count
             self.ends[i] -= count
@@ -390,6 +425,7 @@ impl CrossSection {
         var kept: Array<SectionLine> = []
         for line in self.lines then if line.at < count then kept.add(line.clone())
         self.lines = take kept
+        self.coats = []
     }
 }
 

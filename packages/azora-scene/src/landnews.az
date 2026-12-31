@@ -1,0 +1,115 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0.
+ */
+
+/**
+ * What became of the lands of a world: where they were sculpted, where that was taken back, and where one came or went.
+ *
+ * Whatever stands on the land asks for its heights once and keeps them, and asks again only where something is told
+ * here. What roads and all else cut out of a land is no news: it is not in [naturalLand] either, so nothing answers to
+ * itself.
+ */
+module engine.scene.landnews
+
+import std.math
+import std.reflection
+import std.traits::Clone
+import engine.core
+import engine.ecs
+import engine.scene.ground
+
+/** What became of a place of the land. */
+enum LandEvent {
+    /** Somebody shaped it. Whatever goes with the land goes with it now. */
+    Sculpted
+    /** A change of it was taken back or done again, by somebody who brings back what stood on it as well. */
+    Undone
+    /** It was not there before: a land that was opened, or laid in the scene, or shown again. */
+    Arrived
+    /** It is not there any more. */
+    Left
+}
+
+/** One place of the plan, and what became of it. */
+pack LandChange derives Clone {
+    var area: GroundArea
+    var event: LandEvent
+}
+
+/** So many changes are remembered. Whoever did not look for longer than that has missed some: see [LandNews.missed]. */
+inline fin keptNews: Int = 512
+
+/** All that became of the lands of a world, the latest last. Kept by [landNews]. */
+@Resource
+pack LandNews {
+    var changes: Array<LandChange> = []
+    /** The number of the first of [changes], counted from the first there ever was. */
+    var first: Long = 0
+    /**
+     * Whether a land is still being cut for what stands on it, or not to be seen that way yet. While somebody shapes
+     * it, whoever goes along with it waits for that with the next step: the land would never catch up. Where there are
+     * no threads it always is, so nothing goes along before the shaping is over.
+     */
+    var cutting: Bool = false
+}
+
+impl LandNews {
+    /** The number that the next change gets: whoever keeps it has seen all that there is. */
+    prop &.next: Long = self.first + (self.changes.size as Long)
+
+    /** Whether some of what came after [seen] is forgotten. */
+    func &.missed(seen: Long): Bool = seen < self.first
+
+    /** Where in [changes] is the first that somebody who saw all before number [seen] does not know. */
+    func &.from(seen: Long): Int = clamp(seen - self.first, 0, self.changes.size as Long) as Int
+
+    /** Tells of [area]. */
+    func !.tell(area: GroundArea, event: LandEvent) {
+        if self.changes.size >= keptNews {
+            // By halves, so that this is rare.
+            var rest: Array<LandChange> = []
+            for i in keptNews / 2..<self.changes.size then rest.add(self.changes[i].clone())
+            self.first += (keptNews / 2) as Long
+            self.changes = take rest
+        }
+        self.changes.add(.(take area, event))
+    }
+}
+
+/**
+ * Marks a function through which a package that has a land tells what became of it:
+ *
+ * ```azora
+ * @LandTeller
+ * func tellHills(world: World!, news: LandNews!) { … }
+ * ```
+ *
+ * It tells whatever it has not told yet, and is called often. Found as every `@LandSource` is.
+ */
+annot @LandTeller for (.Func)
+
+/** All that became of the lands of [world] up to now. */
+func landNews(world: World!): LandNews& {
+    var news: LandNews = if hasResource<LandNews>(world) then takeResource<LandNews>(world) else .()
+    news.cutting = false
+    inline for S in reflect<*>.withAnnot<LandTeller> { S(world, news) }
+    insertResource(world, take news)
+    return borrowResource<LandNews>(world)
+}
+
+test "news are read from where one stopped, and whoever stayed away too long knows it" {
+    var news: LandNews = .()
+    news.tell(.(0.0, 0.0, 1.0, 1.0), .Arrived)
+    fin seen = news.next
+    assert news.from(seen) == 1 && !news.missed(seen) panic "all of it is known"
+    news.tell(.(2.0, 0.0, 3.0, 1.0), .Sculpted)
+    news.tell(.(4.0, 0.0, 5.0, 1.0), .Undone)
+    assert news.from(seen) == 1 && news.changes[1].event == .Sculpted && news.next == seen + 2 panic "two more"
+    for i in 0..<keptNews then news.tell(.(0.0, 0.0, i as Double, 1.0), .Sculpted)
+    assert news.changes.size <= keptNews && news.next == seen + 2 + (keptNews as Long) panic
+        "none of them is not counted"
+    assert news.missed(seen) && !news.missed(news.next - 1) && news.from(news.next - 1) == news.changes.size - 1 panic
+        "those of before are forgotten"
+}

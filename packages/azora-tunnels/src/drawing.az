@@ -1,0 +1,287 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0.
+ */
+
+/** Builds the insides of a world's tunnels once its roads have made room for them, draws them, and lights them. */
+module engine.tunnels.drawing
+
+import std.math
+import std.traits::Clone
+import engine.core
+import engine.ecs
+import engine.gpu
+import engine.gpu.draw
+import engine.io
+import engine.math
+import engine.math.mat
+import engine.objc.device
+import engine.platform
+import engine.render.clip
+import engine.render.geometry
+import engine.render.lamps
+import engine.scene.ground
+import engine.tunnels.bores
+import engine.tunnels.fittings
+import engine.tunnels.interior
+import engine.tunnels.shapes
+import engine.tunnels.shell
+
+/** From one light that shines to the next, at least: lamps that are nearer than that share one. */
+inline fin lightEvery: Double = 8.0
+/** How far under the crown a light is, how far it reaches, and how bright one of 8 metres of lamps is. */
+inline fin lightUnder: Double = 2.3
+inline fin lightRange: Double = 21.0
+inline fin lightPower: Double = 17.0
+/** Wheels are drawn as far as this from the eye; farther off nobody sees them turn. */
+inline fin wheelSight: Double = 260.0
+
+/** Triangles of one look on the GPU. */
+pack TunnelMesh {
+    var buffer: Long = 0
+    var count: Int = 0
+}
+
+impl TunnelMesh {
+    dtor .() { if self.buffer != 0 then gfxRelease(self.buffer) }
+}
+
+/** What of a [Bore] is drawn. */
+pack TunnelMeshes {
+    var shell: TunnelMesh = .()
+    var panels: TunnelMesh = .()
+    var steel: TunnelMesh = .()
+    var cables: TunnelMesh = .()
+    var glass: TunnelMesh = .()
+    var markers: TunnelMesh = .()
+}
+
+/** The wheels of the fans at one place, in a bore's own metres. */
+pack FanPlace derives Clone {
+    var bore: Int
+    var z: Double
+    var row: FanRow
+    /** The middle between them, in the world. */
+    var at: Vec3
+}
+
+/** The tunnels of a world as they are fitted, and what is drawn of them. */
+@Resource
+pack Tunnels {
+    /** What they were fitted for. */
+    var layout: Long = -1
+    var interior: TunnelInterior = .(enabled: false)
+    var bores: Array<Bore> = []
+    var fans: Array<FanPlace> = []
+    /** Another number each time [bores] or [fans] are others, and which of them [meshes] are of. */
+    var revision: Int = 0
+    var drawn: Int = 0
+    var meshes: Array<TunnelMeshes> = []
+    /** The wheel of a fan of one metre's radius. */
+    var wheel: TunnelMesh = .()
+    /** How far the wheels have turned, in turns. */
+    var turned: Double = 0.0
+}
+
+/** Finds the tunnels and what hangs where in them, whenever a road, its hill or the [TunnelInterior] is another. */
+@System(phase: .PreUpdate, editor: true, editorWhilePaused: true)
+func fitTunnels(world: World!, time: Time&) {
+    if !hasResource<Ground>(world) then return
+    fin interior = tunnelInterior(world)
+    if !hasResource<Tunnels>(world) {
+        if !interior.enabled then return
+        insertResource(world, Tunnels())
+    }
+    let tunnels = editResource<Tunnels>(world)
+    tunnels.turned = (tunnels.turned + time.deltaSecs * interior.fanSpeed) % 1.0
+    fin layout = groundLayout(world)
+    fin same = tunnels.interior.buildsAs(interior)
+    fin lit = tunnels.interior.brightness == interior.brightness && sameColor(tunnels.interior.lampColor, interior.lampColor)
+    tunnels.interior = interior.clone()
+    if tunnels.layout == layout && same && lit then return
+    tunnels.layout = layout
+    var bores: Array<Bore> = if interior.enabled then boresOf(groundOf(world)) else []
+    if same && lit && sameBores(bores, tunnels.bores) then return
+    tunnels.bores = take bores
+    tunnels.fans = fansOf(tunnels.bores, interior)
+    tunnels.revision++
+    fin lights = lightsOf(tunnels.bores, interior)
+    placeLamps(world, "tunnels", lights)
+}
+
+func sameColor(a: Rgba&, b: Rgba&): Bool = a.r == b.r && a.g == b.g && a.b == b.b
+
+/** Where fans hang in all of [bores]. */
+func fansOf(bores: Array<Bore>&, interior: TunnelInterior&): Array<FanPlace> {
+    var fans: Array<FanPlace> = []
+    for i in 0..<bores.size {
+        fin inner = boreSection(bores[i].tube, tubeLining)
+        fin model = bores[i].model()
+        fin row = fanRow(inner, interior)
+        for z in fanPlaces(bores[i], interior)
+            then fans.add(.(i, z, row.clone(), model.transformPoint(.(inner.middle, row.height, z))))
+    }
+    return take fans
+}
+
+/** The light of the lamps in [bores]. */
+func lightsOf(bores: Array<Bore>&, interior: TunnelInterior&): Array<PlacedLamp> {
+    var lights: Array<PlacedLamp> = []
+    if interior.brightness <= 0.0 then return take lights
+    fin lampStep = max(interior.lampEvery, lampLong + 0.2)
+    fin every = lampStep * (max(ceil(lightEvery / lampStep), 1) as Double)
+    fin power = interior.brightness * lightPower * every / lightEvery
+    for bore in bores {
+        fin inner = boreSection(bore.tube, tubeLining)
+        fin model = bore.model()
+        fin high = max(inner.over(inner.middle) - lightUnder, 1.0)
+        for z in bore.places(every * 0.5, every, bore.whole) {
+            fin at = model.transformPoint(.(inner.middle, high, z))
+            lights.add(.(at.x, at.y, at.z, max(lightRange, every * 1.6), interior.lampColor.r * power
+                interior.lampColor.g * power, interior.lampColor.b * power))
+        }
+    }
+    return take lights
+}
+
+/** Sends [corners] to the GPU: six numbers each. */
+func uploadTunnel(device: Long, corners: Array<Double>&): TunnelMesh {
+    if corners.size == 0 then return .()
+    fin size = (corners.size * 4) as Long
+    fin bytes = azAlloc(size)
+    if bytes == 0 then return .()
+    defer { azFree(bytes) }
+    for i in 0..<corners.size then azPokeF32(bytes, (i * 4) as Long, corners[i])
+    return .(gfxUploadBuffer(device, bytes, size, 0), corners.size / 6)
+}
+
+/** Has what is drawn be what was fitted; false where there is nothing to draw. */
+func prepareTunnels(app: App!, world: World!): Bool {
+    if !hasResource<Tunnels>(world) then return false
+    let tunnels = editResource<Tunnels>(world)
+    if tunnels.drawn != tunnels.revision {
+        fin device = app.gpu.device
+        fin interior = tunnels.interior.clone()
+        var meshes: Array<TunnelMeshes> = []
+        for bore in tunnels.bores {
+            meshes.add(TunnelMeshes(
+                uploadTunnel(device, buildShell(bore, interior.portals))
+                uploadTunnel(device, buildPanels(bore, interior.panelHeight))
+                uploadTunnel(device, buildSteel(bore, interior))
+                uploadTunnel(device, buildCables(bore, interior))
+                uploadTunnel(device, buildGlass(bore, interior))
+                uploadTunnel(device, buildMarkers(bore, kerbHigh, kerbWide - 0.1))
+            ))
+        }
+        tunnels.meshes = take meshes
+        if tunnels.wheel.buffer == 0 then tunnels.wheel = uploadTunnel(device, buildWheel())
+        tunnels.drawn = tunnels.revision
+    }
+    return tunnels.bores.size > 0
+}
+
+/** Whether the view shows something of [bore]. */
+func showsBore(app: App&, bore: Bore&, model: Mat4&): Bool {
+    fin clip = mat4Mul(copyMat4(app.gpu.view), copyMat4(model))
+    fin wide = max(bore.tube.left, bore.tube.right) + portalAside + 1.0
+    return boxInClip(clip, -wide, -1.5, bore.from - 1.0, wide, bore.tube.height + 2.5, bore.to + 1.0)
+}
+
+/** The concrete stops the sun, also where it stands out of the hill. */
+@System(phase: .RenderShadow, editor: true)
+func castTunnels(app: App!, world: World!) {
+    if !prepareTunnels(app, world) then return
+    fin tunnels = borrowResource<Tunnels>(world)
+    for i in 0..<tunnels.bores.size {
+        fin bore = tunnels.bores[i].&
+        if !bore.opens && !bore.ends then continue
+        fin model = bore.model()
+        if !showsBore(app, bore, model) then continue
+        fin shell = tunnels.meshes[i].shell.&
+        app.drawMesh(.(shell.buffer, shell.count), model, 0.0, 0.0, 0.0)
+    }
+}
+
+/** What the insides of tunnels are covered with, in a project that has the Engine's materials for them. */
+func tunnelMaterials(): Array<String> =
+    ["Materials/Tunnels/lining.az", "Materials/Tunnels/panel.az", "Materials/Tunnels/steel.az"]
+
+/** The insides of the tunnels with the opaque scene. */
+@System(phase: .RenderOpaque, order: -6, editor: true)
+func drawTunnels(app: App!, world: World!) {
+    if app.gpu.layered || app.gpu.casting || !prepareTunnels(app, world) then return
+    fin tunnels = borrowResource<Tunnels>(world)
+    fin interior = tunnels.interior.&
+    fin materials = tunnelMaterials()
+    fin concrete = app.gpu.fusion.resolve(app.gpu.device, materials[0])
+    fin panel = app.gpu.fusion.resolve(app.gpu.device, materials[1])
+    fin steel = app.gpu.fusion.resolve(app.gpu.device, materials[2])
+    fin glow = if interior.brightness > 0.0 then 1.5 + 4.5 * min(interior.brightness, 2.0) else 0.0
+    fin lamp = interior.lampColor.&
+    for i in 0..<tunnels.bores.size {
+        fin bore = tunnels.bores[i].&
+        fin model = bore.model()
+        if !showsBore(app, bore, model) then continue
+        fin made = tunnels.meshes[i].&
+        drawFitted(app, made.shell, model, bore.whole, 0.0, concrete, .(0.4, 0.39, 0.36))
+        drawFitted(app, made.panels, model, bore.whole, interior.panelHeight, panel, .(0.72, 0.72, 0.69))
+        drawFitted(app, made.steel, model, bore.whole, 0.0, steel, .(0.5, 0.51, 0.52))
+        app.drawMeshPipeline(.(made.cables.buffer, made.cables.count), model, 0.03, 0.03, 0.032, 0, cullBack: false)
+        app.drawMeshPipeline(.(made.glass.buffer, made.glass.count), model, lamp.r, lamp.g, lamp.b, 0, emission: glow,
+            cullBack: false)
+        app.drawMeshPipeline(.(made.markers.buffer, made.markers.count), model, 1.0, 0.55, 0.12, 0, emission: 0.8,
+            cullBack: false)
+    }
+    fin eye = viewEye(app)
+    for fan in tunnels.fans {
+        if fan.at.distanceTo(eye) > wheelSight then continue
+        fin bore = tunnels.bores[fan.bore].&
+        fin model = bore.model()
+        for k in 0..<fan.row.asides.size {
+            // Those beside each other turn against each other.
+            fin angle = tunnels.turned * 6.2831853 * (if k % 2 == 0 then 1.0 else -1.0)
+            fin radius = fan.row.radius
+            var wheel = mat4Identity()
+            wheel.m00 = cos(angle) * radius
+            wheel.m01 = -sin(angle) * radius
+            wheel.m10 = sin(angle) * radius
+            wheel.m11 = cos(angle) * radius
+            wheel.m22 = radius
+            wheel.m03 = fan.row.asides[k]
+            wheel.m13 = fan.row.height
+            wheel.m23 = fan.z
+            fin placed = mat4Mul(copyMat4(model), wheel)
+            if !sphereInClip(app.gpu.view, placed.m03, placed.m13, placed.m23, radius) then continue
+            app.drawMeshPipeline(.(tunnels.wheel.buffer, tunnels.wheel.count), placed, -1000.0, 1000.0, 0.0, steel
+                cullBack: false)
+        }
+    }
+}
+
+/**
+ * Draws [mesh] with [material], which is told where the open air is and [high]; in [plain] where the project has not
+ * got that material.
+ */
+func drawFitted(app: App!, mesh: TunnelMesh&, model: Mat4&, whole: Double, high: Double, material: Long, plain: Vec3&) {
+    if mesh.buffer == 0 then return
+    if material == 0 then app.drawMeshPipeline(.(mesh.buffer, mesh.count), model, plain.x, plain.y, plain.z, 0
+        cullBack: false)
+    else app.drawMeshPipeline(.(mesh.buffer, mesh.count), model, 0.0, whole, high, material, cullBack: false)
+}
+
+test "what hangs in a tunnel follows the component" {
+    fin tube: GroundTube = .(0.0, 10.0, 0.0, 0.0, 10.0, 200.0, 1.0, 0.0, 8.5, 8.5)
+    fin bores: Array<Bore> = [.(tube.clone(), 0.0, 1.0, 0.0, 0.0, 200.0, 200.0)]
+    fin fans = fansOf(bores, .())
+    assert fans.size == 4 && fans[1].at.z == 75.0 && fans[1].at.y > 14.0 panic "${fans.size} places with fans"
+    assert fansOf(bores, .(fanEvery: 100.0)).size == 2 panic "every 100 m"
+    fin lights = lightsOf(bores, .())
+    assert lights.size == 25 && lights[0].z == 4.0 && lights[1].z == 12.0 panic "${lights.size} lights"
+    fin half = lightsOf(bores, .(brightness: 0.5))
+    assert absValue(half[0].green * 2.0 - lights[0].green) < 0.0001 panic "half as bright"
+    assert lightsOf(bores, .(brightness: 0.0)).size == 0 panic "out"
+    // As much light in all, however far apart the lamps are.
+    fin sparse = lightsOf(bores, .(lampEvery: 20.0))
+    assert sparse.size == 10 && absValue(sparse[0].green / lights[0].green - 2.5) < 0.0001 panic "${sparse.size} lights"
+}

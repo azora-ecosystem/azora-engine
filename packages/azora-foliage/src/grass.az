@@ -1,0 +1,140 @@
+/**
+ * How grass is drawn: blades near by, fewer and wider ones farther off (see `shaders/grass.az`). A tile's tufts lie in
+ * the order of its patches, so that near the eye each patch is drawn as finely as it is near.
+ */
+module engine.foliage.grass
+
+import std.math
+import std.serializer
+import std.traits::{Clone, Copy}
+import engine.core
+import engine.foliage
+import engine.foliage.land
+import engine.gpu
+import engine.io
+import engine.math
+import engine.math.mat
+import engine.objc.device
+import engine.objc.shader
+
+/** A tile has so many patches along each side. */
+inline fin grassPatches: Int = 4
+/** The bytes of a tuft: the two rows `shaders/grass.az` tells of. */
+inline fin tuftBytes: Int = 32
+/** How far from its middle a tuft's blades stand that has all the room it wants, in metres; as in the shader. */
+inline fin tuftRoom: Double = 0.5
+/** So near, in metres, all blades of a tuft are drawn; the shader has the same number. */
+inline fin allBladesWithin: Double = 5.0
+/** So near, in metres, all tufts are drawn; the shader has the same number, and leaves out the same ones beyond. */
+inline fin allTuftsWithin: Double = 50.0
+/** Blades to a square metre near the eye where tufts are dense, and to a tuft where they are not. */
+inline fin bladesPerMetre: Double = 300.0
+inline fin bladesPerTuft: Double = 110.0
+
+/** How many blades each of [density] tufts to a square metre has. */
+func bladesOf(density: Double): Double = foliageClamp(bladesPerMetre / max(density, 0.01), 6.0, bladesPerTuft)
+
+/** How finely grass is drawn that is [away] metres off, at the nearest: the steps of a blade, and how many a tuft has. */
+pack GrassDetail derives (Copy, Clone) {
+    var steps: Int
+    var blades: Int
+}
+
+func grassDetail(away: Double, blades: Double): GrassDetail {
+    fin steps = if away < 12.0 then 3 else if away < 28.0 then 2 else 1
+    fin share = min(1.0, powr(allBladesWithin / max(away, 0.01), 1.2))
+    return .(steps, ceil(blades * share) as Int)
+}
+
+/** Of so many tufts in a row one is drawn, [away] metres off at the nearest: the others are gone there. */
+func tuftStep(away: Double): Int {
+    fin share = allTuftsWithin * allTuftsWithin / max(away * away, 0.01)
+    return if share > 0.5 then 1 else if share > 0.25 then 2 else if share > 0.125 then 4 else 8
+}
+
+/** The corners of a tuft's blades: two triangles a step, and one for the tip. */
+func grassCorners(detail: GrassDetail): Int = detail.blades * (detail.steps * 6 - 3)
+
+func grassPipeline(device: Long): Long {
+    fin library = shaderLibrary(device, "grass")
+    if library == 0 then return 0
+    defer { gfxRelease(library) }
+    fin vertex = gfxFunction(library, "grassVertex")
+    fin fragment = gfxFunction(library, "grassFragment")
+    fin descriptor = gfxRenderPipelineDescriptor()
+    defer {
+        if vertex != 0 then gfxRelease(vertex)
+        if fragment != 0 then gfxRelease(fragment)
+        gfxRelease(descriptor)
+    }
+    if vertex == 0 || fragment == 0 then return 0
+    gfxSetVertexFunction(descriptor, vertex)
+    gfxSetFragmentFunction(descriptor, fragment)
+    gfxSetPixelFormat(gfxColor(descriptor, 0), 80)
+    gfxSetDepthAttachmentPixelFormat(descriptor, 252)
+    return gfxRenderPipeline(device, descriptor, 0)
+}
+
+/**
+ * Draws at most [remaining] tufts of a tile, whose uniforms are in the scratch memory: those of [bounds], of which
+ * [ends] says where each patch's end, seen from [eye]; they are [height] high. Answers how many it drew.
+ */
+func drawTufts(gpu: AzGpu!, buffer: Long, ends: Array<Int>&, bounds: FoliageBounds&, model: Mat4&, height: Double,
+               eye: Vec3&, blades: Double, remaining: Int): Int {
+    fin middle = foliageTransform(model, (bounds.x0 + bounds.x1) * 0.5, height, (bounds.z0 + bounds.z1) * 0.5)
+    fin corner = foliageTransform(model, bounds.x0, height, bounds.z0)
+    fin half = hypot(middle.x - corner.x, middle.z - corner.z)
+    fin all = min(ends[ends.size - 1], remaining)
+    fin nearest = hypot(eye.x - middle.x, eye.z - middle.z) - half
+    if nearest > 28.0 {
+        fin step = tuftStep(nearest)
+        fin count = min((ends[ends.size - 1] + step - 1) / step, remaining)
+        drawPatch(gpu, buffer, 0, count, step, grassDetail(nearest, blades))
+        return count
+    }
+    var from = 0
+    for patch in 0..<ends.size {
+        fin to = min(ends[patch], all)
+        if to <= from then continue
+        fin u = (((patch % grassPatches) as Double) + 0.5) / (grassPatches as Double)
+        fin v = (((patch / grassPatches) as Double) + 0.5) / (grassPatches as Double)
+        fin at = foliageTransform(model, bounds.x0 + (bounds.x1 - bounds.x0) * u, height,
+            bounds.z0 + (bounds.z1 - bounds.z0) * v)
+        fin away = hypot(eye.x - at.x, eye.z - at.z) - half / (grassPatches as Double)
+        // Seen from high above, all of it is far.
+        fin above = max(absValue(eye.y - at.y) - 4.0, 0.0)
+        drawPatch(gpu, buffer, from, to - from, 1, grassDetail(hypot(max(away, 0.0), above), blades))
+        from = to
+    }
+    return all
+}
+
+/** Draws [count] tufts from that with number [from] on, one of each [step]. */
+func drawPatch(gpu: AzGpu!, buffer: Long, from: Int, count: Int, step: Int, detail: GrassDetail) {
+    // Which of each eight in a row they are decides who goes first.
+    azPokeF32(gpu.scratch, 244, (from % 8) as Double)
+    azPokeF32(gpu.scratch, 280, step as Double)
+    azPokeF32(gpu.scratch, 252, detail.steps as Double)
+    gfxSetVertexBuffer(gpu.enc, buffer, (from * tuftBytes) as Long, 0)
+    gfxSetVertexBytes(gpu.enc, gpu.scratch, foliageUniformBytes, 1)
+    gfxDrawInstanced(gpu.enc, 3, 0, grassCorners(detail) as Long, count as Long)
+}
+
+/** The bytes of the plants' uniforms (`FoliageU` in `shaders/planted.az`). */
+inline fin foliageUniformBytes: Long = 288
+
+test "grass has all its blades near by, and ever fewer farther off" {
+    fin blades = bladesOf(2.0)
+    fin near = grassDetail(2.0, blades)
+    assert near.blades == (ceil(blades) as Int) && near.steps == 3 panic "all of them, and bent ones"
+    var last = grassCorners(near)
+    for away: Int in 3..84 {
+        fin now = grassCorners(grassDetail(away as Double, blades))
+        assert now <= last panic "never more than nearer by"
+        last = now
+    }
+    assert tuftStep(allTuftsWithin) == 1 && tuftStep(100.0) == 4 && tuftStep(1000.0) == 8 panic "and tufts"
+    assert last * 20 < grassCorners(near) panic "a small part is left at the end"
+    assert bladesOf(4.0) * 4.0 <= bladesPerMetre + 0.001 panic "denser tufts have fewer blades each"
+    assert bladesOf(0.1) == bladesPerTuft panic "and a tuft that stands alone is no bush"
+}

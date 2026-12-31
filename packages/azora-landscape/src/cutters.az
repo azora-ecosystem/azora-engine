@@ -4,10 +4,11 @@
  * Licensed under the Apache License, Version 2.0.
  */
 
-/** Threads that cut a land beside the game. The web, which has none, has its own copy. */
+/** Threads that cut a land and make its triangles beside the game. The web, which has none, has its own copy. */
 module engine.landscape.cutters
 
 import engine.landscape.cutting
+import engine.landscape.meshing
 
 /** Whether there are such threads. */
 inline fin cutsBeside: Bool = true
@@ -23,6 +24,17 @@ func cutBeside(job: CutJob^) {
 
 func runCut(given: Long): Long {
     let job = given as* CutJob^
+    job[0].run()
+    return 0
+}
+
+/** Makes the triangles of [job] while the game goes on. */
+func meshBeside(job: MeshJob^) {
+    if azThread({ given: Long -> runMesh(given) }, job as* Long) == 0 then job[0].run()
+}
+
+func runMesh(given: Long): Long {
+    let job = given as* MeshJob^
     job[0].run()
     return 0
 }

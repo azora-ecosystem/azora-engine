@@ -1,0 +1,25 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0.
+ */
+
+/** Threads that make trees beside the game. The web, which has none, has its own copy. */
+module engine.vegetation.gardeners
+
+import engine.landscape.cutters::{azThread}
+import engine.vegetation.nursery
+
+/** How many jobs are under way at once. */
+inline fin gardeners: Int = 6
+
+/** Does [job] while the game goes on. */
+func growBeside(job: NurseryJob^) {
+    if azThread({ given: Long -> runNursery(given) }, job as* Long) == 0 then job[0].run()
+}
+
+func runNursery(given: Long): Long {
+    let job = given as* NurseryJob^
+    job[0].run()
+    return 0
+}

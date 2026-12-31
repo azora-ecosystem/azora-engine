@@ -1,0 +1,82 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0.
+ */
+
+/** What a map is to be, and what is marked on it. */
+module engine.map.components
+
+import std.traits::{Copy, Clone}
+import engine.core
+import engine.ecs
+import engine.scene
+
+/** The corner of the window that a map is in. */
+@SceneEnum
+enum MapCorner: Int { TopLeft(0) TopRight(1) BottomLeft(2) BottomRight(3) }
+
+/** How a [MapMark] looks. */
+@SceneEnum
+enum MapSymbol: Int { Dot(0) Arrow(1) Area(2) }
+
+/** A map on the screen. A scene may have several, of different sheets or in different places. */
+@Component
+@Inspectable(title: "World Map", serializedName: "WorldMap", icon: "map", category: "Interface", order: 40)
+pack WorldMap derives Clone {
+    var enabled: Bool = true
+    /** The file it shows, below the project's folder. Studio names and makes it where this is empty. */
+    var sheet: String = ""
+    var place: MapCorner = .TopRight
+    /** How long its sides are, as a part of the window's height. */
+    @Range(min: 0.05, max: 1.0, step: 0.01)
+    var size: Double = 0.3
+    /** How far from the edges of the window it is, in points. */
+    @Range(min: 0.0, max: 400.0, step: 1.0)
+    var margin: Double = 20.0
+    /** How round its corners are: 0 not at all, 1 a circle. */
+    @Range(min: 0.0, max: 1.0, step: 0.05)
+    var roundness: Double = 0.14
+    /** How far one sees from its middle to its edge, in metres. */
+    @Range(min: 10.0, max: 100000.0, step: 10.0)
+    var reach: Double = 160.0
+    /** Whether it turns, so that the way ahead is always up; else north is. */
+    var turns: Bool = true
+    /** The key that makes it large and small again: a letter, a digit, or a name like `Tab`; none where empty. */
+    var key: String = "M"
+    /** How much of the window it takes when it is large. */
+    @Range(min: 0.2, max: 1.0, step: 0.01)
+    var largeSize: Double = 0.9
+    /** Whether it is large now. */
+    var large: Bool = false
+    /** How many times nearer than all of it the large map is. */
+    @Range(min: 1.0, max: 40.0, step: 0.1)
+    var zoom: Double = 1.0
+    /** How much nearer or farther the large map is made by one step of the mouse's wheel; 0 where it is not. */
+    @Range(min: 0.0, max: 1.0, step: 0.01)
+    var zoomStep: Double = 0.12
+    var land: Rgba = .(0.07, 0.085, 0.12, 0.9)
+    var water: Rgba = .(0.13, 0.28, 0.45, 1.0)
+    var building: Rgba = .(0.17, 0.195, 0.25, 1.0)
+    var edge: Rgba = .(0.03, 0.04, 0.06, 1.0)
+    var track: Rgba = .(0.42, 0.52, 0.42, 1.0)
+    var street: Rgba = .(0.66, 0.71, 0.8, 1.0)
+    var fastStreet: Rgba = .(0.95, 0.74, 0.36, 1.0)
+    var border: Rgba = .(0.42, 0.5, 0.66, 0.7)
+}
+
+/** Shows its entity on every map. */
+@Component
+@Inspectable(title: "Map Mark", serializedName: "MapMark", icon: "map-pin", category: "Interface", order: 41)
+pack MapMark derives Clone {
+    var enabled: Bool = true
+    var symbol: MapSymbol = .Dot
+    var color: Rgba = .(1.0, 1.0, 1.0, 1.0)
+    /** Its radius: in points, and that of an `Area` in metres of the world. */
+    @Range(min: 1.0, max: 100000.0, step: 0.5)
+    var radius: Double = 5.5
+    /** Whether it waits at the edge of the map while it is beyond. */
+    var waits: Bool = false
+    /** Whether the map is centred on it, and turned as it is. */
+    var follow: Bool = false
+}

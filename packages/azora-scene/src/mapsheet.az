@@ -1,0 +1,323 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0.
+ */
+
+/**
+ * The map of a scene as a drawing that is made once, in the editor, and only read in the game.
+ *
+ * A [MapSheet] holds lines and areas seen from above, in metres of the world, and nothing of how they look. Whoever
+ * has something to show on it marks one function with `@MapSource`; [drawMapSheet] finds them by compile-time
+ * reflection, as [refreshGround] finds what stands on the land. A sheet is an AZON file; its `format` says that it is
+ * one, whatever it is called and wherever it lies:
+ *
+ * ```
+ * {
+ *   "format": "azora-map", "version": 1,
+ *   "lines": [
+ *     { "kind": "Street", "width": 7, "points": [0, 0, 120, 0] },
+ *     { "kind": "FastStreet", "width": 11, "level": 1, "points": [60, -80, 60, 80] }
+ *   ],
+ *   "areas": [ { "kind": "Building", "points": [10, 10, 30, 10, 30, 30, 10, 30] } ]
+ * }
+ * ```
+ *
+ * `points` are east and south, east and south.
+ */
+module engine.scene.mapsheet
+
+import std.container.list
+import std.math
+import std.reflection
+import std.serializer
+import std.string
+import std.traits::{Copy, Clone}
+import engine.core
+import engine.ecs
+import engine.io
+import engine.math
+import engine.scene
+import engine.scene.io
+
+inline fin mapFormat: String = "azora-map"
+inline fin mapVersion: Int = 1
+
+/** What something on a map is; what has the higher number is drawn over what has the lower. */
+enum MapKind: Int { Land(0) Water(1) Building(2) Track(3) Street(4) FastStreet(5) }
+inline fin mapKinds: Int = 6
+
+/** A place on a map: so many metres east, and so many south. */
+pack MapSpot derives (Copy, Clone) {
+    var x: Double = 0.0
+    var z: Double = 0.0
+}
+
+/** A street, a river or a path. One of a single point is round: a square where streets meet. */
+pack MapLine derives Clone {
+    fin kind: MapKind
+    /** In metres. */
+    fin width: Double
+    /** Below zero under the land, above zero over what it crosses. */
+    fin level: Int = 0
+    fin points: Array<MapSpot>
+    /** Whether it goes from its last point back to its first. */
+    fin closed: Bool = false
+}
+
+/** A lake or a building: all that is within its points. */
+pack MapArea derives Clone {
+    fin kind: MapKind
+    fin points: Array<MapSpot>
+}
+
+/** Everything on a map. */
+pack MapSheet derives Clone {
+    var lines: Array<MapLine> = []
+    var areas: Array<MapArea> = []
+}
+
+/** From where to where a map goes. */
+pack MapFrame derives (Copy, Clone) {
+    var west: Double = 0.0
+    var north: Double = 0.0
+    var east: Double = 0.0
+    var south: Double = 0.0
+}
+
+/**
+ * Marks the function through which a package says what it puts on a map:
+ *
+ * ```azora
+ * @MapSource
+ * func mapRails(world: World!, sheet: MapSheet!) { … }
+ * ```
+ *
+ * A program finds it where it imports its module. A game needs none of them: it reads the sheet.
+ */
+annot @MapSource for (.Func)
+
+/** Draws the map of [world] as it is now, with everything that the program's `@MapSource`s know of. */
+func drawMapSheet(world: World!): MapSheet {
+    var sheet: MapSheet = .()
+    inline for S in reflect<*>.withAnnot<MapSource> { S(world, sheet) }
+    return take sheet
+}
+
+impl MapSheet {
+    prop &.isEmpty: Bool = self.lines.size == 0 && self.areas.size == 0
+
+    /** The smallest frame that all of it is in. */
+    func &.frame(): MapFrame {
+        var frame: MapFrame = .(1.0e30, 1.0e30, -1.0e30, -1.0e30)
+        for line in self.lines then for point in line.points then frame.take(point, line.width * 0.5)
+        for area in self.areas then for point in area.points then frame.take(point, 0.0)
+        return if frame.west > frame.east then .() else frame
+    }
+}
+
+impl MapFrame {
+    func !.take(point: MapSpot, around: Double) {
+        self.west = min(self.west, point.x - around)
+        self.east = max(self.east, point.x + around)
+        self.north = min(self.north, point.z - around)
+        self.south = max(self.south, point.z + around)
+    }
+}
+
+/** [points] without those that are less than [off] metres beside the straight line between those that stay. */
+func fewerSpots(points: Array<MapSpot>&, off: Double): Array<MapSpot> {
+    if points.size < 3 then return points.clone()
+    var kept: Array<Bool> = .[points.size]
+    kept[0] = true
+    kept[points.size - 1] = true
+    var spans: Array<Int> = [0, points.size - 1]
+    while spans.size > 0 {
+        fin last = spans[spans.size - 1]
+        fin first = spans[spans.size - 2]
+        spans.removeAt(spans.size - 1)
+        spans.removeAt(spans.size - 1)
+        var most = off
+        var worst = -1
+        for i: Int in first + 1..<last {
+            fin away = besideSpan(points[i], points[first], points[last])
+            if away > most {
+                most = away
+                worst = i
+            }
+        }
+        if worst < 0 then continue
+        kept[worst] = true
+        spans.add(first)
+        spans.add(worst)
+        spans.add(worst)
+        spans.add(last)
+    }
+    var fewer: Array<MapSpot> = []
+    for i in 0..<points.size then if kept[i] then fewer.add(points[i])
+    return take fewer
+}
+
+/** How far [point] is from the line between [a] and [b]. */
+func besideSpan(point: MapSpot, a: MapSpot, b: MapSpot): Double {
+    fin dx = b.x - a.x
+    fin dz = b.z - a.z
+    fin long = dx * dx + dz * dz
+    fin part = if long < 1.0e-9 then 0.0 else clamp(((point.x - a.x) * dx + (point.z - a.z) * dz) / long, 0.0, 1.0)
+    return hypot(point.x - a.x - dx * part, point.z - a.z - dz * part)
+}
+
+// ── The file ────────────────────────────────────────────────────────────
+
+/** The text of the file of [sheet]; empty if it cannot be written, as with a place that is no number. */
+func writeMapSheet(sheet: MapSheet&): String {
+    fin value = sheetToSerial(sheet) catch SerialValue.Null
+    if value == .Null then return ""
+    fin text = encodeSerialValue(value, serializerOptions()) catch ""
+    return if text == "" then "" else "${text}\n"
+}
+
+/** A sheet from the text of its file; an empty one where it is none. */
+func readMapSheet(text: String): MapSheet {
+    fin value = decodeSerialValue(text, serializerOptions()) catch SerialValue.Null
+    return sheetFromSerial(value) catch MapSheet()
+}
+
+func sheetToSerial(sheet: MapSheet&): SerialValue ?! SerializationError {
+    var lines: ArrayList<SerialValue> = .()
+    for line in sheet.lines {
+        var fields: ArrayList<SerialField> = .()
+        fields.add(SerialField("kind", SerialValue.Text(sceneCaseName("${line.kind}"))))
+        fields.add(SerialField("width", try mapNumber(line.width)))
+        if line.level != 0 then fields.add(SerialField("level", try serialNumber("${line.level}")))
+        if line.closed then fields.add(SerialField("closed", SerialValue.Bool(true)))
+        fields.add(SerialField("points", try spotsToSerial(line.points)))
+        lines.add(SerialValue.Object(take fields))
+    }
+    var areas: ArrayList<SerialValue> = .()
+    for area in sheet.areas {
+        var fields: ArrayList<SerialField> = .()
+        fields.add(SerialField("kind", SerialValue.Text(sceneCaseName("${area.kind}"))))
+        fields.add(SerialField("points", try spotsToSerial(area.points)))
+        areas.add(SerialValue.Object(take fields))
+    }
+    var fields: ArrayList<SerialField> = .()
+    fields.add(SerialField("format", SerialValue.Text(mapFormat)))
+    fields.add(SerialField("version", try serialNumber("${mapVersion}")))
+    fields.add(SerialField("lines", SerialValue.Array(take lines)))
+    fields.add(SerialField("areas", SerialValue.Array(take areas)))
+    return SerialValue.Object(take fields)
+}
+
+func spotsToSerial(points: Array<MapSpot>&): SerialValue ?! SerializationError {
+    var numbers: ArrayList<SerialValue> = .()
+    for point in points {
+        numbers.add(try mapNumber(point.x))
+        numbers.add(try mapNumber(point.z))
+    }
+    return SerialValue.Array(take numbers)
+}
+
+/** [value] to the decimetre, which is less than a map can show. */
+func mapNumber(value: Double): SerialValue ?! SerializationError {
+    fin text = formatDecimal(value, 1)
+    return try serialNumber(if endsWith(text, ".0") then substring(text, 0, stringLength(text) - 2) else text)
+}
+
+func sheetFromSerial(value: SerialValue&): MapSheet ?! SerializationError {
+    if try serialAsText(try serialField(value, "format")) != mapFormat then return .UnexpectedType
+    if try serialAsInt(try serialField(value, "version")) > mapVersion then return .UnexpectedType
+    var sheet: MapSheet = .()
+    when try serialField(value, "lines") {
+        .Array(items) { for i in 0..<items.size then sheet.lines.add(try lineFromSerial(items[i])) }
+        else return .UnexpectedType
+    }
+    when try serialField(value, "areas") {
+        .Array(items) {
+            for i in 0..<items.size then sheet.areas.add(.(
+                try mapKindNamed(try serialAsText(try serialField(items[i], "kind"))),
+                try spotsFromSerial(try serialField(items[i], "points"))))
+        }
+        else return .UnexpectedType
+    }
+    return take sheet
+}
+
+func lineFromSerial(value: SerialValue&): MapLine ?! SerializationError {
+    fin level = if hasMapField(value, "level") then try serialAsInt(try serialField(value, "level")) else 0
+    fin closed = if hasMapField(value, "closed") then try serialAsBool(try serialField(value, "closed")) else false
+    return MapLine(try mapKindNamed(try serialAsText(try serialField(value, "kind"))),
+        clamp(try serialAsReal(try serialField(value, "width")), 0.0, 10000.0), level,
+        try spotsFromSerial(try serialField(value, "points")), closed)
+}
+
+func spotsFromSerial(value: SerialValue&): Array<MapSpot> ?! SerializationError {
+    var points: Array<MapSpot> = []
+    when value {
+        .Array(items) {
+            for i in 0..<items.size / 2
+                then points.add(.(try serialAsReal(items[i * 2]), try serialAsReal(items[i * 2 + 1])))
+        }
+        else return .UnexpectedType
+    }
+    return take points
+}
+
+func hasMapField(value: SerialValue&, name: String): Bool = when value {
+    .Object(fields) then memberIndex(fields, name) >= 0
+    else false
+}
+
+func mapKindNamed(text: String): MapKind ?! SerializationError {
+    for at: Int in 0..<mapKinds {
+        fin one = (at as? MapKind) ?? .Land
+        if sceneCaseName("${one}") == text then return one
+    }
+    return .UnexpectedType
+}
+
+// ── Tests ───────────────────────────────────────────────────────────────
+
+test "a map comes back from its file as it was" {
+    var sheet: MapSheet = .()
+    sheet.lines.add(.(.Street, 7.0, 0, [.(0.0, 0.0), .(120.25, -4.0)]))
+    sheet.lines.add(.(.FastStreet, 11.5, 1, [.(10.0, 0.0), .(20.0, 0.0), .(20.0, 10.0)], true))
+    sheet.lines.add(.(.Track, 2.0, -1, [.(5.0, 5.0)]))
+    sheet.areas.add(.(.Building, [.(1.0, 1.0), .(9.0, 1.0), .(9.0, 8.5)]))
+    fin text = writeMapSheet(sheet)
+    fin back = readMapSheet(text)
+    assert back.lines.size == 3 && back.areas.size == 1 panic text
+    fin ring = back.lines[1].&
+    assert ring.kind == .FastStreet && ring.level == 1 && ring.closed && ring.points.size == 3 panic text
+    assert back.lines[0].points[1].x == 120.3 || back.lines[0].points[1].x == 120.2 panic text
+    assert back.lines[2].level == -1 && !back.lines[2].closed panic text
+    assert writeMapSheet(back) == text panic "the same again: ${writeMapSheet(back)}"
+    fin frame = back.frame()
+    assert frame.west == -3.5 && frame.south == 15.75 panic "${frame.west} to ${frame.south}"
+}
+
+test "what is no map is an empty one" {
+    assert readMapSheet("").isEmpty && readMapSheet("{\"format\": \"azora-road\", \"version\": 1}").isEmpty panic "empty"
+    fin later = "{\"format\": \"azora-map\", \"version\": 99, \"lines\": [], \"areas\": []}"
+    assert readMapSheet(later).isEmpty panic "a later one"
+    fin odd = "{\"format\": \"azora-map\", \"version\": 1, \"lines\": [{\"kind\": \"Moat\", \"width\": 1, \"points\": []}], \"areas\": []}"
+    assert readMapSheet(odd).isEmpty panic "a kind that nobody knows"
+}
+
+test "a line keeps the points that shape it" {
+    var bend: Array<MapSpot> = []
+    for i in 0..40 {
+        fin a = (i as Double) / 40.0 * 1.5707963
+        bend.add(.(sin(a) * 50.0, cos(a) * 50.0))
+    }
+    fin fewer = fewerSpots(bend, 0.2)
+    assert fewer.size > 5 && fewer.size < 20 panic "${fewer.size} are left"
+    assert fewer[0].z == bend[0].z && fewer[fewer.size - 1].x == bend[40].x panic "its ends stay"
+    for point in bend {
+        var least: Double = 1.0e30
+        for i in 1..<fewer.size then least = min(least, besideSpan(point, fewer[i - 1], fewer[i]))
+        assert least <= 0.2 panic "${least} m off"
+    }
+    fin straight = fewerSpots([.(0.0, 0.0), .(1.0, 0.0), .(2.0, 0.0), .(9.0, 0.0)], 0.2)
+    assert straight.size == 2 panic "${straight.size} of a straight line"
+}

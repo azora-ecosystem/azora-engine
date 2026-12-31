@@ -16,6 +16,7 @@ import engine.atmosphere
 import engine.atmosphere.view
 import engine.render.scene
 import engine.gpu.draw
+import engine.gpu.roofs
 
 /**
  * Rain, snow and dust as the Engine's GPU particles: drops, flakes and motes in two camera
@@ -35,6 +36,8 @@ pack AetherPrecipitation {
     var reach: Double = 0.0
     var dropsNear: ParticleSystem = .()
     var dropsFar: ParticleSystem = .()
+    /** The rain farther off, a shaft of it at a time: seen out of a tunnel, or against a hill. */
+    var shafts: ParticleSystem = .()
     var rings: ParticleSystem = .()
     var droplets: ParticleSystem = .()
     var flakesNear: ParticleSystem = .()
@@ -48,6 +51,7 @@ pack AetherPrecipitation {
 /** Pool sizes of the drawn drops and flakes; the impact pools follow the splash distance. */
 inline fin nearDropCount: Int = 32768
 inline fin farDropCount: Int = 26624
+inline fin shaftCount: Int = 49152
 inline fin nearFlakeCount: Int = 14336
 inline fin farFlakeCount: Int = 22528
 inline fin nearMoteCount: Int = 12288
@@ -90,6 +94,7 @@ func aetherPrecipitation(device: Long, queue: Long): AetherPrecipitation {
     rain.dropsNear = particleSystem(device, queue, nearDropCount, true)
     rain.impactsNear = particleSystem(device, queue, impactCount(nearReach, nearLandings), true, hitsPerStep)
     rain.dropsFar = particleSystem(device, queue, farDropCount, true)
+    rain.shafts = particleSystem(device, queue, shaftCount, true)
     rain.flakesNear = particleSystem(device, queue, nearFlakeCount, true, hitsPerStep)
     rain.flakesFar = particleSystem(device, queue, farFlakeCount, true)
     rain.puffs = particleSystem(device, queue, 8192, true)
@@ -100,10 +105,14 @@ func aetherPrecipitation(device: Long, queue: Long): AetherPrecipitation {
     return take rain
 }
 
+/** How fast drops fall in the end, at [intensity], and flakes, in m/s. */
+func dropSpeed(intensity: Double): Double = 5.0 + 4.0 * intensity
+inline fin flakeSpeed: Double = 1.1
+
 /** Drops that are never drawn and only land: over a box [reach] metres out, their hits are the splashes. */
 func impactEmitter(reach: Double, intensity: Double): ParticleEmitter = ParticleEmitter(simulation: .GPU, spawn: .CameraBox,
     extent: .(reach, impactHeight(reach), reach), lifeMin: 1.0, lifeMax: 1.0, spread: 0.0, drag: 14.0
-    terminalSpeed: 5.0 + 4.0 * intensity, wind: 1.0, collision: .Kill, thickness: 0.6)
+    terminalSpeed: dropSpeed(intensity), wind: 1.0, collision: .Kill, thickness: 0.6)
 
 /**
  * Drops in a camera box [half] metres across each way and [tall] up and down:
@@ -111,13 +120,25 @@ func impactEmitter(reach: Double, intensity: Double): ParticleEmitter = Particle
  * drawn as streaks. The near box is low, so more of its drops reach the ground.
  */
 func dropEmitter(half: Double, tall: Double, intensity: Double, collide: Bool): ParticleEmitter = ParticleEmitter(simulation: .GPU, spawn: .CameraBox,
-    extent: .(half, tall, half), lifeMin: 1.0, lifeMax: 1.0, spread: 0.0, drag: 14.0, terminalSpeed: 5.0 + 4.0 * intensity
+    extent: .(half, tall, half), lifeMin: 1.0, lifeMax: 1.0, spread: 0.0, drag: 14.0, terminalSpeed: dropSpeed(intensity)
     wind: 1.0, sizeStart: 0.0016, sizeEnd: 0.0016, colorStart: .(1.0, 1.0, 1.0, 0.62), colorEnd: .(1.0, 1.0, 1.0, 0.62)
     shape: .Streak, streak: 1.0 / 60.0, lit: 1.0, softness: 0.35, nearFade: 0.6, collision: if collide then .Kill else .None, thickness: 0.6)
 
+/** How far off rain is still seen to fall, in metres; the picture of the roofs reaches as far (`roofHalf`). */
+inline fin shaftReach: Double = 130.0
+
+/**
+ * Rain from where single drops are too small to be seen, out to [shaftReach]: what falls close together there is one
+ * faint streak. It begins where the drops of the wide box end.
+ */
+func shaftEmitter(intensity: Double): ParticleEmitter = ParticleEmitter(simulation: .GPU, spawn: .CameraBox,
+    extent: .(shaftReach, 40.0, shaftReach), lifeMin: 1.0, lifeMax: 1.0, spread: 0.0, drag: 14.0
+    terminalSpeed: dropSpeed(intensity), wind: 1.0, sizeStart: 0.07, sizeEnd: 0.07, colorStart: .(1.0, 1.0, 1.0, 0.16)
+    colorEnd: .(1.0, 1.0, 1.0, 0.16), shape: .Streak, streak: 0.14, lit: 1.0, softness: 2.0, nearFade: 34.0)
+
 /** Flakes: slow, wandering, round. */
 func flakeEmitter(half: Double, collide: Bool): ParticleEmitter = ParticleEmitter(simulation: .GPU, spawn: .CameraBox,
-    extent: .(half, half, half), lifeMin: 1.0, lifeMax: 1.0, spread: 0.0, drag: 3.0, terminalSpeed: 1.1, wind: 0.9
+    extent: .(half, half, half), lifeMin: 1.0, lifeMax: 1.0, spread: 0.0, drag: 3.0, terminalSpeed: flakeSpeed, wind: 0.9
     turbulence: 0.6, sizeStart: 0.011, sizeEnd: 0.011, colorStart: .(1.0, 1.0, 1.0, 0.85), colorEnd: .(1.0, 1.0, 1.0, 0.85)
     shape: .Billboard, streak: 1.0 / 120.0, lit: 1.0, softness: 0.3, nearFade: 0.5, collision: if collide then .Kill else .None, thickness: 0.6)
 
@@ -196,10 +217,23 @@ func simulateAetherPrecipitation(app: App!, view: SceneView&, world: World!, par
         fin dusting = weatherClamp(state.dust, 0.0, 1.0)
         if falling <= 0.0 && snowing <= 0.0 && dusting <= 0.0 && rain.rings.active == 0 && rain.puffs.active == 0 then return
         fin commands = gfxCommandBuffer(app.gpu.queue)
-        fin seen = sceneParticleView(app, view, world, commands)
+        fin blown = sceneParticleView(app, view, world, commands)
+        // Rain and snow are kept off by what is above; dust is blown in everywhere.
+        var seen = blown.clone()
+        if falling > 0.0 || snowing > 0.0 {
+            // Straight from above, however the wind blows: in the lee of a tower rain is blown around it and falls as well.
+            app.gpu.roofs.ask(seen.eyeX, seen.eyeY, seen.eyeZ, 0.0, -1.0, 0.0)
+            if app.gpu.roofs.ready {
+                seen.roofs = app.gpu.roofs.map
+                seen.roofSeen = app.gpu.roofs.seen
+                seen.roofSide = roofSide as Double
+                seen.roofMetre = 0.5 / roofReach
+            }
+        }
         fin eye: Vec3 = .(seen.eyeX, seen.eyeY, seen.eyeZ)
         rain.dropsNear.simulate(particles, dropEmitter(9.0, 4.5, falling, false), seen, eye, falling)
         rain.dropsFar.simulate(particles, dropEmitter(35.0, 35.0, falling, false), seen, eye, falling)
+        rain.shafts.simulate(particles, shaftEmitter(falling), seen, eye, falling)
         rain.impacts.simulate(particles, impactEmitter(reach, falling), seen, eye, falling)
         rain.impactsNear.simulate(particles, impactEmitter(nearReach, falling), seen, eye, falling)
         rain.rings.spawnFromHits(particles, ringEmitter(state.wetness, splashes), seen, rain.impacts, 1, 1, false)
@@ -214,8 +248,8 @@ func simulateAetherPrecipitation(app: App!, view: SceneView&, world: World!, par
         rain.flakesFar.simulate(particles, flakeEmitter(35.0, false), seen, eye, snowing)
         rain.puffs.spawnFromHits(particles, puffEmitter(), seen, rain.flakesNear, 1, 2)
         fin mote = weatherClamp(parts.dust.moteSize, 0.2, 10.0) * 0.001
-        rain.motesNear.simulate(particles, moteEmitter(12.0, mote, parts.dust.color), seen, eye, dusting)
-        rain.motesFar.simulate(particles, moteEmitter(40.0, mote * 4.0, parts.dust.color), seen, eye, dusting)
+        rain.motesNear.simulate(particles, moteEmitter(12.0, mote, parts.dust.color), blown, eye, dusting)
+        rain.motesFar.simulate(particles, moteEmitter(40.0, mote * 4.0, parts.dust.color), blown, eye, dusting)
         gfxCommit(commands)
         // Under AZORA_GPU_TIMING the frame's GPU time counts this command buffer too.
         if app.gpu.timing {
@@ -248,6 +282,7 @@ func drawAetherPrecipitation(app: App!, view: SceneView&, world: World!, particl
         rain.droplets.draw(particles, dropletEmitter(splashes), seen, encoder, depth, still)
         rain.puffs.draw(particles, puffEmitter(), seen, encoder, depth, still)
         if falling > 0.0 {
+            rain.shafts.draw(particles, shaftEmitter(falling), seen, encoder, depth, still)
             rain.dropsFar.draw(particles, dropEmitter(35.0, 35.0, falling, false), seen, encoder, depth, still)
             rain.dropsNear.draw(particles, dropEmitter(9.0, 4.5, falling, true), seen, encoder, depth, still)
         }

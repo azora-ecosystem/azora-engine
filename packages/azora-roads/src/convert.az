@@ -26,6 +26,7 @@ import engine.roads
 import engine.roads.curve
 import engine.roads.fitting
 import engine.roads.lanebuild::rimReach
+import engine.roads.marks
 import engine.roads.network
 import engine.roads.rounds
 import engine.roads.settings
@@ -113,7 +114,7 @@ func convertRound(world: World!, sketch: RoadSketch!, junction: Entity): Convert
     for count: Int in 2..mostRingLanes
         then if absValue(roundWidth(count) - site.carriageway) < absValue(roundWidth(lanes) - site.carriageway)
         then lanes = count
-    fin node = sketch.addNode(middle)
+    fin node = sketch.addNode(middle, held: true)
     sketch.node(node).wants = .(isRound: true, round: .(radius: radius, lanes: lanes))
     return .(node, middle, radius)
 }
@@ -234,10 +235,10 @@ func convertRoad(world: World!, sketch: RoadSketch!, road: Entity, type: String,
         else here = sketch.nodeFor(world, convertedEnd(sketch, part.line[0], half))
         if p == 0 then first = here
         var cuts: Array<Int> = [0]
-        cutLine(world, part.line, 0, part.line.size - 1, form, rounds, cuts)
+        cutLine(world, part.line, 0, part.line.size - 1, form, rounds, sketch.follows, cuts)
         for i in 1..<cuts.size {
             fin at = part.line[cuts[i]].clone()
-            fin node = if i + 1 < cuts.size then sketch.addNode(at) else if part.last >= 0 then part.last
+            fin node = if i + 1 < cuts.size then sketch.addNode(at, held: true) else if part.last >= 0 then part.last
                 else if closed then first else sketch.nodeFor(world, convertedEnd(sketch, at, half))
             if node == here then continue
             fin curve = pieceOf(part.line, cuts[i - 1], cuts[i])
@@ -245,6 +246,9 @@ func convertRoad(world: World!, sketch: RoadSketch!, road: Entity, type: String,
             fin straight = straightness(curve) < 0.02
             fin street = sketch.addStreet(world, here, node, if straight then none else curve.first.minus(curve.start),
                 if straight then none else curve.second.minus(curve.end), type, form)
+            // It is as high as the road was, also where the land goes another way, until somebody takes the lock away.
+            if sketch.follows then sketch.mark(world, street,
+                heldLike(sketch.streets[street], part.line, cuts[i - 1], cuts[i]))
             for piece in sketch.meet(world, street) then made.streets.add(piece)
             here = node
         }
@@ -271,7 +275,8 @@ func convertedEnd(sketch: RoadSketch&, at: Vec3&, half: Double): SketchEnd {
     if node >= 0 && absValue(sketch.nodes[node].place.y - at.y) < headroom
         then return .(sketch.nodes[node].place.clone(), node)
     fin on = sketch.streetAt(here, 1.0)
-    return if on.street >= 0 && absValue(on.place.y - at.y) < headroom then on else .(at.clone())
+    return if on.street >= 0 && absValue(on.place.y - at.y) < headroom then on
+        else .(at.clone(), held: true)
 }
 
 func inPlan(at: Vec3&): PlanPoint = .(at.x, at.z)
@@ -288,9 +293,30 @@ func pieceOf(line: Array<Vec3>&, first: Int, last: Int): RoadCurve {
     return fitCurve(part, lineWay(line, first), lineWay(line, last).scaled(-1.0))
 }
 
+/** The lock that has all of [street] be as high as [line] is from its place [first] to [last]. */
+func heldLike(street: SketchStreet&, line: Array<Vec3>&, first: Int, last: Int): StreetMarks {
+    var along: Array<Double> = []
+    for i in first..last
+        then along.add(street.curve.distanceTo(street.measure, street.curve.nearest(inPlan(line[i])).part))
+    along[0] = 0.0
+    along[along.size - 1] = street.measure.length
+    fin places = heightPlaces(street.measure.length)
+    var heights: Array<Double> = []
+    var k = 0
+    for i in 0..<places {
+        fin at = street.measure.length * (i as Double) / ((places - 1) as Double)
+        while k < along.size - 2 && along[k + 1] < at then k++
+        fin part = clamp((at - along[k]) / max(along[k + 1] - along[k], 0.001), 0.0, 1.0)
+        heights.add(settled(line[first + k].y * (1.0 - part) + line[first + k + 1].y * part))
+    }
+    var marks: StreetMarks = .()
+    marks.addLock(.(0.0, street.measure.length, take heights))
+    return take marks
+}
+
 /**
- * Adds the places between [first] and [last] where [line] is cut, and [last]. Beside one of [rounds] it may lie as it
- * comes out: it has to turn to the middle of that.
+ * Adds the places between [first] and [last] where [line] is cut, and [last]; where it is [held] it is so high as it
+ * is, however the land goes. Beside one of [rounds] it may lie as it comes out: it has to turn to the middle of that.
  */
 func cutLine(
     world: World!
@@ -299,6 +325,7 @@ func cutLine(
     last: Int
     form: RoadForm
     rounds: Array<ConvertedRound>&
+    held: Bool
     cuts: Array<Int>!
 ) {
     if last - first < 2 {
@@ -318,7 +345,7 @@ func cutLine(
         // As a part of what is allowed, so that beside and above are weighed alike.
         fin turns = nearRound(line[i], rounds, roundRoom * 0.5)
         fin off = max(if turns then 0.0 else there.away / convertedBeside,
-            if measure.length < shortestPiece then 0.0 else rise / convertedRise)
+            if held || measure.length < shortestPiece then 0.0 else rise / convertedRise)
         if off <= most then continue
         most = off
         worst = i
@@ -340,8 +367,8 @@ func cutLine(
         cuts.add(last)
         return
     }
-    cutLine(world, line, first, at, form, rounds, cuts)
-    cutLine(world, line, at, last, form, rounds, cuts)
+    cutLine(world, line, first, at, form, rounds, held, cuts)
+    cutLine(world, line, at, last, form, rounds, held, cuts)
 }
 
 test scope {

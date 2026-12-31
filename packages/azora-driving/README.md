@@ -36,7 +36,7 @@ func lineUp(world: World!) {
 | Module | What you place or call | What happens |
 | --- | --- | --- |
 | [stepping](src/stepping.az) | `DrivenVehicle`, `VehicleSetup`, `HeldVehicle` | Builds the vehicle where its `Transform` stands, steps and shows it; holds it still |
-| [controls](src/controls.az) | `driveActions()`, `possess` | The player's keys, stick and triggers become a `DriveInput` |
+| [controls](src/controls.az) | `driveActions()`, `possess`, `KeySteering` | The player's keys, stick and triggers become a `DriveInput`; `KeySteering` says how quickly keys turn the wheel, slower the faster the vehicle is |
 | [routes](src/routes.az) | `RouteFollower`, `DrivingLine`, `LaneFollower` | What to drive along: a road, a line of points, or the lanes of every road there is: those of the street network, across its crossings, and of old roads |
 | [journey](src/journey.az) | `Journey` | Drives to a place, however far, over streets that are not loaded yet; `arrived` when it is there |
 | [racingline](src/racingline.az) | `cutsCorners` of a `RouteFollower` | The smoothest way through the bends between both edges |

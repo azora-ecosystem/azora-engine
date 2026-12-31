@@ -1,0 +1,147 @@
+/**
+ * Grass farther off than its blades are drawn: the land itself is painted there as the meadow they make (see
+ * `shaders/meadow.az`), wherever the landscape's [FoliagePaint] has grass and it is not too steep. Its triangles are
+ * drawn once more for that, after what stands in front of most of them.
+ */
+module engine.foliage.meadow
+
+import std.math
+import std.serializer
+import std.traits::{Clone, Copy}
+import engine.core
+import engine.ecs
+import engine.foliage
+import engine.foliage.cover
+import engine.foliage.grass
+import engine.foliage.land
+import engine.gpu
+import engine.io
+import engine.math
+import engine.math.mat
+import engine.objc.device
+import engine.objc.shader
+
+/** The share of the blades' distance where the painting begins, below them: as they thin out, it shows between them. */
+inline fin meadowBegins: Double = 0.3
+/** The bytes of `MeadowU` in `shaders/meadow.az`. */
+inline fin meadowUniformBytes: Long = 64
+
+/** A landscape's painted grass on the GPU, and what its picture was made from. */
+@Component
+pack MeadowGpu {
+    var pipeline: Long = 0
+    /** Where its grass is; 0 where it is the same all over. */
+    var picture: Long = 0
+    var strokes: String = ""
+    var density: Double = 0.0
+    var width: Double = 0.0
+    var length: Double = 0.0
+}
+
+impl MeadowGpu {
+    dtor .() {
+        if self.pipeline != 0 then gfxRelease(self.pipeline)
+        if self.picture != 0 then gfxRelease(self.picture)
+    }
+}
+
+func meadowPipeline(device: Long): Long {
+    fin library = shaderLibrary(device, "meadow")
+    if library == 0 then return 0
+    defer { gfxRelease(library) }
+    fin vertex = gfxFunction(library, "meadowVertex")
+    fin fragment = gfxFunction(library, "meadowFragment")
+    fin descriptor = gfxRenderPipelineDescriptor()
+    defer {
+        if vertex != 0 then gfxRelease(vertex)
+        if fragment != 0 then gfxRelease(fragment)
+        gfxRelease(descriptor)
+    }
+    if vertex == 0 || fragment == 0 then return 0
+    gfxSetVertexFunction(descriptor, vertex)
+    gfxSetFragmentFunction(descriptor, fragment)
+    fin color = gfxColor(descriptor, 0)
+    gfxSetPixelFormat(color, 80)
+    gfxSetBlendingEnabled(color, 1)
+    // Over the land by its alpha; the scene's own alpha stays, it tells where the scene is.
+    gfxSetSourceRGBBlendFactor(color, 4)
+    gfxSetDestinationRGBBlendFactor(color, 5)
+    gfxSetSourceAlphaBlendFactor(color, 0)
+    gfxSetDestinationAlphaBlendFactor(color, 1)
+    gfxSetDepthAttachmentPixelFormat(descriptor, 252)
+    return gfxRenderPipeline(device, descriptor, 0)
+}
+
+/** How a landscape's far grass is drawn: with which pipeline, and nothing nearer than so many metres. */
+pack MeadowDrawing derives (Copy, Clone) {
+    var pipeline: Long = 0
+    var beyond: Double = 0.0
+}
+
+/**
+ * Gets the far grass of [landscape] ready, whose plan [plan] takes into the world, and binds what its shader reads: its
+ * triangles are then drawn once more with the pipeline of the answer, which is 0 if there is none to paint.
+ */
+func startMeadow(gpu: AzGpu!, world: World!, landscape: Entity, plan: Mat4&): MeadowDrawing {
+    if !gpu.hasEncoder || !storageHas<FoliagePaint>(ensureStorage(world), landscape) then return .()
+    fin paint = storageGetOrDefault<FoliagePaint>(ensureStorage(world), landscape, .())
+    if !paint.enabled || !paint.farGrass || (paint.grassDensity <= 0.0 && paint.strokes == "") then return .()
+    fin kind = foliageTypeFor(world, grassFoliage, paint)
+    fin width = foliageWidth(plan)
+    fin length = foliageLength(plan)
+    if kind.density <= 0.0 || width < 0.1 || length < 0.1 then return .()
+
+    let stores = ensureStorage<MeadowGpu>(world)
+    if !storageHas<MeadowGpu>(stores, landscape)
+        then storageInsert<MeadowGpu>(stores, landscape, .(pipeline: meadowPipeline(gpu.device)))
+    let meadow: MeadowGpu! = stores.values[storageIndexOf<MeadowGpu>(stores, landscape)]
+    if meadow.pipeline == 0 then return .()
+    fin density = paint.grassDensity * kind.density
+    if meadow.strokes != paint.strokes || meadow.density != density || meadow.width != width || meadow.length != length {
+        meadow.strokes = paint.strokes
+        meadow.density = density
+        meadow.width = width
+        meadow.length = length
+        if meadow.picture != 0 then gfxRelease(meadow.picture)
+        meadow.picture = 0
+        if paint.strokes != "" {
+            var marks = foliageStamps(paint.strokes)
+            for i in 0..<marks.size then marks[i].density *= kind.density
+            meadow.picture = coverPicture(gpu.device, grassCover(width, length, density, marks))
+        }
+    }
+
+    fin inverse = mat4Inverse(plan)
+    fin data = gpu.scratch
+    pokeRow(data, 0, inverse.m00, inverse.m01, inverse.m02, inverse.m03 + 0.5)
+    pokeRow(data, 16, inverse.m20, inverse.m21, inverse.m22, inverse.m23 + 0.5)
+    fin begins = kind.viewDistance * meadowBegins
+    fin alone = kind.viewDistance * (1.0 - foliageClamp(kind.fade, 0.0, 1.0))
+    pokeRow(data, 32, begins, max(alone, begins + 1.0), if meadow.picture == 0 then coverOf(density) else 1.0, kind.maxSlope)
+    // The wind, and where the air has got to.
+    if gpu.environment == 0 then pokeRow(data, 48, 0.0, 0.0, 0.0, 0.0) else azCopy(data + 48, gpu.environment + 48, 16)
+    gfxSetFragmentBytes(gpu.enc, data, meadowUniformBytes, 7)
+    gfxSetFragmentTexture(gpu.enc, if meadow.picture == 0 then gpu.whiteTexture else meadow.picture, 0)
+    return .(meadow.pipeline, begins)
+}
+
+func pokeRow(data: Long, at: Long, x: Double, y: Double, z: Double, w: Double) {
+    azPokeF32(data, at, x)
+    azPokeF32(data, at + 4, y)
+    azPokeF32(data, at + 8, z)
+    azPokeF32(data, at + 12, w)
+}
+
+/** [cover] as a picture of one byte a place; 0 if there is no room for it. */
+func coverPicture(device: Long, cover: GrassCover&): Long {
+    fin columns = cover.columns as Long
+    fin rows = cover.rows as Long
+    fin bytes = azAlloc(columns * rows)
+    if bytes == 0 then return 0
+    defer { azFree(bytes) }
+    for i in 0..<cover.places.size then azPoke8(bytes, i as Long, cover.places[i])
+    // 10 = MTLPixelFormatR8Unorm.
+    fin picture = gfxCreateTexture(device, gfxTexture2D(10, columns, rows, 0))
+    if picture != 0 then gfxUploadRegion(picture, 0, 0, 0, columns, rows, 1, 0, bytes, columns)
+    return picture
+}

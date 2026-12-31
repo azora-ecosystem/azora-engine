@@ -150,14 +150,14 @@ impl Solid {
 
     /**
      * Where a ray from [from] along [motion] meets the solid grown by [margin].
-     * One that starts inside meets it at once, on no face of it.
+     * One that starts inside meets it at once, on no face of it. With [tall] it is grown by that much up and down.
      */
-    func &.struck(from: Vec3&, motion: Vec3&, margin: Double = 0.0): RayHit {
+    func &.struck(from: Vec3&, motion: Vec3&, margin: Double = 0.0, tall: Double = -1.0): RayHit {
         fin start = self.toOwn(from)
         fin way: Vec3 = .(motion.dot(self.right), motion.dot(self.up), motion.dot(self.back))
         var span: RaySpan = .()
         span.between(start.x, way.x, self.half.x + margin, .(1.0, 0.0, 0.0))
-        span.between(start.y, way.y, self.half.y + margin, .(0.0, 1.0, 0.0))
+        span.between(start.y, way.y, self.half.y + (if tall >= 0.0 then tall else margin), .(0.0, 1.0, 0.0))
         span.between(start.z, way.z, self.half.z + margin, .(0.0, 0.0, 1.0))
         if self.ramp {
             fin length = sqrt(self.half.y * self.half.y + self.half.z * self.half.z)
@@ -213,10 +213,82 @@ impl RaySpan {
     }
 }
 
-/** Every box and ramp near the players; a resource of the world, kept by [gatherSolids]. */
+/** Many slender solids that never move, like the trunks of a wood, filed by the square of the ground they stand in. */
+@Experimental(since: "0.1")
+pack RootedSolids derives Clone {
+    /** Who put them there, and brings others in their place. */
+    fin owner: String
+    var list: Array<Solid> = []
+    /** The first one of each square plus one, and after each the next one plus one. */
+    var cells: Array<Int> = []
+    var next: Array<Int> = []
+    /** How far the widest of them goes to the sides. */
+    var widest: Double = 0.0
+}
+
+/** The side of such a square, in metres, and how many of them there are each way before they begin again. */
+inline fin rootedCell: Double = 16.0
+inline fin rootedCells: Int = 128
+
+/** [owner]'s [solids], filed. */
+@Experimental(since: "0.1")
+func rootedSolids(owner: String, solids: Array<Solid>): RootedSolids {
+    var rooted: RootedSolids = .(owner, take solids, .[rootedCells * rootedCells])
+    for i in 0..<rooted.list.size {
+        fin solid = rooted.list[i].&
+        rooted.widest = max(rooted.widest, hypot(solid.half.x, solid.half.z))
+        fin cell = rootedCellOf(floor(solid.center.x / rootedCell) as Int, floor(solid.center.z / rootedCell) as Int)
+        rooted.next.add(rooted.cells[cell])
+        rooted.cells[cell] = i + 1
+    }
+    return take rooted
+}
+
+func rootedCellOf(x: Int, z: Int): Int = (x & (rootedCells - 1)) * rootedCells + (z & (rootedCells - 1))
+
+impl RootedSolids {
+    /** Adds to [found] the places in [list] of all that come within [reach] of [at], seen from above. */
+    func &.near(at: Vec3&, reach: Double, found: Array<Int>!) {
+        if self.list.size == 0 then return
+        fin far = reach + self.widest
+        fin x0 = floor((at.x - far) / rootedCell) as Int
+        fin z0 = floor((at.z - far) / rootedCell) as Int
+        fin x1 = floor((at.x + far) / rootedCell) as Int
+        fin z1 = floor((at.z + far) / rootedCell) as Int
+        // So far that every square would be asked, some of them twice.
+        if x1 - x0 >= rootedCells || z1 - z0 >= rootedCells {
+            for i in 0..<self.list.size then found.add(i)
+            return
+        }
+        for x: Int in x0..x1 then for z: Int in z0..z1 {
+            var i = self.cells[rootedCellOf(x, z)] - 1
+            while i >= 0 {
+                fin center = self.list[i].center.&
+                if hypot(center.x - at.x, center.z - at.z) <= far then found.add(i)
+                i = self.next[i] - 1
+            }
+        }
+    }
+}
+
+/**
+ * Every box and ramp near the players; a resource of the world, kept by [gatherSolids]. What is [rooted] stops whoever
+ * runs into it too, but an eye looks past it.
+ */
 @Experimental(since: "0.1")
 pack Solids derives Clone {
     var list: Array<Solid> = []
+    var rooted: Array<RootedSolids> = []
+}
+
+/** Puts [solids], which never move, in the place of those [owner] had in the world so far. */
+@Experimental(since: "0.1")
+func keepRooted(world: World!, owner: String, solids: Array<Solid>) {
+    if !hasResource<Solids>(world) then insertResource(world, Solids())
+    let all = editResource<Solids>(world)
+    var i = 0
+    while i < all.rooted.size then if all.rooted[i].owner == owner then all.rooted.removeAt(i) else i++
+    if solids.size > 0 then all.rooted.add(rootedSolids(owner, take solids))
 }
 
 impl Solids {
@@ -280,6 +352,38 @@ func gatherSolids(world: World!, colliders: @query [Collision&]) {
 exposed test scope {
     func testBox(center: Vec3, half: Vec3, ramp: Bool = false, id: Int = 7): Solid =
         .(Entity(id, 0), ramp, take center, .(1.0, 0.0, 0.0), .(0.0, 1.0, 0.0), .(0.0, 0.0, 1.0), take half)
+}
+
+test "what is rooted is found from nearby, and only that" {
+    var trunks: Array<Solid> = []
+    for i: Int in 0..<40 then for k: Int in 0..<40
+        then trunks.add(testBox(.((i * 7 - 140) as Double, 2.0, (k * 7 - 140) as Double), .(0.3, 2.0, 0.3), id: i * 40 + k))
+    var world: World = .()
+    keepRooted(world, "wood", take trunks)
+    keepRooted(world, "wood", [testBox(.(3.0, 1.0, 0.0), .(0.2, 1.0, 0.2)), testBox(.(90.0, 1.0, 0.0), .(0.2, 1.0, 0.2))])
+    fin solids = borrowResource<Solids>(world)
+    assert solids.rooted.size == 1 && solids.rooted[0].list.size == 2 panic "The new ones are in the place of the old"
+    var found: Array<Int> = []
+    solids.rooted[0].near(.(0.0, 0.0, 0.0), 3.0, found)
+    assert found.size == 1 && found[0] == 0 panic "${found.size} near by"
+    found.clear()
+    solids.rooted[0].near(.(0.0, 0.0, 0.0), 100000.0, found)
+    assert found.size == 2 panic "All of them from everywhere"
+    // As many as when each is asked.
+    var wood: Array<Solid> = []
+    for i: Int in 0..<900 then wood.add(testBox(.(((i * 37) % 501 - 250) as Double, 1.0, ((i * 91) % 487 - 240) as Double),
+        .(0.25, 1.0, 0.25)))
+    fin filed = rootedSolids("wood", wood.clone())
+    for i: Int in 0..<30 {
+        fin at: Vec3 = .((i * 17 - 250) as Double, 0.0, (i * 13 - 200) as Double)
+        found.clear()
+        filed.near(at, 21.0, found)
+        var count = 0
+        for solid in wood then if hypot(solid.center.x - at.x, solid.center.z - at.z) <= 21.0 + filed.widest then count++
+        assert found.size == count panic "${found.size} of ${count} at ${i}"
+    }
+    keepRooted(world, "wood", [])
+    assert borrowResource<Solids>(world).rooted.size == 0 panic "They are gone"
 }
 
 test "a ball beside, above and inside a box" {

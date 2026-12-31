@@ -1,0 +1,271 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0.
+ */
+
+/** What hangs in a tunnel: its lamps, cable trays, pipes, and the fans that move its air. */
+module engine.tunnels.fittings
+
+import std.math
+import std.traits::Clone
+import engine.math
+import engine.scene.ground
+import engine.tunnels.bores
+import engine.tunnels.interior
+import engine.tunnels.shapes
+
+/** How long and wide a lamp is. */
+inline fin lampLong: Double = 1.2
+inline fin lampWide: Double = 0.32
+/** From one marker on the kerbs to the next. */
+inline fin markerEvery: Double = 12.0
+/** So much room is kept under fans, if that can be done with fewer of them. */
+inline fin fanClearance: Double = 4.2
+/** Fans stay so far from the open air. */
+inline fin fanInside: Double = 10.0
+
+/** Where the fans of a tunnel hang across it, and how high their axes are over the road. */
+pack FanRow derives Clone {
+    var asides: Array<Double> = []
+    var height: Double = 0.0
+    var radius: Double = 0.0
+}
+
+/** The fans that hang beside one another in [section]: as many as [interior] asks for, or as have room. */
+func fanRow(section: BoreSection&, interior: TunnelInterior&): FanRow {
+    fin radius = clamp(interior.fanSize, 0.2, 4.0) * 0.5
+    fin most = max((section.half * 2.0 - 1.0) / (radius * 2.0 + 0.5), 1.0) as Int
+    var count = clamp(interior.fansAcross, 1, most)
+    var row = rowOf(section, radius, count)
+    // Those at the sides hang lowest: with one fewer, all are higher.
+    while count > 1 && row.height - radius < fanClearance {
+        count--
+        row = rowOf(section, radius, count)
+    }
+    return take row
+}
+
+/** [count] fans of [radius], spread over the middle half of the vault, all as high as the outermost can be. */
+func rowOf(section: BoreSection&, radius: Double, count: Int): FanRow {
+    fin apart = max(radius * 2.0 + 0.5, section.half * 0.56 / (max(count - 1, 1) as Double))
+    var row: FanRow = .([], 0.0, radius)
+    fin outer = apart * ((count - 1) as Double) * 0.5
+    for i in 0..<count then row.asides.add(section.middle - outer + apart * (i as Double))
+    row.height = section.over(section.middle + outer + radius) - radius - 0.22
+    return take row
+}
+
+/** Where along [bore] fans hang. */
+func fanPlaces(bore: Bore&, interior: TunnelInterior&): Array<Double> {
+    fin every = max(interior.fanEvery, 5.0)
+    // The first is half a step inside, so that one that is shorter than two steps has them near its middle.
+    fin first = if bore.whole < every * 1.5 then bore.whole * 0.5 else every * 0.5
+    if !interior.enabled || !interior.fans || first < fanInside then return []
+    return bore.places(first, every, bore.whole - fanInside)
+}
+
+/** Where along [bore] lamps hang. */
+func lampPlaces(bore: Bore&, interior: TunnelInterior&): Array<Double> {
+    fin every = max(interior.lampEvery, lampLong + 0.2)
+    return bore.places(every * 0.5, every, bore.whole)
+}
+
+/** All that is of steel in a part of a tunnel, but for what turns. */
+func buildSteel(bore: Bore&, interior: TunnelInterior&): Array<Double> {
+    var made: Array<Double> = []
+    fin inner = boreSection(bore.tube, tubeLining)
+    fin crown = inner.over(inner.middle)
+    if interior.cables then for side in bothSides {
+        buildTray(made, bore, inner, inner.middle + side * min(0.62, inner.half * 0.3))
+        fin pipe = inner.middle + side * inner.half * 0.74
+        fin high = inner.over(pipe) - 0.12
+        putPipe(made, pipe, high, 0.055, bore.from, bore.to)
+        putPipe(made, pipe - side * 0.17, inner.over(pipe - side * 0.17) - 0.1, 0.03, bore.from, bore.to)
+        for z in bore.places(1.5, 3.0, bore.whole)
+            then putBox(made, pipe - 0.22, high - 0.09, z - 0.025, pipe + 0.22, inner.over(pipe) + 0.12, z + 0.025)
+    }
+    for z in lampPlaces(bore, interior) {
+        // The lamp's own box, with a lip around its glass, on two brackets.
+        fin low = crown - 0.27
+        fin half = lampLong * 0.5
+        putBox(made, inner.middle - lampWide * 0.5 - 0.03, low, z - half - 0.03, inner.middle + lampWide * 0.5 + 0.03,
+            low + 0.13, z + half + 0.03)
+        for end in bothSides then putBox(made, inner.middle - 0.04, low + 0.1, z + end * 0.4 - 0.03, inner.middle + 0.04,
+            crown + 0.05, z + end * 0.4 + 0.03)
+    }
+    fin row = fanRow(inner, interior)
+    for z in fanPlaces(bore, interior) then for x in row.asides
+        then buildFan(made, inner, x, row.height, row.radius, interior.fanLength * 0.5, z)
+    return take made
+}
+
+/** A ladder of steel along the vault at [x], with cables on it. */
+func buildTray(made: Array<Double>!, bore: Bore&, inner: BoreSection&, x: Double) {
+    fin low = inner.over(x) - 0.36
+    for side in bothSides then putBox(made, x + side * 0.16 - 0.012, low, bore.from, x + side * 0.16 + 0.012, low + 0.08,
+        bore.to)
+    for z in bore.places(0.25, 0.5, bore.whole)
+        then putBox(made, x - 0.15, low + 0.01, z - 0.018, x + 0.15, low + 0.03, z + 0.018)
+    for z in bore.places(1.5, 3.0, bore.whole) then for side in bothSides
+        then putBox(made, x + side * 0.19 - 0.015, low - 0.02, z - 0.02, x + side * 0.19 + 0.015, inner.over(x) + 0.05,
+            z + 0.02)
+}
+
+/** The cables on the trays of a part. */
+func buildCables(bore: Bore&, interior: TunnelInterior&): Array<Double> {
+    var made: Array<Double> = []
+    if !interior.cables then return take made
+    fin inner = boreSection(bore.tube, tubeLining)
+    for side in bothSides {
+        fin x = inner.middle + side * min(0.62, inner.half * 0.3)
+        fin low = inner.over(x) - 0.36
+        for i: Int in 0..3 {
+            fin thick = 0.014 + 0.007 * ((i * 5 % 3) as Double)
+            putPipe(made, x - 0.1 + 0.066 * (i as Double), low + 0.03 + thick, thick, bore.from, bore.to)
+        }
+    }
+    return take made
+}
+
+/** A fan's housing around its axis at ([x], [y]), open at both ends, and what it hangs from. */
+func buildFan(made: Array<Double>!, inner: BoreSection&, x: Double, y: Double, radius: Double, half: Double, z: Double) {
+    fin wall = radius - 0.07
+    fin throat = radius * 0.86
+    // The wheel turns in a part that is as wide as it; to either side of that a thick pipe takes the noise away.
+    putRing(made, x, y, z - half + 0.12, radius, z + half - 0.12, radius, false)
+    for end in bothSides {
+        fin at = z + end * half
+        fin neck = z + end * half * 0.42
+        // A mouth like a bell, then the lining, which grows narrower towards the wheel.
+        putRing(made, x, y, at - end * 0.12, radius, at, radius + 0.07, end < 0.0)
+        putRing(made, x, y, at, radius + 0.07, at + end * 0.03, radius + 0.03, end < 0.0)
+        putRing(made, x, y, at + end * 0.03, radius + 0.03, at - end * 0.16, wall, end < 0.0)
+        putRing(made, x, y, at - end * 0.16, wall, neck, throat, end < 0.0)
+        for band in [0.44 as Double, 0.86] {
+            fin b = z + end * half * band
+            putRing(made, x, y, b - 0.035, radius + 0.035, b + 0.035, radius + 0.035, false)
+            putRing(made, x, y, b - 0.035, radius, b - 0.035001, radius + 0.035, false)
+            putRing(made, x, y, b + 0.035, radius + 0.035, b + 0.035001, radius, false)
+        }
+        // Four vanes hold the motor.
+        for turn: Int in 0..3 {
+            fin angle = 0.7853982 + 1.5707963 * (turn as Double)
+            fin rim: Vec3 = .(cos(angle) * throat, sin(angle) * throat, 0.0)
+            fin root = rim.scale(0.25)
+            fin a = z + end * half * 0.3
+            fin b = z + end * half * 0.42
+            fin n: Vec3 = .(-sin(angle), cos(angle), 0.0)
+            putFace(made, .(x + root.x, y + root.y, a), .(x + rim.x, y + rim.y, a), .(x + rim.x, y + rim.y, b),
+                .(x + root.x, y + root.y, b), n)
+        }
+        // It hangs by a beam over the housing, two feet on the vault, and a brace to either side.
+        fin hung = z + end * half * 0.6
+        fin top = y + radius
+        putBox(made, x - 0.5, top + 0.03, hung - 0.06, x + 0.5, top + 0.12, hung + 0.06)
+        for side in bothSides {
+            fin foot = x + side * 0.42
+            fin over = inner.over(foot)
+            putBox(made, foot - 0.035, top + 0.05, hung - 0.035, foot + 0.035, over + 0.05, hung + 0.035)
+            putBox(made, foot - 0.13, over - 0.05, hung - 0.13, foot + 0.13, over + 0.08, hung + 0.13)
+            fin brace = x + side * 0.95
+            putBar(made, .(foot, top + 0.08, hung), .(brace, inner.over(brace), hung), 0.025)
+        }
+    }
+    putRing(made, x, y, z - half * 0.42, throat, z + half * 0.42, throat, true)
+    putRing(made, x, y, z - half * 0.34, radius * 0.24, z + half * 0.34, radius * 0.24, false)
+    for end in bothSides then putDome(made, x, y, z + end * half * 0.34, radius * 0.24, end)
+}
+
+/** The wheel of a fan of one metre's radius around the z axis: twisted blades on a hub. */
+func buildWheel(): Array<Double> {
+    var made: Array<Double> = []
+    fin hub: Double = 0.27
+    fin tip: Double = 0.84
+    fin blades: Int = 9
+    fin steps: Int = 6
+    putRing(made, 0.0, 0.0, -0.2, hub, 0.2, hub, false)
+    putDome(made, 0.0, 0.0, 0.2, hub, 1.0)
+    putDome(made, 0.0, 0.0, -0.2, hub, -1.0)
+    for i in 0..<blades {
+        fin turn = 6.2831853 * (i as Double) / (blades as Double)
+        for k in 0..<steps {
+            fin r0 = hub * 0.9 + (tip - hub * 0.9) * (k as Double) / (steps as Double)
+            fin r1 = hub * 0.9 + (tip - hub * 0.9) * ((k + 1) as Double) / (steps as Double)
+            fin a = bladeEdge(turn, r0, -1.0)
+            fin b = bladeEdge(turn, r0, 1.0)
+            fin c = bladeEdge(turn, r1, 1.0)
+            fin d = bladeEdge(turn, r1, -1.0)
+            putFace(made, a, b, c, d, madeUnit(b.subtract(a).cross(d.subtract(a))))
+        }
+    }
+    return take made
+}
+
+/** One edge of a blade [radius] from the axis: near the hub it stands steep in the air, at its tip flat. */
+func bladeEdge(turn: Double, radius: Double, side: Double): Vec3 {
+    fin pitch: Double = 1.1 - 0.65 * radius
+    fin wide = 0.12 + 0.08 * radius
+    fin aside = side * wide * cos(pitch)
+    return .(cos(turn) * radius - sin(turn) * aside, sin(turn) * radius + cos(turn) * aside, side * wide * sin(pitch))
+}
+
+/** What shines in a part: the glass of each lamp. */
+func buildGlass(bore: Bore&, interior: TunnelInterior&): Array<Double> {
+    var made: Array<Double> = []
+    fin inner = boreSection(bore.tube, tubeLining)
+    fin low = inner.over(inner.middle) - 0.285
+    for z in lampPlaces(bore, interior) then putBox(made, inner.middle - lampWide * 0.5, low, z - lampLong * 0.5,
+        inner.middle + lampWide * 0.5, low + 0.03, z + lampLong * 0.5)
+    return take made
+}
+
+/** Small amber lights on both kerbs, that show where the walls are. */
+func buildMarkers(bore: Bore&, high: Double, aside: Double): Array<Double> {
+    var made: Array<Double> = []
+    fin inner = boreSection(bore.tube, tubeLining)
+    for z in bore.places(markerEvery * 0.5, markerEvery, bore.whole) then for side in bothSides {
+        fin x = inner.middle + side * (inner.half - aside)
+        putBox(made, x - 0.05, high, z - 0.05, x + 0.05, high + 0.06, z + 0.05)
+    }
+    return take made
+}
+
+test "fans hang under the vault, clear of it, of each other and of who drives below" {
+    fin interior: TunnelInterior = .()
+    // A road of four lanes, and one of a single lane.
+    for half in [8.5 as Double, 3.0] {
+        fin section = boreSection(.(0.0, 0.0, 0.0, 0.0, 0.0, 100.0, 1.0, 0.0, half, half), tubeLining)
+        fin row = fanRow(section, interior)
+        assert row.asides.size == (if half > 5.0 then 2 else 1) panic "${row.asides.size} fans over ${half * 2.0} m"
+        for x in row.asides {
+            for i in 0..<36 {
+                fin angle = 6.2831853 * (i as Double) / 36.0
+                fin px = x + cos(angle) * row.radius
+                assert row.height + sin(angle) * row.radius < section.over(px) - 0.1 panic "in the vault at ${px} m"
+            }
+        }
+        for i in 1..<row.asides.size {
+            fin apart = row.asides[i] - row.asides[i - 1]
+            assert apart > row.radius * 2.0 + 0.2 panic "two fans ${apart} m apart"
+        }
+    }
+    fin wide = boreSection(.(0.0, 0.0, 0.0, 0.0, 0.0, 100.0, 1.0, 0.0, 8.5, 8.5), tubeLining)
+    fin row = fanRow(wide, interior)
+    assert row.height - row.radius >= fanClearance panic "only ${row.height - row.radius} m under a fan"
+}
+
+test "fans are as far apart as the component says, and none is in the open air" {
+    var bore: Bore = .(.(0.0, 0.0, 0.0, 0.0, 0.0, 460.0, 1.0, 0.0, 8.5, 8.5), 0.0, 1.0, 0.0, 0.0, 460.0, 460.0)
+    fin half = fanPlaces(bore, .())
+    assert half.size == 9 && half[0] == 25.0 && half[8] == 425.0 panic "${half.size} places"
+    assert fanPlaces(bore, .(fanEvery: 100.0)).size == 5 panic "every 100 m"
+    assert fanPlaces(bore, .(fans: false)).size == 0 panic "none was asked for"
+    bore.whole = 60.0
+    bore.to = 60.0
+    fin short = fanPlaces(bore, .())
+    assert short.size == 1 && short[0] == 30.0 panic "${short.size} places in a short one"
+    bore.whole = 15.0
+    bore.to = 15.0
+    assert fanPlaces(bore, .()).size == 0 panic "a fan in an underpass"
+}

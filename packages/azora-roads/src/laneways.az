@@ -1,0 +1,131 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+/**
+ * Where the lanes of the streets lead at a node, and the arrows on them that say so.
+ *
+ * What is written on the road is what is driven: both come from the ways across the node, with whatever somebody chose
+ * by hand.
+ */
+module engine.roads.laneways
+
+import std.math
+import std.traits::Clone
+import engine.math
+import engine.roads.approaches
+import engine.roads.curve
+import engine.roads.lanes::Movement
+import engine.roads.movements
+import engine.roads.nettable
+import engine.roads.planning
+import engine.roads.roundlanes
+import engine.roads.section
+import engine.roads.solve
+import engine.roads.types
+
+/** All ways across [node], whose streets are [arms], with what somebody chose by hand. */
+func waysAcross(node: NetNode&, arms: Array<MovementArm>&, choices: Array<LaneChoice>&): Array<Movement> {
+    if node.turns.ahead.size != arms.size then return []
+    return if node.shape.round.radius > 0.0 then roundMovements(arms, node.turns, node.shape.around, choices)
+        else movementsOf(arms, node.turns, node.shape.corners, choices, node.shape.through)
+}
+
+/** An arm with [strips], seen from its node, that ends there as [end] says; without its lanes. */
+func movementArm(strips: Array<RoadStrip>&, end: SegmentEnd): MovementArm {
+    fin there = approachStrips(strips, end.approach)
+    fin atNode = there.atNode()
+    fin (first, last) = carriageOf(atNode)
+    var left = -there.leftLast
+    var right = -there.leftLast
+    for i in 0..<atNode.size {
+        if i < first then left += atNode[i].width
+        if i <= last then right += atNode[i].width
+    }
+    return .(inner: end.approach.inner, outer: end.approach.outer, joining: end.approach.leaving, room: end.cut,
+        place: end.place, way: end.way, leftEdge: left, rightEdge: right)
+}
+
+/** The middles of the lanes of [strips], [left] of which is left of their middle, that are driven [way], from there. */
+func laneMiddles(strips: Array<RoadStrip>&, left: Double, way: StripWay): Array<Double> {
+    var middles: Array<Double> = []
+    var aside = -left
+    for strip in strips {
+        if strip.use == .Lane && strip.way == way then middles.add(aside + strip.width * 0.5)
+        aside += strip.width
+    }
+    return take middles
+}
+
+/** An arm with [strips], seen from its node, that ends there as [end] says, with its lanes. */
+func laneArm(strips: Array<RoadStrip>&, end: SegmentEnd): MovementArm {
+    var arm = movementArm(strips, end)
+    fin there = approachStrips(strips, end.approach)
+    fin atNode = there.atNode()
+    // From the leftmost as their drivers see it: who comes has the right of the arm to the left.
+    fin comes = laneMiddles(atNode, there.leftLast, .Backward)
+    for i in 0..<comes.size then arm.arriving.add(comes[comes.size - 1 - i])
+    arm.leaving = laneMiddles(atNode, there.leftLast, .Forward)
+    return take arm
+}
+
+/** An arrow on a lane before a node. */
+pack TurnArrow derives Clone {
+    /** How far right of the middle of the street it is, as one sees that who looks away from the node. */
+    var aside: Double = 0.0
+    var ahead: Bool = false
+    var left: Bool = false
+    var right: Bool = false
+}
+
+/** The strips of arm [number] of [node], seen from there. */
+func stripsOf(net: RoadNet&, types: RoadTypes&, node: NetNode&, number: Int): Array<RoadStrip> {
+    fin arm = node.arms[number]
+    fin type = types.known[max(net.segments[arm.segment].typeRow, 0)].type.&
+    return if arm.last then turnedStrips(type.strips) else type.strips.clone()
+}
+
+/**
+ * The arrows on the lanes that come to [node] on its arm [number], from the leftmost one as their drivers see it. There
+ * are none where there is nothing to choose: with one lane only, or where all of them lead straight on.
+ */
+func arrowsBefore(net: RoadNet&, types: RoadTypes&, node: NetNode&, number: Int): Array<TurnArrow> {
+    if node.arms.size < 3 then return []
+    fin own = net.segments[node.arms[number].segment].endAt(node.arms[number].last)
+    fin strips = stripsOf(net, types, node, number)
+    // Asked before all the others are looked at: most streets have one lane each way.
+    if laneArm(strips, own).arriving.size < 2 then return []
+    var arms: Array<MovementArm> = []
+    for i in 0..<node.arms.size then arms.add(laneArm(stripsOf(net, types, node, i),
+        net.segments[node.arms[i].segment].endAt(node.arms[i].last)))
+    return arrowsOf(arms[number].arriving, waysAcross(node, arms, node.choices), node.turns, number)
+}
+
+/** The arrows on lanes whose middles are [asides] and which come to a node on arm [from], where [ways] lead across. */
+func arrowsOf(asides: Array<Double>&, ways: Array<Movement>&, turns: NodeTurns&, from: Int): Array<TurnArrow> {
+    var arrows: Array<TurnArrow> = []
+    for aside in asides then arrows.add(TurnArrow(aside))
+    var chosen = false
+    for way in ways {
+        // Nobody writes on a road that one may turn back.
+        if way.from != from || way.to == from then continue
+        if turns.ahead[from] == way.to {
+            arrows[way.fromLane].ahead = true
+            continue
+        }
+        chosen = true
+        if turns.isLeft(from, way.to) then arrows[way.fromLane].left = true else arrows[way.fromLane].right = true
+    }
+    return if chosen then take arrows else []
+}

@@ -316,7 +316,7 @@ func keepLanes(world: World!, routes: Routes!) {
         routes.lanesMade = true
         return
     }
-    if !updateLaneGraph(world, routes.lanes) then return
+    if !updateLaneGraph(world, routes.lanes, patient: true) then return
     fin changed = lanesChanged(routes.lanes)
     for driver in QueryOf<LaneFollower&>::provide(world).entities() {
         var ahead = world.get<LaneFollower>(driver).clone()
@@ -625,7 +625,8 @@ test "who drives in a network of streets keeps to their speed, and finds a way o
     // The third street of its way is torn up.
     fin gone = borrowResource<Routes>(world).lanes.lanes[lanes[4]].owner
     world.despawn(gone)
-    testRouteStep(world)
+    // The lanes follow the streets a little later: see [lanesLater].
+    for i: Int in 0..lanesLater then testRouteStep(world)
     fin now = world.get<LaneFollower>(driver).lanes.clone()
     let routes = borrowResource<Routes>(world)
     assert now.size > 2 && now[0] == lanes[0] panic "it starts over from another street"

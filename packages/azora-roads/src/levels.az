@@ -1,0 +1,386 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0.
+ */
+
+/**
+ * The heights of all nodes of a net of streets at once, so that every street between them can be driven.
+ *
+ * Each node has a height that it would like best, and between two of them there is a street that can rise by so much
+ * and no more. Two walks along the streets say it all:
+ *
+ * - how high a node has to be at least, if all others were where they want to be: [LevelNode.up], the highest of their
+ *   wishes less what the way from there can fall;
+ * - how high it can be at most: [LevelNode.low], the lowest of their wishes and what the way from there can rise.
+ *
+ * The mean of the two is never steeper than a street may be, and of all heights that are not it is off the wishes by
+ * the least at its worst node. A height that somebody holds is a wish that is not discussed: all others give way first.
+ *
+ * Where both are the same nobody wants anything of the node: it is *at ease*. Then nothing gets past it either. What
+ * is wanted beyond it, however far that is from what it was, is not felt on this side; which is why an edit ends
+ * somewhere, and why it is known where.
+ */
+module engine.roads.levels
+
+import std.math
+import std.traits::{Copy, Clone}
+import engine.math
+import engine.roads.curve::PlanPoint
+import engine.roads.limits
+import engine.roads.profile
+import engine.roads.solve
+
+/** A node, or a pin on a street between two of them. */
+pack LevelNode derives (Copy, Clone) {
+    var wish: Double = 0.0
+    /** Whether [wish] is held, and not only wanted. */
+    var held: Bool = false
+    /** What came of it. */
+    var height: Double = 0.0
+    var up: Double = 0.0
+    var low: Double = 0.0
+}
+
+impl LevelNode {
+    /** Whether it is where it wants to be, and nobody else has a say in that. */
+    prop &.atEase: Bool = self.up == self.wish && self.low == self.wish
+}
+
+/** A street from one [LevelNode] to another, by their numbers, on which one gets so many metres up, or down. */
+pack LevelWay derives (Copy, Clone) {
+    var from: Int
+    var to: Int
+    var up: Double
+    var down: Double
+}
+
+/** What is known of an end of a street before anybody knows how high it is. */
+pack WayEnd derives (Copy, Clone) {
+    /** For so many metres it lies in the plane of its node, and rises so much from there on for each. */
+    var flat: Double = 0.0
+    var slope: Double = 0.0
+    /** Whether [slope] is only how much it is at most, up or down. */
+    var vague: Bool = false
+}
+
+/** Of what a street can rise this part is counted on where its end is free: it needs some of its length to begin to. */
+inline fin freeRoom: Double = 0.85
+
+/**
+ * The way from node [from] to node [to] over [length] metres of a street of [limits] that begins with [first] and ends
+ * with [last]. What it lies in the plane of a node it rises as that does, and on what is left it goes from the one
+ * slope to the steepest and on to the other, no rounder than it has to be where one is slow. An end that is free has
+ * the slope of all that is left, which is what a road without anybody's wishes gets there.
+ */
+func wayBetween(from: Int, to: Int, length: Double, first: WayEnd, last: WayEnd, limits: RoadLimits): LevelWay {
+    fin even = first.flat + last.flat
+    fin room = if even > length * mostEven then length * mostEven / even else 1.0
+    fin rest = length - even * room
+    var ends = 0
+    for one in [first, last] then if one.flat > 0.0 then ends++
+    fin steepest = limits.steepest * (freeRoom + (1.0 - freeRoom) * 0.5 * (ends as Double))
+    var climbs: Array<Double> = []
+    for way in [1.0 as Double, -1.0] {
+        fin rise = if first.vague then -absValue(first.slope) else first.slope * way
+        fin fall = if last.vague then -absValue(last.slope) else -last.slope * way
+        var before = if first.flat > 0.0 then rise else steepest
+        var after = if last.flat > 0.0 then fall else steepest
+        // Up it begins with a hollow and ends with a crest, and down the other way round.
+        fin turnOn = turnBy(if way > 0.0 then limits.hollow else limits.crest, first, last, length)
+        fin turnOff = turnBy(if way > 0.0 then limits.crest else limits.hollow, last, first, length)
+        var climbed: Double = 0.0
+        for round: Int in 0..<freeRounds {
+            climbed = climb(rest, before, after, steepest, turnOn, turnOff)
+            if first.flat == 0.0 then before = climbed / rest
+            if last.flat == 0.0 then after = climbed / rest
+        }
+        climbs.add(max((rise * first.flat + fall * last.flat) * room + climbed, 0.0))
+    }
+    return .(from, to, climbs[0], climbs[1])
+}
+
+/** So often the slope of a free end is found from what is climbed with it: then it is right to the centimetre. */
+inline fin freeRounds: Int = 6
+
+/** The radius on which a road that may bend by [bend] turns at the end [here]; [there] is [length] metres off. */
+func turnBy(bend: Double, here: WayEnd, there: WayEnd, length: Double): Double {
+    fin slow = if here.flat > 0.0 then 1.0 else if there.flat > 0.0 then slowPart(length) else 0.0
+    return 1.0 / (bend + max(slowBend() - bend, 0.0) * slow)
+}
+
+/**
+ * How high a road gets in [length] metres that begins with the slope [before] and ends with [after], and is never
+ * steeper than [steepest]. It goes from the one slope to the next on circles of the radius [turnOn], and [turnOff] at
+ * its end.
+ */
+func climb(length: Double, before: Double, after: Double, steepest: Double, turnOn: Double, turnOff: Double): Double {
+    fin from = min(before, steepest)
+    fin to = min(after, steepest)
+    if (steepest - from) * turnOn + (steepest - to) * turnOff <= length then return steepest * length -
+        ((steepest - from) * (steepest - from) * turnOn + (steepest - to) * (steepest - to) * turnOff) * 0.5
+    // Too short for that: as steep as it gets.
+    fin top = (length + from * turnOn + to * turnOff) / (turnOn + turnOff)
+    if top < max(from, to) then return (from + to) * 0.5 * length
+    return ((top * top - from * from) * turnOn + (top * top - to * to) * turnOff) * 0.5
+}
+
+/** So often half of what is left is tried, to find how much the streets at a node may lean. */
+inline fin leanRounds: Int = 8
+
+/**
+ * How steep a road of [limits] has to begin at the least, and to end, to get [high] metres up in [length] of them, or
+ * down if it does not go [up]; below 0 if it may even begin the other way. Its heights are so many metres from each
+ * other, and it bends from one to the next: half of that is not there at either end.
+ */
+func leastSlope(length: Double, high: Double, up: Bool, limits: RoadLimits): Double {
+    fin room = length - heightStep
+    if room <= 0.0 then return -limits.steepest
+    fin turnOn = 1.0 / (if up then limits.hollow else limits.crest)
+    fin turnOff = 1.0 / (if up then limits.crest else limits.hollow)
+    var from: Double = -limits.steepest
+    if climb(room, from, from, limits.steepest, turnOn, turnOff) >= high then return from
+    // With the slope of all of it a road gets there, whatever it may bend by.
+    var to: Double = clamp(high / room, from, limits.steepest)
+    for round: Int in 0..<leanRounds {
+        fin half = (from + to) * 0.5
+        if climb(room, half, half, limits.steepest, turnOn, turnOff) >= high then to = half else from = half
+    }
+    return to
+}
+
+/** Which ways lead from each node: those of node n are `ways[starts[n]]` to `ways[starts[n + 1] - 1]`. */
+pack WaysFrom {
+    var starts: Array<Int> = []
+    var ways: Array<Int> = []
+}
+
+/** The [ways] at each of [count] nodes. */
+func waysFrom(count: Int, ways: Array<LevelWay>&): WaysFrom {
+    var from: WaysFrom = .(.[count + 1], .[ways.size * 2])
+    for way in ways {
+        from.starts[way.from + 1] += 1
+        from.starts[way.to + 1] += 1
+    }
+    for i in 0..<count then from.starts[i + 1] += from.starts[i]
+    var next = from.starts.clone()
+    for i in 0..<ways.size {
+        fin way = ways[i]
+        from.ways[next[way.from]] = i
+        next[way.from] += 1
+        from.ways[next[way.to]] = i
+        next[way.to] += 1
+    }
+    return take from
+}
+
+/**
+ * Has every one of [values] be no less than any other less what the ways between them can fall; [turned] if they are
+ * depths, and not heights. It comes out the same to the last digit in whatever order the ways are.
+ */
+func spread(values: Array<Double>!, ways: Array<LevelWay>&, from: WaysFrom&, turned: Bool) {
+    var waiting: Array<Int> = []
+    var waits: Array<Bool> = .[values.size]
+    for i in 0..<values.size {
+        waiting.add(i)
+        waits[i] = true
+    }
+    var next = 0
+    while next < waiting.size {
+        fin i = waiting[next]
+        next++
+        waits[i] = false
+        for k: Int in from.starts[i]..<from.starts[i + 1] {
+            fin way = ways[from.ways[k]]
+            fin other = if way.from == i then way.to else way.from
+            fin least = values[i] - (if (way.from == i) == turned then way.up else way.down)
+            if least <= values[other] then continue
+            values[other] = least
+            if waits[other] then continue
+            waits[other] = true
+            waiting.add(other)
+        }
+    }
+}
+
+/** Nothing is wanted of a node by a street that says nothing. */
+inline fin noWish: Double = -1.0e30
+
+/** Finds the heights of [nodes], with the streets [ways] between them. */
+func solveLevels(nodes: Array<LevelNode>!, ways: Array<LevelWay>&) {
+    fin from = waysFrom(nodes.size, ways)
+    // What is held comes first: how low and how high everybody can be for it.
+    var least: Array<Double> = []
+    var most: Array<Double> = []
+    for node in nodes {
+        least.add(if node.held then node.wish else noWish)
+        most.add(if node.held then -node.wish else noWish)
+    }
+    spread(least, ways, from, false)
+    spread(most, ways, from, true)
+    var up: Array<Double> = []
+    var low: Array<Double> = []
+    for i in 0..<nodes.size {
+        var wish = nodes[i].wish
+        fin floor = least[i]
+        fin roof = -most[i]
+        // Two that are held so that no street can go from the one to the other share what is too much.
+        if !nodes[i].held then wish = if floor > roof then (floor + roof) * 0.5 else clamp(wish, floor, roof)
+        up.add(wish)
+        low.add(-wish)
+    }
+    spread(up, ways, from, false)
+    spread(low, ways, from, true)
+    for i in 0..<nodes.size {
+        nodes[i].up = up[i]
+        nodes[i].low = -low[i]
+        nodes[i].height = if nodes[i].held then nodes[i].wish else (up[i] - low[i]) * 0.5
+    }
+}
+
+test scope {
+    func testLevels(wishes: Array<Double>&, held: Array<Int>&, ways: Array<LevelWay>&): Array<LevelNode> {
+        var nodes: Array<LevelNode> = []
+        for i in 0..<wishes.size then nodes.add(.(wishes[i], held.contains(i)))
+        solveLevels(nodes, ways)
+        return take nodes
+    }
+
+    /** Five nodes in a row, 100 m from each other, on streets of 10 %. */
+    func testRow(wishes: Array<Double>&, held: Array<Int>& = []): Array<LevelNode> {
+        var ways: Array<LevelWay> = []
+        for i in 0..<wishes.size - 1 then ways.add(.(i, i + 1, 10.0, 10.0))
+        return testLevels(wishes, held, ways)
+    }
+}
+
+test "what is not too steep stays as it is wanted" {
+    for node in testRow([0.0, 8.0, 1.0, 10.0, 20.0])
+        then assert node.height == node.wish && node.atEase panic "${node.height} m"
+}
+
+test "a hill that is too steep is lowered, and its foot raised, by the same" {
+    fin row = testRow([0.0, 0.0, 30.0, 0.0, 0.0])
+    assert row[2].height == 20.0 && row[1].height == 10.0 && row[3].height == 10.0 panic "${row[2].height} m"
+    assert row[0].height == 5.0 && !row[0].atEase panic "and that is felt farther on: ${row[0].height} m"
+    fin longer = testRow([0.0, 0.0, 0.0, 0.0, 30.0, 0.0, 0.0])
+    assert longer[1].atEase && longer[0].atEase && !longer[2].atEase panic "but not everywhere"
+}
+
+test "what is held is not moved, and the others go with it" {
+    fin row = testRow([0.0, 0.0, 30.0, 0.0, 0.0], [2])
+    assert row[2].height == 30.0 && row[1].height == 20.0 && row[0].height == 10.0 panic "${row[1].height} m"
+    fin low = testRow([20.0, 20.0, 20.0, 0.0, 20.0], [3])
+    assert low[3].height == 0.0 && low[2].height == 10.0 && low[1].height == 20.0 && low[4].height == 10.0 panic
+        "down to it"
+    // Two that no street of 10 % can join are both where they are held, and what is between them is in the middle.
+    fin both = testRow([0.0, 5.0, 40.0], [0, 2])
+    assert both[0].height == 0.0 && both[2].height == 40.0 && both[1].height == 20.0 panic "${both[1].height} m"
+}
+
+test "a street gets as high as its slopes let it, and no higher" {
+    fin limits: RoadLimits = .()
+    fin free = wayBetween(0, 1, 100.0, .(), .(), limits)
+    assert absValue(free.up - 100.0 * limits.steepest * freeRoom) < 0.0001 && free.down == free.up panic
+        "${free.up} m between free ends"
+    // Six times is enough for one that is free on one side.
+    for long: Int in 1..20 {
+        fin way = wayBetween(0, 1, (long as Double) * 10.0, .(8.0), .(), limits)
+        fin rest = (long as Double) * 10.0 - 8.0 * min(1.0, (long as Double) * 10.0 * mostEven / 8.0)
+        fin again = climb(rest, 0.0, way.up / rest, limits.steepest * (1.0 + freeRoom) * 0.5,
+            turnBy(limits.hollow, .(8.0), .(), 0.0), turnBy(limits.crest, .(), .(8.0), (long as Double) * 10.0))
+        assert absValue(again - way.up) < 0.01 panic "after ${long * 10} m it is ${again - way.up} m off"
+    }
+    // Out of the plane of a crossing that lies level, and into that of another one.
+    fin level: WayEnd = .(12.0)
+    fin between = wayBetween(0, 1, 100.0, level, level, limits)
+    fin radius = 1.0 / slowBend()
+    assert absValue(between.up - (76.0 * 0.1 - 0.1 * 0.1 * radius)) < 0.0001 && absValue(between.up - between.down) <
+        0.0001 panic "${between.up} m between two crossings"
+    // Along a hillside on which both of them lean with it nothing is lost.
+    fin hill = wayBetween(0, 1, 100.0, .(12.0, 0.1), .(12.0, -0.1), limits)
+    assert absValue(hill.up - 10.0) < 0.0001 && hill.down < between.down panic "${hill.up} m up a hill"
+    fin over = wayBetween(1, 0, 100.0, .(12.0, -0.1), .(12.0, 0.1), limits)
+    assert over.up == hill.down && over.down == hill.up panic "and the other way round it is the same"
+    fin vague = wayBetween(0, 1, 100.0, .(12.0, 0.1, true), .(12.0, -0.1, true), limits)
+    assert vague.up <= hill.down && vague.down <= hill.down panic "nobody counts on what is not known"
+    // The longer it is the higher it gets, without a jump where it gets as steep as it may be.
+    var before: Double = 0.0
+    for long: Int in 1..400 {
+        fin now = climb((long as Double) * 0.25, 0.0, 0.02, 0.1, radius, radius)
+        assert now >= before && now - before <= 0.1 * 0.25 + 0.000001 panic "after ${long} steps ${now - before} m"
+        before = now
+    }
+}
+
+test "nothing gets past a node at ease, and nothing depends on the order of the streets" {
+    var seed = 5
+    for round: Int in 0..<60 {
+        var wishes: Array<Double> = []
+        var ways: Array<LevelWay> = []
+        for i in 0..<100 {
+            seed = (seed * 75 + 74) % 65537
+            wishes.add(((seed % 1000) as Double) * 0.021)
+            if i % 10 > 0 then ways.add(.(i - 1, i, 6.0 + ((seed % 7) as Double), 5.0 + ((seed % 4) as Double)))
+            if i >= 10 then ways.add(.(i - 10, i, 6.0 + ((seed % 5) as Double), 6.0 + ((seed % 3) as Double)))
+        }
+        fin held = [seed % 100]
+        fin before = testLevels(wishes, held, ways)
+        for way in ways {
+            fin rise = before[way.to].height - before[way.from].height
+            assert rise < way.up + 0.000001 && rise > -way.down - 0.000001 || before[way.from].held ||
+                before[way.to].held panic "too steep"
+        }
+        var turned: Array<LevelWay> = []
+        for i in 0..<ways.size {
+            fin way = ways[ways.size - 1 - i]
+            turned.add(.(way.to, way.from, way.down, way.up))
+        }
+        fin again = testLevels(wishes, held, turned)
+        for i in 0..<100 then assert again[i].height == before[i].height panic "in another order another height"
+        // One of them wants something else.
+        fin moved = (seed / 100) % 100
+        var others = wishes.clone()
+        others[moved] += 9.0
+        fin after = testLevels(others, held, ways)
+        // Everybody who can be reached without passing somebody at ease, before and after, may be another.
+        var reached: Array<Bool> = .[100]
+        reached[moved] = true
+        var more = true
+        while more {
+            more = false
+            for way in ways then for k: Int in 0..1 {
+                fin a = if k == 0 then way.from else way.to
+                fin b = if k == 0 then way.to else way.from
+                if !reached[a] || reached[b] || (a != moved && before[a].atEase && after[a].atEase) then continue
+                reached[b] = true
+                more = true
+            }
+        }
+        for i in 0..<100 then assert reached[i] || after[i].height == before[i].height panic
+            "round ${round}: node ${i} is another, and nothing says why"
+    }
+}
+
+test "a street that has a long way up begins steeper, and one that has room begins as it likes" {
+    fin limits: RoadLimits = .()
+    fin radii: PlanPoint = .(1.0 / limits.hollow, 1.0 / limits.crest)
+    for long: Int in 3..30 {
+        fin length = (long as Double) * 8.0
+        var before: Double = -limits.steepest
+        for part: Int in 0..18 {
+            // Up to what nodes count on between two free ends; a very short one is as steep as it may be.
+            fin high = length * limits.steepest * freeRoom * (part as Double) / 20.0
+            fin least = leastSlope(length, high, true, limits)
+            fin room = length - heightStep
+            fin gets = climb(room, least, least, limits.steepest, radii.x, radii.z)
+            assert gets >= min(high, room * limits.steepest) - 0.000001 && least <= limits.steepest panic
+                "${gets} m of ${high} in ${length} m"
+            assert least >= before - 0.001 panic "higher up it begins less steep"
+            before = least
+        }
+    }
+    assert leastSlope(300.0, 2.0, true, limits) == -limits.steepest panic "it may even begin downwards"
+    fin down = leastSlope(80.0, -4.0, false, limits)
+    assert down < 0.0 && down > -limits.steepest panic "not so steep that it is not kept from going past it: ${down}"
+}

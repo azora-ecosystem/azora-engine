@@ -1,0 +1,238 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0.
+ */
+
+/** The straight parts that a tunnel is made of, and places along it. */
+module engine.tunnels.bores
+
+import std.math
+import std.traits::Clone
+import engine.math
+import engine.math.mat
+import engine.scene.ground
+
+/**
+ * A straight part of a tunnel. It is built in its own metres: x to the right of the road's middle, y up from its
+ * surface, z along the tunnel from its mouth, so that whatever stands in even steps goes on from one part to the next.
+ */
+pack Bore derives Clone {
+    var tube: GroundTube
+    /** The way along it, in plan, and how much it climbs to a metre. */
+    var wayX: Double
+    var wayZ: Double
+    var climb: Double
+    /** Where it begins and ends, and how long the whole tunnel is. */
+    var from: Double
+    var to: Double
+    var whole: Double = 0.0
+}
+
+impl Bore {
+    /** Whether the open air is at its beginning, and at its end. */
+    prop &.opens: Bool = self.from <= 0.0
+    prop &.ends: Bool = self.to >= self.whole
+
+    /** Where its own metres are in the world. */
+    func &.model(): Mat4 {
+        var model = mat4Identity()
+        model.m00 = self.tube.rightX
+        model.m20 = self.tube.rightZ
+        model.m02 = self.wayX
+        model.m12 = self.climb
+        model.m22 = self.wayZ
+        model.m03 = self.tube.x0 - self.wayX * self.from
+        model.m13 = self.tube.y0 - self.climb * self.from
+        model.m23 = self.tube.z0 - self.wayZ * self.from
+        return model
+    }
+
+    /** Which places of a row are in it: one [first] metres from the mouth, the next [every] metres on, until [last]. */
+    func &.places(first: Double, every: Double, last: Double): Array<Double> {
+        var found: Array<Double> = []
+        if every <= 0.0 then return take found
+        var place = first + (max(ceil((self.from - first) / every), 0) as Double) * every
+        while place < self.to && place <= last {
+            found.add(place)
+            place += every
+        }
+        return take found
+    }
+}
+
+/** The straight parts of every tunnel under [ground], one tunnel after the other, each from its mouth on. */
+func boresOf(ground: Ground&): Array<Bore> {
+    var tubes: Array<GroundTube> = []
+    for layer in ground.layers {
+        for tube in layer.tubes then tubes.add(tube.clone())
+        for held in layer.sheets {
+            fin sheet = held.get
+            for tube in sheet.tubes then tubes.add(tube.clone())
+        }
+    }
+    var next: Array<Int> = []
+    var led: Array<Bool> = []
+    var seen: Array<Bool> = []
+    for tube in tubes {
+        next.add(-1)
+        led.add(false)
+        // What is too short to have a way is no part of any.
+        seen.add(hypot(tube.x1 - tube.x0, tube.z1 - tube.z0) < 0.01)
+    }
+    for i in 0..<tubes.size then for k in 0..<tubes.size {
+        if i == k || seen[i] || seen[k] || led[k] || next[i] >= 0 || !tubeLeadsTo(tubes[i], tubes[k]) then continue
+        next[i] = k
+        led[k] = true
+    }
+    var bores: Array<Bore> = []
+    // Those that nothing leads to are mouths; what is left after them goes round.
+    for round: Int in 0..<2 then for i in 0..<tubes.size {
+        if seen[i] || (round == 0 && led[i]) then continue
+        fin first = bores.size
+        var along: Double = 0.0
+        var at = i
+        while at >= 0 && !seen[at] {
+            seen[at] = true
+            fin tube = tubes[at].&
+            fin dx = tube.x1 - tube.x0
+            fin dz = tube.z1 - tube.z0
+            fin long = hypot(dx, dz)
+            fin bore: Bore = .(tube.clone(), dx / long, dz / long, (tube.y1 - tube.y0) / long, along, along + long)
+            along += long
+            fin last = bores.size - 1
+            if last >= first && boreGoesOn(bores[last], bore) {
+                bores[last].to = along
+                bores[last].tube.x1 = tube.x1
+                bores[last].tube.y1 = tube.y1
+                bores[last].tube.z1 = tube.z1
+            } else {
+                bores.add(bore.clone())
+            }
+            at = next[at]
+        }
+        for k in first..<bores.size then bores[k].whole = along
+    }
+    return take bores
+}
+
+/** Whether [next] begins where [tube] ends. */
+func tubeLeadsTo(tube: GroundTube&, next: GroundTube&): Bool =
+    hypot(next.x0 - tube.x1, next.z0 - tube.z1) < 0.05 && absValue(next.y0 - tube.y1) < 0.05
+
+/** Whether [next], which comes after [bore], is the same but for that. */
+func boreGoesOn(bore: Bore&, next: Bore&): Bool = bore.wayX * next.wayX + bore.wayZ * next.wayZ > 0.9999999 &&
+    absValue(bore.climb - next.climb) < 0.0005 && absValue(bore.tube.height - next.tube.height) < 0.01 &&
+    absValue(bore.tube.left - next.tube.left) < 0.01 && absValue(bore.tube.right - next.tube.right) < 0.01
+
+/** Whether both are the same tunnels at the same places. */
+func sameBores(a: Array<Bore>&, b: Array<Bore>&): Bool {
+    if a.size != b.size then return false
+    for i in 0..<a.size {
+        fin one = a[i].tube.&
+        fin other = b[i].tube.&
+        if absValue(a[i].from - b[i].from) + absValue(a[i].to - b[i].to) + absValue(a[i].whole - b[i].whole) +
+            absValue(one.x0 - other.x0) + absValue(one.y0 - other.y0) + absValue(one.z0 - other.z0) +
+            absValue(one.x1 - other.x1) + absValue(one.y1 - other.y1) + absValue(one.z1 - other.z1) +
+            absValue(one.left - other.left) + absValue(one.right - other.right) +
+            absValue(one.height - other.height) > 0.01 then return false
+    }
+    return true
+}
+
+/** How many flat faces the vault is made of. */
+inline fin vaultSteps: Int = 28
+
+/** The inside of a tunnel, across it: a wall, the vault from left to right, a wall. */
+pack BoreSection derives Clone {
+    var middle: Double
+    var half: Double
+    /** Where the vault begins over the road, and how much higher its crown is. */
+    var spring: Double
+    var rise: Double
+}
+
+/** The section [inside] metres within the rock around [tube]; outside of it for less than 0. */
+func boreSection(tube: GroundTube&, inside: Double): BoreSection {
+    // As the land is cut: straight walls, and half an ellipse over them.
+    fin half = (tube.left + tube.right) * 0.5
+    fin crown = tube.height + tube.bed
+    fin rise = min(half, crown * 0.6)
+    return .((tube.right - tube.left) * 0.5, half - inside, crown - rise - tube.bed, rise - inside)
+}
+
+impl BoreSection {
+    /** Point [i] of [vaultSteps] + 3: from the foot of the left wall over the crown to that of the right one. */
+    func &.point(i: Int): Vec2 {
+        if i == 0 then return .(self.middle - self.half, -0.3)
+        if i == vaultSteps + 2 then return .(self.middle + self.half, -0.3)
+        fin angle = 3.14159265 * ((i - 1) as Double) / (vaultSteps as Double)
+        return .(self.middle - cos(angle) * self.half, self.spring + sin(angle) * self.rise)
+    }
+
+    /** The way the inside faces there. */
+    func &.faces(i: Int): Vec2 {
+        if i == 0 then return .(1.0, 0.0)
+        if i == vaultSteps + 2 then return .(-1.0, 0.0)
+        fin angle = 3.14159265 * ((i - 1) as Double) / (vaultSteps as Double)
+        fin x = cos(angle) / self.half
+        fin y = -sin(angle) / self.rise
+        fin long = hypot(x, y)
+        return .(x / long, y / long)
+    }
+
+    /** How high the vault is over the road [x] metres to the right of the road's middle. */
+    func &.over(x: Double): Double {
+        fin part = (x - self.middle) / self.half
+        return self.spring + self.rise * sqrt(max(1.0 - part * part, 0.0))
+    }
+
+    /** How far from the middle the wall is, [y] metres over the road. */
+    func &.reach(y: Double): Double {
+        if y <= self.spring then return self.half
+        fin part = min((y - self.spring) / self.rise, 1.0)
+        return self.half * sqrt(max(1.0 - part * part, 0.0))
+    }
+}
+
+test scope {
+    /** Tubes one after the other: 20 m each, every one turned [bend] degrees from the one before. */
+    func tunnelOf(parts: Int, bend: Double): Ground {
+        var ground: Ground = .()
+        fin at = ground.layerAt("test")
+        var x: Double = 0.0
+        var z: Double = 0.0
+        for i in 0..<parts {
+            fin way = bend * (i as Double) * 0.01745329
+            fin nextX = x + sin(way) * 20.0
+            fin nextZ = z + cos(way) * 20.0
+            ground.layers[at].tubes.add(.(x, 5.0, z, nextX, 5.0, nextZ, -cos(way), sin(way), 6.0, 6.0))
+            x = nextX
+            z = nextZ
+        }
+        return take ground
+    }
+}
+
+test "straight parts are one, and a bend is as long as its parts" {
+    fin straight = boresOf(tunnelOf(5, 0.0))
+    assert straight.size == 1 && absValue(straight[0].whole - 100.0) < 0.001 panic "${straight.size} parts"
+    assert straight[0].opens && straight[0].ends panic "both of its ends are in the open air"
+    fin bent = boresOf(tunnelOf(5, 4.0))
+    fin whole = bent[bent.size - 1].to
+    assert bent.size == 5 && absValue(whole - 100.0) < 0.001 && absValue(bent[0].whole - whole) < 0.001 panic "${whole} m"
+    assert bent[0].opens && !bent[0].ends && !bent[2].opens && !bent[2].ends && bent[4].ends panic "a mouth inside"
+    assert sameBores(bent, boresOf(tunnelOf(5, 4.0))) && !sameBores(bent, boresOf(tunnelOf(5, 4.1))) panic "not told apart"
+}
+
+test "a row goes on in even steps from one part of a tunnel to the next" {
+    fin bent = boresOf(tunnelOf(8, 3.0))
+    var all: Array<Double> = []
+    for bore in bent {
+        for place in bore.places(25.0, 50.0, 150.0) {
+            assert place >= bore.from && place < bore.to panic "${place} is not in it"
+            all.add(place)
+        }
+    }
+    assert all.size == 3 && all[0] == 25.0 && all[1] == 75.0 && all[2] == 125.0 panic "${all.size} places"
+}

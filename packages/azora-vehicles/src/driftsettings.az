@@ -1,0 +1,114 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+module engine.vehicles.driftsettings
+
+import std.traits::Clone
+import engine.core
+import engine.ecs
+import engine.scene
+
+/**
+ * How a car drifts: whoever has it starts a drift with a touch of the brake in a bend, or with the handbrake. Every car
+ * has its own; [ArcadeDriftController] goes by it. Angles are in degrees, times in seconds, speeds in m/s.
+ */
+@Experimental(since: "0.1")
+@Component
+@Inspectable(title: "Drift Settings", serializedName: "DriftSettings", icon: "gamepad-2", category: "Vehicles", order: 42)
+pack DriftSettings derives Clone {
+    // ── How it begins ──
+    /** Slower than this nothing begins; one that goes on lasts down to six tenths of it. */
+    @Range(min: 3.0, max: 40.0, step: 0.5)
+    var leastSpeed: Double = 12.0
+    /** How far the wheel has to be to a side, from 0 to 1. */
+    @Range(min: 0.05, max: 1.0, step: 0.05)
+    var leastWheel: Double = 0.3
+    /** The wheel may come so long after the brake: who brakes first, and turns in much later, only brakes. */
+    @Range(min: 0.0, max: 1.0, step: 0.05)
+    var brakeWindow: Double = 0.25
+    /** How long the tyres at the back take to let go after a touch of the brake, and after the handbrake. */
+    @Range(min: 0.02, max: 1.5, step: 0.01)
+    var begins: Double = 0.25
+    @Range(min: 0.02, max: 1.5, step: 0.01)
+    var handbrakeBegins: Double = 0.12
+    // ── How far aside ──
+    /** The angle between nose and way with the wheel all the way over, when slow, and from [fastSpeed] on. */
+    @Range(min: 10.0, max: 70.0, step: 1.0)
+    var angle: Double = 38.0
+    @Range(min: 5.0, max: 60.0, step: 1.0)
+    var fastAngle: Double = 24.0
+    @Range(min: 20.0, max: 120.0, step: 1.0)
+    var fastSpeed: Double = 65.0
+    /** How many times that angle it is while the handbrake is pulled. */
+    @Range(min: 1.0, max: 2.0, step: 0.05)
+    var handbrakeAngle: Double = 1.25
+    /** How much of the angle is gone with the throttle closed. */
+    @Range(min: 0.0, max: 0.8, step: 0.05)
+    var throttleAngle: Double = 0.25
+    /** How much of the angle stays with the wheel in the middle; the other way it swings over. */
+    @Range(min: 0.0, max: 0.9, step: 0.05)
+    var heldAngle: Double = 0.45
+    /** How fast the asked angle may change, in degrees a second. */
+    @Range(min: 20.0, max: 400.0, step: 5.0)
+    var swing: Double = 130.0
+    // ── What holds it there ──
+    /** How much the tyres at the back hold to the side in a drift, and with the handbrake pulled. */
+    @Range(min: 0.2, max: 1.0, step: 0.02)
+    var rearGrip: Double = 0.74
+    @Range(min: 0.1, max: 1.0, step: 0.02)
+    var handbrakeGrip: Double = 0.5
+    /** The most the car is twisted by help, as a share of what its tyres could twist it with there and then. */
+    @Range(min: 0.0, max: 1.0, step: 0.05)
+    var twist: Double = 0.55
+    /** How soon the turning is what is asked, and the angle, as the share that is made up for in a second. */
+    @Range(min: 1.0, max: 30.0, step: 0.5)
+    var turnHurry: Double = 12.0
+    @Range(min: 0.5, max: 12.0, step: 0.5)
+    var angleHurry: Double = 4.5
+    /** The fastest the car may be turned round, in degrees a second. */
+    @Range(min: 20.0, max: 300.0, step: 5.0)
+    var fastestTurn: Double = 145.0
+    /** How hard the front tyres pull the way round with the wheel all the way over: less makes wider drifts. */
+    @Range(min: 0.2, max: 1.0, step: 0.05)
+    var pull: Double = 1.0
+    /** How much of the hold to the side that the back gives up is given to the way, into the bend, as the wheel asks. */
+    @Range(min: 0.0, max: 1.0, step: 0.05)
+    var holdsBend: Double = 1.0
+    /** How fast the front wheels are turned against the slide, in degrees a second. */
+    @Range(min: 60.0, max: 1500.0, step: 10.0)
+    var countersteer: Double = 520.0
+    /** How much of what the slide takes from the speed is given back with the throttle down. */
+    @Range(min: 0.0, max: 1.0, step: 0.05)
+    var keepsSpeed: Double = 0.6
+    /** How much of the brakes there is in a drift. */
+    @Range(min: 0.0, max: 1.0, step: 0.05)
+    var brakes: Double = 0.45
+    /** How much of the engine's push in front goes to the back in a drift, where a car is driven by all its wheels. */
+    @Range(min: 0.0, max: 1.0, step: 0.05)
+    var rearDrive: Double = 0.8
+    // ── How it ends ──
+    /** For so long the wheel may be in the middle before it is over. */
+    @Range(min: 0.05, max: 2.0, step: 0.05)
+    var patience: Double = 0.4
+    /** How long the tyres at the back take to hold again. */
+    @Range(min: 0.05, max: 2.0, step: 0.05)
+    var recovers: Double = 0.5
+    /** How much of the angle is taken back by the nose in a second at the end; the rest is the way going to the nose. */
+    @Range(min: 0.0, max: 5.0, step: 0.1)
+    var straightens: Double = 0.5
+    /** Farther aside than this it has spun, and is left to its tyres. */
+    @Range(min: 50.0, max: 120.0, step: 1.0)
+    var spins: Double = 80.0
+}

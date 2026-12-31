@@ -184,10 +184,9 @@ pack Floor derives Clone {
 /** One character among all it can meet, for one step. */
 pack Walk {
     let world: World!
-    fin solids: Solids&
     fin config: Character&
-    /** Which of [solids] are near enough to matter. */
-    fin near: Array<Int>
+    /** The solids that are near enough to matter. */
+    fin near: Array<Solid>
     /** How far up the steepest ground it can stand on points. */
     fin steepest: Double
     /** From its feet to the lowest and the highest middle of its body's ball. */
@@ -197,14 +196,19 @@ pack Walk {
 
 /** [config]'s character at [place], who goes no farther than [far] in this step. */
 func walkOf(world: World!, solids: Solids&, config: Character&, place: Vec3&, far: Double): Walk {
-    var near: Array<Int> = []
-    for i in 0..<solids.list.size {
-        fin reach = solids.list[i].reach + config.height + config.stepHeight + far
-        if (solids.list[i].center - place).lengthSquared <= reach * reach then near.add(i)
+    var near: Array<Solid> = []
+    for solid in solids.list {
+        fin reach = solid.reach + config.height + config.stepHeight + far
+        if (solid.center - place).lengthSquared <= reach * reach then near.add(solid.clone())
+    }
+    for rooted in solids.rooted {
+        var found: Array<Int> = []
+        rooted.near(place, config.radius + far, found)
+        for i in found then near.add(rooted.list[i].clone())
     }
     fin low = config.radius + max(0.0, min(config.stepHeight, config.height - 2.0 * config.radius))
     fin high = max(low, config.height - config.radius)
-    return .(world, solids, config, take near, cos(config.slopeLimit * degreesToRadians), low, high)
+    return .(world, config, take near, cos(config.slopeLimit * degreesToRadians), low, high)
 }
 
 impl Walk {
@@ -233,8 +237,8 @@ impl Walk {
     /** The first thing a ray meets, among what is near. */
     func !.look(from: Vec3&, motion: Vec3&): RayHit {
         var first: RayHit = .()
-        for i in self.near {
-            var hit = self.solids.list[i].struck(from, motion)
+        for solid in self.near {
+            var hit = solid.struck(from, motion)
             if hit.part < first.part then first = take hit
         }
         fin mesh = sweepSceneCollision(self.world, from, motion, 0.0, 0.0)
@@ -248,8 +252,8 @@ impl Walk {
 
     /** Whether the body has room with its feet at [place]. */
     func &.hasRoom(place: Vec3&): Bool
-    scope return for i in self.near {
-        fin touch = self.solids.list[i].touchCapsule(place, place.y + self.low, place.y + self.high, self.config.radius)
+    scope return for solid in self.near {
+        fin touch = solid.touchCapsule(place, place.y + self.low, place.y + self.high, self.config.radius)
         if touch.depth > 0.001 then break false
     } else true
 
@@ -257,8 +261,7 @@ impl Walk {
     func &.separate(motion: CharacterMotion!) {
         for pass: Int in 0..<4 {
             var touched = false
-            for i in self.near {
-                fin solid = self.solids.list[i].&
+            for solid in self.near {
                 fin place = motion.place.clone()
                 fin touch = solid.touchCapsule(place, place.y + self.low, place.y + self.high, self.config.radius)
                 if touch.depth <= 0.0 then continue
@@ -542,6 +545,15 @@ test "it climbs a step and not a wall" {
     assert motion.grounded && absValue(motion.place.y - 0.5) < 0.01 panic "two steps up: ${motion.place.y}"
     assert absValue(motion.place.x - (5.0 - 0.29)) < 0.05 panic "and stopped by the wall: ${motion.place.x}"
     assert absValue(motion.easing) < 0.001 panic "the step is behind it"
+}
+
+test "the trunk of a tree stops it" {
+    var world: World = .()
+    fin walker = testWorld(world, [], .(0.0, 0.0, 0.0))
+    keepRooted(world, "wood", [testBox(.(0.0, 2.0, -4.0), .(0.3, 2.0, 0.3))])
+    testWalk(world, walker, .(0.0, 0.0, -1.0), 6.0)
+    fin at = world.get<CharacterMotion>(walker).place.z
+    assert at > -4.0 + 0.3 && at < -2.5 panic "it stands at ${at}"
 }
 
 test "it walks up what it can stand on, and stays there" {

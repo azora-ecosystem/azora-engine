@@ -189,6 +189,7 @@ pack ResolveU {
     fin jitter: Float4
     fin params: Float4
     fin motion: Float4
+    fin lens: Float4
 }
 
 pack ResolvePoint {
@@ -233,6 +234,45 @@ func historyAt(h: Texture2D, s: Sampler, pixel: Float2, size: Float2): Float4 {
     return sum / (w12.x * w0.y + w0.x * w12.y + w12.x * w12.y + w3.x * w12.y + w12.x * w3.y)
 }
 
+/**
+ * How far out of focus what lies at [depth] of the view is, 0 to 1, behind a lens that is sharp up to [sharp] metres:
+ * [away] times a place in the view is one over its distance.
+ */
+func outOfFocus(away: Float4, ndc: Float2, depth: Float, sharp: Float): Float =
+    saturate(1.0 - sharp * dot(away, Float4(ndc, depth, 1.0)))
+
+/**
+ * What the lens makes of [own], the colour at [pixel] of the view with [depth] there: the mean over a disc of
+ * [picture], in which that place is at [seen]. What is sharp itself gives nothing to it, or near things would have a
+ * halo of theirs around them.
+ */
+func throughLens(u: @Uniform ResolveU, picture: Texture2D, depths: DepthTexture2D, own: Float3, pixel: Float2, seen: Float2,
+                 depth: Float): Float3 {
+    if u.lens.y <= 0.0 then return own
+    fin full = u.params.yz
+    fin low = u.jitter.zw
+    fin m = u.invViewProj
+    fin away = Float4(m[0][3], m[1][3], m[2][3], m[3][3])
+    fin toNdc = Float2(2.0, -2.0) / full
+    fin soft = outOfFocus(away, pixel * toNdc + Float2(-1.0, 1.0), depth, u.lens.x)
+    fin radius = soft * u.lens.y
+    if radius < 0.05 then return own
+    var sum = own
+    var weights = 1.0
+    for i in 0..<12 {
+        fin angle = Float(i) * 2.39996323
+        fin aside = Float2(cos(angle), sin(angle)) * radius * sqrt((Float(i) + 0.5) / 12.0)
+        fin at = pixel + aside
+        fin there = Int2(floor(at * (low / full) + u.jitter.xy))
+        fin z = depths.read(UInt2(clamp(there, Int2(0), Int2(low) - 1)))
+        fin w = saturate(outOfFocus(away, at * toNdc + Float2(-1.0, 1.0), z, u.lens.x) / soft)
+        sum += picture.sample(resolveLinear, (seen + aside) / full).rgb * w
+        weights += w
+    }
+    // Under a pixel it comes in little by little.
+    return mix(own, sum / weights, saturate(radius))
+}
+
 @Fragment
 func resolveFragment(input: ResolvePoint, u: @Uniform(0) ResolveU, current: @Texture(0) Texture2D, depth: @Texture(1) DepthTexture2D,
                      history: @Texture(2) Texture2D, motion: @Texture(3) Texture2D): ResolveTargets {
@@ -244,8 +284,9 @@ func resolveFragment(input: ResolvePoint, u: @Uniform(0) ResolveU, current: @Tex
     fin base = Int2(floor(q + jitter))
     fin limit = Int2(low) - 1
     if u.motion.y > 0.5 {
-        fin plain = current.read(UInt2(clamp(base, Int2(0), limit)))
-        return ResolveTargets(plain, plain)
+        fin here = UInt2(clamp(base, Int2(0), limit))
+        fin plain = current.read(here)
+        return ResolveTargets(Float4(throughLens(u, current, depth, plain.rgb, pixel, pixel, depth.read(here)), plain.a), plain)
     }
     var sum = Float4(0.0)
     var crisp = Float4(0.0)
@@ -286,6 +327,9 @@ func resolveFragment(input: ResolvePoint, u: @Uniform(0) ResolveU, current: @Tex
     fin spread = sqrt(max(m2 / 9.0 - mean * mean, 0.0))
     fin own = if crispWeights > 1.0e-3 then crisp / crispWeights else now
     var result = now
+    // Where this pixel was in the history, and how much of what is there it can still use.
+    var known = Float2(0.0)
+    var usable = 0.0
     if u.params.x > 0.5 {
         fin ndc = Float2(pixel.x / full.x * 2.0 - 1.0, 1.0 - pixel.y / full.y * 2.0)
         var was = Float2(0.0)
@@ -313,12 +357,16 @@ func resolveFragment(input: ResolvePoint, u: @Uniform(0) ResolveU, current: @Tex
             // so over the eight jitter phases each pixel gathers its own samples.
             fin refresh = mix(u.params.w * (0.25 + 1.75 * closest), 0.5, rejected)
             result = mix(kept, mix(own, now, rejected), refresh)
+            known = seen
+            usable = 1.0 - rejected
         }
     }
     fin color = Float4(max(fromYCoCg(result.rgb), 0.0), saturate(result.a))
     // Keep the history ungraded. The final image can recover small details without ringing across edges.
-    fin luma = result.x + u.motion.z * clamp(own.x - mean.x, -0.072, 0.072)
-    var screen = max(fromYCoCg(Float3(luma, result.yz)), 0.0)
+    var seen = result.rgb
+    if usable > 0.0 then seen = mix(seen, toYCoCg(throughLens(u, history, depth, color.rgb, pixel, known, nearest)), usable)
+    fin luma = seen.x + u.motion.z * clamp(own.x - mean.x, -0.072, 0.072)
+    var screen = max(fromYCoCg(Float3(luma, seen.yz)), 0.0)
     fin shadows = 1.0 - smoothstep(0.06, 0.58, luma)
     fin highlights = smoothstep(0.45, 0.98, luma)
     fin contrast = 0.07 * luma * (1.0 - luma) * (2.0 * luma - 0.82)

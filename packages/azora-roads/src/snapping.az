@@ -8,8 +8,8 @@
  * Where a hand means to put the end of a street.
  *
  * [snapEnd] takes a place on the land and answers with the one that is meant: a node or a street near it, or in the
- * open a round length, an even angle, or a corner of a grid. Which of them count is up to whoever draws: see
- * [SnapRules].
+ * open a round length, an even angle, a corner of a grid, or land as high as where the street comes from. Which of them
+ * count is up to whoever draws: see [SnapRules].
  */
 module engine.roads.snapping
 
@@ -19,6 +19,7 @@ import engine.core
 import engine.ecs
 import engine.math
 import engine.scene.ground
+import engine.roads.contour
 import engine.roads.curve
 import engine.roads.network
 import engine.roads.sketch
@@ -34,13 +35,15 @@ pack SnapRules derives (Copy, Clone) {
     var lengths: Bool = false
     /** The corners of a grid of [step]. */
     var grid: Bool = false
+    /** Land that is as high as where the street comes from, so that it goes along the slope and not up it. */
+    var contour: Bool = false
     /** In metres, and in degrees. */
     var step: Double = 8.0
     var turn: Double = 15.0
 }
 
 /** What an end was put on. */
-enum SnapKind: Int { Nothing(0) Node(1) Street(2) Across(3) Angle(4) Length(5) Grid(6) }
+enum SnapKind: Int { Nothing(0) Node(1) Street(2) Across(3) Angle(4) Length(5) Grid(6) Contour(7) }
 
 pack SnappedEnd derives Clone {
     var end: SketchEnd = .()
@@ -58,10 +61,15 @@ pack SnapFrom derives (Copy, Clone) {
 /** A street is taken for so many metres more than it is wide, at least; whoever looks from far away adds to it. */
 inline fin snapReach: Double = 3.0
 
+/** Land as high as the start is taken from further away than other things are: so many times. */
+inline fin contourReach: Double = 3.0
+
 /**
  * What is meant with [at], a place on the land, for a street of [half] to each side. [lift] is how high above the land
  * it is to be in the open, and [reach] how far the hand can be off, in metres. Neither node [apart] is meant, nor one
  * of its streets: it is the one that is moved.
+ *
+ * With a [lift] somebody says how high the end is, and it stays there; without one it goes with the land.
  */
 func snapEnd(world: World!, sketch: RoadSketch&, at: Vec3&, from: SnapFrom, rules: SnapRules, half: Double,
     lift: Double = 0.0, reach: Double = snapReach, apart: Int = -1): SnappedEnd {
@@ -84,7 +92,12 @@ func snapEnd(world: World!, sketch: RoadSketch&, at: Vec3&, from: SnapFrom, rule
     }
     var place = hand
     var kind: SnapKind = .Nothing
-    if rules.grid {
+    fin start = if rules.contour && from.known then naturalLand(world, from.place.x, from.place.z) else NaturalHeight()
+    fin level = if start.found then contourNear(world, hand, start.height, reach * contourReach) else ContourPlace()
+    if level.found {
+        place = level.at
+        kind = .Contour
+    } else if rules.grid {
         place = .(wholeSteps(hand.x, rules.step), wholeSteps(hand.z, rules.step))
         kind = .Grid
     } else if from.known {
@@ -105,9 +118,10 @@ func snapEnd(world: World!, sketch: RoadSketch&, at: Vec3&, from: SnapFrom, rule
         }
         if kind != .Nothing then place = from.place.plus(ahead, long)
     }
-    if kind == .Nothing then return .(.(.(at.x, height, at.z)))
+    fin held = lift != 0.0
+    if kind == .Nothing then return .(.(.(at.x, height, at.z), held: held))
     fin land = naturalLand(world, place.x, place.z)
-    return .(.(.(place.x, (if land.found then land.height else at.y) + lift, place.z)), kind)
+    return .(.(.(place.x, (if land.found then land.height else at.y) + lift, place.z), held: held), kind)
 }
 
 /** The multiple of [step] that is nearest to [value]. */
@@ -179,7 +193,8 @@ func RoadSketch&.again(end: SketchEnd&): SketchEnd {
     if node >= 0 && absValue(self.nodes[node].place.y - end.place.y) < headroom
         then return .(self.nodes[node].place.clone(), node)
     fin on = self.streetAt(at, 0.5)
-    return if on.street >= 0 && absValue(on.place.y - end.place.y) < headroom then on else .(end.place.clone())
+    return if on.street >= 0 && absValue(on.place.y - end.place.y) < headroom then on
+        else .(end.place.clone(), held: end.held)
 }
 
 test "an end goes to what is meant: a node, a street, across from where it came, or an even way" {

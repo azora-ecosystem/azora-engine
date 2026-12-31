@@ -1,0 +1,1142 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0.
+ */
+
+/**
+ * The heights of one road between its two ends: as near to the land as its limits allow.
+ *
+ * Each step keeps what the ones before it have reached, so nothing is tried and corrected:
+ *
+ * 1. [fitted]: of all lines that are nowhere too steep, the one that moves the least earth. Where even that stands high
+ *    above the land there will be a bridge, and it goes straight on from rim to rim instead of down into what is under
+ *    it; the same for a tunnel.
+ * 2. What is held, a node or a pin, pulls that line to its height, and less so the farther away one is.
+ * 3. Between two places where the height and the slope are known the road has a *corridor*: no road within the limits
+ *    can leave the one and be lower, or higher, on its way to the other. The line is put into it.
+ * 4. [withCrests] is the highest line below a given one that has no crest too sharp, [withHollows] the lowest one above
+ *    it without a hollow too sharp. Either of them after the other keeps both limits, the slope and the corridor:
+ *
+ *    - Of lines without a sharp crest the higher one at every place is one too. So there is a highest one below a given
+ *      line, and it is above the lower wall of the corridor, which is such a line itself; the same for hollows.
+ *    - Where the second line touches the first it bends upwards at least as much as that, and where it does not it
+ *      bends upwards as much as a hollow may. So it has no crest that the first one did not have.
+ *    - Every piece on which it leaves the line below begins and ends no steeper than that line, and bends one way only.
+ *
+ * All of it is a function of what is in [ProfileAsk], and of nothing that was there before.
+ */
+module engine.roads.profile
+
+import std.math
+import std.traits::{Copy, Clone}
+import engine.math
+import engine.scene.ground
+import engine.roads.curve
+import engine.roads.limits
+import engine.roads.parts
+import engine.roads.solve
+
+/** A place along a road whose height somebody holds. */
+pack HeldHeight derives (Copy, Clone) {
+    var along: Double = 0.0
+    var height: Double = 0.0
+}
+
+/** A stretch of a road whose heights are given, in even steps from [from] to [to]. */
+pack LockedHeights derives Clone {
+    var from: Double = 0.0
+    var to: Double = 0.0
+    var heights: Array<Double> = []
+}
+
+/** A road has to be above [height] from [from] to [to] along it, or with [below] under it. */
+pack HeightBound derives (Copy, Clone) {
+    var from: Double = 0.0
+    var to: Double = 0.0
+    var height: Double = 0.0
+    var below: Bool = false
+}
+
+/** Everything that the heights of a road come from. */
+pack ProfileAsk derives Clone {
+    /** In metres. */
+    var length: Double = 0.0
+    var limits: RoadLimits = .()
+    var form: RoadForm = .Automatic
+    /** Its ends; the grade of one that nothing is said of is found here. */
+    var start: HeightEnd = .()
+    var end: HeightEnd = .()
+    /** Whether whoever drives there is slow, since it is a crossing. */
+    var slowStart: Bool = false
+    var slowEnd: Bool = false
+    /** The land below it, as [solveHeights] wants it. */
+    var land: Array<Double> = []
+    /** By how far along they are. */
+    var held: Array<HeldHeight> = []
+    var locks: Array<LockedHeights> = []
+    var bounds: Array<HeightBound> = []
+}
+
+/** What came of it. */
+pack ProfileAnswer derives Clone {
+    var heights: RoadHeights = .()
+    /** How much it rises at its start and at its end for each metre along it. */
+    var first: Double = 0.0
+    var last: Double = 0.0
+}
+
+/** A place where the height and the slope of a road are known. */
+pack HeightState derives (Copy, Clone) {
+    var along: Double = 0.0
+    var height: Double = 0.0
+    var slope: Double = 0.0
+}
+
+/** A held height pulls the line beside it by less and less, by this part of what the road may rise. */
+inline fin pullBack: Double = 0.4
+
+/** For so many seconds of the way, before and after a place, the land there has its say. */
+inline fin landSeconds: Double = 1.5
+
+/** Where one is slow within so many metres from a crossing, and from where on as fast as ever. */
+inline fin slowNear: Double = 30.0
+inline fin slowUntil: Double = 60.0
+
+/** Whether there is any land at the places of [land]. */
+func hasLand(land: Array<Double>&): Bool {
+    for height in land then if height != noLand then return true
+    return false
+}
+
+/** The heights that [ask] asks for. */
+func solveProfile(ask: ProfileAsk&): ProfileAnswer {
+    fin count = heightPlaces(ask.length)
+    fin step = ask.length / ((count - 1) as Double)
+    fin ground = landBetween(ask, count)
+    var held = heldBy(ask)
+    fin wish = pulled(ask, lineOver(ask, ground, step), ground, held, step)
+    // Once without any slope at the ends or the pins: what it is there then is what it is to be.
+    fin loose = looseLine(ask, wish, held, step)
+    fin (firstGrade, lastGrade) = endGrades(loose, step)
+    var states: Array<HeightState> = []
+    fin even = ask.start.level + ask.end.level
+    fin room = if even > ask.length * mostEven then ask.length * mostEven / even else 1.0
+    fin before = ask.start.level * room
+    fin after = ask.length - ask.end.level * room
+    fin first = if ask.start.level > 0.0 then ask.start.slope else if ask.start.grade != anyGrade then ask.start.grade
+        else firstGrade
+    fin last = if ask.end.level > 0.0 then -ask.end.slope else if ask.end.grade != anyGrade then ask.end.grade
+        else lastGrade
+    states.add(.(before, ask.start.height + first * before, first))
+    fin end: HeightState = .(after, ask.end.height - last * (ask.length - after), last)
+    var heights: Array<Double> = .[count]
+    for i in 0..<count {
+        fin along = step * (i as Double)
+        if along <= before then heights[i] = ask.start.height + first * along
+        if along >= after then heights[i] = ask.end.height - last * (ask.length - along)
+    }
+    // What is held and what is locked, one after the other; what is within something else that is known has no say.
+    var k = 0
+    for lock in ask.locks {
+        while k < held.size && held[k].along < lock.from {
+            addState(states, held[k], loose, step, end)
+            k++
+        }
+        while k < held.size && held[k].along <= lock.to then k++
+        fin from = max(lock.from, states[states.size - 1].along)
+        fin to = min(lock.to, end.along)
+        if to <= from || lock.heights.size < 2 then continue
+        states.add(.(from, lock.heightAt(from), lock.slopeAt(from)))
+        states.add(.(to, lock.heightAt(to), lock.slopeAt(to)))
+        for i in 0..<count {
+            fin along = step * (i as Double)
+            if along >= from && along <= to then heights[i] = lock.heightAt(along)
+        }
+    }
+    while k < held.size {
+        addState(states, held[k], loose, step, end)
+        k++
+    }
+    states.add(end)
+    for i in 0..<states.size - 1 {
+        fin locked = lockedBetween(ask, states[i], states[i + 1])
+        if !locked then solveSection(heights, wish, ask, states[i], states[i + 1], step)
+    }
+    var answer: ProfileAnswer = .(.(step, take heights), first, last)
+    for i in 1..<states.size - 1 then answer.heights.passThrough(states[i])
+    for i in 0..<count then answer.heights.heights[i] = settled(answer.heights.heights[i])
+    answer.heights.heights[0] = ask.start.height
+    answer.heights.heights[count - 1] = ask.end.height
+    answer.heights.holds = holdsOver(answer.heights.heights, ground, ask, step)
+    return take answer
+}
+
+/**
+ * How much the road that [ask] asks for would rise at its start and at its end for each metre along it, if nobody
+ * wanted anything there but its heights.
+ */
+func looseGrades(ask: ProfileAsk&): (Double, Double) {
+    fin count = heightPlaces(ask.length)
+    fin step = ask.length / ((count - 1) as Double)
+    fin ground = landBetween(ask, count)
+    fin held = heldBy(ask)
+    fin loose = looseLine(ask, pulled(ask, lineOver(ask, ground, step), ground, held, step), held, step)
+    fin (first, last) = endGrades(loose, step)
+    var grades: PlanPoint = .(first, last)
+    for lock in ask.locks {
+        if lock.heights.size < 2 then continue
+        if lock.from < 0.01 then grades.x = lock.slopeAt(0.0)
+        if lock.to > ask.length - 0.01 then grades.z = lock.slopeAt(lock.to)
+    }
+    return (grades.x, grades.z)
+}
+
+/** Whether the stretch from [a] to [b] is one that is locked. */
+func lockedBetween(ask: ProfileAsk&, a: HeightState, b: HeightState): Bool {
+    fin middle = (a.along + b.along) * 0.5
+    for lock in ask.locks then if middle > lock.from && middle < lock.to then return true
+    return false
+}
+
+/** Has the road go through [one], rising there as [loose] does, if there is room for it before [end]. */
+func addState(states: Array<HeightState>!, one: HeldHeight, loose: Array<Double>&, step: Double, end: HeightState) {
+    if one.along <= states[states.size - 1].along + 0.01 || one.along >= end.along - 0.01 then return
+    states.add(.(one.along, one.height, slopeOf(loose, step, one.along)))
+}
+
+impl LockedHeights {
+    func &.line(): RoadHeights =
+        .((self.to - self.from) / ((self.heights.size - 1) as Double), self.heights.clone())
+
+    func &.heightAt(along: Double): Double = self.line().heightAt(along - self.from)
+
+    func &.slopeAt(along: Double): Double = slopeOf(self.heights,
+        (self.to - self.from) / ((self.heights.size - 1) as Double), along - self.from)
+}
+
+/** What is held between the ends of a road, by how far along it is, and each place once. */
+func heldBy(ask: ProfileAsk&): Array<HeldHeight> {
+    var held: Array<HeldHeight> = []
+    for one in ask.held {
+        if one.along <= 0.0 || one.along >= ask.length then continue
+        var place = held.size
+        while place > 0 && held[place - 1].along > one.along then place--
+        held.insert(place, one)
+    }
+    return take held
+}
+
+// ── The land, and the line over it ──────────────────────────────────────
+
+/** The land at every place of a road; nothing at all where none of it is. */
+func landBetween(ask: ProfileAsk&, count: Int): Array<Double> =
+    if ask.land.size != count + beyondEnds * 2 || !hasLand(ask.land) then [] else filledLand(ask.land)
+
+/** [land] with what is between the places that are known where it is not. */
+func filledLand(land: Array<Double>&): Array<Double> {
+    var filled: Array<Double> = []
+    var last = -1
+    for i in 0..<land.size {
+        filled.add(land[i])
+        if land[i] == noLand then continue
+        for k: Int in last + 1..<i {
+            fin part = if last < 0 then 1.0 as Double else ((k - last) as Double) / ((i - last) as Double)
+            filled[k] = (if last < 0 then land[i] else land[last]) * (1.0 - part) + land[i] * part
+        }
+        last = i
+    }
+    if last >= 0 then for k: Int in last + 1..<filled.size then filled[k] = land[last]
+    return take filled
+}
+
+/** The line that [ask] would like best, from [beyondEnds] places before its start on; none without a land. */
+func lineOver(ask: ProfileAsk&, ground: Array<Double>&, step: Double): Array<Double> {
+    if ground.size == 0 || ask.form == .Bridge || ask.form == .Tunnel then return []
+    return wishedLine(ground, step, ask.limits, ask.form == .Automatic)
+}
+
+/**
+ * The line over [ground], whose places are [step] metres apart, that a road of [limits] would take if nothing held it;
+ * one that [spans] goes over or under what is too high or too deep for a bank.
+ */
+func wishedLine(ground: Array<Double>&, step: Double, limits: RoadLimits, spans: Bool): Array<Double> {
+    var line = fitted(ground, limits.steepest * step)
+    if spans {
+        fin bare = spanned(ground, line, limits)
+        if bare != ground then line = fitted(bare, limits.steepest * step)
+    }
+    fin near = landSeconds * sqrt(seatPush / limits.hollow) * 0.5 / step
+    fin reach = max(nearestWhole(near) as Int, 1)
+    return smoothed(smoothed(line, reach), reach)
+}
+
+/** Each of [values] as the mean of those within [reach] places of it, and at the ends of as many as there are. */
+func smoothed(values: Array<Double>&, reach: Int): Array<Double> {
+    var sums: Array<Double> = [0.0]
+    for i in 0..<values.size then sums.add(sums[i] + values[i])
+    var smooth: Array<Double> = []
+    for i in 0..<values.size {
+        fin near = min(reach, min(i, values.size - 1 - i))
+        smooth.add((sums[i + near + 1] - sums[i - near]) / ((near * 2 + 1) as Double))
+    }
+    return take smooth
+}
+
+/**
+ * [ground] as a road sees it that does not go down into what it can only pass on a bridge, nor over what it can only
+ * pass in a tunnel: there it is straight between the places where [line] meets it.
+ */
+func spanned(ground: Array<Double>&, line: Array<Double>&, limits: RoadLimits): Array<Double> {
+    var bare = ground.clone()
+    for over in [true, false] {
+        fin much = if over then limits.bridgeFrom else limits.tunnelFrom
+        fin way: Double = if over then 1.0 else -1.0
+        var i = 0
+        while i < ground.size {
+            if (line[i] - ground[i]) * way <= much {
+                i++
+                continue
+            }
+            var from = i
+            while from > 0 && (line[from] - ground[from]) * way > rimAbove then from--
+            var to = i
+            while to < ground.size - 1 && (line[to] - ground[to]) * way > rimAbove then to++
+            // It was on its way down into it before that already.
+            while from > 0 && absValue(line[from] - ground[from]) > onLand && (line[from - 1] - line[from]) * way > 0.0
+                then from--
+            while to < ground.size - 1 && absValue(line[to] - ground[to]) > onLand &&
+                (line[to + 1] - line[to]) * way > 0.0 then to++
+            for k: Int in from..to
+                then bare[k] = line[from] + (line[to] - line[from]) * ((k - from) as Double) / ((to - from) as Double)
+            i = to + 1
+        }
+    }
+    return take bare
+}
+
+/** What passes over something begins where it is no more than this above it, in metres. */
+inline fin rimAbove: Double = 0.5
+
+/** Nearer to the land than this a line is on it, in metres. */
+inline fin onLand: Double = 0.05
+
+/** The smallest of some numbers first, and [shift] is added to all of them. */
+pack ShiftedHeap {
+    var items: Array<Double> = []
+    var shift: Double = 0.0
+}
+
+impl ShiftedHeap {
+    prop &.least: Double = self.items[0] + self.shift
+
+    func !.push(value: Double) {
+        self.items.add(value - self.shift)
+        var i = self.items.size - 1
+        while i > 0 && self.items[(i - 1) / 2] > self.items[i] {
+            fin parent = (i - 1) / 2
+            fin moved = self.items[parent]
+            self.items[parent] = self.items[i]
+            self.items[i] = moved
+            i = parent
+        }
+    }
+
+    func !.pop(): Double {
+        fin least = self.items[0] + self.shift
+        fin last = self.items.removeAt(self.items.size - 1)
+        fin count = self.items.size
+        if count == 0 then return least
+        var i = 0
+        while i * 2 + 1 < count {
+            var child = i * 2 + 1
+            if child + 1 < count && self.items[child + 1] < self.items[child] then child++
+            if self.items[child] >= last then break
+            self.items[i] = self.items[child]
+            i = child
+        }
+        self.items[i] = last
+        return least
+    }
+}
+
+/**
+ * The line that is off [ground] by the least, all of it added up, of those that change by no more than [most] from one
+ * place to the next. Seen from either end it is the same.
+ */
+func fitted(ground: Array<Double>&, most: Double): Array<Double> {
+    var turned: Array<Double> = []
+    for i in 0..<ground.size then turned.add(ground[ground.size - 1 - i])
+    fin there = fittedOnce(ground, most)
+    fin back = fittedOnce(turned, most)
+    var line: Array<Double> = []
+    // Two that are as good as can be, and so is what lies between them.
+    for i in 0..<ground.size then line.add((there[i] + back[ground.size - 1 - i]) * 0.5)
+    return take line
+}
+
+/**
+ * What it costs to be at a height at one place, with the best way there, is a line that falls and then rises, with a
+ * corner wherever some land is. [below] and [above] are its corners on either side of the lowest part. One place
+ * farther on the two sides are [most] farther apart, and the land there adds a corner to each.
+ */
+func fittedOnce(ground: Array<Double>&, most: Double): Array<Double> {
+    var below: ShiftedHeap = .()
+    var above: ShiftedHeap = .()
+    var best: Array<Double> = []
+    for height in ground {
+        below.shift += most
+        above.shift += most
+        // The heap of those below has them negated, so that its least is the highest.
+        below.push(-height)
+        above.push(-below.pop())
+        above.push(height)
+        below.push(-above.pop())
+        best.add((above.least - below.least) * 0.5)
+    }
+    var line = best.clone()
+    for k: Int in 1..<ground.size {
+        fin i = ground.size - 1 - k
+        line[i] = clamp(best[i], line[i + 1] - most, line[i + 1] + most)
+    }
+    return take line
+}
+
+/** The line nearest to [line], whose heights are at [places], that is nowhere steeper than [steep]. */
+func evenedOut(line: Array<Double>&, places: Array<Double>&, steep: Double): Array<Double> {
+    var high = line.clone()
+    var low = line.clone()
+    for i in 1..<line.size {
+        fin most = steep * (places[i] - places[i - 1])
+        high[i] = max(high[i], high[i - 1] - most)
+        low[i] = min(low[i], low[i - 1] + most)
+    }
+    for k: Int in 1..<line.size {
+        fin i = line.size - 1 - k
+        fin most = steep * (places[i + 1] - places[i])
+        high[i] = max(high[i], high[i + 1] - most)
+        low[i] = min(low[i], low[i + 1] + most)
+    }
+    for i in 0..<line.size then high[i] = (high[i] + low[i]) * 0.5
+    return take high
+}
+
+/** [count] places, [step] metres apart, from 0 on. */
+func evenPlaces(count: Int, step: Double): Array<Double> {
+    var places: Array<Double> = []
+    for i in 0..<count then places.add(step * (i as Double))
+    return take places
+}
+
+// ── What is held ────────────────────────────────────────────────────────
+
+/** [line] from the start of the road to its end, pulled to the heights of both and of all that is [held]. */
+func pulled(ask: ProfileAsk&, line: Array<Double>&, ground: Array<Double>&, held: Array<HeldHeight>&,
+    step: Double): Array<Double> {
+    fin count = heightPlaces(ask.length)
+    fin free = line.size > 0
+    var wish: Array<Double> = []
+    fin fall = ask.limits.steepest * pullBack
+    var a: HeldHeight = .(0.0, ask.start.height)
+    var next = 0
+    var i = 0
+    while i < count {
+        fin b: HeldHeight = if next < held.size then held[next] else .(ask.length, ask.end.height)
+        fin offA = if free then a.height - lineAt(line, step, a.along) else 0.0
+        fin offB = if free then b.height - lineAt(line, step, b.along) else 0.0
+        fin long = max(b.along - a.along, 0.001)
+        // Up to this length what is held at both ends is felt all the way between, and at twice that no more.
+        fin felt = (absValue(offA) + absValue(offB)) / fall
+        fin loose = clamp((long - felt) / max(felt, 0.001), 0.0, 1.0)
+        // What is held high over the land at both ends goes straight from the one to the other, as a deck does.
+        fin both = offA * offB > 0.0
+        fin much = if offA > 0.0 then ask.limits.bridgeFrom else ask.limits.tunnelFrom
+        fin straight = if !free then 1.0 as Double else if both && ask.form != .OnGround
+            then clamp(min(absValue(offA), absValue(offB)) / much * 2.0 - 1.0, 0.0, 1.0) * (1.0 - loose) else 0.0
+        while i < count && (step * (i as Double) <= b.along || next >= held.size) {
+            fin along = step * (i as Double)
+            fin part = clamp((along - a.along) / long, 0.0, 1.0)
+            fin chord = a.height + (b.height - a.height) * part
+            if !free {
+                wish.add(chord)
+                i++
+                continue
+            }
+            fin near = offA + (offB - offA) * part
+            fin far = shrunk(offA, fall * (along - a.along)) + shrunk(offB, fall * (b.along - along))
+            fin over = line[beyondEnds + i] + near + (far - near) * loose
+            wish.add(over + (chord - over) * straight)
+            i++
+        }
+        a = b
+        next++
+    }
+    return evenedOut(wish, evenPlaces(count, step), ask.limits.steepest)
+}
+
+/** [value] nearer to 0 by [less], but not beyond it. */
+func shrunk(value: Double, less: Double): Double =
+    if value > 0.0 then max(value - less, 0.0) else min(value + less, 0.0)
+
+/** The height of a [line] that begins [beyondEnds] places before the road, [along] metres from its start. */
+func lineAt(line: Array<Double>&, step: Double, along: Double): Double {
+    fin at = clamp(along / step, 0.0, (line.size - beyondEnds * 2 - 1) as Double)
+    fin i = min(at as Int, line.size - beyondEnds * 2 - 2) + beyondEnds
+    return line[i] + (line[i + 1] - line[i]) * (at - ((i - beyondEnds) as Double))
+}
+
+/** How much a line rises for each metre at [along]. */
+func slopeOf(heights: Array<Double>&, step: Double, along: Double): Double {
+    fin last = heights.size - 1
+    if last < 1 then return 0.0
+    if last == 1 then return (heights[1] - heights[0]) / step
+    fin at = clamp(along / step, 0.0, last as Double)
+    // From the parabolas through the three places around each of the two nearest.
+    fin i = min(at as Int, last - 1)
+    fin t = at - (i as Double)
+    return (slopeAtPlace(heights, i) * (1.0 - t) + slopeAtPlace(heights, i + 1) * t) / step
+}
+
+/** How much [heights] rise from place to place at place [i]: that of the parabola through it and those beside it. */
+func slopeAtPlace(heights: Array<Double>&, i: Int): Double {
+    fin last = heights.size - 1
+    if i == 0 then return heights[1] * 2.0 - heights[0] * 1.5 - heights[2] * 0.5
+    if i == last then return heights[last] * 1.5 - heights[last - 1] * 2.0 + heights[last - 2] * 0.5
+    return (heights[i + 1] - heights[i - 1]) * 0.5
+}
+
+/** How much a line rises for each metre at its start and at its end. */
+func endGrades(heights: Array<Double>&, step: Double): (Double, Double) =
+    (slopeOf(heights, step, 0.0), slopeOf(heights, step, step * ((heights.size - 1) as Double)))
+
+/** The line within the limits that goes from the start to the end, with no slope asked for anywhere. */
+func looseLine(ask: ProfileAsk&, wish: Array<Double>&, held: Array<HeldHeight>&, step: Double): Array<Double> {
+    fin most = ask.limits.steepest * step
+    fin last = wish.size - 1
+    // One that is steeper than it may be cannot be helped here.
+    fin steep = max(most, absValue(ask.end.height - ask.start.height) / (last as Double))
+    var line: Array<Double> = []
+    for i in 0..last {
+        fin low = max(ask.start.height - steep * (i as Double), ask.end.height - steep * ((last - i) as Double))
+        fin high = min(ask.start.height + steep * (i as Double), ask.end.height + steep * ((last - i) as Double))
+        line.add(between(wish[i], low, high))
+    }
+    fin places = evenPlaces(line.size, step)
+    return rounded(line, places, bendsOf(ask, places, 1.0))
+}
+
+// ── Crests and hollows ──────────────────────────────────────────────────
+
+/**
+ * The heights at some places of a line that bends everywhere as much as a road may, over a crest and through a hollow,
+ * as if both went up: from the first place on, where it is level.
+ */
+pack Bends {
+    var crest: Array<Double> = [0.0]
+    var hollow: Array<Double> = [0.0]
+}
+
+/** [Bends] of a road at [places], if it may bend [times] as much as it should. */
+func bendsOf(ask: ProfileAsk&, places: Array<Double>&, times: Double): Bends {
+    var bends: Bends = .()
+    var crestSlope: Double = 0.0
+    var hollowSlope: Double = 0.0
+    for i in 1..<places.size {
+        fin long = places[i] - places[i - 1]
+        fin (crest, hollow) = bendAt(ask, (places[i] + places[i - 1]) * 0.5)
+        bends.crest.add(bends.crest[i - 1] + (crestSlope + crest * times * long * 0.5) * long)
+        bends.hollow.add(bends.hollow[i - 1] + (hollowSlope + hollow * times * long * 0.5) * long)
+        crestSlope += crest * times * long
+        hollowSlope += hollow * times * long
+    }
+    return take bends
+}
+
+/** How much the slope of a road may change in a metre [along] it: over a crest, and through a hollow. */
+func bendAt(ask: ProfileAsk&, along: Double): (Double, Double) {
+    fin nearStart = if ask.slowStart then slowPart(along) else 0.0
+    fin nearEnd = if ask.slowEnd then slowPart(ask.length - along) else 0.0
+    fin slow = max(nearStart, nearEnd)
+    fin most = slowBend()
+    return (ask.limits.crest + max(most - ask.limits.crest, 0.0) * slow,
+        ask.limits.hollow + max(most - ask.limits.hollow, 0.0) * slow)
+}
+
+/** 1 near a crossing that is [away] metres away, and 0 far from it. */
+func slowPart(away: Double): Double = clamp((slowUntil - away) / (slowUntil - slowNear), 0.0, 1.0)
+
+/** Between the two orders in which crests and hollows can be rounded, so that neither the cut nor the fill has more. */
+func rounded(line: Array<Double>&, places: Array<Double>&, bends: Bends&): Array<Double> {
+    var one = withHollows(withCrests(line, places, bends.crest), places, bends.hollow)
+    fin other = withCrests(withHollows(line, places, bends.hollow), places, bends.crest)
+    for i in 0..<one.size then one[i] = (one[i] + other[i]) * 0.5
+    return take one
+}
+
+/** The highest line below [line], with heights at [places], that nowhere bends down by more than [bent] does up. */
+func withCrests(line: Array<Double>&, places: Array<Double>&, bent: Array<Double>&): Array<Double> {
+    fin count = line.size
+    if count < 3 then return line.clone()
+    // With [bent] added it is a rope that is pulled tight below the line.
+    var rope: Array<Int> = [0]
+    for i in 1..<count {
+        while rope.size > 1 {
+            fin a = rope[rope.size - 2]
+            fin b = rope[rope.size - 1]
+            fin first = (line[b] + bent[b] - line[a] - bent[a]) * (places[i] - places[a])
+            if first < (line[i] + bent[i] - line[a] - bent[a]) * (places[b] - places[a]) then break
+            rope.removeAt(rope.size - 1)
+        }
+        rope.add(i)
+    }
+    var under = line.clone()
+    for k: Int in 0..<rope.size - 1 {
+        fin a = rope[k]
+        fin b = rope[k + 1]
+        fin from = line[a] + bent[a]
+        fin rise = (line[b] + bent[b] - from) / (places[b] - places[a])
+        for i in a + 1..<b then under[i] = from + rise * (places[i] - places[a]) - bent[i]
+    }
+    return take under
+}
+
+/** The lowest line above [line] that nowhere bends up by more than [bent] does. */
+func withHollows(line: Array<Double>&, places: Array<Double>&, bent: Array<Double>&): Array<Double> {
+    var turned: Array<Double> = []
+    for height in line then turned.add(-height)
+    var over = withCrests(turned, places, bent)
+    for i in 0..<over.size then over[i] = -over[i]
+    return take over
+}
+
+// ── Between two places that are known ───────────────────────────────────
+
+/** What is tried where the limits leave no way: so much more each time, for so many times. */
+inline fin looser: Double = 1.25
+inline fin looserSlope: Double = 1.02
+inline fin mostLooser: Int = 24
+
+/**
+ * Finds [heights] between [a] and [b]: [wish], as far as the limits allow. Where they allow nothing, since both cannot
+ * be held within them, they are widened by the least that does.
+ */
+func solveSection(heights: Array<Double>!, wish: Array<Double>&, ask: ProfileAsk&, a: HeightState, b: HeightState,
+    step: Double) {
+    fin from = floor(a.along / step + 1.0e-9) as Int + 1
+    fin to = min(ceil(b.along / step - 1.0e-9) as Int - 1, heights.size - 1)
+    if to < from then return
+    fin long = b.along - a.along
+    // No road between the two is less steep than the straight one.
+    fin least = absValue(b.height - a.height) / long
+    var places: Array<Double> = [a.along]
+    for i in from..to then places.add(step * (i as Double))
+    places.add(b.along)
+    var wanted: Array<Double> = [a.height]
+    for i in from..to then wanted.add(wish[i])
+    wanted.add(b.height)
+    var bounds: Array<HeightState> = []
+    var spans: Array<HeightBound> = []
+    for round: Int in 0..mostBounds {
+        var line: Array<Double> = []
+        for k: Int in 0..mostLooser {
+            var times: Double = 1.0
+            var steep = max(ask.limits.steepest, least * 1.02)
+            for one: Int in 0..<k {
+                times *= looser
+                steep *= looserSlope
+            }
+            var corridor = corridorOf(ask, a, b, places, times, steep)
+            for i in 0..<bounds.size then corridor.keepBeyond(ask, bounds[i], spans[i], places, times, steep)
+            if !corridor.open then continue
+            line = evenedOut(corridor.clamped(wanted), places, steep)
+            line = rounded(corridor.clamped(line), places, bendsOf(ask, places, times))
+            break
+        }
+        if line.size == 0 {
+            // A bound that cannot be kept with all else is left out, and somebody is told: see `heightchecks`.
+            if bounds.size > 0 then return
+            line = hermite(a, b, places)
+        }
+        for i in from..to then heights[i] = line[i - from + 1]
+        if !addBound(bounds, spans, heights, ask, a, b, step) then return
+    }
+}
+
+/** So many bounds are looked at between two places. */
+inline fin mostBounds: Int = 6
+
+/** The simplest line from [a] to [b], at [places]. */
+func hermite(a: HeightState, b: HeightState, places: Array<Double>&): Array<Double> {
+    var line: Array<Double> = []
+    fin long = b.along - a.along
+    for along in places {
+        fin t = clamp((along - a.along) / long, 0.0, 1.0)
+        fin rest = 1.0 - t
+        line.add(a.height * (1.0 + 2.0 * t) * rest * rest + a.slope * long * t * rest * rest +
+            b.height * t * t * (3.0 - 2.0 * t) - b.slope * long * t * t * rest)
+    }
+    return take line
+}
+
+/** [value] between [low] and [high]; in the middle of both where rounding leaves nothing between them. */
+func between(value: Double, low: Double, high: Double): Double =
+    if low > high then (low + high) * 0.5 else clamp(value, low, high)
+
+/** Where a road can be at some places in a row. */
+pack Corridor {
+    var low: Array<Double> = []
+    var high: Array<Double> = []
+}
+
+impl Corridor {
+    /** Whether there is a way through; as good as a millimetre. */
+    prop &.open: Bool {
+        for i in 0..<self.low.size then if self.low[i] > self.high[i] + 0.001 then return false
+        return true
+    }
+
+    /** Has the road be above [bound], or below it, and on its way there as it must: from [state] either way. */
+    func !.keepBeyond(ask: ProfileAsk&, state: HeightState, bound: HeightBound, places: Array<Double>&, times: Double,
+        steep: Double) {
+        fin sign: Double = if bound.below then 1.0 else -1.0
+        for i in 0..<self.low.size {
+            fin along = places[i]
+            var limit = state.height + state.slope * (along - state.along)
+            if along > bound.to {
+                fin edge = state.height + state.slope * (bound.to - state.along)
+                limit = edge + reached(ask, .(bound.to, edge, state.slope), along, times, steep, sign)
+            }
+            if along < bound.from {
+                fin edge = state.height + state.slope * (bound.from - state.along)
+                limit = edge + reached(ask, .(bound.from, edge, state.slope), along, times, steep, sign)
+            }
+            if bound.below then self.high[i] = min(self.high[i], limit) else self.low[i] = max(self.low[i], limit)
+        }
+    }
+
+    /** [line] within it. */
+    func &.clamped(line: Array<Double>&): Array<Double> {
+        var inside: Array<Double> = []
+        for i in 0..<line.size then inside.add(between(line[i], self.low[i], self.high[i]))
+        return take inside
+    }
+}
+
+/**
+ * How much higher than [state] a road can be [along] it, or with [sign] -1 how much lower: it bends as much as it may,
+ * [times] that, until it is as [steep] as it can be.
+ */
+func reached(ask: ProfileAsk&, state: HeightState, along: Double, times: Double, steep: Double, sign: Double): Double {
+    fin way: Double = if along >= state.along then 1.0 else -1.0
+    fin far = absValue(along - state.along)
+    // Seen from there, and as if it were to go up.
+    var slope = state.slope * way * sign
+    fin most = max(steep, slope)
+    var risen: Double = 0.0
+    var gone: Double = 0.0
+    while gone < far - 1.0e-9 {
+        fin part = min(far - gone, bendPiece)
+        fin (crest, hollow) = bendAt(ask, state.along + way * (gone + part * 0.5))
+        fin bend = (if sign > 0.0 then hollow else crest) * times
+        fin until = min((most - slope) / bend, part)
+        risen += slope * until + bend * until * until * 0.5
+        slope = min(slope + bend * until, most)
+        risen += slope * (part - until)
+        gone += part
+        if slope >= most {
+            // Straight on from here.
+            risen += slope * (far - gone)
+            break
+        }
+    }
+    return risen * sign
+}
+
+/** How much a road may bend is taken to be the same over so many metres. */
+inline fin bendPiece: Double = 4.0
+
+/** Where a road can be at [places] if it goes through [a] and through [b]. */
+func corridorOf(ask: ProfileAsk&, a: HeightState, b: HeightState, places: Array<Double>&, times: Double,
+    steep: Double): Corridor {
+    var corridor: Corridor = .()
+    for along in places {
+        corridor.low.add(max(a.height + reached(ask, a, along, times, steep, -1.0),
+            b.height + reached(ask, b, along, times, steep, -1.0)))
+        corridor.high.add(min(a.height + reached(ask, a, along, times, steep, 1.0),
+            b.height + reached(ask, b, along, times, steep, 1.0)))
+    }
+    return take corridor
+}
+
+/** Adds the first bound of [ask] between [a] and [b] that [heights] do not keep, and is not known; false for none. */
+func addBound(bounds: Array<HeightState>!, spans: Array<HeightBound>!, heights: Array<Double>&, ask: ProfileAsk&,
+    a: HeightState, b: HeightState, step: Double): Bool {
+    fin line: RoadHeights = .(step, heights.clone())
+    for bound in ask.bounds {
+        fin from = max(bound.from, a.along)
+        fin to = min(bound.to, b.along)
+        if to <= from then continue
+        var known = false
+        for one in spans then if one.from == from && one.to == to && one.below == bound.below then known = true
+        if known then continue
+        // Its lowest place there, or its highest, is where it has to give way first.
+        fin sign: Double = if bound.below then -1.0 else 1.0
+        fin first = (line.heightAt(from) - bound.height) * sign
+        fin last = (line.heightAt(to) - bound.height) * sign
+        if min(first, last) > -0.005 then continue
+        fin slope = slopeOf(heights, step, (from + to) * 0.5)
+        fin along = if slope * sign > 0.0 then from else to
+        bounds.add(.(along, bound.height, slope))
+        spans.add(.(from, to, bound.height, bound.below))
+        return true
+    }
+    return false
+}
+
+impl RoadHeights {
+    /** Has it go through the very height of [state]: the places around that are off by no more than a hair. */
+    func !.passThrough(state: HeightState) {
+        fin last = self.heights.size - 1
+        fin at = clamp(state.along / self.step, 0.0, last as Double)
+        fin i = min(at as Int, last - 1)
+        fin t = at - (i as Double)
+        fin off = state.height - self.heightAt(state.along)
+        // How much each of the four around has to say there: see [RoadHeights.heightAt].
+        fin says = [0.5 * t * (-1.0 + t * (2.0 - t)), 1.0 + 0.5 * t * t * (3.0 * t - 5.0),
+            0.5 * t * (1.0 + t * (4.0 - 3.0 * t)), 0.5 * t * t * (t - 1.0)]
+        var weights: Double = 0.0
+        for k: Int in 0..3 then if i + k - 1 > 0 && i + k - 1 < last then weights += says[k] * says[k]
+        if weights < 0.05 then return
+        for k: Int in 0..3 then if i + k - 1 > 0 && i + k - 1 < last
+            then self.heights[i + k - 1] += off * says[k] / weights
+    }
+}
+
+// ── What carries it ─────────────────────────────────────────────────────
+
+/** A bridge goes on to where the bank is no more than so high, and a tunnel to where so much is over its vault. */
+inline fin bridgeRim: Double = 3.0
+inline fin tunnelRim: Double = 1.0
+
+/** What carries a road of [heights] over [ground] at each of its places. */
+func holdsOver(heights: Array<Double>&, ground: Array<Double>&, ask: ProfileAsk&, step: Double): Array<RoadHold> {
+    var holds: Array<RoadHold> = []
+    for i in 0..<heights.size then holds.add(when ask.form {
+        .Bridge then .Bridge
+        .Tunnel then .Tunnel
+        else .Ground
+    })
+    fin vault = GroundTube(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0).height + tunnelRim
+    if ask.form == .Tunnel && ground.size > 0 then openEnds(holds, heights, ground, vault)
+    if ask.form != .Automatic || ground.size == 0 then return take holds
+    for over in [true, false] {
+        fin much = if over then ask.limits.bridgeFrom else max(ask.limits.tunnelFrom, vault)
+        fin rim = if over then min(bridgeRim, much) else vault
+        fin way: Double = if over then 1.0 else -1.0
+        var i = 0
+        while i < heights.size {
+            if (heights[i] - ground[beyondEnds + i]) * way <= much {
+                i++
+                continue
+            }
+            var from = i
+            while from > 0 && (heights[from - 1] - ground[beyondEnds + from - 1]) * way > rim then from--
+            var to = i
+            while to < heights.size - 1 && (heights[to + 1] - ground[beyondEnds + to + 1]) * way > rim then to++
+            for k: Int in from..to then holds[k] = if over then .Bridge else .Tunnel
+            i = to + 1
+        }
+    }
+    return take holds
+}
+
+/**
+ * A road that is told to be a tunnel comes to its mouths in the open: it is one from where the land is [vault] metres over
+ * it at last. Where that is nowhere, it is one all along, as it was told.
+ */
+func openEnds(holds: Array<RoadHold>!, heights: Array<Double>&, ground: Array<Double>&, vault: Double) {
+    var from = 0
+    while from < heights.size && ground[beyondEnds + from] - heights[from] < vault then from++
+    if from == heights.size then return
+    var to = heights.size - 1
+    while ground[beyondEnds + to] - heights[to] < vault then to--
+    // One place more than is covered would be a mouth that stands out of the hill.
+    for i in 0..<from then holds[i] = .Ground
+    for i in to + 1..<heights.size then holds[i] = .Ground
+}
+
+// ── Tests ───────────────────────────────────────────────────────────────
+
+exposed test scope {
+    /** The land under a road of [length] metres, straight between the places of [corners]: how far along, how high. */
+    func testLand(length: Double, corners: Array<Double>&): Array<Double> {
+        fin count = heightPlaces(length)
+        fin step = length / ((count - 1) as Double)
+        var land: Array<Double> = []
+        for i: Int in -beyondEnds..<count + beyondEnds {
+            fin along = step * (i as Double)
+            var height = corners[1]
+            for k: Int in 0..<corners.size / 2 {
+                if along < corners[k * 2] then break
+                height = corners[k * 2 + 1]
+                if k * 2 + 2 >= corners.size then break
+                fin part = clamp((along - corners[k * 2]) / max(corners[k * 2 + 2] - corners[k * 2], 0.001), 0.0, 1.0)
+                height += (corners[k * 2 + 3] - corners[k * 2 + 1]) * part
+            }
+            land.add(height)
+        }
+        return take land
+    }
+
+    /** A road of 13.9 m/s over the land of [corners], from its height at the one end to that at the other. */
+    func testAsk(length: Double, corners: Array<Double>&): ProfileAsk {
+        fin land = testLand(length, corners)
+        fin start = land[beyondEnds]
+        fin end = land[land.size - 1 - beyondEnds]
+        return .(length, limitsOf(.(speed: 13.9)), start: .(start), end: .(end), land: land.clone())
+    }
+
+    /** What of [heights] is beyond what [ask] allows, times [times]; empty for nothing. */
+    func beyondLimits(heights: RoadHeights&, ask: ProfileAsk&, times: Double = 1.0): String {
+        fin step = heights.step
+        for i in 1..<heights.heights.size {
+            fin slope = (heights.heights[i] - heights.heights[i - 1]) / step
+            if absValue(slope) > ask.limits.steepest * times + 0.0003
+                then return "${slope * 100.0} % at ${step * (i as Double)} m"
+            if i + 1 >= heights.heights.size then break
+            fin bend = (heights.heights[i + 1] - heights.heights[i] * 2.0 + heights.heights[i - 1]) / step / step
+            fin (crest, hollow) = bendAt(ask, step * (i as Double))
+            // Heights are kept to a hundredth of a millimetre, and a pin moves its neighbours by a hair.
+            if bend > hollow * times + 0.00015 || bend < -crest * times - 0.00015
+                then return "a bend of ${1.0 / bend} m at ${step * (i as Double)} m"
+        }
+        return ""
+    }
+
+    /** The most that [heights] are over the land of [ask], and the most below it. */
+    func offLand(heights: RoadHeights&, ask: ProfileAsk&): (Double, Double) {
+        var over: Double = 0.0
+        var under: Double = 0.0
+        for i in 0..<heights.heights.size {
+            over = max(over, heights.heights[i] - ask.land[beyondEnds + i])
+            under = max(under, ask.land[beyondEnds + i] - heights.heights[i])
+        }
+        return (over, under)
+    }
+}
+
+test "a road over even land is that land" {
+    fin flat = solveProfile(testAsk(240.0, [0.0, 7.0]))
+    for height in flat.heights.heights then assert absValue(height - 7.0) < 0.0001 panic "${height}"
+    fin slope = testAsk(240.0, [-50.0, 0.0, 300.0, 17.5])
+    fin even = solveProfile(slope)
+    assert offLand(even.heights, slope).0 < 0.001 && offLand(even.heights, slope).1 < 0.001 panic "not on the slope"
+    assert absValue(even.first - 0.05) < 0.0001 && absValue(even.last - 0.05) < 0.0001 panic "${even.first}"
+}
+
+test "a line of the least earth is the best there is" {
+    var seed = 7
+    for round: Int in 0..<40 {
+        var ground: Array<Double> = []
+        for i in 0..<9 {
+            seed = (seed * 75 + 74) % 65537
+            ground.add((seed % 13) as Double)
+        }
+        // Every way there is from height to height, for heights that are whole numbers: one of the best is among them.
+        var costs: Array<Double> = .[13]
+        for height in ground {
+            var next: Array<Double> = .[13]
+            for y: Int in 0..<13 {
+                var least = costs[y]
+                if y > 0 then least = min(least, costs[y - 1])
+                if y < 12 then least = min(least, costs[y + 1])
+                next[y] = least + absValue(height - (y as Double))
+            }
+            costs = take next
+        }
+        var best: Double = 1.0e9
+        for cost in costs then best = min(best, cost)
+        fin line = fitted(ground, 1.0)
+        var cost: Double = 0.0
+        for i in 0..<9 {
+            cost += absValue(line[i] - ground[i])
+            assert i == 0 || absValue(line[i] - line[i - 1]) < 1.000001 panic "too steep at ${i}"
+        }
+        assert absValue(cost - best) < 0.0001 panic "${cost} where ${best} is enough"
+    }
+}
+
+test "over a hill that is too steep it goes through the top and over the foot" {
+    fin ask = testAsk(500.0, [0.0, 0.0, 150.0, 0.0, 250.0, 20.0, 350.0, 0.0])
+    fin road = solveProfile(ask)
+    assert beyondLimits(road.heights, ask) == "" panic beyondLimits(road.heights, ask)
+    fin (over, under) = offLand(road.heights, ask)
+    assert under > 3.0 && under < 12.0 && over > 0.5 panic "${under} m through the top, ${over} m over the foot"
+    assert road.heights.heightAt(250.0) > 9.0 panic "it climbs"
+    // Seen from the other end it is the same road.
+    var turned = ask.clone()
+    for i in 0..<ask.land.size then turned.land[i] = ask.land[ask.land.size - 1 - i]
+    fin back = solveProfile(turned)
+    fin last = road.heights.heights.size - 1
+    for i in 0..last then assert absValue(back.heights.heights[last - i] - road.heights.heights[i]) < 0.0001 panic
+        "from the other side it is another"
+}
+
+test "over a ravine it goes straight on, on a bridge, and through a ridge in a tunnel" {
+    fin ravine = testAsk(400.0, [0.0, 0.0, 170.0, 0.0, 190.0, -35.0, 210.0, -35.0, 230.0, 0.0])
+    fin over = solveProfile(ravine)
+    for i in 0..<over.heights.heights.size
+        then assert absValue(over.heights.heights[i]) < 0.6 panic "it goes down to ${over.heights.heights[i]} m"
+    assert over.heights.holdAt(200.0) == .Bridge && over.heights.holdAt(100.0) == .Ground panic "the bridge"
+    fin ridge = testAsk(400.0, [0.0, 0.0, 150.0, 0.0, 180.0, 45.0, 220.0, 45.0, 250.0, 0.0])
+    fin through = solveProfile(ridge)
+    assert through.heights.heightAt(200.0) < 1.5 && through.heights.holdAt(200.0) == .Tunnel panic
+        "at ${through.heights.heightAt(200.0)} m"
+    assert through.heights.holdAt(100.0) == .Ground && beyondLimits(through.heights, ridge) == "" panic "before it"
+    // Told to stay on the ground it does, and gets as low and as high as it can.
+    var ground = ravine.clone()
+    ground.form = .OnGround
+    fin down = solveProfile(ground)
+    assert down.heights.heightAt(200.0) < -1.0 && down.heights.holdAt(200.0) == .Ground panic
+        "${down.heights.heightAt(200.0)}"
+}
+
+test "a road that is told to be a tunnel is one only from where the hill is over it" {
+    var ask = testAsk(400.0, [0.0, 0.0, 100.0, 0.0, 180.0, 20.0, 220.0, 20.0, 300.0, 0.0])
+    ask.form = .Tunnel
+    fin road = solveProfile(ask).heights
+    for i in 0..<road.heights.size {
+        fin along = road.step * (i as Double)
+        fin cover = ask.land[beyondEnds + i] - road.heights[i]
+        assert (road.holdAt(along) == .Tunnel) == (cover >= 7.5) panic "${cover} m over it at ${along}"
+    }
+    // Over it there is a hollow in the hill: a tunnel does not end there.
+    var hollow = testAsk(400.0, [0.0, 0.0, 100.0, 20.0, 180.0, 20.0, 200.0, 4.0, 220.0, 20.0, 300.0, 20.0, 390.0, 0.0])
+    hollow.form = .Tunnel
+    assert solveProfile(hollow).heights.holdAt(200.0) == .Tunnel panic "it goes on under a hollow"
+    // Nothing is over it at all: it is what it was told.
+    var flat = testAsk(400.0, [0.0, 0.0])
+    flat.form = .Tunnel
+    fin told = solveProfile(flat).heights
+    assert told.holdAt(5.0) == .Tunnel && told.holdAt(200.0) == .Tunnel panic "as it was told"
+}
+
+test "up a cliff it is as steep as it may be, and no steeper" {
+    fin ask = testAsk(600.0, [0.0, 0.0, 299.0, 0.0, 301.0, 25.0])
+    fin road = solveProfile(ask)
+    assert beyondLimits(road.heights, ask) == "" panic beyondLimits(road.heights, ask)
+    assert road.heights.steepest > ask.limits.steepest * 0.97 panic "${road.heights.steepest * 100.0} %"
+    fin (over, under) = offLand(road.heights, ask)
+    assert absValue(over - under) < 1.5 panic "as much before the cliff, ${over} m, as after it, ${under} m"
+}
+
+test "a height that is held is kept, and comes back to the land beside it" {
+    var ask = testAsk(600.0, [0.0, 10.0])
+    ask.held.add(.(203.0, 13.0))
+    fin raised = solveProfile(ask)
+    assert absValue(raised.heights.heightAt(203.0) - 13.0) < 0.001 panic
+        "${raised.heights.heightAt(203.0)} m at the pin"
+    assert beyondLimits(raised.heights, ask) == "" panic beyondLimits(raised.heights, ask)
+    assert absValue(raised.heights.heightAt(400.0) - 10.0) < 0.01 && raised.heights.heightAt(150.0) < 12.5 panic
+        "${raised.heights.heightAt(400.0)} m far from it"
+    // Two high ones carry a deck from the one to the other, whatever is below.
+    var deck = testAsk(600.0, [0.0, 10.0, 250.0, 10.0, 300.0, -10.0, 350.0, 10.0])
+    deck.held.add(.(200.0, 20.0))
+    deck.held.add(.(400.0, 20.0))
+    fin above = solveProfile(deck)
+    for along in [220.0 as Double, 300.0 as Double, 380.0 as Double]
+        then assert absValue(above.heights.heightAt(along) - 20.0) < 0.35 panic "${above.heights.heightAt(along)} m"
+    assert above.heights.holdAt(300.0) == .Bridge && above.heights.holdAt(0.0) == .Ground panic "on a bridge"
+}
+
+test "two that contradict each other are both kept, by a road that is too steep there and nowhere else" {
+    var ask = testAsk(800.0, [0.0, 0.0])
+    ask.held.add(.(300.0, 0.0))
+    ask.held.add(.(330.0, 6.0))
+    fin road = solveProfile(ask)
+    assert absValue(road.heights.heightAt(300.0)) < 0.01 && absValue(road.heights.heightAt(330.0) - 6.0) < 0.01 panic
+        "${road.heights.heightAt(300.0)} m and ${road.heights.heightAt(330.0)} m"
+    assert beyondLimits(road.heights, ask) != "" panic "20 % are more than it may have"
+    for i in 1..<road.heights.heights.size {
+        fin along = road.heights.step * (i as Double)
+        fin slope = absValue(road.heights.heights[i] - road.heights.heights[i - 1]) / road.heights.step
+        assert slope < ask.limits.steepest * 1.7 || (along > 290.0 && along < 345.0) panic
+            "${slope * 100.0} % at ${along} m"
+    }
+}
+
+test "a locked stretch stays, and the road goes on from it without a kink" {
+    var ask = testAsk(500.0, [0.0, 0.0, 200.0, 0.0, 300.0, 6.0])
+    ask.locks.add(.(100.0, 180.0, [3.0, 3.4, 3.8]))
+    fin road = solveProfile(ask)
+    for along in [105.0 as Double, 140.0 as Double, 175.0 as Double]
+        then assert absValue(road.heights.heightAt(along) - (3.0 + (along - 100.0) * 0.01)) < 0.03 panic
+        "${road.heights.heightAt(along)} m at ${along} m"
+    assert beyondLimits(road.heights, ask) == "" panic beyondLimits(road.heights, ask)
+    var whole = testAsk(200.0, [0.0, 0.0, 100.0, 30.0, 200.0, 0.0])
+    whole.locks.add(.(0.0, 200.0, [0.0, 5.0, 0.0]))
+    fin given = solveProfile(whole).heights.heightAt(100.0)
+    assert absValue(given - 5.0) < 0.01 panic "all of it is as it was given, and not at ${given} m"
+}
+
+test "it is above what it has to be above, and below what it has to be below" {
+    var ask = testAsk(600.0, [0.0, 0.0])
+    ask.bounds.add(.(290.0, 310.0, 6.0))
+    fin over = solveProfile(ask)
+    assert beyondLimits(over.heights, ask) == "" panic beyondLimits(over.heights, ask)
+    for along: Int in 290..310 then assert over.heights.heightAt(along as Double) > 5.99 panic "at ${along} m"
+    assert over.heights.heightAt(300.0) < 6.6 && over.heights.heightAt(100.0) < 0.5 panic "and no more than that"
+    var low = testAsk(600.0, [0.0, 0.0])
+    low.bounds.add(.(290.0, 310.0, -6.0, true))
+    assert solveProfile(low).heights.heightAt(300.0) > -6.6 && solveProfile(low).heights.heightAt(295.0) < -5.99 panic
+        "the other way"
+}
+
+test "a street between two crossings begins and ends in their planes" {
+    var ask = testAsk(90.0, [0.0, 0.0, 90.0, 4.0])
+    ask.start = .(0.5, 14.0, 0.03)
+    ask.end = .(3.0, 14.0, 0.02)
+    ask.slowStart = true
+    ask.slowEnd = true
+    fin road = solveProfile(ask)
+    fin (near, far) = (road.heights.heightAt(8.0), road.heights.heightAt(82.0))
+    assert absValue(near - 0.74) < 0.03 && absValue(far - 3.16) < 0.03 panic "${near} m and ${far} m"
+    assert beyondLimits(road.heights, ask) == "" panic beyondLimits(road.heights, ask)
+    // One so short that both planes are most of it still has heights.
+    var short = testAsk(20.0, [0.0, 0.0])
+    short.start = .(0.0, 12.0, 0.06)
+    short.end = .(1.0, 12.0, -0.06)
+    for height in solveProfile(short).heights.heights then assert height > -1.0 && height < 2.0 panic "${height}"
+}
+
+test "any land, any ends and any pins: within the limits, or a height is held that is not" {
+    var seed = 11
+    var kept = 0
+    for round: Int in 0..<150 {
+        var corners: Array<Double> = []
+        var along: Double = -60.0
+        while along < 700.0 {
+            seed = (seed * 75 + 74) % 65537
+            corners.add(along)
+            corners.add(((seed % 400) as Double) * 0.05)
+            along += ((seed % 90) as Double) + 12.0
+        }
+        var ask = testAsk(200.0 + ((seed % 300) as Double), corners)
+        // As its nodes would be: where the road goes by itself.
+        fin alone = wishedLine(ask.land, ask.length / ((heightPlaces(ask.length) - 1) as Double), ask.limits, true)
+        ask.start.height = alone[beyondEnds]
+        ask.end.height = alone[alone.size - 1 - beyondEnds]
+        fin before = beyondLimits(solveProfile(ask).heights, ask)
+        assert before == "" panic "round ${round}: ${before}"
+        if round % 3 == 0 {
+            fin free = solveProfile(ask)
+            ask.held.add(.(ask.length * 0.4, free.heights.heightAt(ask.length * 0.4) + 1.0))
+        }
+        fin road = solveProfile(ask)
+        if beyondLimits(road.heights, ask) == "" then kept++
+        for one in ask.held then assert absValue(road.heights.heightAt(one.along) - one.height) < 0.005 panic
+            "round ${round}: a pin is ${road.heights.heightAt(one.along) - one.height} m off"
+        assert road.heights.heights == solveProfile(ask).heights.heights panic "asked again it is another"
+    }
+    assert kept > 120 panic "only ${kept} of 150 are within the limits"
+}

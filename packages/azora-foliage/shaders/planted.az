@@ -1,0 +1,82 @@
+/** What the shaders of plants share: their uniforms, and how high the ground is that they stand on. */
+@Execution("GPU")
+module engine.shaders.foliage.planted
+
+pack FoliageU {
+    var viewProj: Float4x4
+    var terrain: Float4x4
+    var eye: Float4
+    var light: Float4
+    var sun: Float4
+    var fog: Float4
+    var fogShape: Float4
+    var wind: Float4
+    var cell: Float4
+    var options: Float4
+    /** How far plants are seen, the share of it they go over, pixels per metre one metre away, blades to a tuft. */
+    var shape: Float4
+    /** Where the air has got to along x and z, in metres; of so many tufts one is drawn; what the scene is lit by. */
+    var drift: Float4
+}
+
+func foldedVertex(x: Int, z: Int, step: Int, mask: Int): Int {
+    var i: Int = x
+    var j: Int = z
+    if step < 32 {
+        if ((z == 0 && ((mask & 1) != 0)) || (z == 32 && ((mask & 2) != 0))) && (x / step) % 2 != 0 then i -= step
+        if ((x == 0 && ((mask & 4) != 0)) || (x == 32 && ((mask & 8) != 0))) && (z / step) % 2 != 0 then j -= step
+    }
+    return j * 33 + i
+}
+
+func groundVertex(ground: @ReadOnlyStorage Float, index: Int): Float3 {
+    fin base: Int = index * 6
+    return Float3(ground[base + 0], ground[base + 1], ground[base + 2])
+}
+
+func groundTriangle(point: Float2, a: Float3, b: Float3, c: Float3): Float2 {
+    fin u: Float2 = b.xz - a.xz
+    fin v: Float2 = c.xz - a.xz
+    fin p: Float2 = point - a.xz
+    fin det: Float = u.x * v.y - u.y * v.x
+    if abs(det) < 1e-15 then return Float2(0.0)
+    fin s: Float = (p.x * v.y - p.y * v.x) / det
+    fin t: Float = (u.x * p.y - u.y * p.x) / det
+    if s < - 0.00005 || t < - 0.00005 || s + t > 1.00005 then return Float2(0.0)
+    return Float2(a.y + s * (b.y - a.y) + t * (c.y - a.y), 1.0)
+}
+
+func groundCell(point: Float2, x: Int, z: Int, step: Int, mask: Int, ground: @ReadOnlyStorage Float): Float2 {
+    fin a: Float3 = groundVertex(ground, foldedVertex(x * step, z * step, step, mask))
+    fin b: Float3 = groundVertex(ground, foldedVertex((x + 1) * step, z * step, step, mask))
+    fin c: Float3 = groundVertex(ground, foldedVertex(x * step, (z + 1) * step, step, mask))
+    fin d: Float3 = groundVertex(ground, foldedVertex((x + 1) * step, (z + 1) * step, step, mask))
+    fin even: Bool = (x + z) % 2 == 0
+    fin first: Float2 = groundTriangle(point, a, c, (if even then d else b))
+    if first.y > 0.0 then return first
+    return if even then groundTriangle(point, a, d, b) else groundTriangle(point, b, c, d)
+}
+
+/**
+ * Follows the visible terrain's detail and the exact index fold at a tile's edge. A folded triangle can cross into a
+ * neighbouring cell on the same tile.
+ */
+func plantedHeight(point: Float2, ground: @ReadOnlyStorage Float, u: @Uniform FoliageU): Float {
+    fin step: Int = 1 << Int(u.options.x)
+    fin mask: Int = Int(u.options.y)
+    fin cells: Int = 32 / step
+    fin xy: Int2 = clamp(Int2(floor((point - u.cell.xy) / u.cell.zw / Float(step))), 0, cells - 1)
+    fin initial: Float2 = groundCell(point, xy.x, xy.y, step, mask, ground)
+    if initial.y > 0.0 then return initial.x
+    for z: Int in max(0, xy.y - 1)..min(cells - 1, xy.y + 1) {
+        for x: Int in max(0, xy.x - 1)..min(cells - 1, xy.x + 1) {
+            fin found: Float2 = groundCell(point, x, z, step, mask, ground)
+            if found.y > 0.0 then return found.x
+        }
+    }
+    return groundVertex(ground, xy.y * step * 33 + xy.x * step).y
+}
+
+func circle(angle: Float): Float2 {
+    return Float2(cos(angle), sin(angle))
+}

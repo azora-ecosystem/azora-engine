@@ -5,6 +5,10 @@
 
 A set is an `.aztexture` of 512 x 512 texels: colour (sRGB) with what it covers, normal, and roughness, occlusion,
 height and metal. The foot of a picture is at the bottom: +z of a decal's box, where whoever follows a line comes from.
+
+The sets of paint that wears (`paint-coat`, `paint-bicycle`, `paint-walker`, `paint-arrow` and the `paint-turn-*`) are
+white, for a mark to colour, and whole. Instead of occlusion they say how long each texel lasts, 0 to 1, as many of one
+value as of any other: worn to a third, a mark has lost the third of its texels that last least.
 """
 
 import math
@@ -282,6 +286,22 @@ def tyre_marks(rng):
     return picture
 
 
+def tyre_slide(rng):
+    """Rubber of a tyre that goes on sliding: as [tyre_marks], without ends, so that one picture follows on another."""
+    picture = Picture((21, 20, 20), 0.74)
+    streaks = layers(rng, (46, 2, 0.5), (120, 3, 0.5))
+    patches = layers(rng, (5, 3, 0.5), (24, 40, 0.5))
+    grain = layers(rng, (110, 0.4), (220, 0.6))
+    for i in range(SIZE * SIZE):
+        side = abs(middle(i)[0])
+        band = smooth(0.95, 0.74, side + (patches[i] - 0.5) * 0.08)
+        shoulder = 0.72 + 0.28 * smooth(0.45, 0.8, side)
+        held = 0.55 + 0.45 * smooth(0.25, 0.65, streaks[i] * 0.7 + patches[i] * 0.3)
+        picture.cover[i] = clamp(band * shoulder * held * (0.62 + 0.55 * grain[i])) * 0.9
+        picture.height[i] = grain[i] * 0.3
+    return picture
+
+
 LEAF_COLORS = ((146, 103, 52), (158, 124, 66), (122, 74, 42), (102, 70, 46), (128, 62, 40), (108, 98, 56), (84, 60, 43),
                (118, 88, 54))
 
@@ -371,6 +391,64 @@ def paint(rng, color, shape):
     return picture
 
 
+def cell_edges(rng, count):
+    """By texel: how far from the border between two of `count` by `count` cells it is, in texels; fits at the edges."""
+    points = [[(rng.random(), rng.random()) for _ in range(count)] for _ in range(count)]
+    warp_x, warp_y = layers(rng, (14, 0.6), (40, 0.4)), layers(rng, (14, 0.6), (40, 0.4))
+    away = []
+    for i in range(SIZE * SIZE):
+        px = (i % SIZE + 0.5) / SIZE * count + (warp_x[i] - 0.5) * 0.7
+        py = (i // SIZE + 0.5) / SIZE * count + (warp_y[i] - 0.5) * 0.7
+        cx, cy = math.floor(px), math.floor(py)
+        first = second = 9.0
+        for gy in (cy - 1, cy, cy + 1):
+            for gx in (cx - 1, cx, cx + 1):
+                ox, oy = points[gy % count][gx % count]
+                d = math.hypot(gx + ox - px, gy + oy - py)
+                if d < first:
+                    first, second = d, first
+                elif d < second:
+                    second = d
+        away.append((second - first) * SIZE / count * 0.5)
+    return away
+
+
+def ranked(values):
+    """The same order in even steps from 0 to 1."""
+    order = sorted(range(len(values)), key=values.__getitem__)
+    ranks = [0.0] * len(values)
+    for rank, i in enumerate(order):
+        ranks[i] = (rank + 0.5) / len(values)
+    return ranks
+
+
+def wearing(rng, shape, driven=True):
+    """
+    White paint, whole where `shape`, a texel's distance inside the painted part in texels, is above 0. Soot is drawn out
+    the way one drives over it, from the foot of the picture to its top; not `driven`, it lies in blots that point
+    nowhere, for a picture that may be seen from any side.
+    """
+    picture = Picture(WHITE, 0.62)
+    broad = layers(rng, (3, 0.45), (7, 0.35), (17, 0.2))
+    stones = layers(rng, (60, 0.25), (110, 0.4), (200, 0.35))
+    scuffs = layers(rng, (60, 4, 0.5), (24, 6, 0.5)) if driven else layers(rng, (9, 0.4), (23, 0.35), (60, 0.25))
+    fissures = cell_edges(rng, 15)
+    dull = tuple(v * 0.7 for v in WHITE)
+    # Paint goes first along its fine cracks and from the tops of the stones, most where many wheels ran.
+    lasts = ranked([(1 - stones[i]) * 0.55 + (1 - broad[i]) * 0.62 - 0.34 * smooth(2.2, 0.2, fissures[i])
+                    for i in range(SIZE * SIZE)])
+    for i in range(SIZE * SIZE):
+        inside = shape(i % SIZE + 0.5, i // SIZE + 0.5) + (stones[i] - 0.5) * 2.5
+        whole = smooth(-1.0, 1.0, inside)
+        picture.cover[i] = whole
+        soot = smooth(0.35, 0.8, scuffs[i]) * 0.5 + (1 - stones[i]) * 0.2
+        picture.color[i] = blend(WHITE, dull, clamp(soot))
+        picture.roughness[i] = 0.5 + 0.28 * stones[i]
+        picture.height[i] = stones[i] * 1.8 + 0.6 * whole
+        picture.occlusion[i] = lasts[i]
+    return picture
+
+
 WHITE = (226, 225, 218)
 YELLOW = (222, 168, 38)
 
@@ -412,12 +490,106 @@ def mirrored(points):
     return tuple((-x, y) for x, y in points)
 
 
+class Sign:
+    """A sign of paint in a box `wide` by `long` metres; its middle is (0, 0), and what lies ahead has y below 0."""
+
+    def __init__(self, wide, long):
+        self.wide, self.long = wide, long
+        self.parts = []
+
+    def stroke(self, points, width):
+        """A line through `points`, `width` wide."""
+        self.parts += [(*a, *b, width * 0.5) for a, b in zip(points, points[1:])]
+        return self
+
+    def ring(self, x, y, across, along, width):
+        """An ellipse around (x, y), so far across and along from there to the middle of its line."""
+        steps = 40
+        return self.stroke([(x + across * math.cos(math.tau * i / steps), y + along * math.sin(math.tau * i / steps))
+                            for i in range(steps + 1)], width)
+
+    def inside(self):
+        """The distance inside of it, for `wearing`."""
+        texel = (self.wide + self.long) * 0.5 / SIZE
+
+        def shape(px, py):
+            x, y = (px / SIZE - 0.5) * self.wide, (py / SIZE - 0.5) * self.long
+            best = -1.0
+            for x0, y0, x1, y1, half in self.parts:
+                dx, dy = x1 - x0, y1 - y0
+                if min(x0, x1) - half - 0.02 > x or max(x0, x1) + half + 0.02 < x:
+                    continue
+                t = clamp(((x - x0) * dx + (y - y0) * dy) / max(dx * dx + dy * dy, 1e-9))
+                best = max(best, half - math.hypot(x - x0 - dx * t, y - y0 - dy * t))
+            return best / texel
+
+        return shape
+
+
+def bicycle():
+    """One seen from its side, upright for whoever rides towards it: 1 m wide and 1.3 m long."""
+    sign = Sign(1.0, 1.3)
+
+    def at(x, y):
+        """From metres of a real one, its rear wheel on the left, to those of the sign, drawn out along the road."""
+        return x * 0.545, 0.585 - y * 1.17
+
+    rear, front, pedals = at(-0.54, 0.345), at(0.54, 0.345), at(-0.10, 0.30)
+    saddle, neck, head = at(-0.27, 0.86), at(0.30, 0.76), at(0.27, 0.98)
+    seat = at(-0.235, 0.74)
+    for hub in (rear, front):
+        sign.ring(*hub, 0.165, 0.345, 0.05)
+    sign.stroke([rear, pedals, neck, seat, rear], 0.05).stroke([pedals, saddle], 0.05)
+    sign.stroke([head, neck, front], 0.05)
+    sign.stroke([at(-0.40, 0.875), at(-0.14, 0.875)], 0.07).stroke([head, at(0.44, 0.985)], 0.05)
+    sign.stroke([at(-0.17, 0.20), at(-0.02, 0.20)], 0.05).stroke([pedals, at(-0.09, 0.20)], 0.045)
+    return sign.inside()
+
+
+def walker():
+    """Somebody who walks, upright for whoever walks towards it: 0.7 m wide and 1.6 m long."""
+    sign = Sign(0.7, 1.6)
+    sign.stroke([(0.02, -0.62), (0.02, -0.60)], 0.20)
+    sign.stroke([(0.0, -0.36), (-0.01, 0.02)], 0.19)
+    sign.stroke([(0.06, -0.40), (0.17, -0.14), (0.27, 0.02)], 0.075)
+    sign.stroke([(-0.06, -0.40), (-0.17, -0.18), (-0.20, 0.06)], 0.075)
+    sign.stroke([(0.03, 0.02), (0.12, 0.34), (0.20, 0.72)], 0.10)
+    sign.stroke([(-0.04, 0.02), (-0.08, 0.38), (-0.22, 0.70)], 0.10)
+    return sign.inside()
+
+
+# An arrow for cycles and walkers: right in a box 2.4 times as long as it is wide.
+ARROW = ((0.0, -0.97), (0.94, -0.30), (0.33, -0.30), (0.33, 0.97), (-0.33, 0.97), (-0.33, -0.30), (-0.94, -0.30))
+
+
+def turns(ahead, right, left):
+    """The arrow of a lane that leads there: in a box four times as long as it is wide, as [AHEAD]."""
+    foot = 0.0 if right == left else -0.30 if right else 0.30
+    shapes = []
+    if ahead:
+        shapes.append(within(((foot, -0.96), (foot + 0.38, -0.44), (foot + 0.13, -0.48), (foot + 0.13, 0.96),
+                              (foot - 0.13, 0.96), (foot - 0.13, -0.48), (foot - 0.38, -0.44))))
+    # Beside a head for straight on the others branch off lower down.
+    down = 0.52 if ahead else 0.0
+    for wanted, side in ((right, 1), (left, -1)):
+        if not wanted:
+            continue
+        neck = side * 0.50
+        branch = ((foot - side * 0.13, 0.96), (foot - side * 0.13, -0.30 + down), (foot + side * 0.02, -0.46 + down),
+                  (neck, -0.56 + down), (neck, -0.86 + down), (side * 0.96, -0.46 + down), (neck, -0.06 + down),
+                  (neck, -0.36 + down), (foot + side * 0.20, -0.29 + down), (foot + side * 0.13, -0.22 + down),
+                  (foot + side * 0.13, 0.96))
+        shapes.append(within(branch))
+    return lambda x, y: max(shape(x, y) for shape in shapes)
+
+
 SETS = {
     "dirt": dirt,
     "cracks": cracks,
     "cracks-net": cracks_net,
     "oil": oil,
     "tyre-marks": tyre_marks,
+    "tyre-slide": tyre_slide,
     "leaves": leaves,
     "paint-white": lambda rng: paint(rng, WHITE, strip),
     "paint-yellow": lambda rng: paint(rng, YELLOW, strip),
@@ -425,6 +597,17 @@ SETS = {
     "arrow-ahead": lambda rng: paint(rng, WHITE, within(AHEAD)),
     "arrow-right": lambda rng: paint(rng, WHITE, within(RIGHT)),
     "arrow-left": lambda rng: paint(rng, WHITE, within(mirrored(RIGHT))),
+    "paint-coat": lambda rng: wearing(rng, lambda x, y: 9.0, driven=False),
+    "paint-bicycle": lambda rng: wearing(rng, bicycle()),
+    "paint-walker": lambda rng: wearing(rng, walker()),
+    "paint-arrow": lambda rng: wearing(rng, within(ARROW)),
+    "paint-turn-ahead": lambda rng: wearing(rng, turns(True, False, False)),
+    "paint-turn-right": lambda rng: wearing(rng, turns(False, True, False)),
+    "paint-turn-left": lambda rng: wearing(rng, turns(False, False, True)),
+    "paint-turn-ahead-right": lambda rng: wearing(rng, turns(True, True, False)),
+    "paint-turn-ahead-left": lambda rng: wearing(rng, turns(True, False, True)),
+    "paint-turn-both": lambda rng: wearing(rng, turns(False, True, True)),
+    "paint-turn-all": lambda rng: wearing(rng, turns(True, True, True)),
 }
 
 

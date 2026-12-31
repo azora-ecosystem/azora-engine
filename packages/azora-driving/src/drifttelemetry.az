@@ -1,0 +1,140 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * What a drift is made of, in numbers, while it happens.
+ *
+ * ```azora
+ * world.insert(car, DriftTelemetry())
+ * for one in world.get<DriftTelemetry>(car).figures() then println("${one.name}: ${one.value}")
+ * ```
+ *
+ * It is written after every step of a vehicle that has it, and nothing goes by it.
+ *
+ * @since 0.1.0
+ */
+module engine.driving.drifttelemetry
+
+import std.math
+import std.traits::Clone
+import engine.core
+import engine.ecs
+import engine.math
+import engine.vehicles
+
+/** The drift of one vehicle in its last step: angles in degrees, to the right. */
+@Experimental(since: "0.1")
+@Component
+pack DriftTelemetry derives Clone {
+    var state: DriftState = .NormalGrip
+    /** For how long it has been in that state, in seconds. */
+    var since: Double = 0.0
+    /** In km/h. */
+    var speed: Double = 0.0
+    var slip: Double = 0.0
+    var targetSlip: Double = 0.0
+    /** In degrees a second. */
+    var yawRate: Double = 0.0
+    var targetYawRate: Double = 0.0
+    /** How hard the tyres in front and at the back can push to the side, as a part of what is on them. */
+    var frontGrip: Double = 0.0
+    var rearGrip: Double = 0.0
+    /** How far each wheel is beyond where its tyre holds most, which is 1: front left and right, rear left and right. */
+    var frontLeft: Double = 0.0
+    var frontRight: Double = 0.0
+    var rearLeft: Double = 0.0
+    var rearRight: Double = 0.0
+    /** The help: what twists the car, in N m, what pushes it along its way and into the bend, in N, and its share. */
+    var torque: Double = 0.0
+    var push: Double = 0.0
+    var inward: Double = 0.0
+    var help: Double = 0.0
+    /** Where the player steers, from -1 to 1, where the front wheels point, and how much of that is help. */
+    var wheel: Double = 0.0
+    var frontWheels: Double = 0.0
+    var countersteer: Double = 0.0
+    /** From 0 to 1, how far it is in a drift. */
+    var intensity: Double = 0.0
+}
+
+/** One thing a [DriftTelemetry] tells, as text for any screen or log. */
+@Experimental(since: "0.1")
+pack DriftFigure derives Clone {
+    var name: String
+    var value: String
+}
+
+/** A state in words. */
+@Experimental(since: "0.1")
+func driftStateName(state: DriftState): String = when state {
+    .NormalGrip then "normal grip"
+    .DriftInitiation then "initiation"
+    .ActiveDrift then "active drift"
+    .DriftRecovery then "recovery"
+    .Spinout then "spinout"
+}
+
+impl DriftTelemetry {
+    /** What it says, a figure for each thing. */
+    func &.figures(): Array<DriftFigure> = [
+        .("state", "${driftStateName(self.state)} for ${self.told(self.since)} s"),
+        .("speed", "${self.told(self.speed)} km/h"),
+        .("slip", "${self.told(self.slip)} of ${self.told(self.targetSlip)} deg"),
+        .("yaw rate", "${self.told(self.yawRate)} of ${self.told(self.targetYawRate)} deg/s"),
+        .("grip", "front ${self.told(self.frontGrip, 2)}, rear ${self.told(self.rearGrip, 2)}"),
+        .("front slip", "${self.told(self.frontLeft)} and ${self.told(self.frontRight)}"),
+        .("rear slip", "${self.told(self.rearLeft)} and ${self.told(self.rearRight)}"),
+        .("torque", "${self.told(self.torque / 1000.0)} kN m, help ${self.told(self.help * 100.0, 0)} %"),
+        .("push", "${self.told(self.push / 1000.0)} kN on, ${self.told(self.inward / 1000.0)} kN in"),
+        .("steering", "${self.told(self.wheel, 2)}, wheels at ${self.told(self.frontWheels)} deg"),
+        .("countersteer", "${self.told(self.countersteer * 100.0, 0)} %"),
+        .("drift", "${self.told(self.intensity * 100.0, 0)} %")
+    ]
+
+    func &.told(value: Double, digits: Int = 1): String = formatDecimal(value, digits)
+}
+
+/** Writes down what every vehicle with a [DriftTelemetry] did in this step. */
+@System(phase: .FixedUpdate, inSet: "RecordDrifts", runAfter: "StepVehicles")
+func recordDrifts(world: World!, cars: @query [DriftTelemetry&, Vehicle&]) {
+    for car in cars.entities() {
+        fin drift = if world.has<ArcadeDriftController>(car) then world.get<ArcadeDriftController>(car).clone() else ArcadeDriftController()
+        var told: DriftTelemetry = .(drift.state, drift.since)
+        let vehicle = world.get<Vehicle>(car)
+        told.speed = vehicle.speed * 3.6 / max(cos(drift.slip.now), 0.2)
+        told.slip = drift.slip.now / degreesToRadians
+        told.targetSlip = drift.slip.target / degreesToRadians
+        told.yawRate = drift.yaw.now / degreesToRadians
+        told.targetYawRate = drift.yaw.target / degreesToRadians
+        told.frontGrip = vehicle.grip
+        told.rearGrip = vehicle.grip * drift.rearSide
+        told.torque = drift.yaw.torque
+        told.push = drift.push
+        told.inward = drift.inward
+        told.help = drift.help
+        told.wheel = vehicle.steer
+        told.countersteer = drift.counter.share
+        told.intensity = drift.intensity
+        if vehicle.wheels.size >= 4 {
+            told.frontWheels = vehicle.wheels[0].steer / degreesToRadians
+            told.frontLeft = vehicle.wheels[0].slip / tirePeakSlip
+            told.frontRight = vehicle.wheels[1].slip / tirePeakSlip
+            told.rearLeft = vehicle.wheels[2].slip / tirePeakSlip
+            told.rearRight = vehicle.wheels[3].slip / tirePeakSlip
+        }
+        world.insert(car, take told)
+    }
+}

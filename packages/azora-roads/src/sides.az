@@ -1,0 +1,483 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0.
+ */
+
+/**
+ * Where walls stand beside streets.
+ *
+ * Beside a street in a cut the land comes down to it as a bank, and beside one that stands above the land it falls away
+ * as one. A bank needs room. Where there is not enough a wall holds the land instead:
+ *
+ *  - where a bank would be wider than the type of the street allows;
+ *  - where another street is so near that no bank fits between the two. The one that is farther from the land has the
+ *    wall then, since it is for its sake that the earth is moved;
+ *  - where somebody wants one, and never where somebody wants a bank (`RoadBank`).
+ *
+ * Towards an end of a wall the land comes round to the bank that follows, and the wall goes down with it. It goes on
+ * where the next street has one on the same side, also around the corner of a crossing.
+ *
+ * All of it follows from the solved heights and the land without roads, whoever is asked first. What was found is kept
+ * with the street (`RoadSides`), and whoever only plays reads that.
+ */
+module engine.roads.sides
+
+import std.container.map
+import std.math
+import std.traits::{Copy, Clone}
+import engine.core
+import engine.ecs
+import engine.math
+import engine.scene.ground
+import engine.roads.approaches
+import engine.roads.corners::eased01
+import engine.roads.curve
+import engine.roads.journal
+import engine.roads.limits
+import engine.roads.marks
+import engine.roads.nettable
+import engine.roads.parts
+import engine.roads.section::widthOf
+import engine.roads.sidewalls
+import engine.roads.solve
+import engine.roads.stretches
+import engine.roads.types
+
+/** Land that is no higher or lower than this beside a street needs no wall, in metres. */
+inline fin leastWall: Double = 0.5
+
+/** Walls that rules ask for are at least so long, and so far from each other, in metres. */
+inline fin shortestWall: Double = 8.0
+inline fin shortestGap: Double = 12.0
+
+/** A wall ends so far before a bridge, where the bank begins that goes round under it, in metres. */
+inline fin beforeBridge: Double = 3.0
+
+/** How far beside a street another one can be that leaves no room for a bank, in metres. */
+inline fin farBeside: Double = 40.0
+
+/** Streets that are nearer to each other than this have no room for a wall either, in metres. */
+inline fin roomForWall: Double = 0.8
+
+/** So many streets find their walls in one frame; the others in those that follow. */
+inline fin wallsAtOnce: Int = 6
+
+/** Another street beside a place of one. */
+pack Beside {
+    /** From edge to edge, and how high it is there. */
+    var apart: Double
+    var height: Double
+    var left: Bool
+    var segment: Int
+    /** Where it is nearest. */
+    var at: PlanPoint
+}
+
+// ── Finding them ────────────────────────────────────────────────────────
+
+impl RoadNet {
+    /**
+     * Finds the walls beside the segments that ask for it, no more than [most] of them; whether any are others now.
+     * Those that are left ask again.
+     */
+    func !.wallAll(world: World!, next: Int, most: Int): Bool {
+        var due: Array<Int> = []
+        self.unwalled = false
+        for i in 0..<self.segments.size then if self.segments[i].sided {
+            if self.segments[i].holders.size == 0 || !self.segments[i].solved || self.segments[i].asSaved {
+                self.segments[i].sided = false
+                continue
+            }
+            if due.size == most {
+                self.unwalled = true
+                break
+            }
+            self.segments[i].sided = false
+            due.add(i)
+        }
+        if due.size == 0 then return false
+        var below: LandBelow = .()
+        var spans: HashMap<Int, Array<WallSpan>> = .()
+        for i in due {
+            fin found = self.spansOf(world, i, below)
+            if !below.later {
+                spans.put(i, found.clone())
+                continue
+            }
+            below.later = false
+            self.segments[i].sided = true
+            self.waiting = true
+        }
+        // One that goes on beside the next street has no end there, so that one has to know.
+        var order = due.clone()
+        for i in due then for last: Bool in [false, true] {
+            fin node = self.segments[i].nodeAt(last)
+            if node < 0 then continue
+            for arm in self.nodes[node].arms
+                then if self.segments[arm.segment].walls.size > 0 && !order.contains(arm.segment)
+                then order.add(arm.segment)
+        }
+        var any = false
+        for i in order {
+            if self.segments[i].sided then continue
+            fin own = self.spansAt(i, spans)
+            var walls: Array<SideWall> = []
+            for span in own then walls.add(self.wallAlong(world, i, span, spans, below))
+            if below.later {
+                below.later = false
+                self.segments[i].sided = true
+                self.waiting = true
+                continue
+            }
+            if sameNumbers(wallNumbers(walls), wallNumbers(self.segments[i].walls)) then continue
+            any = true
+            self.segments[i].walls = walls.clone()
+            self.renew(i, next)
+            self.keepWalls(world, i)
+        }
+        return any
+    }
+
+    /** Has segment [i], and all that may have it beside them, find their walls anew. */
+    func !.askSides(i: Int) {
+        self.segments[i].sided = true
+        self.askBeside(i, self.segments[i].curve.clone())
+    }
+
+    /** Has all that may have segment [i] beside them, as it is or was along [curve], find their walls anew. */
+    func !.askBeside(i: Int, curve: RoadCurve&) {
+        fin area = grownArea(curveBox(curve), farBeside + heightStep * ((beyondEnds + 1) as Double))
+        for k: Int in 0..<self.segments.size {
+            if k == i || self.segments[k].sided || self.segments[k].holders.size == 0 || !self.segments[k].solved ||
+                !areasMeet(area, self.segments[k].area) || self.segments[k].asSaved then continue
+            self.segments[k].sided = true
+        }
+    }
+
+    /** All of the plan that can matter for the walls of segment [i]. */
+    func &.besideArea(i: Int): GroundArea = grownArea(self.segments[i].area, farBeside)
+
+    /** Where walls are beside segment [i]: what is to be, and what [spans] has found out newly. */
+    func &.spansAt(i: Int, spans: HashMap<Int, Array<WallSpan>>&): Array<WallSpan> {
+        if spans.containsKey(i) then return spans.getOrDefault(i, [])
+        var own: Array<WallSpan> = []
+        for wall in self.segments[i].walls then own.add(wall.span)
+        return take own
+    }
+
+    /** Where walls have to be beside segment [i]. */
+    func !.spansOf(world: World!, i: Int, below: LandBelow!): Array<WallSpan> {
+        fin from = self.segments[i].first.cut
+        fin to = self.segments[i].length - self.segments[i].last.cut
+        var spans: Array<WallSpan> = []
+        if to - from < 1.0 then return take spans
+        fin places = self.segments[i].heights.heights.size
+        fin step = self.segments[i].heights.step
+        fin beside = self.besideOf(world, i, below)
+        if below.later || beside.size != places * 4 then return take spans
+        fin near = self.streetsNear(i)
+        fin limits = limitsOf(roadTypes(world).known[self.segments[i].typeRow].type)
+        var wanted: Array<Bool> = []
+        for k: Int in 0..<places {
+            fin y = self.segments[i].heights.heights[k]
+            fin along = (k as Double) * step
+            var sides = [false, false]
+            if self.segments[i].heights.holds[k] == .Ground && along > from - step && along < to + step {
+                for side: Int in 0..1 {
+                    fin edge = beside[k * 4 + side * 2]
+                    fin far = beside[k * 4 + side * 2 + 1]
+                    if edge == noLand || far == noLand then continue
+                    if (edge - y > leastWall && far - y > limits.cutSlope * limits.bank) ||
+                        (y - edge > leastWall && y - far > limits.fillSlope * limits.bank) then sides[side] = true
+                }
+                for other in self.allBeside(world, i, along, near) {
+                    fin side = if other.left then 0 else 1
+                    if !sides[side] && self.hasTheWall(world, i, y, along, other, below) then sides[side] = true
+                }
+            }
+            wanted.add(sides[0])
+            wanted.add(sides[1])
+        }
+        if below.later then return take spans
+        for side: Int in 0..1 {
+            var found: Array<Stretch> = []
+            for k: Int in 0..<places then if wanted[k * 2 + side]
+                then found.add(Stretch(((k as Double) - 0.5) * step, ((k as Double) + 0.5) * step))
+            var stretches: Array<Stretch> = []
+            // What is left of the street beyond a short gap to a node is a gap as others are.
+            for one in joined(found, shortestGap) {
+                fin first = if one.from - from < shortestGap then from else one.from
+                fin last = if to - one.to < shortestGap then to else one.to
+                if last - first >= min(shortestWall, to - from) then stretches.add(Stretch(first, last))
+            }
+            for mark in self.segments[i].marks.banks then if mark.kind == .Wall && onSide(mark.side, side)
+                then stretches.add(Stretch(mark.from, mark.to))
+            stretches = joined(stretches, 0.01)
+            for mark in self.segments[i].marks.banks then if mark.kind == .Bank && onSide(mark.side, side)
+                then stretches = cutOut(stretches, mark.from, mark.to)
+            for k: Int in 0..<places {
+                fin hold = self.segments[i].heights.holds[k]
+                if hold == .Ground then continue
+                fin more = if hold == .Bridge then beforeBridge else 0.0
+                stretches = cutOut(stretches, ((k as Double) - 0.5) * step - more, ((k as Double) + 0.5) * step + more)
+            }
+            stretches = cutOut(cutOut(stretches, -1.0e9, from), to, 1.0e9)
+            for one in stretches then if one.to - one.from >= 1.0
+                then spans.add(.(side == 0, settled(one.from), settled(one.to)))
+        }
+        return take spans
+    }
+
+    /**
+     * The land without roads beside segment [i], at every place where its height is known: to its left where a wall
+     * would be and as far out as a bank may reach, and to its right. It is asked for once, and again where it became
+     * another.
+     */
+    func !.besideOf(world: World!, i: Int, below: LandBelow!): Array<Double> {
+        fin places = self.segments[i].heights.heights.size
+        fin fresh = self.segments[i].beside.size != places * 4
+        if !fresh && self.segments[i].besideStale.size == 0 then return self.segments[i].beside.clone()
+        fin type = roadTypes(world).known[self.segments[i].typeRow].type.&
+        fin half = type.width * 0.5
+        fin reach = limitsOf(type).bank
+        var beside: Array<Double> = if fresh then .[places * 4] else self.segments[i].beside.clone()
+        for k: Int in 0..<places {
+            fin part = self.segments[i].curve.partAt(self.segments[i].measure,
+                (k as Double) * self.segments[i].heights.step)
+            fin at = self.segments[i].curve.pointAt(part)
+            fin right = self.segments[i].curve.wayAt(part).right
+            for n: Int in 0..3 {
+                fin away = (half + (if n % 2 == 0 then wallAway else reach)) * (if n < 2 then -1.0 else 1.0)
+                fin there = at.plus(right, away)
+                var known = !fresh
+                for area in self.segments[i].besideStale then if isInside(area, there.x, there.z) then known = false
+                if known then continue
+                fin here = naturalLand(world, there.x, there.z)
+                if here.later then below.later = true
+                beside[k * 4 + n] = if here.found then here.height else noLand
+            }
+        }
+        if below.later then return []
+        self.segments[i].beside = beside.clone()
+        self.segments[i].besideStale = []
+        return take beside
+    }
+
+    /** The segments that are near enough to segment [i] to be beside it. */
+    func &.streetsNear(i: Int): Array<Int> {
+        fin area = self.besideArea(i)
+        var near: Array<Int> = []
+        for k: Int in 0..<self.segments.size then if k != i && self.segments[k].holders.size > 0 &&
+            self.segments[k].solved && areasMeet(area, self.segments[k].area) then near.add(k)
+        return take near
+    }
+
+    /** What of the streets [near] is on the ground beside segment [i], [along] it. */
+    func &.allBeside(world: World!, i: Int, along: Double, near: Array<Int>&): Array<Beside> {
+        var all: Array<Beside> = []
+        fin segment = self.segments[i].&
+        fin part = segment.curve.partAt(segment.measure, along)
+        fin at = segment.curve.pointAt(part)
+        fin right = segment.curve.wayAt(part).right
+        fin half = roadTypes(world).known[segment.typeRow].type.width * 0.5
+        for k in near {
+            fin other = self.segments[k].&
+            fin reach = half + farBeside + roadTypes(world).known[other.typeRow].type.width * 0.5
+            fin box = curveBox(other.curve)
+            if at.x < box.x0 - reach || at.x > box.x1 + reach || at.z < box.z0 - reach || at.z > box.z1 + reach
+                then continue
+            fin place = other.curve.nearest(at)
+            // Beyond its end there is another one, or nothing.
+            if place.part <= 0.0001 || place.part >= 0.9999 || place.away > reach then continue
+            fin there = other.curve.distanceTo(other.measure, place.part)
+            if other.heights.holdAt(there) != .Ground then continue
+            all.add(Beside(place.away - half - roadTypes(world).known[other.typeRow].type.width * 0.5,
+                other.heights.heightAt(there), place.point.minus(at).dot(right) < 0.0, k, place.point))
+        }
+        return take all
+    }
+
+    /** Whether segment [i], at [y] a place [along] it, needs a wall because of [other], which has none for that. */
+    func &.hasTheWall(world: World!, i: Int, y: Double, along: Double, other: Beside&, below: LandBelow!): Bool {
+        fin off = absValue(y - other.height)
+        if other.apart < roomForWall || off <= leastWall then return false
+        fin mine = limitsOf(roadTypes(world).known[self.segments[i].typeRow].type)
+        fin theirs = limitsOf(roadTypes(world).known[self.segments[other.segment].typeRow].type)
+        fin steep = if y > other.height then max(mine.fillSlope, theirs.cutSlope)
+            else max(mine.cutSlope, theirs.fillSlope)
+        if off <= steep * other.apart then return false
+        if self.segments[other.segment].asSaved then return true
+        // Both look at the same place, so that one of them has it and not both or none.
+        fin curve = self.segments[i].curve.&
+        fin at = curve.pointAt(curve.partAt(self.segments[i].measure, along))
+        fin here = naturalLand(world, (at.x + other.at.x) * 0.5, (at.z + other.at.z) * 0.5)
+        if here.later then below.later = true
+        if !here.found then return false
+        fin own = absValue(y - here.height)
+        fin away = absValue(other.height - here.height)
+        return if absValue(own - away) < 0.1 then self.segments[i].id < self.segments[other.segment].id
+            else own > away
+    }
+}
+
+/** Whether [side] speaks of side [number]: 0 is the left one, 1 the right one. */
+func onSide(side: RoadSide, number: Int): Bool = side == .Both || side.value == number
+
+/** Whether ([x], [z]) is in [area]. */
+func isInside(area: GroundArea&, x: Double, z: Double): Bool =
+    x >= area.x0 && x <= area.x1 && z >= area.z0 && z <= area.z1
+
+/** [area], larger by [by1] metres to each side. */
+func grownArea(area: GroundArea&, by1: Double): GroundArea =
+    .(area.x0 - by1, area.z0 - by1, area.x1 + by1, area.z1 + by1)
+
+/** What a curve cannot leave. */
+func curveBox(curve: RoadCurve&): GroundArea = .(
+    min(min(curve.start.x, curve.first.x), min(curve.second.x, curve.end.x)),
+    min(min(curve.start.z, curve.first.z), min(curve.second.z, curve.end.z)),
+    max(max(curve.start.x, curve.first.x), max(curve.second.x, curve.end.x)),
+    max(max(curve.start.z, curve.first.z), max(curve.second.z, curve.end.z)))
+
+// ── How high they are ───────────────────────────────────────────────────
+
+impl RoadNet {
+    /** The wall in [span] beside segment [i], with the land beyond it. */
+    func &.wallAlong(world: World!, i: Int, span: WallSpan, spans: HashMap<Int, Array<WallSpan>>&,
+        below: LandBelow!): SideWall {
+        fin segment = self.segments[i].&
+        fin type = roadTypes(world).known[segment.typeRow].type.&
+        fin limits = limitsOf(type)
+        fin near = self.streetsNear(i)
+        fin side: Double = if span.left then -1.0 else 1.0
+        fin steps = max(ceil((span.to - span.from) / wallPiece) as Int, 1)
+        fin opens = !self.goesOn(i, span, false, spans)
+        fin closes = !self.goesOn(i, span, true, spans)
+        var wall: SideWall = .(span)
+        var beside: Array<Beside> = []
+        for n: Int in 0..steps {
+            fin along = span.from + (span.to - span.from) * (n as Double) / (steps as Double)
+            fin part = segment.curve.partAt(segment.measure, along)
+            fin edge = self.edgeAt(type, i, along, span.left)
+            fin at = segment.curve.pointAt(part).plus(segment.curve.wayAt(part).right, side * (edge + wallAway))
+            fin here = naturalLand(world, at.x, at.z)
+            if here.later then below.later = true
+            fin y = segment.heights.heightAt(along)
+            var land = if here.found then here.height else y
+            // Beside another street there is what that has made of the land. It is looked for now and then only.
+            if n % 4 == 0 then beside = self.allBeside(world, i, along, near)
+            var low: Double = -1.0e30
+            var high: Double = 1.0e30
+            for other in beside {
+                if other.left != span.left || other.apart <= wallAway then continue
+                fin theirs = limitsOf(roadTypes(world).known[self.segments[other.segment].typeRow].type)
+                fin away = other.apart - wallAway
+                low = max(low, other.height - theirs.fillSlope * away)
+                high = min(high, other.height + theirs.cutSlope * away)
+            }
+            land = keptIn(land, low, high)
+            // And towards an end the bank that follows comes round it.
+            if opens then land = nearEnd(land, segment.heights.heightAt(span.from), along - span.from, limits)
+            if closes then land = nearEnd(land, segment.heights.heightAt(span.to), span.to - along, limits)
+            wall.land.add(settled(land))
+        }
+        return take wall
+    }
+
+    /** How far the edge of the pavement is from the middle of segment [i], of [type], [along] it. */
+    func &.edgeAt(type: RoadType&, i: Int, along: Double, left: Bool): Double {
+        fin segment = self.segments[i].&
+        fin half = type.width * 0.5
+        fin start = segment.first.approach
+        fin end = segment.last.approach
+        if !start.plain && along < segment.first.cut + start.length + start.taper {
+            fin there = approachStrips(type.strips, start)
+            fin wide = if left then there.leftLast else widthOf(there.atNode()) - there.leftLast
+            fin part = clamp((along - segment.first.cut - start.length) / max(start.taper, 0.001), 0.0, 1.0)
+            return wide + (half - wide) * eased01(part)
+        }
+        fin back = segment.length - segment.last.cut - along
+        if !end.plain && back < end.length + end.taper {
+            fin there = approachStrips(turnedStrips(type.strips), end)
+            fin wide = if left then widthOf(there.atNode()) - there.leftLast else there.leftLast
+            return wide + (half - wide) * eased01(clamp((back - end.length) / max(end.taper, 0.001), 0.0, 1.0))
+        }
+        return half
+    }
+
+    /**
+     * Whether a wall in [span] of segment [i] goes on beyond the start of it, or beyond its end if [last]: it reaches
+     * the node there, and so does the wall of the street that is next on that side.
+     */
+    func &.goesOn(i: Int, span: WallSpan, last: Bool, spans: HashMap<Int, Array<WallSpan>>&): Bool {
+        fin segment = self.segments[i].&
+        fin end = segment.endAt(last)
+        fin away = if last then segment.length - end.cut - span.to else span.from - end.cut
+        if away > wallNear || segment.nodeAt(last) < 0 then return false
+        fin next = nextBeside(self.nodes[segment.nodeAt(last)], i, last, span.left)
+        if next.segment < 0 then return false
+        fin other = self.segments[next.segment].&
+        fin left = if next.left then !next.last else next.last
+        fin there = if next.last then other.length - other.last.cut else other.first.cut
+        for one in self.spansAt(next.segment, spans) then if one.left == left &&
+            absValue((if next.last then one.to else one.from) - there) < wallNear then return true
+        return false
+    }
+
+    /** Writes the walls of segment [i] to its entities. */
+    func &.keepWalls(world: World!, i: Int) {
+        fin numbers = wallNumbers(self.segments[i].walls)
+        for entity in self.segments[i].holders.clone() {
+            if !world.isAlive(entity) then continue
+            let store = ensureStorage<RoadSides>(world)
+            fin at = storageIndexOf<RoadSides>(store, entity)
+            if if at < 0 then numbers.size == 0 else sameNumbers(store.values[at].walls, numbers) then continue
+            noteRoad(world, entity, self.segments[i].key, false)
+            if numbers.size == 0 then storageRemove<RoadSides>(store, entity)
+            else storageInsert<RoadSides>(store, entity, .(numbers.clone()))
+        }
+    }
+}
+
+/** [land] no farther from a street at [height] than its bank is [away] metres from where that comes round. */
+func nearEnd(land: Double, height: Double, away: Double, limits: RoadLimits): Double {
+    fin reach = sqrt(away * away + wallAway * wallAway)
+    return keptIn(land, height - limits.fillSlope * reach, height + limits.cutSlope * reach)
+}
+
+/** [value], or what it is nearest to of [low] and [high]. */
+func keptIn(value: Double, low: Double, high: Double): Double = min(max(value, low), max(low, high))
+
+/** A street at a node, and one of its sides as it is seen from there. */
+pack NextBeside derives (Copy, Clone) {
+    var segment: Int = -1
+    var last: Bool = false
+    var left: Bool = false
+    /** Which corner of the node is between the two; -1 where they go on into each other without one. */
+    var corner: Int = -1
+}
+
+/**
+ * Whose edge comes after that of segment [i], which has [node] at its end if [last], on the side that is [left] along
+ * it; no segment where there is none, or nothing that a wall could go on beside.
+ */
+func nextBeside(node: NetNode&, i: Int, last: Bool, left: Bool): NextBeside {
+    if node.arms.size < 2 then return .()
+    var own = -1
+    for k: Int in 0..<node.arms.size then if node.arms[k].segment == i && node.arms[k].last == last then own = k
+    if own < 0 then return .()
+    // Seen from the node, whoever ends there has his left to the right.
+    fin right = left == last
+    if node.arms.size == 2 && node.shape.corners.size == 0 {
+        fin arm = node.arms[1 - own]
+        return if node.shape.fill == .Patch then .() else .(arm.segment, arm.last, right)
+    }
+    fin around = node.shape.around.&
+    if node.shape.corners.size != around.size || around.size == 0 then return .()
+    for k: Int in 0..<around.size then if around[k] == own {
+        fin at = if right then (k + 1) % around.size else (k + around.size - 1) % around.size
+        fin arm = node.arms[around[at]]
+        return .(arm.segment, arm.last, right, if right then k else at)
+    }
+    return .()
+}

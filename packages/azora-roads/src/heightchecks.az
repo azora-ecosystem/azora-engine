@@ -1,0 +1,306 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0.
+ */
+
+/**
+ * What of the heights of streets is beyond the limits of their type, where, and why.
+ *
+ * A street that goes with the land keeps its limits by itself. It cannot where somebody holds two heights that no road
+ * within them can join, and there it is as little beyond them as can be: that is built, and [heightChecks] says so. One
+ * that is [HeightCheck.heavy] is not a road that anybody would want: an editor does not let that happen.
+ */
+module engine.roads.heightchecks
+
+import std.container.map
+import std.math
+import std.string
+import std.traits::Clone
+import engine.core
+import engine.ecs
+import engine.math
+import engine.scene.ground
+import engine.roads.curve
+import engine.roads.deck::deckDepth
+import engine.roads.limits
+import engine.roads.marks
+import engine.roads.network
+import engine.roads.profile
+import engine.roads.solve
+import engine.roads.types
+
+/** What can be wrong with a street that is there: with its heights, and with its bends. */
+enum HeightFault: Int {
+    /** It rises by more than its type allows. */
+    Steep(0)
+    /** One sees too little of the road behind a crest. */
+    Crest(1)
+    /** One is pressed down too much in a hollow. */
+    Hollow(2)
+    /** Two heights that somebody holds are too far apart for the way between them. */
+    Held(3)
+    /** There is not enough room for whoever drives below it. */
+    Room(4)
+    /** An end or an intersection that nobody holds is far from the land that it goes with. */
+    Away(5)
+    /** It bends more than its type allows, and its ends are too near to each other for a rounder bend. */
+    Bend(6)
+}
+
+/** Something that is wrong with a street, and where. */
+pack HeightCheck derives Clone {
+    /** The key of the street, and from how far to how far along it, in metres from its start. */
+    var street: String = ""
+    var fault: HeightFault = .Steep
+    var from: Double = 0.0
+    var to: Double = 0.0
+    /** What it is there at worst, and what it may be: a slope, a radius or a height in metres. */
+    var value: Double = 0.0
+    var limit: Double = 0.0
+    var at: Vec3 = .(0.0, 0.0, 0.0)
+}
+
+/** Beyond a limit by more than this part of it a street is not built by an editor. */
+inline fin mostBeyond: Double = 1.5
+
+/** Heights are kept every few metres, and to a millimetre: beyond a limit by this part of it is not beyond it. */
+inline fin nearLimit: Double = 1.04
+inline fin nearBend: Double = 1.2
+
+impl HeightCheck {
+    /** Whether nobody could want it. */
+    prop &.heavy: Bool = when self.fault {
+        .Steep then self.value > self.limit * mostBeyond
+        .Held then self.value > self.limit * mostBeyond
+        .Away then true
+        else false
+    }
+
+    /** What is wrong, and where. */
+    prop &.reason: String = when self.fault {
+        .Steep then "Too steep from ${self.stretch}: ${grade(self.value)}, at most ${grade(self.limit)}"
+        .Crest then "A crest too sharp to see over from ${self.stretch}: a radius of ${whole(self.value)}, at least " +
+            "${whole(self.limit)}"
+        .Hollow then "A hollow too sharp from ${self.stretch}: a radius of ${whole(self.value)}, at least " +
+            "${whole(self.limit)}"
+        .Held then "The heights held at ${whole(self.from)} and at ${whole(self.to)} are too far apart: " +
+            "${grade(self.value)} between them, at most ${grade(self.limit)}"
+        .Room then "Too little room below from ${self.stretch}: ${formatDecimal(self.value, 1)} m, at least " +
+            "${formatDecimal(self.limit, 1)} m"
+        .Away then "What is held on the road takes its end at ${whole(self.from)} ${formatDecimal(self.value, 1)} m " +
+            "from the land: hold that as well, or hold the road nearer to the land"
+        .Bend then "Too tight at ${whole(self.from)}: a radius of ${formatDecimal(self.value, 1)} m, at least " +
+            "${formatDecimal(self.limit, 1)} m: move its ends apart"
+    }
+
+    /** What is wrong in a few words, for whoever sees where it is. */
+    prop &.brief: String = when self.fault {
+        .Steep then "Too steep: ${grade(self.value)}, at most ${grade(self.limit)}"
+        .Crest then "A crest too sharp: ${whole(self.value)}, at least ${whole(self.limit)}"
+        .Hollow then "A hollow too sharp: ${whole(self.value)}, at least ${whole(self.limit)}"
+        .Held then "Held too far apart: ${grade(self.value)}, at most ${grade(self.limit)}"
+        .Room then "Too little room below: ${formatDecimal(self.value, 1)} m of ${formatDecimal(self.limit, 1)} m"
+        .Away then "An end that nobody holds is ${formatDecimal(self.value, 1)} m from the land"
+        .Bend then "Too tight: a radius of ${formatDecimal(self.value, 1)} m, at least ${formatDecimal(self.limit, 1)} m"
+    }
+
+    prop &.stretch: String = "${formatDecimal(self.from, 0)} to ${whole(self.to)}"
+}
+
+/** [value] metres, without a fraction. */
+func whole(value: Double): String = "${formatDecimal(value, 0)} m"
+
+/** A slope of [value] metres for each metre. */
+func grade(value: Double): String = "${formatDecimal(value * 100.0, 1)}%"
+
+/** What is wrong with the heights of all streets of [world] that go with the land. */
+func roadHeightChecks(world: World!): Array<HeightCheck> {
+    var checks: Array<HeightCheck> = []
+    if !hasResource<RoadNet>(world) then return take checks
+    fin count = borrowResource<RoadNet>(world).segments.size
+    for i in 0..<count then for check in heightChecks(world, i) then checks.add(check.clone())
+    return take checks
+}
+
+/** What is wrong with the heights in a world, kept for as long as they are what they were. */
+pack HeightWatch {
+    /** The revision of the [RoadNet] that was looked at last. */
+    var seen: Int = -1
+    /** For each of its streets. */
+    var checks: Array<Array<HeightCheck>> = []
+}
+
+impl HeightWatch {
+    /** Looks at the streets of [world] again that are others than the last time; whether there were any. */
+    func !.look(world: World!): Bool {
+        if !hasResource<RoadNet>(world) {
+            fin some = self.checks.size > 0
+            self.checks = []
+            self.seen = -1
+            return some
+        }
+        fin before = self.seen
+        fin now = borrowResource<RoadNet>(world).revision
+        if now == before then return false
+        self.seen = now
+        for i in self.changedIn(borrowResource<RoadNet>(world), before) then self.checks[i] = heightChecks(world, i)
+        return true
+    }
+
+    /** The streets of [net] that are others since its revision [before], and those that pass over one of them. */
+    func !.changedIn(net: RoadNet&, before: Int): Array<Int> {
+        var changed: Array<Int> = []
+        var keys: HashMap<String, Int> = .()
+        // It is another world.
+        fin all = before > net.revision || before < 0
+        while self.checks.size < net.segments.size then self.checks.add([])
+        for i in 0..<net.segments.size {
+            fin gone = net.segments[i].holders.size == 0 && self.checks[i].size > 0
+            if !all && !gone && net.segments[i].revision <= before then continue
+            changed.add(i)
+            keys.put(net.segments[i].key, i)
+        }
+        if all then return take changed
+        for i in 0..<net.segments.size {
+            if keys.containsKey(net.segments[i].key) then continue
+            for key in net.segments[i].over then if keys.containsKey(key) {
+                changed.add(i)
+                break
+            }
+        }
+        return take changed
+    }
+
+    /** All that is wrong. */
+    func &.all(): Array<HeightCheck> {
+        var found: Array<HeightCheck> = []
+        for street in self.checks then for check in street then found.add(check.clone())
+        return take found
+    }
+}
+
+/** What is wrong with the heights of the [i]th street of the [RoadNet] of [world]. */
+func heightChecks(world: World!, i: Int): Array<HeightCheck> {
+    var checks: Array<HeightCheck> = []
+    let types = roadTypes(world)
+    fin net = borrowResource<RoadNet>(world)
+    fin segment = net.segments[i].&
+    if segment.holders.size == 0 || !segment.solved || segment.heights.heights.size < 2 then return take checks
+    fin limits = limitsOf(types.known[segment.typeRow].type)
+    tooSharp(checks, segment, limits)
+    // Heights of before there were limits are left as they are.
+    if !segment.asSaved {
+        heldTooFar(checks, segment, limits)
+        alongIt(checks, net, i, limits)
+        for key in segment.over {
+            fin other = net.segmentAt.getOrDefault(key, -1)
+            if other < 0 || net.segments[other].heights.heights.size < 2 then continue
+            roomBelow(checks, segment, net.segments[other],
+                limitsOf(types.known[net.segments[other].typeRow].type).clearance)
+        }
+        for last in [false, true] then farFromLand(checks, world, i, last, limits)
+    }
+    for k: Int in 0..<checks.size {
+        fin middle = (checks[k].from + checks[k].to) * 0.5
+        fin at = segment.curve.pointAt(segment.curve.partAt(segment.measure, middle))
+        checks[k].street = segment.key
+        checks[k].at = .(at.x, segment.heights.heightAt(middle), at.z)
+    }
+    return take checks
+}
+
+/**
+ * An end of segment [i] that goes with the land, and is so far from it that the road there would be a bridge or a
+ * tunnel: nobody asked for that, whoever holds the road beside it. Of the streets that meet there one says so.
+ */
+func farFromLand(checks: Array<HeightCheck>!, world: World!, i: Int, last: Bool, limits: RoadLimits) {
+    fin net = borrowResource<RoadNet>(world)
+    fin at = net.segments[i].nodeAt(last)
+    if at < 0 || net.nodes[at].rule != .Land || net.nodes[at].arms.size == 0 ||
+        net.nodes[at].arms[0].segment != i then return
+    fin place = net.nodes[at].place.clone()
+    fin along: Double = if last then net.segments[i].length else 0.0
+    fin land = naturalLand(world, place.x, place.z)
+    if !land.found then return
+    fin off = place.y - land.height
+    fin most = if off > 0.0 then limits.bridgeFrom else limits.tunnelFrom
+    if absValue(off) > most * nearLimit
+        then checks.add(.(fault: .Away, from: along, to: along, value: absValue(off), limit: most))
+}
+
+/** Where [segment] bends more than it may, at worst. */
+func tooSharp(checks: Array<HeightCheck>!, segment: NetSegment&, limits: RoadLimits) {
+    if !tooTight(segment.curve, limits.bend) then return
+    fin part = sharpestPart(segment.curve)
+    fin along = segment.curve.distanceTo(segment.measure, part)
+    checks.add(.(fault: .Bend, from: along, to: along, value: 1.0 / absValue(segment.curve.bendAt(part)),
+        limit: limits.bend))
+}
+
+/** Two neighbours of what is held along [segment], its ends among them, that no road of its type goes between. */
+func heldTooFar(checks: Array<HeightCheck>!, segment: NetSegment&, limits: RoadLimits) {
+    fin last = segment.heights.heights.size - 1
+    var before: HeldHeight = .(0.0, segment.heights.heights[0])
+    for i in 0..segment.marks.pins.size {
+        fin here: HeldHeight = if i < segment.marks.pins.size then segment.marks.pins[i]
+            else .(segment.length, segment.heights.heights[last])
+        fin steep = absValue(here.height - before.height) / max(here.along - before.along, 0.001)
+        if steep > limits.steepest * nearLimit then checks.add(.(fault: .Held, from: before.along, to: here.along,
+            value: steep, limit: limits.steepest))
+        before = here
+    }
+}
+
+/** Where segment [i] is steeper than it may be, or bends more: each stretch of that is one. */
+func alongIt(checks: Array<HeightCheck>!, net: RoadNet&, i: Int, limits: RoadLimits) {
+    fin segment = net.segments[i].&
+    fin heights = segment.heights.heights.&
+    fin step = max(segment.heights.step, 0.001)
+    fin ask: ProfileAsk = .(segment.length, limits, slowStart: net.slowAt(i, false), slowEnd: net.slowAt(i, true))
+    for fault in [HeightFault.Steep, HeightFault.Crest, HeightFault.Hollow] {
+        var open = false
+        for k in 1..<heights.size {
+            fin along = step * (k as Double)
+            var value: Double = absValue(heights[k] - heights[k - 1]) / step
+            var limit = limits.steepest
+            var from = along - step
+            if fault != .Steep {
+                if k + 1 >= heights.size then break
+                fin bend = (heights[k + 1] - heights[k] * 2.0 + heights[k - 1]) / (step * step)
+                fin (crest, hollow) = bendAt(ask, along)
+                value = if fault == .Crest then -bend else bend
+                limit = if fault == .Crest then crest else hollow
+            }
+            if value <= limit * (if fault == .Steep then nearLimit else nearBend) {
+                open = false
+                continue
+            }
+            if !open then checks.add(.(fault: fault, from: from, limit: limit))
+            open = true
+            let check = checks[checks.size - 1].!
+            check.to = if fault == .Steep then along else along + step
+            if value / limit > check.value / check.limit {
+                check.value = value
+                check.limit = limit
+            }
+        }
+    }
+    // Whoever reads it thinks of a circle.
+    for i in 0..<checks.size then if checks[i].fault == .Crest || checks[i].fault == .Hollow {
+        checks[i].value = 1.0 / checks[i].value
+        checks[i].limit = 1.0 / checks[i].limit
+    }
+}
+
+/** Where [segment] passes over [below], and leaves less than [clearance] between that and its deck. */
+func roomBelow(checks: Array<HeightCheck>!, segment: NetSegment&, below: NetSegment&, clearance: Double) {
+    fin found = crossings(segment.curve, below.curve)
+    for n: Int in 0..<found.size / 2 {
+        fin along = segment.curve.distanceTo(segment.measure, found[n * 2])
+        fin there = below.curve.distanceTo(below.measure, found[n * 2 + 1])
+        fin room = segment.heights.heightAt(along) - deckDepth - below.heights.heightAt(there)
+        if room < clearance - 0.05 then checks.add(.(fault: .Room, from: max(along - 5.0, 0.0),
+            to: min(along + 5.0, segment.length), value: room, limit: clearance))
+    }
+}

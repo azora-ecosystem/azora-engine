@@ -135,32 +135,36 @@ func photonLighting(map: @ReadOnlyStorage Float, p: Float3, n: Float3, useShadow
 }
 
 /**
- * The sun's sharp cascade ([d]: clip transform, then world texel, uv texel, strength, bias):
- * the light reaching [p] and how much of the cascade covers it, fading at its edge.
+ * One of the sun's sharp cascades, the near one (0) or the far one (1), which lie side by side in [map] ([d], for each:
+ * clip transform, then world texel, uv texel, strength, bias): the light reaching [p] and how much of the cascade
+ * covers it, fading at its edge.
  */
-func detailVisibility(map: DepthTexture2D, d: @Constant Float4, p: Float3, n: Float3): Float2 {
-    fin m = Float4x4(d[0], d[1], d[2], d[3])
+func detailVisibility(map: DepthTexture2D, d: @Constant Float4, which: Int, p: Float3, n: Float3): Float2 {
+    fin k = which * 5
+    fin m = Float4x4(d[k], d[k + 1], d[k + 2], d[k + 3])
+    fin about = d[k + 4]
     // A face the sun grazes is pushed further out and compared more loosely: no acne.
     fin facing = saturate(dot(n, normalize(-Float3(m[0][2], m[1][2], m[2][2]))))
     fin slope = sqrt(1.0 - facing * facing) / max(facing, 0.25)
-    fin c = m * Float4(p + n * d[4].x * (1.0 + 2.5 * (1.0 - facing)), 1.0)
+    fin c = m * Float4(p + n * about.x * (1.0 + 2.5 * (1.0 - facing)), 1.0)
     fin uv = Float2(c.x * 0.5 + 0.5, 0.5 - c.y * 0.5)
     fin edge = min(uv, 1.0 - uv)
     fin cover = saturate(min(edge.x, edge.y) * 12.0)
     if cover <= 0.0 || c.z <= 0.0 || c.z >= 1.0 then return Float2(1.0, 0.0)
     var lit = 0.0
-    fin reference = c.z - d[4].w * (1.0 + slope)
+    fin reference = c.z - about.w * (1.0 + slope)
     for j: Int in 0..<2 {
         for i in 0..<2 {
-            lit += map.sampleCompare(cascadeCompare, uv + Float2(i * 2 - 1, j * 2 - 1) * d[4].y * 0.75, reference)
+            fin tap = uv + Float2(i * 2 - 1, j * 2 - 1) * about.y * 0.75
+            lit += map.sampleCompare(cascadeCompare, Float2((tap.x + Float(which)) * 0.5, tap.y), reference)
         }
     }
-    return Float2(1.0 - d[4].z * (1.0 - lit * 0.25), cover)
+    return Float2(1.0 - about.z * (1.0 - lit * 0.25), cover)
 }
 
 /**
  * The scene's light at [p] facing [n]: [flags] bit 2 asks for bounce light, bit 4 for the baked
- * (static) shadow map, bit 8 for the sharp cascade; [sunColor] is the sun's colour.
+ * (static) shadow map, bit 8 for the sharp cascades; [sunColor] is the sun's colour.
  */
 func scenePhotonLight(dynamicMap: @ReadOnlyStorage Float, staticMap: @ReadOnlyStorage Float, detail: DepthTexture2D,
                       detailLight: @Constant Float4, p: Float3, n: Float3, flags: Float, sunColor: Float3): PhotonLighting {
@@ -171,10 +175,14 @@ func scenePhotonLight(dynamicMap: @ReadOnlyStorage Float, staticMap: @ReadOnlySt
     var light = photonLighting(dynamicMap, p, n, !cached && !sharp, gi)
     if cached then light.visibility = photonLighting(staticMap, p, n, true, false).visibility
     if sharp {
-        // Inside the cascade it alone decides; beyond it, the field's pages do.
-        fin seen = detailVisibility(detail, detailLight, p, n)
-        fin coarse = if seen.y < 1.0 then photonLighting(dynamicMap, p, n, true, false).visibility else 1.0
-        light.visibility = mix(coarse, seen.x, seen.y)
+        // Inside the near cascade it alone decides, then the far one, and beyond both the field's pages do.
+        fin seen = detailVisibility(detail, detailLight, 0, p, n)
+        light.visibility = seen.x
+        if seen.y < 1.0 {
+            fin far = detailVisibility(detail, detailLight, 1, p, n)
+            fin coarse = if far.y < 1.0 then photonLighting(dynamicMap, p, n, true, false).visibility else 1.0
+            light.visibility = mix(mix(coarse, far.x, far.y), seen.x, seen.y)
+        }
     }
     light.sunColor = sunColor
     return light
@@ -203,10 +211,52 @@ func localLights(lights: @Constant Float4, p: Float3, n: Float3, v: Float3, albe
     return sum
 }
 
+/**
+ * [localLights] on a surface that faces [n] with its own relief, where its mesh faces [flat], and that is as smooth as
+ * [rough] says: a polished one shows the lamps small and bright, a rough one only that there is light.
+ */
+func lampsOn(
+    lights: @Constant Float4
+    p: Float3
+    flat: Float3
+    n: Float3
+    v: Float3
+    albedo: Float3
+    f0: Float3
+    rough: Float
+): Float3 {
+    var sum = Float3(0.0)
+    if lights[0].x < 0.5 then return sum
+    fin ahead = aheadOfEye(lights, p)
+    fin entry = cellOf(lights, p, ahead)
+    fin lamps = Int(lights[7].x)
+    // No smoother than a lamp is large: they have no size of their own.
+    fin smooth = max(rough, 0.18)
+    fin alpha = smooth * smooth
+    fin a2 = alpha * alpha
+    fin k = (smooth + 1.0) * (smooth + 1.0) / 8.0
+    fin nv = max(saturate(dot(n, v)), 0.05)
+    for i in 0..<cellCount(entry) {
+        fin at = lamps + cellThing(lights, entry, i) * 4
+        fin light = lampAt(lights, at, p)
+        fin nl = saturate(dot(n, light.toward))
+        if nl <= 0.0 || dot(flat, light.toward) <= 0.0 || light.color.r + light.color.g + light.color.b <= 0.0
+            then continue
+        fin h = normalize(light.toward + v)
+        fin nh = saturate(dot(n, h))
+        fin denom = nh * nh * (a2 - 1.0) + 1.0
+        // The light is given as what a white surface sends back, so the highlight is without the 1 over pi of both.
+        fin shine = a2 / (denom * denom) * 0.25 / ((nv * (1.0 - k) + k) * (nl * (1.0 - k) + k))
+        fin mirror = f0 + (1.0 - f0) * pow(1.0 - saturate(dot(v, h)), 5.0)
+        sum += light.color * lampReaches(lights, at, p, flat, ahead) * nl * (albedo + mirror * min(shine, 40.0))
+    }
+    return sum
+}
+
 /*
  * The scene's weather as surfaces read it ([env], texture `clouds`): float4 0 = wetness, snow,
  * flash, time; 1 = flash colour, cloud shadow strength; 2 = shadow map centre X, Z, 1/side,
- * bound; 3 = wind X, Z.
+ * bound; 3 = wind X, Z, how far the air got.
  */
 
 /** How much of the sun the clouds above [p] let through. */

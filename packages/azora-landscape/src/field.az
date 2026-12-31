@@ -355,6 +355,63 @@ impl Field {
     }
 }
 
+impl Field {
+    /**
+     * How high the highest surface over ([x], [z]) of the plan is, from above; [otherwise] where there is none. What
+     * [raycast] finds straight down, much sooner: along such a line the field is as straight as between two points of
+     * the grid, and blocks of nothing but air are passed at once.
+     */
+    func &.highestAt(x: Double, z: Double, otherwise: Double): Double {
+        fin gx = (x - self.originX) / self.cell
+        fin gz = (z - self.originZ) / self.cell
+        if gx < 0.0 || gz < 0.0 || gx > self.cellsX as Double || gz > self.cellsZ as Double then return otherwise
+        fin i = clampInt(gx as Int, 0, self.cellsX - 1)
+        fin k = clampInt(gz as Int, 0, self.cellsZ - 1)
+        fin fx = gx - (i as Double)
+        fin fz = gz - (k as Double)
+        fin near = (i & 15) + 256 * (k & 15)
+        fin right = ((i + 1) & 15) + 256 * (k & 15)
+        fin far = (i & 15) + 256 * ((k + 1) & 15)
+        fin across = ((i + 1) & 15) + 256 * ((k + 1) & 15)
+        // The value at the point above, which is how it begins at the top.
+        var above: Double = 0.0
+        var begun = false
+        var solid = false
+        for back: Int in 0..(self.cellsY >> 4) {
+            fin b = (self.cellsY >> 4) - back
+            fin first = self.blockAt(i >> 4, b, k >> 4)
+            fin second = self.blockAt((i + 1) >> 4, b, k >> 4)
+            fin third = self.blockAt(i >> 4, b, (k + 1) >> 4)
+            fin fourth = self.blockAt((i + 1) >> 4, b, (k + 1) >> 4)
+            fin plain = first <= earthBlock && second == first && third == first && fourth == first
+            var j = if back == 0 then self.cellsY & 15 else 15
+            if plain && begun && solid == (first == earthBlock) {
+                above = if first == airBlock then landBand as Double else -(landBand as Double)
+                continue
+            }
+            while j >= 0 {
+                fin here = lerp(lerp(columnUnits(first, near, j), columnUnits(second, right, j), fx),
+                    lerp(columnUnits(third, far, j), columnUnits(fourth, across, j), fx), fz)
+                if !begun {
+                    begun = true
+                    solid = here <= 0.0
+                } else if (here <= 0.0) != solid
+                    then return self.worldY(b * 16 + j) + self.cell * here / (here - above)
+                above = here
+                j--
+            }
+        }
+        return otherwise
+    }
+}
+
+/** What stands in block [at] at height [j] over place [spot] of its lowest layer, in [landUnits]. */
+func columnUnits(at: Long, spot: Int, j: Int): Double = when at {
+    airBlock then landBand as Double
+    earthBlock then -(landBand as Double)
+    else blockData(at)[spot + 16 * j] as Double
+}
+
 /** A box of grid points: what a brush reaches, or what something changed. */
 pack Reach derives Clone {
     var lowI: Int = 0

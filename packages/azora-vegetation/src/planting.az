@@ -1,0 +1,452 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0.
+ */
+
+/**
+ * Where the trees of a scene stand.
+ *
+ * A grove is planted as a whole, the same for the same settings on the same land. It is planted anew once the land
+ * under it is another, or what was built there. That is the same for whoever draws the trees and whoever runs into
+ * them, so both read the [Plantation].
+ */
+module engine.vegetation.planting
+
+import engine.core
+import engine.ecs
+import engine.foliage
+import engine.foliage.land
+import engine.gameplay.solids
+import engine.io
+import engine.landscape.land::{Land}
+import engine.landscape.plants::{landPlan}
+import engine.math
+import engine.math.mat
+import engine.scene
+import engine.scene.ground
+import engine.scene.transforms
+import engine.vegetation.growing
+import engine.vegetation.species
+import engine.vegetation.trees
+import std.container.map::HashMap
+import std.math
+import std.serializer
+import std.traits::{Copy, Clone}
+
+/** Trees of one kind that are grown for all that stand in a scene. */
+inline fin treeVariants: Int = 3
+
+/** A tree in the world: its foot, which one of its kind it is, and how large against that. */
+pack StandingTree derives (Copy, Clone) {
+    var x: Double
+    var y: Double
+    var z: Double
+    var kind: Int
+    var sort: Int
+    var size: Double
+    /** Which way it is turned, in radians, and what tells it from its neighbours, 0 to 1. */
+    var turn: Double
+    var seed: Double
+}
+
+/** The trees of one grove, or the one of a [Tree]. */
+pack PlantedGrove {
+    fin entity: Entity
+    /** What they were planted by: the settings, the land, what stands on it. */
+    var settings: Long = 0
+    var land: Long = 0
+    var mark: Long = 0
+    var ground: Long = 0
+    var trees: Array<StandingTree> = []
+    /** A ball round all of them. */
+    var middle: Vec3 = ::zero
+    var reach: Double = 0.0
+    var seen: Bool = true
+}
+
+/** All trees of the scene. */
+@Resource
+pack Plantation {
+    var groves: Array<PlantedGrove> = []
+    /** Counts the changes. */
+    var revision: Int = 0
+    /** The [Plantation.revision] that is in the world's solids. */
+    var solid: Int = -1
+}
+
+/** Kinds of trees with how often each comes. */
+func treesOfWood(wood: WoodKind): Array<(TreeKind, Double)> = when wood {
+    .Mixed then [(.Oak, 1.0), (.Beech, 1.0), (.Maple, 1.0), (.Birch, 0.8), (.Ash, 0.9), (.Pine, 0.35), (.Spruce, 0.3)]
+    .Oaks then [(.Oak, 3.0), (.Ash, 0.5), (.Maple, 0.4)]
+    .Beeches then [(.Beech, 3.0), (.Maple, 0.5), (.Spruce, 0.2)]
+    .Birches then [(.Birch, 3.0), (.Pine, 0.5), (.Ash, 0.2)]
+    .Riverside then [(.Willow, 1.0), (.Poplar, 1.0), (.Birch, 0.6), (.Ash, 0.6)]
+    .Conifers then [(.Spruce, 2.0), (.Pine, 1.4), (.Birch, 0.25)]
+    .Park then [(.Maple, 1.2), (.Oak, 0.7), (.Beech, 0.7), (.Birch, 0.7), (.Poplar, 0.3), (.Willow, 0.2)]
+    .Thicket then [(.Hazel, 2.0), (.Birch, 0.25), (.Sapling, 0.8)]
+}
+
+/** The same for what grows below them. */
+func undergrowthOf(wood: WoodKind): Array<(TreeKind, Double)> =
+    if wood == .Conifers then [(.Shrub, 0.6), (.Sapling, 0.4)]
+    else [(.Shrub, 1.0), (.Hazel, 0.55), (.Sapling, 0.7)]
+
+func pickedFrom(kinds: Array<(TreeKind, Double)>&, chance: Double): TreeKind {
+    var sum: Double = 0.0
+    for one in kinds then sum += one.1
+    var left = chance * sum
+    for one in kinds {
+        left -= one.1
+        if left <= 0.0 then return one.0
+    }
+    return kinds[kinds.size - 1].0
+}
+
+/** Trees that keep apart, filed by the square of the ground they stand in. */
+pack Spacing {
+    var cells: Array<Int> = .[4096]
+    var next: Array<Int> = []
+    var x: Array<Double> = []
+    var z: Array<Double> = []
+    var room: Array<Double> = []
+}
+
+/** The side of such a square, in metres; no two trees keep farther apart. */
+inline fin spacingCell: Double = 12.0
+
+impl Spacing {
+    func &.cellOf(x: Double, z: Double): Int =
+        (((floor(x / spacingCell) as Int) & 63) << 6) | ((floor(z / spacingCell) as Int) & 63)
+
+    /** Whether something with so much [room] round it can stand at a place, and takes it. */
+    func !.claim(x: Double, z: Double, room: Double): Bool {
+        for i: Int in -1..1 then for k: Int in -1..1 {
+            var at = self.cells[self.cellOf(x + (i as Double) * spacingCell, z + (k as Double) * spacingCell)] - 1
+            while at >= 0 {
+                if hypot(self.x[at] - x, self.z[at] - z) < min((self.room[at] + room) * 0.5, spacingCell) then return false
+                at = self.next[at]
+            }
+        }
+        fin cell = self.cellOf(x, z)
+        self.next.add(self.cells[cell] - 1)
+        self.cells[cell] = self.next.size
+        self.x.add(x)
+        self.z.add(z)
+        self.room.add(room)
+        return true
+    }
+}
+
+/** A place in a grove where a tree may stand, before the land was asked. */
+pack Seedling derives (Copy, Clone) {
+    var x: Double
+    var z: Double
+    var kind: Int
+    var sort: Int
+    var size: Double
+    var turn: Double
+    var seed: Double
+}
+
+/** The trees [grove] wants round the origin; whether they can stand there the land has to say. */
+func seedlingsOf(grove: TreeGrove&): Array<Seedling> {
+    var wanted: Array<Seedling> = []
+    var spacing: Spacing = .()
+    var chance = plantChance(grove.seed as Long, 17)
+    fin radius = clamp(grove.radius, 1.0, 2000.0)
+    fin trees = clamp(grove.trees, 0, 20000)
+    fin low = clamp((trees as Double) * clamp(grove.undergrowth, 0.0, 8.0), 0.0, 60000.0) as Int
+    // First the trees, then what finds room between them.
+    for layer: Int in 0..<2 {
+        fin kinds = if layer == 0 then treesOfWood(grove.wood) else undergrowthOf(grove.wood)
+        fin most = if layer == 0 then trees else low
+        var planted = 0
+        for i: Int in 0..<(most * 7) {
+            if planted >= most then break
+            fin around = chance.next() * 2.0 * PI
+            fin away = sqrt(chance.next())
+            fin kind = pickedFrom(kinds, chance.next())
+            fin form = treeForm(kind)
+            // Old and young ones, more of them grown than not.
+            fin age = chance.next()
+            fin size = clamp(grove.height, 0.05, 5.0) * (0.62 + 0.62 * sqrt(age))
+            fin turn = chance.next() * 2.0 * PI
+            fin seed = chance.next()
+            fin sort = min((chance.next() * (treeVariants as Double)) as Int, treeVariants - 1)
+            // The edge of a wood is not a circle.
+            fin edge = 0.86 + 0.09 * sin(around * 3.0 + (grove.seed as Double)) + 0.05 * sin(around * 7.0)
+            fin x = cos(around) * away * radius * edge
+            fin z = sin(around) * away * radius * edge
+            // Crowns touch, and go into each other a little.
+            fin wide = max(form.reach + sin(form.splay) * 0.4, 0.05) * form.height * size
+            if !spacing.claim(x, z, wide * (if layer == 0 then 1.25 else 0.8)) then continue
+            planted++
+            wanted.add(.(x, z, kind.value, sort, size, turn, seed))
+        }
+    }
+    return take wanted
+}
+
+/** A land as [plantGroves] finds it, and the matrix from its plan to the world. */
+func landAround(world: World!, x: Double, z: Double): Entity {
+    let lands = ensureStorage<Land>(world)
+    for i in 0..<storageLength<Land>(lands) {
+        fin entity = storageEntityAt<Land>(lands, i)
+        if !lands.values[i].exists || !visibleInWorld(world, entity) then continue
+        fin at = foliageTransform(mat4Inverse(landPlan(lands.values[i], worldMatrix(world, entity))), x, 0.0, z)
+        if absValue(at.x) <= 0.5 && absValue(at.z) <= 0.5 then return entity
+    }
+    return ::invalid
+}
+
+/** The part of a land's plan within [reach] of a place in it. */
+func planAround(at: Vec3&, reach: Double, plan: Mat4&): FoliageBounds {
+    fin wide = reach / max(foliageWidth(plan), 0.001)
+    fin deep = reach / max(foliageLength(plan), 0.001)
+    return .(clamp(at.x - wide, -0.5, 0.5), clamp(at.z - deep, -0.5, 0.5), clamp(at.x + wide, -0.5, 0.5),
+        clamp(at.z + deep, -0.5, 0.5))
+}
+
+/** What of a [TreeGrove] and its place decides about its trees. */
+func grovePrint(grove: TreeGrove&, x: Double, z: Double): Long {
+    var print: Fingerprint = .()
+    print.addInt(grove.wood.value)
+    print.addInt(grove.seed)
+    print.addInt(grove.trees)
+    for value in [grove.radius, grove.height, grove.undergrowth, grove.maxSlope, grove.roadMargin, x, z]
+        then print.addReal(value)
+    return print.value
+}
+
+impl PlantedGrove {
+    /** Puts [middle] and [reach] round the trees. */
+    func !.measure() {
+        self.middle = ::zero
+        self.reach = 0.0
+        if self.trees.size == 0 then return
+        for tree in self.trees then self.middle = self.middle + Vec3(tree.x, tree.y, tree.z)
+        self.middle = self.middle / (self.trees.size as Double)
+        for tree in self.trees {
+            fin form = treeForm(treeKindAt(tree.kind))
+            fin away = self.middle.distanceTo(.(tree.x, tree.y, tree.z))
+            self.reach = max(self.reach, away + form.height * tree.size * 1.4)
+        }
+    }
+
+    /**
+     * Plants [grove] round ([x], [z]) on [land] of the entity [on]; false where that is as it was, or not there yet.
+     */
+    func !.plant(world: World!, grove: TreeGrove&, x: Double, z: Double, on: Entity): Bool {
+        let lands = ensureStorage<Land>(world)
+        fin land = lands.values[storageIndexOf<Land>(lands, on)].&
+        fin plan = landPlan(land, worldMatrix(world, on))
+        fin inverse = mat4Inverse(plan)
+        fin area = planAround(foliageTransform(inverse, x, 0.0, z), grove.radius, plan)
+        fin form = land.foliageForm(area)
+        if form < 0 then return false
+        fin settings = grovePrint(grove, x, z)
+        fin mark = mixedWith(land.foliageMark(area, form), land.foliageSource())
+        fin layout = groundLayout(world)
+        if self.settings == settings && self.mark == mark && self.ground == layout then return false
+        self.mark = mark
+        self.ground = layout
+        fin edge = grove.radius + max(grove.roadMargin, widestCrown)
+        fin under = mixedWith(mixedWith(land.foliagePrint(area, form), land.foliageSource()),
+            groundPrint(groundOf(world), .(x - edge, z - edge, x + edge, z + edge)))
+        if self.settings == settings && self.land == under then return false
+        self.settings = settings
+        self.land = under
+        fin ground = groundOf(world)
+        fin steepest = grove.maxSlope * grove.maxSlope
+        var trees: Array<StandingTree> = []
+        for one in seedlingsOf(grove) {
+            fin at = foliageTransform(inverse, x + one.x, 0.0, z + one.z)
+            if absValue(at.x) > 0.5 || absValue(at.z) > 0.5 then continue
+            fin place = land.foliagePlace(form, at.x, at.z)
+            if !place.found then continue
+            fin riseX = place.riseX * plan.m11 / foliageWidth(plan)
+            fin riseZ = place.riseZ * plan.m11 / foliageLength(plan)
+            if riseX * riseX + riseZ * riseZ > steepest then continue
+            fin foot = foliageTransform(plan, at.x, place.height, at.z)
+            // Green strips of a street are for trees that somebody planted there.
+            fin stands = plantRoom(ground, foot.x, foot.y, foot.z, roomFor(one.kind, one.size, grove.roadMargin))
+            if !stands.grows || stands.raised then continue
+            trees.add(.(foot.x, foot.y, foot.z, one.kind, one.sort, one.size, one.turn, one.seed))
+        }
+        self.trees = take trees
+        self.measure()
+        return true
+    }
+}
+
+func mixedWith(a: Long, b: Long): Long = a * 1000003 + b
+
+/** No crown reaches farther than this, in metres, but for giants. */
+inline fin widestCrown: Double = 12.0
+/** Limbs lower than this would be in the way of a lorry. */
+inline fin lorryHigh: Double = 4.0
+
+/** How far a deck goes down from its surface, at most. */
+inline fin deckDeep: Double = 1.2
+
+/** The room a tree of [kind] needs that keeps [margin] metres from roads: none of it is low over one, or in a deck. */
+func roomFor(kind: Int, size: Double, margin: Double): PlantRoom {
+    fin form = treeForm(treeKindAt(kind))
+    return .(max(margin, reachBelow(form, size, lorryHigh)), form.height * size * 1.05 + deckDeep, crownReach(form, size) + 0.3)
+}
+
+/** A number that is another one whenever a land of [world], or what stands on one, may be another. */
+func landsMark(world: World!): Long {
+    let lands = ensureStorage<Land>(world)
+    var mark = groundLayout(world)
+    for i in 0..<storageLength<Land>(lands) {
+        fin land = lands.values[i].&
+        mark = mixedWith(mixedWith(mark, land.foliageRevision()), land.foliageSource())
+    }
+    return mark
+}
+
+/** Puts [tree] on the land below or above it, or on the green strip of a street there; false where it has no room. */
+func grounded(world: World!, tree: StandingTree!): Bool {
+    fin on = landAround(world, tree.x, tree.z)
+    if on == ::invalid then return true
+    let lands = ensureStorage<Land>(world)
+    fin land = lands.values[storageIndexOf<Land>(lands, on)].&
+    fin plan = landPlan(land, worldMatrix(world, on))
+    fin place = foliageTransform(mat4Inverse(plan), tree.x, 0.0, tree.z)
+    fin form = land.foliageForm(planAround(place, 1.0, plan))
+    if form < 0 then return false
+    fin found = land.foliagePlace(form, place.x, place.z)
+    if !found.found then return true
+    fin foot = foliageTransform(plan, place.x, found.height, place.z)
+    fin look = treeForm(treeKindAt(tree.kind))
+    // Whoever planted it chose how near the road it is; it only has to stand beside it, and not in it.
+    var room = roomFor(tree.kind, tree.size, 0.0)
+    room.margin = look.height * look.girth * tree.size + 0.1
+    fin stands = plantRoom(groundOf(world), foot.x, foot.y, foot.z, room)
+    tree.y = if stands.raised then stands.height else foot.y
+    return stands.grows
+}
+
+/** The tree a [Tree] is, at [at]. */
+func treeAt(tree: Tree&, at: Vec3&): StandingTree {
+    var chance = plantChance(tree.seed as Long, 5)
+    fin size = if tree.height <= 0.0 then chance.between(0.88, 1.12) else tree.height / treeForm(tree.kind).height
+    return .(at.x, at.y, at.z, tree.kind.value, min((chance.next() * (treeVariants as Double)) as Int, treeVariants - 1),
+        size, chance.next() * 2.0 * PI, chance.next())
+}
+
+/** Plants what is new in the scene, plants again what is another now, and takes away what is gone. */
+@System(phase: .PostUpdate, inSet: "PlantTrees", editor: true)
+func plantTrees(world: World!) {
+    let groves = ensureStorage<TreeGrove>(world)
+    let single = ensureStorage<Tree>(world)
+    if storageLength<TreeGrove>(groves) + storageLength<Tree>(single) == 0 && !hasResource<Plantation>(world) then return
+    var all: Plantation = if hasResource<Plantation>(world) then takeResource<Plantation>(world) else .()
+    var changed = false
+    var known: HashMap<Long, Int> = .()
+    for i in 0..<all.groves.size {
+        all.groves[i].seen = false
+        known.put(all.groves[i].entity.id as Long, i)
+    }
+    for i in 0..<storageLength<TreeGrove>(groves) {
+        fin entity = storageEntityAt<TreeGrove>(groves, i)
+        if !groves.values[i].enabled || !world.isAlive(entity) || !visibleInWorld(world, entity) then continue
+        fin at = worldPosition(world, entity)
+        fin on = landAround(world, at.x, at.z)
+        if on == ::invalid then continue
+        fin place = placeOfGrove(all, known, entity)
+        all.groves[place].seen = true
+        if all.groves[place].plant(world, groves.values[i], at.x, at.z, on) then changed = true
+    }
+    fin mark = landsMark(world)
+    for i in 0..<storageLength<Tree>(single) {
+        fin entity = storageEntityAt<Tree>(single, i)
+        if !single.values[i].enabled || !world.isAlive(entity) || !visibleInWorld(world, entity) then continue
+        fin at = worldPosition(world, entity)
+        fin tree = single.values[i].&
+        var print: Fingerprint = .()
+        print.addInt(tree.kind.value)
+        print.addInt(tree.seed)
+        for value in [tree.height, at.x, at.y, at.z] then print.addReal(value)
+        print.addBool(tree.onGround)
+        fin place = placeOfGrove(all, known, entity)
+        let grove: PlantedGrove! = all.groves[place]
+        grove.seen = true
+        if grove.settings == print.value && (!tree.onGround || grove.mark == mark) then continue
+        var standing = treeAt(tree, at)
+        fin grows = !tree.onGround || grounded(world, standing)
+        fin same = grove.settings == print.value && (grove.trees.size == 1) == grows &&
+            (!grows || grove.trees[0].y == standing.y)
+        grove.settings = print.value
+        grove.mark = mark
+        if same then continue
+        grove.trees = if grows then [standing] else []
+        grove.measure()
+        changed = true
+    }
+    var i = 0
+    while i < all.groves.size {
+        if all.groves[i].seen then i++ else {
+            all.groves.removeAt(i)
+            changed = true
+        }
+    }
+    if changed then all.revision++
+    insertResource(world, take all)
+}
+
+/** The place in [all] of what [entity] plants; one that is new comes last. */
+func placeOfGrove(all: Plantation!, known: HashMap<Long, Int>!, entity: Entity): Int {
+    fin at = known.getOrDefault(entity.id as Long, -1)
+    if at >= 0 && all.groves[at].entity == entity then return at
+    all.groves.add(PlantedGrove(entity))
+    return all.groves.size - 1
+}
+
+/** The trunk of [tree] as a body, as high as a car or a person can reach. */
+func trunkOf(tree: StandingTree&, entity: Entity): Solid {
+    fin form = treeForm(treeKindAt(tree.kind))
+    // A square as large as the round trunk is.
+    fin half = form.height * form.girth * tree.size * 0.886
+    fin high = min(form.height * tree.size * 0.5, 4.0)
+    fin toX = cos(tree.turn)
+    fin toZ = sin(tree.turn)
+    return Solid(entity, false, .(tree.x, tree.y + high - 0.3, tree.z), .(toX, 0.0, toZ), .(0.0, 1.0, 0.0),
+        .(-toZ, 0.0, toX), .(half, high, half))
+}
+
+/** Puts the trunks among what bodies run into. */
+@System(phase: .FixedUpdate, inSet: "RootTrees")
+func rootTrees(world: World!) {
+    if !hasResource<Plantation>(world) then return
+    let all = editResource<Plantation>(world)
+    if all.solid == all.revision then return
+    all.solid = all.revision
+    var trunks: Array<Solid> = []
+    for grove in all.groves then for tree in grove.trees
+        then if treeForm(treeKindAt(tree.kind)).solid then trunks.add(trunkOf(tree, grove.entity))
+    keepRooted(world, "trees", take trunks)
+}
+
+test "a grove is the same every time, fills its room, and its trees keep apart" {
+    fin grove: TreeGrove = .(radius: 60.0, trees: 120, undergrowth: 0.5)
+    fin trees = seedlingsOf(grove)
+    fin again = seedlingsOf(grove)
+    assert trees.size == again.size && trees.size > 100 panic "${trees.size} of 180, and then ${again.size}"
+    var kinds: Array<Int> = .[treeKinds]
+    for i in 0..<trees.size {
+        fin tree = trees[i].&
+        assert tree.x == again[i].x && tree.z == again[i].z && tree.kind == again[i].kind panic "Tree ${i} is another"
+        assert hypot(tree.x, tree.z) <= 60.5 panic "Tree ${i} is ${hypot(tree.x, tree.z)} m out"
+        kinds[tree.kind] += 1
+        for k in 0..<i {
+            fin apart = hypot(tree.x - trees[k].x, tree.z - trees[k].z)
+            assert apart > 0.5 panic "Trees ${i} and ${k} are ${apart} m apart"
+        }
+    }
+    var different = 0
+    for count in kinds then if count > 0 then different++
+    assert different >= 8 panic "${different} kinds in a mixed wood"
+}

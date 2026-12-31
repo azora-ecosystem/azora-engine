@@ -1,0 +1,365 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * Streets on a real sculpted land that is shaped under them, again and again: that all of it is as if made in one go,
+ * that no land lies on them and none is missing beside them, that walls hold what they stand for, that cars get along,
+ * and that the land is what somebody sculpted once the streets are gone.
+ */
+
+import std.io
+import std.math
+import std.string
+import engine.core
+import engine.driving
+import engine.ecs
+import engine.gameplay.ground::Ground
+import engine.landscape
+import engine.landscape.block
+import engine.landscape.collision
+import engine.landscape.drafts
+import engine.math
+import engine.math.vec
+import engine.physics.core::Gravity
+import engine.physics.d3
+import engine.roads
+import engine.roads.curve
+import engine.roads.heightchecks
+import engine.roads.lanebuild
+import engine.roads.lanes
+import engine.roads.nettable
+import engine.roads.network
+import engine.roads.networklanes
+import engine.roads.sidewalls
+import engine.roads.tiles
+import engine.roads.types
+import engine.scene
+import engine.scene.ground::{*, without Ground}
+import engine.scene.standing
+import engine.scene.transforms
+import engine.vehicles
+import shaped
+
+/** What a look at all the streets came to. */
+pack Look {
+    var places: Int = 0
+    var missing: Int = 0
+    var buried: Int = 0
+    /** Places beside a street, those of them where one looks under it, and those where land is on its edge. */
+    var beside: Int = 0
+    var gaps: Int = 0
+    var over: Int = 0
+    /** Walls, and those of them whose land is under their foot or above their top. */
+    var walls: Int = 0
+    var bare: Int = 0
+    var high: Int = 0
+    /** Where the first of what is wrong is. */
+    var told: String = ""
+}
+
+impl Look {
+    prop &.wrong: Int = self.missing + self.buried + self.gaps + self.over + self.bare + self.high
+
+    func !.tell(what: String, x: Double, z: Double, off: Double) {
+        if self.told.length < 600 then self.told += " ${what} at ${formatDecimal(x, 1)}, ${formatDecimal(z, 1)} by " +
+            "${formatDecimal(off, 2)} m;"
+    }
+}
+
+/** Looks at the pavement of every street, at the land beside it, and at both sides of every wall. */
+func look(world: World!): Look {
+    var surfaces = loadLandscapeColliders(world, landRoot)
+    var land: Array<CollisionSurface> = []
+    var paved: Array<CollisionSurface> = []
+    while surfaces.size > 0 {
+        var one = surfaces.removeAt(surfaces.size - 1)
+        if one.pavement then paved.add(take one) else land.add(take one)
+    }
+    assert paved.size == 1 && land.size == 1 panic "${paved.size} pavements on ${land.size} lands"
+    var seen: Look = .()
+    fin net = borrowResource<RoadNet>(world)
+    let types = roadTypes(world)
+    for i: Int in 0..<net.segments.size {
+        fin segment = net.segments[i].&
+        if segment.holders.size == 0 || !segment.solved then continue
+        fin type = types.known[segment.typeRow].type.&
+        var along = segment.first.cut + 0.5
+        while along < segment.length - segment.last.cut - 0.5 {
+            fin part = segment.curve.partAt(segment.measure, along)
+            fin middle = segment.curve.pointAt(part)
+            fin way = segment.curve.wayAt(part)
+            var edges = [segment.heights.heightAt(along), segment.heights.heightAt(along)]
+            // The edges first: what is beside them is measured by them.
+            for side: Int in [-3, 3, -4, -2, -1, 0, 1, 2, 4] {
+                fin edge = net.edgeAt(type, i, along, side < 0)
+                fin aside = if absValue(side as Double) > 3.5 then (edge + 0.3) * (if side < 0 then -1.0 else 1.0)
+                    else (side as Double) / 3.0 * (edge - 0.05)
+                fin x = middle.x - way.z * aside
+                fin z = middle.z + way.x * aside
+                fin on = roadSurfaceAt(paved[0].roads, x, z)
+                fin beside = side == -4 || side == 4
+                if on.found && (side == -3 || side == 3) then edges[if side < 0 then 0 else 1] = on.height
+                fin height = if on.found then on.height else edges[if side < 0 then 0 else 1]
+                fin under = castLandscape(land, .(x, height + 4.0, z), .(0.0, -1.0, 0.0), 30.0)
+                fin off = if under.hit then under.py - height else -26.0
+                if !beside {
+                    seen.places++
+                    if !on.found {
+                        seen.missing++
+                        seen.tell("no pavement of ${segment.key}", x, z, 0.0)
+                    } else if off > -0.005 && off < 3.9 {
+                        seen.buried++
+                        seen.tell("land on ${segment.key}", x, z, off)
+                    }
+                    continue
+                }
+                // What stands beside it hides what is there, and under a bridge there is air.
+                if on.found || segment.heights.holdAt(along) != .Ground then continue
+                if wallsNear(paved[0].roads, x, z, 0.4) then continue
+                seen.beside++
+                if off < -0.6 {
+                    seen.gaps++
+                    seen.tell("a gap beside ${segment.key}", x, z, off)
+                }
+                if off > 0.3 && off < 3.9 {
+                    seen.over++
+                    seen.tell("land beside ${segment.key}", x, z, off)
+                }
+            }
+            along += 3.0
+        }
+    }
+    for sheet in groundSheets(groundOf(world)) then for wall in sheet.get.walls then lookAt(seen, land, paved, wall)
+    releaseLandscapeColliders(land)
+    releaseLandscapeColliders(paved)
+    return take seen
+}
+
+/** Whether a wall is within [far] metres of a place. */
+func wallsNear(roads: PavedGround&, x: Double, z: Double, far: Double): Bool {
+    for sheet in roads.sheets then for wall in sheet.get.walls {
+        fin long = max(wall.length, 0.001)
+        fin along = clamp(((x - wall.x0) * (wall.x1 - wall.x0) + (z - wall.z0) * (wall.z1 - wall.z0)) / long, 0.0, long)
+        fin dx = wall.x0 + (wall.x1 - wall.x0) * along / long - x
+        fin dz = wall.z0 + (wall.z1 - wall.z0) * along / long - z
+        if dx * dx + dz * dz < far * far then return true
+    }
+    return false
+}
+
+/** Looks at both sides of the middle of [wall]. */
+func lookAt(seen: Look!, land: Array<CollisionSurface>&, paved: Array<CollisionSurface>&, wall: StandingWall&) {
+    fin long = wall.length
+    if long < 0.3 then return
+    seen.walls++
+    fin top = (wall.top0 + wall.top1) * 0.5
+    for side: Int in 0..1 {
+        fin aside = (if side == 0 then -1.0 else 1.0) * (wall.half + 0.1)
+        fin x = (wall.x0 + wall.x1) * 0.5 - (wall.z1 - wall.z0) / long * aside
+        fin z = (wall.z0 + wall.z1) * 0.5 + (wall.x1 - wall.x0) / long * aside
+        // Between it and a road there is a ledge, and what is under that nobody sees.
+        fin more = (wall.half + 0.4) / (wall.half + 0.1)
+        fin outX = (wall.x0 + wall.x1) * 0.5 - (wall.z1 - wall.z0) / long * aside * more
+        fin outZ = (wall.z0 + wall.z1) * 0.5 + (wall.x1 - wall.x0) / long * aside * more
+        if roadSurfaceAt(paved[0].roads, outX, outZ).found then continue
+        fin under = castLandscape(land, .(x, top + 4.0, z), .(0.0, -1.0, 0.0), 40.0)
+        if !under.hit then continue
+        if under.py < wall.foot {
+            seen.bare++
+            seen.tell("no land at the foot of a wall", x, z, under.py - wall.foot)
+        }
+        if under.py > top + 0.05 && under.py < top + 3.9 {
+            seen.high++
+            seen.tell("land over a wall", x, z, under.py - top)
+        }
+    }
+}
+
+func demand(seen: Look&, now: String) {
+    assert seen.wrong == 0 panic "${now}: of ${seen.places} places ${seen.missing} have no pavement, ${seen.buried} " +
+        "are under land; of ${seen.beside} beside them ${seen.gaps} are open and ${seen.over} too high; of " +
+        "${seen.walls} walls ${seen.bare} stand free and ${seen.high} are too low:${seen.told}"
+}
+
+/** Shapes the land again and again, and compares all of it with one that was made in one go. */
+func theBrush() {
+    var world = hills()
+    var dice: Dice = .()
+    town(world, dice)
+    settleRoads(world)
+    lay(world)
+    demand(look(world), "before anybody shapes it")
+    var at = 1
+    fin rounds = 24
+    var walls = 0
+    var places = 0
+    for i: Int in 0..<rounds {
+        var memory = stroke(world, dice, at)
+        at += 5
+        if i % 5 == 3 {
+            // It is taken back.
+            let land = ensureStorage<Land>(world)
+            memory.swap(land.values[0], groundOf(world))
+            lay(world, at)
+            at++
+        }
+        if i % 6 != 5 then continue
+        settleRoads(world)
+        lay(world)
+        allLand(world)
+        for solved: Int in 0..1 {
+            var other = again(world, solved == 1)
+            fin how = if solved == 1 then "as it was solved" else "solved again"
+            assert laid(world) == laid(other) panic "after ${i + 1} strokes the streets are others, ${how}"
+            assert cut(world) == cut(other) panic "after ${i + 1} strokes the land is another, ${how}"
+        }
+        fin seen = look(world)
+        demand(seen, "after ${i + 1} strokes")
+        walls = max(walls, seen.walls)
+        places += seen.places + seen.beside
+    }
+    for check in roadHeightChecks(world) then assert check.reason != "" panic "something is wrong and nobody says what"
+    println("${rounds} strokes of a brush: all of it as if made in one go, ${places > 10000} looked at, " +
+        "walls ${walls > 40}")
+    assert walls > 40 && places > 10000 panic "${walls} walls, ${places} places"
+    theCopies(world)
+    theWalls(world)
+    theCars(world, systemPlan())
+    theEnd(world)
+}
+
+/** A copy of a copy, ten times over, is the same to the last digit. */
+func theCopies(world: World!) {
+    fin first = laid(world)
+    var copy = again(world, false)
+    for i: Int in 1..<10 {
+        var next = again(copy, i % 2 == 0)
+        assert laid(next) == first panic "copy ${i + 1} is another"
+        copy = take next
+    }
+    println("a copy of a copy, ten times: the same streets")
+}
+
+/** Once the streets are gone the land is as it was sculpted. */
+func theEnd(world: World!) {
+    var bare = hills()
+    keepDraft(bare, landOf(world).draft())
+    fin wanted = cut(bare)
+    assert cut(world) != wanted panic "the streets changed nothing of the land"
+    let streets = ensureStorage<RoadSegment>(world)
+    while storageLength<RoadSegment>(streets) > 0 then world.despawn(storageEntityAt<RoadSegment>(streets, 0))
+    settleRoads(world)
+    lay(world)
+    assert cut(world) == wanted panic "without its streets the land is not what was sculpted"
+    println("without streets: the land as it was sculpted")
+}
+
+/** Cars that are driven across the road and straight at a wall stay on their side of it. */
+func theWalls(world: World!) {
+    var tried = 0
+    var nearest: Double = 1000.0
+    var surfaces = loadLandscapeColliders(world, landRoot)
+    fin road = for i: Int in 0..<surfaces.size { if surfaces[i].pavement then break i } else -1
+    var walls: Array<StandingWall> = []
+    for sheet in groundSheets(groundOf(world)) then for wall in sheet.get.walls then walls.add(wall)
+    for i: Int in 0..<walls.size {
+        if tried == 6 then break
+        fin wall = walls[i]
+        if i % 5 != 0 || wall.length < 1.0 then continue
+        for side: Int in 0..1 {
+            fin way: Double = if side == 0 then 1.0 else -1.0
+            fin outX = -(wall.z1 - wall.z0) / wall.length * way
+            fin outZ = (wall.x1 - wall.x0) / wall.length * way
+            fin x = (wall.x0 + wall.x1) * 0.5
+            fin z = (wall.z0 + wall.z1) * 0.5
+            // There has to be a road to come from, and too much of a wall to be driven over.
+            fin near = roadSurfaceAt(surfaces[road].roads, x + outX * 1.5, z + outZ * 1.5)
+            fin far = roadSurfaceAt(surfaces[road].roads, x + outX * 8.0, z + outZ * 8.0)
+            if !near.found || !far.found || (wall.top0 + wall.top1) * 0.5 < near.height + 0.8 then continue
+            fin start = world.spawn()
+            storageInsert<PlayerStart>(ensureStorage<PlayerStart>(world), start, .())
+            storageInsert<Transform>(ensureStorage<Transform>(world), start, .(
+                translation: .(x + outX * 8.0, far.height + 0.8, z + outZ * 8.0),
+                rotation: .(0.0, atan2(outX, outZ) * 57.29577951308232, 0.0)))
+            storageInsert<VehicleSetup>(ensureStorage<VehicleSetup>(world), start, .(sport: true))
+            fin car = spawnVehicle(world, start, surfaces)
+            for step: Int in 0..<480 {
+                simulateVehicle(world, car, surfaces, .(if step < 60 then 0.0 else 1.0, 0.0), gravity3d(), 1.0 / 120.0)
+                fin at = storageGet<Transform3D>(ensureStorage<Transform3D>(world), car).position.clone()
+                fin away = (at.x - x) * outX + (at.z - z) * outZ
+                nearest = min(nearest, away)
+                assert away > 0.3 panic "a car went through the wall at ${x}, ${z}"
+            }
+            world.despawn(car)
+            world.despawn(start)
+            tried++
+        }
+    }
+    releaseLandscapeColliders(surfaces)
+    println("${tried} cars driven at a wall: they got there ${nearest < 4.0}, and no farther")
+    assert tried == 6 && nearest < 4.0 panic "${tried} cars, ${nearest} m from the wall"
+}
+
+/** Cars drive along every kind of street of it. */
+func theCars(world: World!, plan: SystemPlan&) {
+    world.setFixedTimestep(1.0 / 60.0)
+    fin down = world.spawn()
+    world.insert(down, Gravity())
+    insertResource(world, Ground(root: landRoot))
+    fin lanes = buildLaneGraph(world)
+    var cars: Array<Entity> = []
+    var i = 0
+    while cars.size < 8 {
+        i += 13
+        fin lane = lanes.lanes[i % lanes.lanes.size].&
+        if lane.kind != .Road || lane.line.length < 40.0 then continue
+        fin at = lane.line.pointAt(12.0)
+        fin way = lane.line.directionAt(12.0)
+        fin car = world.spawn()
+        world.insert(car, Transform(.(at.x, at.y + 0.8, at.z), .(0.0, atan2(-way.x, -way.z) * 57.29577951308232, 0.0)))
+        world.insert(car, VehicleSetup(sport: true))
+        world.insert(car, DrivenVehicle())
+        world.insert(car, RouteFollower(cutsCorners: false))
+        world.insert(car, LaneFollower(seed: cars.size + 1))
+        world.insert(car, DriverSkill(pace: 0.4, reaction: 1.0, aggressiveness: 0.2))
+        world.insert(car, KeepDistance())
+        cars.add(car)
+    }
+    var widest: Double = 0.0
+    var driven: Double = 0.0
+    var airborne = 0
+    for step: Int in 0..<(40 * 60) {
+        world.progress(1.0 / 60.0)
+        runSystems(plan, world)
+        if step < 90 then continue
+        for one in cars {
+            fin follower = world.get<RouteFollower>(one).clone()
+            fin car = world.get<Vehicle>(one).clone()
+            if follower.along >= 0.0 then widest = max(widest, follower.distance)
+            driven += car.speed / 60.0
+            if car.grounded == 0 then airborne++
+        }
+    }
+    println("traffic on it: in lane ${widest < 1.5}, moving ${driven > 1000.0}, on the ground ${airborne < 60}")
+    assert widest < 1.5 && driven > 1000.0 && airborne < 60 panic
+        "${widest} m off its lane, ${driven} m driven, ${airborne} steps in the air"
+    for one in cars then world.despawn(one)
+}
+
+func main() {
+    makeLand()
+    theBrush()
+}

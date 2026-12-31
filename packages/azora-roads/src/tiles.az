@@ -110,7 +110,7 @@ impl RoadTiles {
             fin end = if segment.endNode < 0 then 0 else net.nodes[segment.endNode].revision
             if max(max(segment.revision, start), end) <= self.seen then continue
             fin there = segment.holders.size > 0 && segment.solved
-            self.change(i, true, if there then streetPieces(net, segment, types.known[segment.typeRow].type) else [])
+            self.change(i, true, if there then streetPieces(net, segment, types) else [])
         }
         for i in 0..<net.nodes.size {
             fin node = net.nodes[i].&
@@ -254,12 +254,14 @@ func buildRoads(world: World!, now: Bool = false) {
             for task in tiles.tasks then buildBeside(task.job)
         }
     }
+    let net = editResource<RoadNet>(world)
+    net.building = !tiles.settled
     insertResource(world, take tiles)
 }
 
 /** Solves and builds all streets of [world] now: for whoever cannot wait a frame or two. */
 func settleRoads(world: World!) {
-    planRoads(world, frameAfter(world))
+    planRoads(world, frameAfter(world), whole: true)
     buildRoads(world, now: true)
 }
 
@@ -270,7 +272,7 @@ func frameAfter(world: World&): Int =
 /** Before anything is laid on the land the streets are solved. */
 @BeforeGround
 func planBeforeGround(world: World!, ask: GroundAsk&) {
-    planRoads(world, ask.frame)
+    planRoads(world, ask.frame, patient: true, leaving: ask.patient)
 }
 
 /** What the world's streets ask of its land, and what is driven on. */
@@ -293,6 +295,7 @@ func layStreets(world: World!, ground: Ground!, ask: GroundAsk&) {
 /** Streets in a square of a streamed world: ready once their pavement is in the ground. */
 @CellPart
 func streetCell(world: World!, root: String, area: GroundArea&, stage: CellStage): Bool {
+    if stage == .Leaving && hasResource<RoadNet>(world) then editResource<RoadNet>(world).leaving.add(area.clone())
     if stage == .Leaving || stage == .Wanted then return true
     if storageLength<RoadSegment>(ensureStorage<RoadSegment>(world)) == 0 &&
         !hasResource<RoadNet>(world) then return true
@@ -303,7 +306,7 @@ func streetCell(world: World!, root: String, area: GroundArea&, stage: CellStage
     fin tiles = borrowResource<RoadTiles>(world)
     fin net = borrowResource<RoadNet>(world)
     // Who else waits for the ground hears of it first.
-    return tiles.settled && !net.waiting && tiles.seen == net.revision && groundLayout(world) == before
+    return tiles.settled && !net.waiting && !net.unwalled && tiles.seen == net.revision && groundLayout(world) == before
 }
 
 exposed test scope {
@@ -334,7 +337,7 @@ exposed test scope {
             fin entity = again.spawn()
             storageInsert<RoadSegment>(ensureStorage<RoadSegment>(again), entity, segments.values[i].clone())
             storageInsert<RoadElevation>(ensureStorage<RoadElevation>(again), entity, .(formOf(world, from)))
-            if solved then storageInsert<RoadProfile>(ensureStorage<RoadProfile>(again), entity, profileOf(world, from))
+            if solved then passSolved(world, from, again, entity)
         }
         for back: Int in 1..storageLength<RoadNode>(nodes) {
             fin i = storageLength<RoadNode>(nodes) - back

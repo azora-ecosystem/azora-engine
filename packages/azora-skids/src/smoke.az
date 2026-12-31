@@ -1,0 +1,138 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/** Smoke of tyres that slide over asphalt, and the dust of those that slide over land. */
+module engine.skids.smoke
+
+import std.math
+import std.serializer::SerialIgnore
+import std.traits::Clone
+import engine.core
+import engine.ecs
+import engine.math
+import engine.particles
+import engine.physics.d3::Velocity3D
+import engine.scene
+import engine.vehicles
+
+/** The tyres of this vehicle smoke where they slide. */
+@Experimental(since: "0.1")
+@Component
+@Inspectable(title: "Tire Smoke", icon: "sparkles", category: "Vehicles", order: 43)
+pack TireSmoke derives Clone {
+    /** How much of it there is; 0 is none. */
+    @Range(min: 0.0, max: 3.0, step: 0.05)
+    var amount: Double = 1.0
+    var color: Rgba = .(0.86, 0.87, 0.89, 1.0)
+    /** What it throws up where nothing is paved. */
+    var dust: Rgba = .(0.47, 0.40, 0.30, 1.0)
+    /** An emitter for each wheel. */
+    @SerialIgnore
+    var puffs: Array<Entity> = []
+}
+
+/** Who an emitter smokes for. */
+@Component
+pack SmokeOf derives Clone {
+    var vehicle: Entity
+    /** How long since it last made any, in seconds. */
+    var idle: Double = 0.0
+}
+
+/** How long a puff of smoke lasts at the most, in seconds, and how many a tyre makes in one. */
+inline fin smokeLasts: Double = 2.2
+inline fin puffsPerSecond: Double = 120.0
+
+/** The smoke of a wheel that scrapes so much, from 0 to 1, on ground of [color], carried along at ([x], [z]) m/s. */
+func smokeEmitter(scrape: Double, color: Rgba&, paved: Bool, x: Double, z: Double): ParticleEmitter = ParticleEmitter(
+    enabled: true, capacity: 280, rate: puffsPerSecond * min(scrape * 1.6, 1.0), lifeMin: 0.7, lifeMax: smokeLasts,
+    spawn: .Sphere, extent: .(0.16, 0.16, 0.16), velocity: .(x, if paved then 0.5 else 1.1, z), spread: 0.75,
+    gravity: if paved then -0.35 else 1.2, drag: 1.5, wind: 0.8, turbulence: 0.9, sizeStart: 0.45, sizeEnd: 3.6,
+    colorStart: .(color.r, color.g, color.b, (if paved then 0.27 else 0.24) * min(0.35 + scrape, 1.0)),
+    colorEnd: .(color.r, color.g, color.b, 0.0), lit: 1.0, softness: 0.7, nearFade: 1.6)
+
+/** Has the wheels of every vehicle with a [TireSmoke] smoke as much as they scrape. */
+@System(phase: .Update, inSet: "SmokeTires", runAfter: "PresentVehicles")
+func smokeTires(world: World!, cars: @query [TireSmoke&, Vehicle&], puffs: @query [SmokeOf&]) {
+    for puff in puffs.entities() {
+        if !world.isAlive(world.get<SmokeOf>(puff).vehicle) then world.despawn(puff)
+    }
+    for car in cars.entities() {
+        fin look = world.get<TireSmoke>(car).clone()
+        fin wheels = world.get<Vehicle>(car).wheels.clone()
+        fin moves = if world.has<Velocity3D>(car) then world.get<Velocity3D>(car).linear.clone() else Vec3(0.0, 0.0, 0.0)
+        for i in 0..<wheels.size {
+            fin wheel = wheels[i].&
+            fin scrape = if wheel.contact then wheel.scrape * look.amount else 0.0
+            // All of them at once, before any is needed: what draws them is made then, and not in the first bend.
+            for more in world.get<TireSmoke>(car).puffs.size..i {
+                fin made = world.spawn()
+                world.insert(made, Transform())
+                world.insert(made, SmokeOf(car))
+                world.insert(made, smokeEmitter(0.0, look.color, true, 0.0, 0.0))
+                world.edit<TireSmoke>(car).puffs.add(made)
+            }
+            fin puff = world.get<TireSmoke>(car).puffs[i]
+            if !world.isAlive(puff) then continue
+            if scrape > 0.02 {
+                // It is dragged along by the wheel for a moment, and stays behind.
+                fin color = if wheel.paved then look.color.clone() else look.dust.clone()
+                world.edit<Transform>(puff).translation = wheel.at.add(.(0.0, 0.12, 0.0))
+                world.insert(puff, smokeEmitter(scrape, color, wheel.paved, moves.x * 0.22, moves.z * 0.22))
+                world.edit<SmokeOf>(puff).idle = 0.0
+            } else if world.has<ParticleEmitter>(puff) && world.get<ParticleEmitter>(puff).enabled {
+                let made = world.edit<ParticleEmitter>(puff)
+                made.rate = 0.0
+                fin idle = world.get<SmokeOf>(puff).idle + world.deltaTime
+                world.edit<SmokeOf>(puff).idle = idle
+                // The last of it is gone.
+                if idle > smokeLasts then world.edit<ParticleEmitter>(puff).enabled = false
+            }
+        }
+    }
+}
+
+test scope {
+    func smokeStep(world: World!) {
+        smokeTires(world, QueryOf<TireSmoke&, Vehicle&>::provide(world), QueryOf<SmokeOf&>::provide(world))
+    }
+
+    func testWheel(scrape: Double): WheelState = .(contact: true, scrape: scrape, at: .(1.0, 2.0, 3.0), paved: true)
+}
+
+test "a wheel that scrapes smokes where it stands, one that holds does not, and nothing is left of a car that is gone" {
+    var world: World = .()
+    world.deltaTime = 0.5
+    fin car = world.spawn()
+    world.insert(car, TireSmoke())
+    world.insert(car, Vehicle(wheels: [testWheel(0.0), testWheel(0.0), testWheel(0.7), testWheel(0.3)]))
+    smokeStep(world)
+    fin puffs = world.get<TireSmoke>(car).puffs.clone()
+    assert puffs.size == 4 && world.get<ParticleEmitter>(puffs[0]).rate == 0.0 panic "${puffs.size}"
+    fin rear = world.get<ParticleEmitter>(puffs[2]).rate
+    assert rear > world.get<ParticleEmitter>(puffs[3]).rate && rear > 40.0 panic "${rear}"
+    assert world.get<Transform>(puffs[2]).translation.distanceTo(.(1.0, 2.12, 3.0)) < 0.001 panic "where it stands"
+    // What hangs in the air is still drawn when the wheel holds again, and then no more.
+    world.insert(car, Vehicle(wheels: [testWheel(0.0), testWheel(0.0), testWheel(0.0), testWheel(0.0)]))
+    smokeStep(world)
+    fin after = world.get<ParticleEmitter>(puffs[2]).clone()
+    assert after.enabled && after.rate == 0.0 panic "${after.rate}"
+    for i in 0..<6 then smokeStep(world)
+    assert !world.get<ParticleEmitter>(puffs[2]).enabled panic "still drawn"
+    world.despawn(car)
+    smokeStep(world)
+    assert !world.isAlive(puffs[2]) panic "left behind"
+}

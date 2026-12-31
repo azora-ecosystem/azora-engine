@@ -1,0 +1,283 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * Rubber on the road where tyres slid.
+ *
+ * A mark is cut out of the road's own triangles like its paint, piece by piece as the wheel goes on, so it lies on the
+ * road through every bend and over every joint. Only what is paved takes rubber. The pieces are in blocks of a fixed
+ * size: when there are too many blocks the oldest is taken for the next pieces.
+ */
+module engine.skids.marks
+
+import std.math
+import std.serializer
+import std.traits::Clone
+import engine.core
+import engine.decals.drawing
+import engine.decals.laid
+import engine.ecs
+import engine.io::peekFloat32
+import engine.math
+import engine.platform
+import engine.render.clip
+import engine.scene
+import engine.scene.ground
+import engine.vehicles
+
+/** The tyres of this vehicle leave rubber on the road where they slide. */
+@Experimental(since: "0.1")
+@Component
+@Inspectable(title: "Skid Marks", icon: "spline", category: "Vehicles", order: 44)
+pack SkidMarks derives Clone {
+    /** How dark they are; 0 is none. */
+    @Range(min: 0.0, max: 1.5, step: 0.05)
+    var strength: Double = 1.0
+    /** How wide, in metres. */
+    @Range(min: 0.05, max: 1.0, step: 0.01)
+    var width: Double = 0.24
+}
+
+/** Where the marks of a vehicle end by now, one for each wheel. */
+@Component
+pack SkidEnds derives Clone {
+    var ends: Array<SkidEnd> = []
+}
+
+/** Where the mark of one wheel ends by now, and how dark it is there; below 0 it is not laying. */
+pack SkidEnd derives Clone {
+    var x: Double = 0.0
+    var y: Double = 0.0
+    var z: Double = 0.0
+    var dark: Double = -1.0
+    /** How far along the picture it is, in metres. */
+    var along: Double = 0.0
+}
+
+/** The picture of a mark that has no ends: one follows on itself. */
+inline fin skidMaterial: String = "Textures/Decals/tyre-slide/surface.aztexture"
+/** How long that picture is on the road, in metres. */
+inline fin skidPicture: Double = 1.6
+/** A piece is laid when the wheel has gone so far, in metres; one that went much farther was put somewhere else. */
+inline fin skidPiece: Double = 0.3
+inline fin skidJump: Double = 6.0
+/** How many pieces a block has, how many blocks there are at the most, and from how far they are seen. */
+inline fin skidBlock: Int = 96
+inline fin skidBlocks: Int = 48
+inline fin skidSeen: Double = 160.0
+
+/** Pieces that are drawn together. */
+pack SkidBlock {
+    var mesh: MarkMesh = .()
+    var drawn: DrawnMarks = .()
+    var pieces: Int = 0
+    /** Whether something was laid since it was last put on the GPU. */
+    var changed: Bool = false
+    var x: Double = 0.0
+    var z: Double = 0.0
+}
+
+/** All the rubber of a world. */
+@Resource
+pack SkidsLaid {
+    var blocks: Array<SkidBlock> = []
+    /** The block that is being filled. */
+    var at: Int = 0
+}
+
+impl SkidsLaid {
+    /** The block the next piece goes into: the oldest one is emptied for it when all are full. */
+    func !.next(x: Double, z: Double): Int {
+        if self.blocks.size == 0 || self.blocks[self.at].pieces >= skidBlock {
+            if self.blocks.size < skidBlocks {
+                self.blocks.add(SkidBlock())
+                self.at = self.blocks.size - 1
+            } else {
+                self.at = (self.at + 1) % skidBlocks
+                self.blocks[self.at].mesh.clear()
+                self.blocks[self.at].pieces = 0
+            }
+            self.blocks[self.at].x = x
+            self.blocks[self.at].z = z
+        }
+        return self.at
+    }
+
+    /** How many pieces there are. */
+    prop &.pieces: Int {
+        var sum: Int = 0
+        for i in 0..<self.blocks.size then sum += self.blocks[i].pieces
+        return sum
+    }
+}
+
+/** Lays one piece from [end] to [to] on what is paved there, as dark as [dark]. */
+func laySkid(block: SkidBlock!, ground: Ground&, end: SkidEnd&, to: Vec3&, width: Double, dark: Double) {
+    fin line = markLine([Vec3(end.x, end.y, end.z), to.clone()])
+    fin long = line.length
+    if long < 0.01 then return
+    fin wide = width * 0.5
+    fin area: GroundArea = .(min(end.x, to.x) - wide, min(end.z, to.z) - wide, max(end.x, to.x) + wide, max(end.z, to.z) + wide)
+    fin from = end.along / skidPicture
+    fin look: MarkLook = .(skidMaterial, .(1.0, 1.0, 1.0, 1.0), dark, 0.35, 1.0, long / skidPicture, skidSeen,
+        0.0, 1.0 - (from - floor(from)) - long / skidPicture)
+    fin place: MarkPlace = .(long * 0.5, 0.0, long, width)
+    for layer in ground.layers {
+        for triangle in pavingNear(layer.paving, area) {
+            // A bridge above or a road below is not what the wheel stands on.
+            fin low = min(min(triangle.y0, triangle.y1), triangle.y2)
+            fin high = max(max(triangle.y0, triangle.y1), triangle.y2)
+            if low > max(end.y, to.y) + 0.4 || high < min(end.y, to.y) - 0.4 then continue
+            block.mesh.layAlong(triangle, line, look, place)
+        }
+    }
+    block.pieces++
+    block.changed = true
+}
+
+/** Goes on with the mark of every wheel that slides. */
+@System(phase: .Update, inSet: "LaySkidMarks", runAfter: "PresentVehicles")
+func laySkidMarks(world: World!, cars: @query [SkidMarks&, Vehicle&]) {
+    fin sliding = cars.entities()
+    if sliding.size == 0 || !hasResource<Ground>(world) then return
+    var laid: SkidsLaid = if hasResource<SkidsLaid>(world) then takeResource<SkidsLaid>(world) else .()
+    for car in sliding {
+        fin wheels = world.get<Vehicle>(car).wheels.clone()
+        fin strength = world.get<SkidMarks>(car).strength
+        fin width = world.get<SkidMarks>(car).width
+        if !world.has<SkidEnds>(car) then world.insert(car, SkidEnds())
+        for i in 0..<wheels.size {
+            fin wheel = wheels[i].&
+            fin dark = if wheel.contact && wheel.paved then min((0.12 + wheel.scrape) * strength, 0.95) else 0.0
+            if i >= world.get<SkidEnds>(car).ends.size then world.edit<SkidEnds>(car).ends.add(SkidEnd())
+            var end = world.get<SkidEnds>(car).ends[i].clone()
+            fin slides = dark > 0.0 && wheel.scrape > 0.03
+            if !slides && end.dark < 0.0 then continue
+            fin gone = hypot(wheel.at.x - end.x, wheel.at.z - end.z)
+            if end.dark >= 0.0 && gone < skidPiece && slides then continue
+            if end.dark >= 0.0 && gone >= 0.01 && gone < skidJump {
+                fin which = laid.next(wheel.at.x, wheel.at.z)
+                laySkid(laid.blocks[which], borrowResource<Ground>(world), end, wheel.at, width, end.dark)
+                end.along += gone
+            }
+            // It gets darker and lighter over a few pieces, and has no edge where it begins.
+            fin was = max(end.dark, 0.0)
+            end.dark = if slides then was + clamp(dark - was, -0.12, 0.12) else -1.0
+            end.x = wheel.at.x
+            end.y = wheel.at.y
+            end.z = wheel.at.z
+            world.edit<SkidEnds>(car).ends[i] = take end
+        }
+    }
+    insertResource(world, take laid)
+}
+
+/** Draws the rubber on the roads, below what else lies on them. */
+@System(phase: .RenderOpaque, order: -24)
+func drawSkidMarks(app: App!, world: World!) {
+    if !hasResource<SkidsLaid>(world) || app.gpu.mobilePerformance then return
+    var laid = takeResource<SkidsLaid>(world)
+    fin eye = viewEye(app)
+    for i in 0..<laid.blocks.size {
+        let block: SkidBlock! = laid.blocks[i]
+        if hypot(block.x - eye.x, block.z - eye.z) > skidSeen * 1.5 then continue
+        if block.changed && !app.gpu.casting {
+            block.drawn = uploadMarks(app.gpu.device, block.mesh)
+            block.changed = false
+        }
+        drawMarks(app, world, block.drawn)
+    }
+    insertResource(world, take laid)
+}
+
+test scope {
+    /** A flat road 10 m wide from z = 0 to z = [long], in pieces of 5 m, at [height]. */
+    func testRoad(world: World!, long: Double, height: Double = 0.0) {
+        var layer: GroundLayer = .(name: "test")
+        for i in 0..<round(long / 5.0) as Int {
+            fin z = (i as Double) * 5.0
+            layer.paving.triangles.add(.(-5.0, height, z, -5.0, height, z + 5.0, 5.0, height, z))
+            layer.paving.triangles.add(.(5.0, height, z, -5.0, height, z + 5.0, 5.0, height, z + 5.0))
+        }
+        indexPaving(layer.paving)
+        var ground: Ground = .()
+        ground.layers.add(take layer)
+        insertResource(world, take ground)
+    }
+
+    func testCar(world: World!): Entity {
+        fin car = world.spawn()
+        world.insert(car, SkidMarks())
+        return car
+    }
+
+    /** Moves one wheel of [car] to [z] metres along the road, scraping so much. */
+    func testDrag(world: World!, car: Entity, z: Double, scrape: Double, paved: Bool = true) {
+        world.insert(car, Vehicle(wheels: [WheelState(contact: true, scrape: scrape, at: .(1.0, 0.0, z), paved: paved)]))
+        laySkidMarks(world, QueryOf<SkidMarks&, Vehicle&>::provide(world))
+    }
+}
+
+test "a wheel that slides leaves one mark as long as its way, and only on what is paved" {
+    var world: World = .()
+    testRoad(world, 60.0)
+    fin car = testCar(world)
+    testDrag(world, car, 1.0, 0.0)
+    testDrag(world, car, 2.0, 0.0)
+    assert !hasResource<SkidsLaid>(world) || borrowResource<SkidsLaid>(world).pieces == 0 panic "It holds, and leaves a mark"
+    for i in 0..100 then testDrag(world, car, 2.0 + 0.1 * (i as Double), 0.8)
+    testDrag(world, car, 12.05, 0.0)
+    let laid = editResource<SkidsLaid>(world)
+    assert laid.pieces > 20 && laid.pieces < 40 panic "${laid.pieces} pieces"
+    var low: Double = 1000.0
+    var high: Double = -1000.0
+    var area: Double = 0.0
+    fin mesh = laid.blocks[0].mesh.&
+    for i in 0..<mesh.count / 3 {
+        var xs: Array<Double> = []
+        var zs: Array<Double> = []
+        for k in 0..<3 {
+            fin at = mesh.data + ((i * 3 + k) as Long) * markFloats * 4
+            xs.add(peekFloat32(at, 0) as Double)
+            zs.add(peekFloat32(at, 8) as Double)
+            low = min(low, zs[k])
+            high = max(high, zs[k])
+        }
+        area += absValue((xs[1] - xs[0]) * (zs[2] - zs[0]) - (xs[2] - xs[0]) * (zs[1] - zs[0])) * 0.5
+    }
+    assert absValue(low - 2.0) < 0.12 && absValue(high - 12.05) < 0.12 panic "from ${low} to ${high}"
+    assert absValue(area - 10.05 * 0.24) < 0.06 panic "It covers ${area} square metres"
+    fin before = laid.pieces
+    for i in 0..20 then testDrag(world, car, 13.0 + 0.5 * (i as Double), 0.8, paved: false)
+    assert borrowResource<SkidsLaid>(world).pieces == before panic "It marks the grass"
+    // Put somewhere else in between, nothing is drawn from there to here.
+    testDrag(world, car, 30.0, 0.8)
+    testDrag(world, car, 50.0, 0.8)
+    assert borrowResource<SkidsLaid>(world).pieces == before panic "It marks its way through the air"
+}
+
+test "there is only so much rubber, and the oldest goes first" {
+    var world: World = .()
+    testRoad(world, 20.0)
+    fin car = testCar(world)
+    for i in 0..<skidBlock * skidBlocks + skidBlock * 2 {
+        testDrag(world, car, 2.0 + 0.4 * ((i % 40) as Double), 0.9)
+    }
+    let laid = editResource<SkidsLaid>(world)
+    assert laid.blocks.size == skidBlocks panic "${laid.blocks.size} blocks"
+    assert laid.pieces <= skidBlock * skidBlocks && laid.pieces > skidBlock * (skidBlocks - 2) panic "${laid.pieces}"
+    assert laid.at < 3 panic "the block ${laid.at} is filled"
+}

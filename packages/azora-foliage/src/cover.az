@@ -1,0 +1,80 @@
+/** Where a landscape has grass, as a picture of it from above: for whoever only has to know that there is some. */
+module engine.foliage.cover
+
+import std.math
+import std.traits::Clone
+import engine.foliage
+import engine.foliage.grass
+import engine.math
+
+/** The most places a side of the picture of a landscape's grass has, and how wide one is at the least, in metres. */
+inline fin coverPlaces: Int = 2048
+inline fin coverPlace: Double = 0.5
+
+/** How much of the ground [density] tufts to a square metre cover, from 0 to 1, as their blades say. */
+func coverOf(density: Double): Double = min(density * bladesOf(density) / bladesPerMetre, 1.0)
+
+/** Where a landscape has grass, place by place, row after row: 255 is all covered. */
+pack GrassCover derives Clone {
+    var columns: Int = 0
+    var rows: Int = 0
+    var places: Array<Int> = []
+}
+
+/**
+ * Where grass is on a landscape of [width] by [length] metres that has [density] tufts to a square metre but for its
+ * [marks], each of which replaces what was there before it.
+ */
+func grassCover(width: Double, length: Double, density: Double, marks: Array<FoliageStamp>&): GrassCover {
+    fin columns = max(1, min(coverPlaces, ceil(width / coverPlace) as Int))
+    fin rows = max(1, min(coverPlaces, ceil(length / coverPlace) as Int))
+    var cover: GrassCover = .(columns, rows, .[columns * rows])
+    fin whole = (coverOf(density) * 255.0 + 0.5) as Int
+    for i in 0..<cover.places.size then cover.places[i] = whole
+    fin wide = width / (columns as Double)
+    fin deep = length / (rows as Double)
+    for mark in marks {
+        if mark.species != grassFoliage then continue
+        fin value = (coverOf(mark.density) * 255.0 + 0.5) as Int
+        fin x = (mark.x + 0.5) * width
+        fin z = (mark.z + 0.5) * length
+        fin first = max(0, min(rows, floor((z - mark.radius) / deep) as Int))
+        fin last = max(0, min(rows, ceil((z + mark.radius) / deep) as Int))
+        for row in first..<last {
+            fin off = ((row as Double) + 0.5) * deep - z
+            fin left = mark.radius * mark.radius - off * off
+            if left <= 0.0 then continue
+            fin half = sqrt(left)
+            fin from = max(0, min(columns, ceil((x - half) / wide - 0.5) as Int))
+            fin to = max(0, min(columns, floor((x + half) / wide - 0.5) as Int + 1))
+            for column in from..<to then cover.places[column + columns * row] = value
+        }
+    }
+    return take cover
+}
+
+test scope {
+    /** What [cover] of a landscape of 100 by 60 metres has [x], [z] metres from its middle. */
+    func coverAt(cover: GrassCover&, x: Double, z: Double): Int =
+        cover.places[((x + 50.0) * 2.0) as Int + cover.columns * (((z + 30.0) * 2.0) as Int)]
+}
+
+test "far grass is where the strokes left it" {
+    var marks: Array<FoliageStamp> = []
+    // Half a landscape of 100 by 60 metres is cleared, a spot of it sown again, and firs are no grass.
+    marks.add(.(grassFoliage, -0.5, 0.0, 50.0, 0.0, 0.3))
+    marks.add(.(grassFoliage, -0.3, 0.0, 5.0, 4.0, 0.3))
+    marks.add(.(firFoliage, 0.4, 0.0, 9.0, 0.0, 9.0))
+    fin cover = grassCover(100.0, 60.0, 2.0, marks)
+    assert cover.columns == 200 && cover.rows == 120 panic "a place is half a metre"
+    fin sown = (coverOf(2.0) * 255.0 + 0.5) as Int
+    assert coverAt(cover, -40.0, 0.0) == 0 && coverAt(cover, -1.0, 0.0) == 0 panic "cleared"
+    assert coverAt(cover, 1.0, 0.0) == sown && coverAt(cover, -5.0, 29.0) == sown panic "not beyond the brush"
+    assert coverAt(cover, -30.0, 0.0) == 255 && coverAt(cover, -24.0, 0.0) == 0 panic "the later stroke counts"
+    assert coverAt(cover, 40.0, 0.0) == sown panic "firs do not clear it"
+}
+
+test "the thicker grass is sown, the more of the ground it covers, and never more than all" {
+    assert coverOf(0.0) == 0.0 && coverOf(0.5) > 0.0 panic "none, some"
+    assert coverOf(1.0) > coverOf(0.5) && coverOf(4.0) <= 1.0 panic "more, all"
+}

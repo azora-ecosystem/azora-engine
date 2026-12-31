@@ -1,0 +1,84 @@
+/**
+ * What grass looks like, whether it is drawn as blades (`grass.az`) or painted on the land far off (`meadow.az`): where it
+ * is rich and where dry, how gusts go over it, its colours, and how light falls on it. Both have to agree, for one goes
+ * over into the other before the eye.
+ */
+@Execution("GPU")
+module engine.shaders.foliage.grassLook
+
+import engine.atmosphere.fog
+import engine.lighting.photon
+
+/** The side of what the air's drift is told in, in metres; gusts repeat after it. */
+inline fin driftSide = 1024.0
+
+func latticeNumber(at: Float2): Float {
+    fin a = fract(at * Float2(0.1031, 0.1137))
+    fin b = a + dot(a, a.yx + 33.33)
+    return fract((b.x + b.y) * (a.x + b.y * 1.7))
+}
+
+/** Smooth hills from 0 to 1, a cell of [cells] wide each, that repeat after so many. */
+func hills(point: Float2, cells: Float): Float {
+    fin at = point - floor(point / cells) * cells
+    fin low = floor(at)
+    fin high = Float2(if low.x + 1.0 >= cells then 0.0 else low.x + 1.0, if low.y + 1.0 >= cells then 0.0 else low.y + 1.0)
+    fin f = at - low
+    fin s = f * f * (3.0 - 2.0 * f)
+    return mix(mix(latticeNumber(low), latticeNumber(Float2(high.x, low.y)), s.x),
+        mix(latticeNumber(Float2(low.x, high.y)), latticeNumber(high), s.x), s.y)
+}
+
+/** How hard the wind blows at a place now, from 0 to 1: gusts travel over the land as fast as the air. */
+func gustAt(place: Float2, drift: Float2): Float {
+    fin at = place - drift
+    fin wide = hills(at / 16.0, driftSide / 16.0)
+    fin small = hills(at / 4.0, driftSide / 4.0)
+    return smoothstep(0.2, 0.85, wide * 0.72 + small * 0.28)
+}
+
+/** How good the ground is for grass at a place, from 0 to 1. */
+func richAt(place: Float2): Float = hills(place / 7.0 + 40.0, 64.0) * 0.6 + hills(place / 31.0, 64.0) * 0.4
+
+/** How dry grass is on ground so rich, from 0 to 1. */
+func dryOn(rich: Float): Float = saturate((0.62 - rich) * 1.5) * 0.6
+
+/** The colour of grass [t] of the way up its blades. [near] is 1 where each blade is seen, 0 where only the meadow is. */
+func grassColor(t: Float, dry: Float, near: Float): Float3 {
+    fin low = mix(Float3(0.25, 0.37, 0.09), Float3(0.38, 0.38, 0.16), dry)
+    fin tip = mix(Float3(0.47, 0.64, 0.2), Float3(0.74, 0.68, 0.34), dry)
+    return mix(low, tip, mix(0.55, t, near * 0.7 + 0.3))
+}
+
+/** What falls on grass: [light] is the sun's way and the share of the sky's light, [sun] how much of the sun gets there. */
+pack GrassLight {
+    var light: Float4
+    var field: PhotonLighting
+    var sun: Float
+    var fog: Float4
+    var fogShape: Float4
+}
+
+/** Grass of colour [dry] when it is dry, as [eye] sees it at [world]; its blades face [n], and it is [t] up them. */
+func grassLit(dry: Float3, t: Float, near: Float, world: Float3, n: Float3, eye: Float3, a: GrassLight,
+    spots: @Constant Float4, env: @Constant Float4): Float3 {
+    fin v = normalize(eye - world)
+    fin l = normalize(a.light.xyz)
+    fin wet = sceneWetness(env, n)
+    fin snow = sceneSnow(env, n, world) * (0.35 + 0.65 * t)
+    fin albedo = mix(dry * (1.0 - 0.25 * wet), Float3(0.86, 0.9, 0.94), snow)
+    // Deep between the blades there is less of the sky, and less of the sun.
+    fin open = mix(1.0, 0.5 + 0.5 * sqrt(t), 0.35 + 0.65 * near)
+    fin facing = dot(n, l)
+    // Light wraps round a blade, and what falls on its back comes through it yellower.
+    fin through = 0.35 * saturate(-facing * 0.8 + 0.3) + 0.5 * pow(saturate(-dot(v, l)), 4.0)
+    fin falls = Float3(saturate((facing + 0.45) / 1.45)) + Float3(1.2, 1.15, 0.4) * (through * t)
+    fin ambient = clamp(a.light.w, 0.0, 1.0)
+    var light = Float3(ambient * (0.8 + 0.2 * n.y) * open) + a.field.indirect * open + sceneFlash(env, n)
+    light += (1.0 - ambient) * falls * (a.sun * open) * a.field.sunColor
+    var lit = albedo * light + localLights(spots, world, n, v, albedo, Float3(0.02))
+    fin h = normalize(l + v)
+    fin shine = pow(saturate(dot(n, h)), 28.0) * (0.06 + 0.2 * wet) * near
+    lit += a.field.sunColor * (a.sun * shine * t * (1.0 - snow))
+    return mix(lit, a.fog.xyz, heightFog(eye, world, a.fog.w, a.fogShape))
+}

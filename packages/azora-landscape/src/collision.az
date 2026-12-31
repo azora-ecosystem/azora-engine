@@ -74,6 +74,8 @@ pack LandscapeGroundHit derives Clone {
     var px: Double = 0.0
     var py: Double = 0.0
     var pz: Double = 0.0
+    /** Whether it is something that was laid to drive on, and not the land. */
+    var paved: Bool = false
 }
 
 /** How deep a point is inside the ground and which way is out. */
@@ -225,7 +227,7 @@ func syncLandscapeColliders(world: World!, root: String, surfaces: Array<Collisi
     let colliders = ensureStorage<LandscapeCollision>(world)
     let fields = ensureStorage<HeightfieldTerrain>(world)
     let cooked = ensureStorage<Collision>(world)
-    refreshGround(world, .(paving: true))
+    refreshGround(world, .(paving: true, patient: patient))
     standOnLands(world, root, focus, radius, patient)
     fin groundNow = groundLayout(world)
     fin landsNow = landRevisions(world)
@@ -393,7 +395,7 @@ func castLandscapeSurface(surface: CollisionSurface&, origin: Vec3&, direction: 
         fin hit = castCollisionMesh(surface.pavedMesh, origin, direction.scale(length))
         if !hit.hit then return .()
         fin p = origin.add(direction.scale(hit.t * length))
-        return LandscapeGroundHit(true, hit.t * length, p.y, hit.nx, hit.ny, hit.nz, hit.grip, p.x, p.y, p.z)
+        return LandscapeGroundHit(true, hit.t * length, p.y, hit.nx, hit.ny, hit.nz, hit.grip, p.x, p.y, p.z, true)
     }
     fin start = collisionLocal(surface,origin)
     fin end = collisionLocal(surface,origin.add(direction.scale(length)))
@@ -443,7 +445,7 @@ func castRoadSurface(roads: PavedGround&, origin: Vec3&, direction: Vec3&, lengt
     fin p = origin.add(direction.scale(hit.distance))
     fin surface = hit.surface.&
     return LandscapeGroundHit(true,hit.distance,surface.height,surface.normal.x,surface.normal.y,surface.normal.z,
-        surface.friction,p.x,surface.height,p.z)
+        surface.friction,p.x,surface.height,p.z,true)
 }
 
 /** The top paved surface below [ceiling] in a bounded vertical window. */
@@ -504,7 +506,10 @@ func landscapeWheel(surfaces: Array<CollisionSurface>&, mount: Vec3&, down: Vec3
     return take best
 }
 
-/** How far a world point is inside a landscape, with the direction out of it. */
+/** How much a wall beside a road holds whatever slides along it. */
+inline fin wallFriction: Double = 0.4
+
+/** How far a world point is inside a landscape or a wall that stands on it, with the direction out of it. */
 func landscapePenetration(surfaces: Array<CollisionSurface>&, p: Vec3&): LandscapeContact {
     var deepest: LandscapeContact = .()
     var index = 0
@@ -517,6 +522,9 @@ func landscapePenetration(surfaces: Array<CollisionSurface>&, p: Vec3&): Landsca
             if road.found && depth > deepest.depth && depth < 2.0 {
                 deepest = LandscapeContact(depth,road.normal.x,road.normal.y,road.normal.z,road.friction)
             }
+            fin wall = wallsAround(surface.roads, p)
+            if wall.found && wall.away > deepest.depth
+                then deepest = LandscapeContact(wall.away,wall.normal.x,wall.normal.y,wall.normal.z,wallFriction)
             index++
             continue
         }

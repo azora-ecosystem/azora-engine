@@ -1,6 +1,7 @@
 module engine.weather.weathersound
 
 import std.math
+import std.traits::Clone
 import engine.core
 import engine.ecs
 import engine.io
@@ -50,6 +51,10 @@ pack AetherSound {
     var wind: Double = 0.0
     var gust: Double = 0.0
     var time: Double = 0.0
+    /** How sheltered the listener is by now, and what is left of each side behind the roof. */
+    var shelter: Double = 0.0
+    var dullLeft: Double = 0.0
+    var dullRight: Double = 0.0
 }
 
 impl AetherSound {
@@ -113,11 +118,22 @@ func pickDrop(sound: AetherSound!, side: Int, loud: Double) {
 }
 
 /**
+ * How much of the weather the listener is sheltered from, from 0 in the open to 1 deep in a tunnel: a resource of the
+ * world that whoever knows what is above the listener keeps. Under a roof rain and wind are heard from outside: less
+ * loud, and dull.
+ */
+@Experimental(since: "0.1")
+@Resource
+pack WeatherShelter derives Clone { var share: Double = 0.0 }
+
+/**
  * Adds [frames] of rain and wind for [state]'s weather into [mix] (stereo,
  * interleaved): the rain at the Rain's [rainVolume], the wind at the Wind's
- * [windVolume].
+ * [windVolume], both as they are heard where [shelter] keeps that much of them off.
  */
-func mixWeather(sound: AetherSound!, state: AetherState&, rainVolume: Double, windVolume: Double, mix: Long, frames: Int, rate: Double) {
+func mixWeather(sound: AetherSound!, state: AetherState&, rainVolume: Double, windVolume: Double, mix: Long, frames: Int,
+                rate: Double, shelter: Double = 0.0) {
+    fin targetShelter = weatherClamp(shelter, 0.0, 1.0)
     fin targetRain = weatherClamp(state.rain, 0.0, 1.0)
     fin targetWind = weatherClamp(sqrt(state.windX * state.windX + state.windZ * state.windZ), 0.0, 40.0)
     fin speed = targetWind
@@ -147,6 +163,7 @@ func mixWeather(sound: AetherSound!, state: AetherState&, rainVolume: Double, wi
         sound.rain += (targetRain - sound.rain) * glide
         sound.wind += (targetWind - sound.wind) * glide
         sound.gust += (state.gust - sound.gust) * glide
+        sound.shelter += (targetShelter - sound.shelter) * glide * 3.0
         sound.time += 1.0 / rate
         fin r = sound.rain
         // Each impact kicks its side's envelope; the envelope shapes noise into a click a third of a millisecond long.
@@ -174,10 +191,19 @@ func mixWeather(sound: AetherSound!, state: AetherState&, rainVolume: Double, wi
         fin rumble = sound.windLow.process(sound.windLeft.next() + sound.windRight.next()) * 0.07 * w
         left += (sound.windBandLeft.process(sound.windLeft.next()) * body + sound.whistleLeft.process(sound.windLeft.next()) * whistle + rumble) * windLevel
         right += (sound.windBandRight.process(sound.windRight.next()) * body + sound.whistleRight.process(sound.windRight.next()) * whistle + rumble) * windLevel
-        addSample(mix, i * 2, left)
-        addSample(mix, i * 2 + 1, right)
+        // Through a roof: what is high is gone first.
+        fin open = 1.0 - sound.shelter
+        fin passes = 0.03 + 0.97 * open * open
+        sound.dullLeft += (left - sound.dullLeft) * passes
+        sound.dullRight += (right - sound.dullRight) * passes
+        fin loud = 0.3 + 0.7 * open
+        addSample(mix, i * 2, sound.dullLeft * loud)
+        addSample(mix, i * 2 + 1, sound.dullRight * loud)
     }
 }
+
+func shelterIn(world: World&): Double =
+    if hasResource<WeatherShelter>(world) then borrowResource<WeatherShelter>(world).share else 0.0
 
 /** The weather heard from the camera: rain and wind, into this frame's block (thunder has its own system). */
 @System(phase: .Audio)
@@ -192,7 +218,38 @@ func mixAetherWeather(audio: AudioOutput!, world: World!, skies: @query [AetherS
         fin windy = sceneWindEntity(world)
         fin windVolume = if world.isAlive(windy) then storageGet<Wind>(ensureStorage(world), windy).volume else 0.0
         mixWeather(sound, state, if rain.enabled then rain.volume else 1.0, windVolume, audio.mix, audio.frames,
-            audio.rate as Double)
+            audio.rate as Double, shelterIn(world))
         return
     }
+}
+
+test "rain is less loud and duller from under a roof" {
+    var loud: Array<Double> = []
+    var bright: Array<Double> = []
+    for shelter in [0.0 as Double, 1.0] {
+        var sound = aetherSound()
+        var state: AetherState = .()
+        state.rain = 0.8
+        fin block = sampleBuffer(1024)
+        var sum: Double = 0.0
+        var steps: Double = 0.0
+        var last: Double = 0.0
+        for round in 0..<240 {
+            for i in 0..<1024 then setSample(block, i, 0.0)
+            mixWeather(sound, state, 1.0, 0.0, block, 512, 48000.0, shelter)
+            // Two seconds for all of it to come.
+            if round < 190 then continue
+            for i in 0..<512 {
+                fin x = sample(block, i * 2)
+                sum += x * x
+                steps += (x - last) * (x - last)
+                last = x
+            }
+        }
+        azFree(block)
+        loud.add(sum)
+        bright.add(steps / sum)
+    }
+    assert loud[1] > 0.0 && loud[1] < loud[0] * 0.1 panic "Under a roof ${loud[1]}, outside ${loud[0]}"
+    assert bright[1] < bright[0] * 0.3 panic "As bright: ${bright[1]}, ${bright[0]}"
 }

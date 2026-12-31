@@ -1,0 +1,41 @@
+@Execution("GPU")
+module project.materials.tunnels.steel
+
+import engine.shaders.sceneUniforms
+import engine.material.surface
+
+// Painted steel in a tunnel
+// @Material {"albedo":[0.55,0.56,0.57],"textures":["Textures/Tunnels/steel/surface.aztexture"]}
+
+// A tunnel's own metres: x across, y up from its road, z along it from its mouth. The colour's first two parts are where
+// along it the open air is.
+
+@Vertex
+func materialVertex(id: @VertexIndex UInt, vertices: @ReadOnlyStorage(0) Float, u: @Uniform(1) U3): MaterialVertex =
+    materialMesh(id, vertices, u)
+
+@Fragment
+func materialFragment(
+    input: MaterialVertex
+    u: @Uniform(1) U3
+    photons: @ReadOnlyStorage(2) Float
+    baked: @ReadOnlyStorage(3) Float
+    detailLight: @Constant(4) Float4
+    spots: @Constant(5) Float4
+    env: @Constant(6) Float4
+    detail: @Texture(30) DepthTexture2D
+    clouds: @Texture(31) Texture2D
+    base0: @Texture(0) Texture2D
+    normal0: @Texture(1) Texture2D
+    surfaceMap0: @Texture(2) Texture2D
+): Float4 {
+    var context = materialContext(input, u, photons, baked, detailLight, env, detail, clouds)
+    fin p = input.local
+    // Daylight falls in at the mouths, and dies away.
+    fin inside = max(min(p.z - u.color.x, u.color.y - p.z), 0.0)
+    context.ambient *= 0.16 + 0.84 * exp(-inside / 9.0)
+    context.wet *= exp(-inside / 4.0)
+    fin tint = Float3(0.8 + 0.3 * noiseMask(p * Float3(0.9, 0.9, 0.35)))
+    fin surface = alongSlab(context, u, p, base0, normal0, surfaceMap0, Float2(2.0, 2.0), 0.7, tint)
+    return materialColor(surface, input, context, u, spots)
+}

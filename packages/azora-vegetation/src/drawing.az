@@ -1,0 +1,441 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0.
+ */
+
+/**
+ * Draws the trees of a scene.
+ *
+ * Every view picks those it shows from the [Plantation], and for each the detail it needs; all of one kind, sort and
+ * detail are one draw. While a tree changes from one detail to the next both are drawn, each with the pixels that the
+ * other leaves out.
+ */
+module engine.vegetation.drawing
+
+import engine.core
+import engine.ecs
+import engine.gpu
+import engine.gpu.draw
+import engine.gpu.framemem
+import engine.io
+import engine.math
+import engine.math.mat
+import engine.objc.device
+import engine.objc.layers
+import engine.objc.shader
+import engine.platform
+import engine.render.clip
+import engine.render.scene
+import engine.render.slots
+import engine.scene
+import engine.vegetation.gardeners
+import engine.vegetation.growing
+import engine.vegetation.nursery
+import engine.vegetation.leaves
+import engine.vegetation.planting
+import engine.vegetation.species
+import engine.vegetation.trees
+import engine.weather.wind
+import std.math
+import std.serializer
+import std.traits::{Copy, Clone}
+
+/** Triangles on the GPU. */
+pack GrownMesh {
+    var buffer: Long = 0
+    var count: Int = 0
+}
+
+impl GrownMesh {
+    dtor .() { if self.buffer != 0 then gfxRelease(self.buffer) }
+}
+
+/** What drawing trees takes, and how far the wind has moved them. */
+@Resource
+pack Nursery {
+    var scene: Long = 0
+    var shade: Long = 0
+    /** Whether the programs were looked for: where there are none, no tree is drawn. */
+    var tried: Bool = false
+    /** The pictures of leaves and bark, [plantLayers] of them. */
+    var pictures: Long = 0
+    /** What was asked for so far, by kind, leaf and bark, and what is still being made. */
+    var asked: Array<Bool> = .[treeKinds + leafShapes + barkLooks]
+    var there: Array<Bool> = .[treeKinds + leafShapes + barkLooks]
+    var jobs: Array<NurseryJob^> = []
+    /** By kind, sort and detail. */
+    var meshes: Array<GrownMesh> = []
+    var memory: FrameMemory = .()
+    /** Where the swings of the wind are in their cycle, and how far its gusts have gone, in radians. */
+    var slow: Double = 0.0
+    var middle: Double = 0.0
+    var quick: Double = 0.0
+    var gone: Double = 0.0
+    var time: Double = -1.0
+    /** What the last view drew: trees, and triangles. */
+    var trees: Int = 0
+    var triangles: Int = 0
+}
+
+impl Nursery {
+    dtor .() {
+        for job in self.jobs {
+            while !job[0].ready { }
+            purge job
+        }
+        if self.scene != 0 then gfxRelease(self.scene)
+        if self.shade != 0 then gfxRelease(self.shade)
+        if self.pictures != 0 then gfxRelease(self.pictures)
+        self.memory.release()
+    }
+}
+
+/** A pipeline of `plants.az`; [color] where it draws more than depth. */
+func plantPipeline(device: Long, library: Long, fragment: String, color: Bool): Long {
+    fin first = gfxFunction(library, "plantVertex")
+    fin second = gfxFunction(library, fragment)
+    defer {
+        if first != 0 then gfxRelease(first)
+        if second != 0 then gfxRelease(second)
+    }
+    if first == 0 || second == 0 then return 0
+    fin descriptor = gfxRenderPipelineDescriptor()
+    defer { gfxRelease(descriptor) }
+    gfxSetVertexFunction(descriptor, first)
+    gfxSetFragmentFunction(descriptor, second)
+    if color then gfxSetPixelFormat(gfxColor(descriptor, 0), 80)
+    gfxSetDepthAttachmentPixelFormat(descriptor, 252)
+    return gfxRenderPipeline(device, descriptor, 0)
+}
+
+/** How many times a picture [texels] wide can be halved, and itself. */
+func plantLevels(texels: Int): Int {
+    var levels = 1
+    var side = texels
+    while side > 1 {
+        side /= 2
+        levels++
+    }
+    return levels
+}
+
+impl Nursery {
+    /** Whether it can draw; looks for the programs the first time. */
+    func !.canDraw(gpu: AzGpu&): Bool {
+        if !self.tried {
+            self.tried = true
+            fin library = if gfxLayers then shaderLibrary(gpu.device, "plants") else 0
+            if library != 0 {
+                self.scene = plantPipeline(gpu.device, library, "plantFragment", true)
+                self.shade = plantPipeline(gpu.device, library, "plantShade", false)
+                self.pictures = layerTexture(gpu.device, plantTexels, plantLayers)
+                gfxRelease(library)
+            }
+            for i: Int in 0..<(treeKinds * treeVariants * plantDetails) then self.meshes.add(.())
+        }
+        return self.scene != 0 && self.shade != 0 && self.pictures != 0
+    }
+
+    /** Whether trees of [kind] can be drawn; asks for what is missing. */
+    func !.has(kind: TreeKind): Bool {
+        fin form = treeForm(kind)
+        fin leaf = treeKinds + form.leaf.value
+        fin bark = treeKinds + leafShapes + form.bark.value
+        if self.there[kind.value] && self.there[leaf] && self.there[bark] then return true
+        self.ask(.Kind, kind, kind.value)
+        self.ask(.Leaf, kind, leaf)
+        self.ask(.Bark, kind, bark)
+        return false
+    }
+
+    func !.ask(work: NurseryWork, kind: TreeKind, place: Int) {
+        if self.asked[place] || self.jobs.size >= gardeners then return
+        self.asked[place] = true
+        self.jobs.add(alloc^ NurseryJob(work, kind, done: alloc^ 0))
+        growBeside(self.jobs[self.jobs.size - 1])
+    }
+
+    /** Takes over what threads are done with. */
+    func !.takeGrown(gpu: AzGpu&) {
+        var i = 0
+        while i < self.jobs.size {
+            if !self.jobs[i][0].ready {
+                i++
+                continue
+            }
+            let done = self.jobs.removeAt(i)
+            fin form = treeForm(done[0].kind)
+            when done[0].work {
+                .Kind {
+                    for k: Int in 0..<done[0].meshes.size {
+                        fin mesh = done[0].meshes[k].&
+                        self.meshes[done[0].kind.value * treeVariants * plantDetails + k] = .(gfxUploadBuffer(gpu.device,
+                            mesh.data, (mesh.count as Long) * plantFloats * 4, 0), mesh.count)
+                    }
+                    self.there[done[0].kind.value] = true
+                }
+                .Leaf {
+                    self.putPictures(gpu, done[0].pictures, leafLayer(form.leaf))
+                    self.there[treeKinds + form.leaf.value] = true
+                }
+                .Bark {
+                    self.putPictures(gpu, done[0].pictures, barkLayer(form.bark))
+                    self.there[treeKinds + leafShapes + form.bark.value] = true
+                }
+            }
+            purge done
+        }
+    }
+
+    /** Puts [made] into the layers from [first] on, with their smaller copies. */
+    func !.putPictures(gpu: AzGpu&, made: Array<PlantPicture>&, first: Int) {
+        fin commands = gfxCommandBuffer(gpu.queue)
+        fin blit = gfxBlitCommandEncoder(commands)
+        fin side = plantTexels as Long
+        for i in 0..<made.size then for part: Int in 0..<2 {
+            fin flat = gfxCreateTexture(gpu.device, gfxTexture2D(70, side, side, 1))
+            if flat == 0 then continue
+            gfxUploadRegion(flat, 0, 0, 0, side, side, 1, 0, if part == 0 then made[i].colors else made[i].surface,
+                side * 4)
+            gfxMipmaps(blit, flat)
+            copyLayers(blit, flat, 0, self.pictures, first + i * 2 + part, 1, plantLevels(plantTexels))
+            // The commands hold it until they are done.
+            gfxRelease(flat)
+        }
+        gfxEndEncoding(blit)
+        gfxCommit(commands)
+    }
+
+    /** Lets the wind blow on: its swings keep their pace, its gusts go as fast as it does. */
+    func !.blow(time: Double, speed: Double) {
+        fin passed = if self.time < 0.0 then 0.0 else clamp(time - self.time, 0.0, 0.25)
+        self.time = time
+        self.slow = withinTurn(self.slow + passed * 1.35)
+        self.middle = withinTurn(self.middle + passed * 2.9)
+        self.quick = withinTurn(self.quick + passed * 13.0)
+        self.gone = withinTurn(self.gone + passed * max(speed, 1.0) * 0.085)
+    }
+}
+
+/** An angle without its whole turns. */
+func withinTurn(angle: Double): Double = angle - (floor(angle / (2.0 * PI)) as Double) * 2.0 * PI
+
+/** The points on the screen a metre has to be for a tree to have all its twigs, and to have limbs at all. */
+inline fin nearPoints: Double = 30.0
+inline fin middlePoints: Double = 8.5
+/** The share of a distance over which one detail becomes the next. */
+inline fin changing: Double = 0.14
+
+/** Which detail is drawn at some distance, how much of it is there, and which other one has the rest. */
+pack DetailAt derives (Copy, Clone) {
+    var detail: Int
+    var there: Double = 1.0
+    var other: Int = -1
+}
+
+/** The detail at [away] metres, where the nearest one ends at [near] and the next at [middle]. */
+func detailAt(away: Double, near: Double, middle: Double): DetailAt {
+    if away < near then return .(0)
+    if away < near * (1.0 + changing) then return .(0, 1.0 - (away - near) / (near * changing), 1)
+    if away < middle then return .(1)
+    if away < middle * (1.0 + changing) then return .(1, 1.0 - (away - middle) / (middle * changing), 2)
+    return .(2)
+}
+
+/** The trees a view shows, by mesh. */
+pack PickedTrees {
+    /** For each, which grove and tree it is, the mesh, and how much of it is there. */
+    var grove: Array<Int> = []
+    var tree: Array<Int> = []
+    var mesh: Array<Int> = []
+    var there: Array<Double> = []
+    var counts: Array<Int> = .[treeKinds * treeVariants * plantDetails]
+}
+
+impl PickedTrees {
+    func !.add(grove: Int, tree: Int, mesh: Int, there: Double) {
+        self.grove.add(grove)
+        self.tree.add(tree)
+        self.mesh.add(mesh)
+        self.there.add(there)
+        self.counts[mesh] += 1
+    }
+}
+
+/** What one view asks of the trees: how far, and where each detail ends. */
+pack TreeView {
+    fin clip: Mat4
+    fin eye: Vec3
+    fin near: Double
+    fin middle: Double
+    fin far: Double
+}
+
+/** The view that is being drawn, by [settings]. */
+func treeView(app: App!, settings: TreeSettings&): TreeView {
+    fin clip = copyMat4(app.gpu.view)
+    if app.gpu.casting {
+        // A picture from the sun, or from above: as fine as its texels are, whatever is within it.
+        fin half = 1.0 / max(sqrt(clip.m00 * clip.m00 + clip.m01 * clip.m01 + clip.m02 * clip.m02), 0.000001)
+        fin eye: Vec3 = .(app.gpu.focusX, app.gpu.focusY, app.gpu.focusZ)
+        return .(clip, eye, 0.0, if half < 60.0 then 100000.0 else 0.0, settings.shadowDistance)
+    }
+    fin spread = viewSpread(app) * clamp(settings.detail, 0.1, 8.0)
+    return .(clip, viewEye(app), spread / nearPoints, spread / middlePoints, settings.viewDistance)
+}
+
+/** The trees of [all] that [view] shows. */
+func pickedTrees(all: Plantation&, nursery: Nursery!, view: TreeView&): PickedTrees {
+    var picked: PickedTrees = .()
+    for g in 0..<all.groves.size {
+        fin grove = all.groves[g].&
+        fin off = grove.middle.distanceTo(view.eye)
+        if off - grove.reach > view.far || !sphereInClip(view.clip, grove.middle.x, grove.middle.y, grove.middle.z,
+            grove.reach) then continue
+        for t in 0..<grove.trees.size {
+            fin tree = grove.trees[t].&
+            fin away = view.eye.distanceTo(.(tree.x, tree.y, tree.z))
+            if away > view.far then continue
+            fin kind = treeKindAt(tree.kind)
+            fin form = treeForm(kind)
+            fin half = form.height * tree.size * 0.62
+            if !sphereInClip(view.clip, tree.x, tree.y + half * 0.8, tree.z, half * 1.35) then continue
+            if !nursery.has(kind) then continue
+            // A bush has as much to show at some metres as an oak much farther off.
+            fin scale = clamp(form.height * tree.size / 14.0, 0.45, 1.3)
+            fin at = detailAt(away, view.near * scale, view.middle * scale)
+            fin first = (tree.kind * treeVariants + tree.sort) * plantDetails
+            // At the edge of what is drawn they come and go pixel by pixel too.
+            fin left = clamp((view.far - away) / (view.far * 0.08), 0.0, 1.0)
+            picked.add(g, t, first + at.detail, at.there * left)
+            if at.other >= 0 then picked.add(g, t, first + at.other, -at.there)
+        }
+    }
+    return take picked
+}
+
+/** Floats a tree has in the table of a draw. */
+inline fin treeFloats: Int = 12
+
+func writeTree(into: Long, tree: StandingTree&, there: Double, wind: Vec3&) {
+    fin form = treeForm(treeKindAt(tree.kind))
+    azPokeF32(into, 0, tree.x)
+    azPokeF32(into, 4, tree.y)
+    azPokeF32(into, 8, tree.z)
+    azPokeF32(into, 12, tree.size)
+    azPokeF32(into, 16, cos(tree.turn))
+    azPokeF32(into, 20, sin(tree.turn))
+    azPokeF32(into, 24, tree.seed)
+    azPokeF32(into, 28, there)
+    azPokeF32(into, 32, wind.x)
+    azPokeF32(into, 36, wind.z)
+    azPokeF32(into, 40, form.height)
+    azPokeF32(into, 44, form.limber)
+}
+
+func treeSettings(world: World!): TreeSettings {
+    let all = ensureStorage<TreeSettings>(world)
+    for i in 0..<storageLength<TreeSettings>(all)
+        then if world.isAlive(storageEntityAt<TreeSettings>(all, i)) then return all.values[i].clone()
+    return .()
+}
+
+/** The trees of [world], into the scene's pass or into the picture of depth that is open. */
+func drawPlantation(app: App!, world: World!) {
+    if !app.gpu.hasEncoder || !hasResource<Plantation>(world) then return
+    if borrowResource<Plantation>(world).groves.size == 0 then return
+    var nursery: Nursery = if hasResource<Nursery>(world) then takeResource<Nursery>(world) else .()
+    if nursery.canDraw(app.gpu) {
+        nursery.takeGrown(app.gpu)
+        drawTrees(app, world, nursery)
+    }
+    insertResource(world, take nursery)
+}
+
+func drawTrees(app: App!, world: World!, nursery: Nursery!) {
+    fin casting = app.gpu.casting
+    fin settings = treeSettings(world)
+    fin all = borrowResource<Plantation>(world)
+    fin now = app.clk.last - app.clk.start
+    fin field = gatherWindField(world, now)
+    if nursery.time != now then nursery.blow(now, length2(field.global.x, field.global.z))
+    fin view = treeView(app, settings)
+    fin picked = pickedTrees(all, nursery, view)
+    fin count = picked.mesh.size
+    if count == 0 then return
+    fin at = nursery.memory.part(app.gpu.device, app.gpu.queue, app.framesRun, count * treeFloats * 4)
+    if at < 0 then return
+    fin table = nursery.memory.address(at)
+    // Each mesh has its trees one after the other.
+    var starts: Array<Int> = .[picked.counts.size]
+    var next = 0
+    for i in 0..<starts.size {
+        starts[i] = next
+        next += picked.counts[i]
+    }
+    var filled = starts.clone()
+    for i in 0..<count {
+        fin mesh = picked.mesh[i]
+        fin tree = all.groves[picked.grove[i]].trees[picked.tree[i]].&
+        fin wind = field.at(.(tree.x, tree.y + 4.0, tree.z))
+        writeTree(table + ((filled[mesh] * treeFloats * 4) as Long), tree, picked.there[i], wind)
+        filled[mesh] += 1
+    }
+    gfxSetRenderPipelineState(app.gpu.enc, if casting then nursery.shade else nursery.scene)
+    gfxSetDepthStencilState(app.gpu.enc, app.gpu.depthOn)
+    app.writeSceneUniforms(app.gpu.scratch, mat4Identity(), 1.0, 1.0, 1.0)
+    gfxSetVertexBytes(app.gpu.enc, app.gpu.scratch, sceneUniformBytes, 1)
+    fin breeze = app.gpu.scratch + 1024
+    azPokeF32(breeze, 0, nursery.slow)
+    azPokeF32(breeze, 4, nursery.middle)
+    azPokeF32(breeze, 8, nursery.quick)
+    azPokeF32(breeze, 12, nursery.gone)
+    gfxSetVertexBytes(app.gpu.enc, breeze, 16, 3)
+    // What is thinner than a pixel comes and goes from frame to frame, where frames are put together: in another
+    // round than the eight places a pixel is looked at, or each of those would always see the same.
+    azPokeF32(breeze, 16, if app.gpu.upscale || app.gpu.nativeTemporal then (app.framesRun % 47) as Double else 0.0)
+    gfxSetFragmentBytes(app.gpu.enc, breeze + 16, 16, 7)
+    if !casting {
+        gfxSetFragmentBytes(app.gpu.enc, app.gpu.scratch, sceneUniformBytes, 1)
+        app.bindSceneLighting()
+        nursery.trees = count
+        nursery.triangles = 0
+    }
+    gfxSetFragmentTexture(app.gpu.enc, nursery.pictures, 1)
+    for i in 0..<starts.size {
+        if picked.counts[i] == 0 || nursery.meshes[i].count == 0 then continue
+        gfxSetVertexBuffer(app.gpu.enc, nursery.meshes[i].buffer, 0, 0)
+        gfxSetVertexBuffer(app.gpu.enc, nursery.memory.buffer, (at + starts[i] * treeFloats * 4) as Long, 2)
+        gfxDrawInstanced(app.gpu.enc, 3, 0, nursery.meshes[i].count as Long, picked.counts[i] as Long)
+        if !casting then nursery.triangles += nursery.meshes[i].count / 3 * picked.counts[i]
+    }
+    // The next mesh sets its own.
+    app.gpu.mode = -1
+    app.gpu.meshPipeline = 0
+}
+
+func length2(x: Double, z: Double): Double = sqrt(x * x + z * z)
+
+/** Their shadows, into the sun's cascade, and into the picture of what keeps the rain off. */
+@System(phase: .RenderShadow, editor: true)
+func castTrees(app: App!, world: World!) = drawPlantation(app, world)
+
+/** The trees, once the decals are on the ground they stand on. */
+@System(phase: .RenderOpaque, order: -4, editor: true)
+func drawPlantedTrees(app: App!, world: World!) {
+    if !app.gpu.casting then drawPlantation(app, world)
+}
+
+test "one detail gives way to the next, and all of a tree is always there" {
+    var last = 0
+    for i: Int in 0..<400 {
+        fin away = (i as Double) * 0.5
+        fin at = detailAt(away, 30.0, 100.0)
+        assert at.detail >= last && at.detail <= 2 panic "It comes back at ${away} m"
+        last = at.detail
+        assert at.there >= 0.0 && at.there <= 1.0 panic "${at.there} of it at ${away} m"
+        assert (at.there == 1.0) || at.other == at.detail + 1 panic "Nobody has the rest at ${away} m"
+    }
+    assert last == 2 panic "From afar it has the least detail"
+}

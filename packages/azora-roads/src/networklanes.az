@@ -39,6 +39,7 @@ import engine.roads.islands::splitterGap
 import engine.roads.junction::middleBow
 import engine.roads.junctionparts::offLeft
 import engine.roads.lanes
+import engine.roads.laneways::{movementArm, waysAcross}
 import engine.roads.movements
 import engine.roads.network
 import engine.roads.planning
@@ -52,10 +53,14 @@ import engine.roads.types
 import engine.scene
 import engine.scene.ground
 
-/** Brings [lanes] up to date with the streets of [world]; whether any of them are others now. */
-func updateLaneGraph(world: World!, lanes: LaneGraph!): Bool {
-    planRoads(world)
+/**
+ * Brings [lanes] up to date with the streets of [world]; whether any of them are others now. Whoever asks in every
+ * frame can be [patient]: then they follow a change [lanesLater] frames after it, about when its pavement is there.
+ */
+func updateLaneGraph(world: World!, lanes: LaneGraph!, patient: Bool = false): Bool {
+    planRoads(world, patient: true, leaving: patient)
     if !hasResource<RoadNet>(world) || !hasResource<RoadTypes>(world) then return false
+    if patient && lanes.waits(borrowResource<RoadNet>(world)) then return false
     return lanes.follow(borrowResource<RoadNet>(world), borrowResource<RoadTypes>(world))
 }
 
@@ -65,9 +70,24 @@ func sameWay(a: Lane&, b: Lane&): Bool = a.kind == b.kind && a.turning == b.turn
     a.grip == b.grip && a.leadsBack == b.leadsBack && a.line.length == b.line.length &&
     a.line.x == b.line.x && a.line.y == b.line.y && a.line.z == b.line.z
 
+/**
+ * In the frame of a change its streets are solved, and in the next one their pavement is taken over and the land's cut
+ * is handed out: the lanes have the one after those. It is a number of frames, and not the moment at which threads are
+ * done, so that whoever drives does the same in every run.
+ */
+inline fin lanesLater: Int = 2
+
 impl LaneGraph {
+    /** Whether they stay as they are for now, though [net] may be another one. */
+    func !.waits(net: RoadNet&): Bool {
+        if net.revision == self.network.seen || self.network.seen == 0 then return false
+        self.network.waited++
+        return self.network.waited <= lanesLater
+    }
+
     /** [updateLaneGraph] for a network at hand. */
     func !.follow(net: RoadNet&, types: RoadTypes&): Bool {
+        self.network.waited = 0
         fin seen = self.network.seen
         if net.revision == seen then return false
         self.network.seen = net.revision
@@ -345,39 +365,11 @@ impl LaneGraph {
     }
 }
 
-/** All ways across [node], whose streets are [arms], with what somebody chose by hand. */
-func waysAcross(node: NetNode&, arms: Array<MovementArm>&, choices: Array<LaneChoice>&): Array<Movement> {
-    if node.turns.ahead.size != arms.size then return []
-    return if node.shape.round.radius > 0.0 then roundMovements(arms, node.turns, node.shape.around, choices)
-        else movementsOf(arms, node.turns, node.shape.corners, choices, node.shape.through)
-}
-
-/** An arm with [strips], seen from its node, that ends there as [end] says; without its lanes. */
-func movementArm(strips: Array<RoadStrip>&, end: SegmentEnd): MovementArm {
-    fin there = approachStrips(strips, end.approach)
-    fin atNode = there.atNode()
-    fin (first, last) = carriageOf(atNode)
-    var left = -there.leftLast
-    var right = -there.leftLast
-    for i in 0..<atNode.size {
-        if i < first then left += atNode[i].width
-        if i <= last then right += atNode[i].width
-    }
-    return .(inner: end.approach.inner, outer: end.approach.outer, joining: end.approach.leaving, room: end.cut,
-        place: end.place, way: end.way, leftEdge: left, rightEdge: right)
-}
-
 /** The samples of [line], seen from above. */
 func inPlan(line: TrackLine&): Array<PlanPoint> {
     var points: Array<PlanPoint> = []
     for k: Int in 0..<line.x.size then points.add(.(line.x[k], line.z[k]))
     return take points
-}
-
-/** How great a road is among those it meets: by how fast it is driven, and by its lanes; 0 where nobody drives. */
-func roadWeight(type: RoadType&): Double {
-    fin lanes = type.lanes(.Forward) + type.lanes(.Backward)
-    return if lanes == 0 then 0.0 else type.speed + lanes as Double
 }
 
 /** Two arms that go on into each other but for so much, in radians, have a side with no corner. */
@@ -691,4 +683,25 @@ test "after any edits the lanes are those of a clean start, and those far from t
                 "${one.place.distance} and ${other.place.distance} m from ${point.x}, ${point.z}"
         }
     }
+}
+
+test "whoever is patient has the lanes of a change two frames later, and while everything changes too" {
+    var world: World = .()
+    keepRoadType(world, "street", testStreet())
+    testStar(world, [100.0, 0.0, 0.0, 100.0])
+    settleRoads(world)
+    var lanes: LaneGraph = .()
+    assert updateLaneGraph(world, lanes, patient: true) panic "the first ones are there at once"
+    let transforms = ensureStorage<Transform>(world)
+    fin node = storageEntityAt<RoadNode>(ensureStorage<RoadNode>(world), 1)
+    var came = ""
+    for frame: Int in 0..<12 {
+        // One change, and then one in each frame.
+        if frame == 0 || frame > 5
+            then storageInsert<Transform>(transforms, node, .(translation: .(101.0 + (frame as Double), 0.0, 0.0)))
+        refreshGround(world, .(frame: frame + 10))
+        came += if updateLaneGraph(world, lanes, patient: true) then "+" else "-"
+    }
+    assert came == "--+-----+--+" panic "they came so: ${came}"
+    assert testPrints(lanes) == testPrints(testLanes(world)) panic "and are those of the streets"
 }

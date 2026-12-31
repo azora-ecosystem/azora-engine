@@ -34,6 +34,9 @@ import engine.objc.device
 import engine.platform
 import engine.render.clip
 import engine.scene.ground
+import engine.scene.landnews
+import engine.roads.journal
+import engine.roads.streetpaint::lineSight
 import engine.roads.surface
 import engine.roads.tiles
 import engine.roads.types
@@ -97,7 +100,7 @@ func prepareTiles(app: App!, world: World!): Bool {
     if !hasResource<RoadTiles>(world) then return false
     var drawn: DrawnRoads = if hasResource<DrawnRoads>(world) then takeResource<DrawnRoads>(world) else .()
     let tiles = editResource<RoadTiles>(world)
-    if drawn.revision != tiles.revision {
+    if drawn.revision != tiles.revision && !(drawn.revision > 0 && waitsForLand(world)) {
         while drawn.tiles.size < tiles.rows.size then drawn.tiles.add(DrawnTile())
         for i in 0..<tiles.rows.size {
             let row: TileRow! = tiles.rows[i]
@@ -109,6 +112,12 @@ func prepareTiles(app: App!, world: World!): Bool {
     insertResource(world, take drawn)
     return true
 }
+
+/**
+ * Whether what is built is only to be seen once the land is cut for it. Where a street goes down with the land under a
+ * brush, the land of before would lie over it.
+ */
+func waitsForLand(world: World!): Bool = isShaping(world) && landNews(world).cutting
 
 /** Sends the square of [row] to the GPU, and lets go of what was built for that. */
 func drawnTile(device: Long, row: TileRow!): DrawnTile {

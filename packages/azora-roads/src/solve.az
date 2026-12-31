@@ -51,6 +51,8 @@ pack RoadArm derives Clone {
     var rise: Double = 0.0
     /** Whether the node at its other end takes nothing of it, as a [NodeFill.End] and a [NodeFill.Through] do. */
     var free: Bool = false
+    /** How much it rises for each metre where it leaves the node; [anyGrade] if only [rise] is known. */
+    var grade: Double = anyGrade
 }
 
 /** So far from a node, in metres, one sees which way its streets lead off. */
@@ -617,7 +619,8 @@ func leanOf(arms: Array<RoadArm>&, faces: Array<ArmFace>&): PlanPoint {
 
 /** How much a street that goes on from [b] into [a] rises for each metre. */
 func leanAlong(a: RoadArm&, b: RoadArm&, most: Double): Double =
-    clamp((a.rise - b.rise) / max(a.length + b.length, 1.0), -most, most)
+    if a.grade != anyGrade && b.grade != anyGrade then clamp((a.grade - b.grade) * 0.5, -most, most)
+        else clamp((a.rise - b.rise) / max(a.length + b.length, 1.0), -most, most)
 
 /** The numbers of the arms by the way they lead off, with the clock, seen from above; the first one stays the first. */
 func clockwise(faces: Array<ArmFace>&): Array<Int> {

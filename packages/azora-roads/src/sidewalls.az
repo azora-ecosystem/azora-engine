@@ -1,0 +1,224 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0.
+ */
+
+/**
+ * Walls that hold the land beside a street: what is kept of one, and its faces.
+ *
+ * A wall stands right at the edge of the pavement. Where the land beyond it is higher it holds a cut, and ends a little
+ * above that land. Where the land is lower it holds what the street lies on, and its top is a parapet, as that of a
+ * bridge is. One wall may do both, one after the other.
+ *
+ * Where walls are is found by `engine.roads.sides`.
+ */
+module engine.roads.sidewalls
+
+import std.math
+import std.traits::{Copy, Clone}
+import engine.core
+import engine.math
+import engine.scene.ground
+import engine.scene.standing
+import engine.roads
+import engine.roads.curve
+import engine.roads.deck
+import engine.roads.solve
+
+/** From the edge of the pavement to the middle of a wall, in metres. */
+inline fin wallAway: Double = 0.475
+
+/** How far its top is above what it holds, and its foot below the lower side of it, in metres. */
+inline fin wallSpare: Double = 0.15
+inline fin wallFoot: Double = 0.6
+
+/** A drop of this at the edge of a road needs no parapet, and one that is this much deeper a whole one, in metres. */
+inline fin harmlessDrop: Double = 0.5
+inline fin parapetOver: Double = 1.0
+
+/** The stone on top of it: how high it is, and how far it stands out, in metres. */
+inline fin copingHigh: Double = 0.12
+inline fin copingOut: Double = 0.05
+
+/** How long the straight pieces are that a wall is made of, in metres. */
+inline fin wallPiece: Double = 2.0
+
+/** Where a wall is, along a street. */
+pack WallSpan derives (Copy, Clone) {
+    var left: Bool = false
+    var from: Double = 0.0
+    var to: Double = 0.0
+}
+
+/** A wall beside a street. */
+pack SideWall derives Clone {
+    var span: WallSpan = .()
+    /** How high the land is beyond it, in even steps along it. */
+    var land: Array<Double> = []
+}
+
+impl SideWall {
+    func &.landAt(along: Double): Double {
+        if self.land.size == 0 then return 0.0
+        fin at = clamp((along - self.span.from) / max(self.span.to - self.span.from, 0.001), 0.0, 1.0) *
+            ((self.land.size - 1) as Double)
+        fin i = min(at as Int, max(self.land.size - 2, 0))
+        fin part = at - (i as Double)
+        return self.land[i] * (1.0 - part) + self.land[min(i + 1, self.land.size - 1)] * part
+    }
+
+    func &.stands(left: Bool, along: Double): Bool =
+        self.span.left == left && along > self.span.from && along < self.span.to
+}
+
+/**
+ * [walls] in a row, as [RoadSides] has them: 1 for one to the left, from where to where, how many heights, and those.
+ */
+func wallNumbers(walls: Array<SideWall>&): Array<Double> {
+    var numbers: Array<Double> = []
+    for wall in walls {
+        numbers.add(if wall.span.left then 1.0 else 0.0)
+        numbers.add(wall.span.from)
+        numbers.add(wall.span.to)
+        numbers.add(wall.land.size as Double)
+        for height in wall.land then numbers.add(height)
+    }
+    return take numbers
+}
+
+/** What [wallNumbers] says. */
+func wallsFrom(numbers: Array<Double>&): Array<SideWall> {
+    var walls: Array<SideWall> = []
+    var at = 0
+    while at + 4 <= numbers.size {
+        fin places = max(numbers[at + 3] as Int, 0)
+        if at + 4 + places > numbers.size then break
+        var wall: SideWall = .(.(numbers[at] > 0.5, settled(numbers[at + 1]), settled(numbers[at + 2])))
+        for i in 0..<places then wall.land.add(settled(numbers[at + 4 + i]))
+        walls.add(take wall)
+        at += 4 + places
+    }
+    return take walls
+}
+
+/** How high the land is beyond the wall of [walls] that begins, or ends if [last], within a hand of [along]. */
+func landAtEnd(walls: Array<SideWall>&, left: Bool, along: Double, last: Bool): Double {
+    for wall in walls then if wall.span.left == left && wall.land.size > 0 &&
+        absValue((if last then wall.span.to else wall.span.from) - along) < wallNear
+        then return if last then wall.land[wall.land.size - 1] else wall.land[0]
+    return noLand
+}
+
+/** An end of a wall that is as near as this to a place is there, in metres. */
+inline fin wallNear: Double = 0.3
+
+// ── Its faces ───────────────────────────────────────────────────────────
+
+/** Where a wall is cut across: the edge of the pavement, the level way from there to the wall, and the land beyond. */
+pack WallCut derives Clone {
+    var edge: Vec3
+    var side: Vec3
+    var land: Double
+}
+
+/** How high the top of a wall is where the pavement is at [edge] and the land beyond it at [land]. */
+func wallTop(edge: Double, land: Double): Double {
+    fin drop = clamp((edge - land - harmlessDrop) / parapetOver, 0.0, 1.0)
+    return max(land + wallSpare, edge + wallSpare + (parapetHeight - wallSpare) * drop)
+}
+
+/** The line over a wall: from the edge of the pavement to its face, up, over the top and down behind it. */
+func wallRing(cut: WallCut&): Array<Vec3> {
+    fin near = wallAway - wallThick * 0.5
+    fin far = wallAway + wallThick * 0.5
+    fin top = wallTop(cut.edge.y, cut.land)
+    fin foot = min(cut.edge.y, cut.land) - wallFoot
+    var ring: Array<Vec3> = [cut.edge.clone()]
+    ring.add(ringPoint(cut, near, cut.edge.y))
+    ring.add(ringPoint(cut, near, top - copingHigh))
+    ring.add(ringPoint(cut, near - copingOut, top - copingHigh))
+    ring.add(ringPoint(cut, near - copingOut, top))
+    ring.add(ringPoint(cut, far + copingOut, top))
+    ring.add(ringPoint(cut, far + copingOut, top - copingHigh))
+    ring.add(ringPoint(cut, far, top - copingHigh))
+    ring.add(ringPoint(cut, far, foot))
+    return take ring
+}
+
+/** The point that is [aside] metres out from the wall at [cut], and as high as [height]. */
+func ringPoint(cut: WallCut&, aside: Double, height: Double): Vec3 =
+    .(cut.edge.x + cut.side.x * aside, height, cut.edge.z + cut.side.z * aside)
+
+/** Which sides of a [wallRing] are of the stone on top. */
+inline fin copingFirst: Int = 2
+inline fin copingLast: Int = 6
+
+/** The faces of a wall between [a] and [b], where whoever goes from the one to the other has it to his left. */
+func wallBetween(faces: Array<DeckFace>!, a: WallCut&, b: WallCut&) {
+    fin near = wallRing(a)
+    fin far = wallRing(b)
+    for i in 0..<near.size - 1 then faces.add(DeckFace(near[i].clone(), far[i].clone(), far[i + 1].clone(),
+        near[i + 1].clone(), i >= copingFirst && i <= copingLast))
+}
+
+/** Closes a wall where it begins at [cut], or where it ends if [last], for whoever has it to his left. */
+func wallEnd(faces: Array<DeckFace>!, cut: WallCut&, last: Bool) {
+    fin ring = wallRing(cut)
+    fin low = ringPoint(cut, wallAway - wallThick * 0.5, ring[8].y)
+    fin ledge = ringPoint(cut, 0.0, ring[8].y)
+    var ends: Array<DeckFace> = [DeckFace(low.clone(), ring[2].clone(), ring[7].clone(), ring[8].clone()),
+        DeckFace(ring[3].clone(), ring[4].clone(), ring[5].clone(), ring[6].clone(), true),
+        DeckFace(ledge, ring[0].clone(), ring[1].clone(), take low)]
+    for end in ends then faces.add(if last then DeckFace(end.d.clone(), end.c.clone(), end.b.clone(), end.a.clone(),
+        end.parapet) else end.clone())
+}
+
+/** Has nobody go through the wall between [a] and [b]. */
+func standWall(sheet: GroundSheet!, a: WallCut&, b: WallCut&) {
+    fin near = ringPoint(a, wallAway, wallTop(a.edge.y, a.land))
+    fin far = ringPoint(b, wallAway, wallTop(b.edge.y, b.land))
+    fin foot = min(min(a.edge.y, a.land), min(b.edge.y, b.land)) - wallFoot
+    sheet.walls.add(StandingWall(near.x, near.y, near.z, far.x, far.y, far.z, foot, wallThick * 0.5))
+}
+
+test scope {
+    func testWall(z: Double, land: Double): WallCut = .(.(0.0, 5.0, z), .(-1.0, 0.0, 0.0), land)
+}
+
+test "a wall is closed, looks out, and is as high as what it holds" {
+    for land in [9.0 as Double, 1.0 as Double, 5.1 as Double] {
+        fin a = testWall(0.0, land)
+        fin b = testWall(-10.0, land)
+        var faces: Array<DeckFace> = []
+        wallBetween(faces, a, b)
+        for face in faces {
+            fin n = faceNormal(face)
+            fin middle = face.a.add(face.c).scale(0.5)
+            // To its left there is what is held, and to its right the road.
+            fin away = middle.x + wallAway
+            if absValue(n.x) > 0.9 then assert n.x * away > 0.0 panic "A side of it looks in at ${middle.x}"
+            if n.y < -0.9 then assert middle.y > min(land, 5.0) panic "Something looks down at ${middle.y}"
+        }
+        fin top = wallTop(5.0, land)
+        assert top >= land + wallSpare && top >= 5.0 + wallSpare panic "It is not above what it holds: ${top}"
+        fin both = faces.size
+        wallEnd(faces, a, false)
+        wallEnd(faces, b, true)
+        for i in both..<faces.size then assert faceNormal(faces[i]).z * (if i < both + 3 then 1.0 else -1.0) > 0.9 panic
+            "end ${i - both} looks in"
+    }
+    assert absValue(wallTop(5.0, 1.0) - 5.0 - parapetHeight) < 0.0001 panic "a deep drop has a parapet"
+    assert absValue(wallTop(5.0, 4.8) - 5.0 - wallSpare) < 0.0001 panic "and a small one a curb"
+}
+
+test "walls are kept in a row of numbers" {
+    fin walls: Array<SideWall> = [.(.(true, 3.0, 11.0), [4.0, 5.0, 6.0]), .(.(false, 20.0, 40.0), [1.0, 2.0])]
+    fin again = wallsFrom(wallNumbers(walls))
+    assert again.size == 2 && again[0].span.left && !again[1].span.left && again[1].span.to == 40.0 panic
+        "${again.size} walls"
+    fin land = again[0].landAt(5.0)
+    assert absValue(land - 4.5) < 0.0001 && again[0].landAt(100.0) == 6.0 panic "${land} m"
+    assert landAtEnd(again, false, 40.1, true) == 2.0 && landAtEnd(again, true, 40.0, true) == noLand panic "its ends"
+    assert wallsFrom([1.0, 0.0, 5.0, 9.0]).size == 0 panic "a row that is cut off has nothing"
+}

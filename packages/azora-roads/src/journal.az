@@ -1,0 +1,110 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0.
+ */
+
+/**
+ * What nodes and streets were before somebody changed them.
+ *
+ * An edit of a street, or of the land under one, goes as far as the slopes carry it, and nobody can say beforehand how
+ * far that is. So whoever begins an edit opens a [RoadJournal], and whoever writes to a node or a street that is in
+ * the world has it noted there first: [noteRoad]. What is in the journal at the end is all that has to be brought back.
+ */
+module engine.roads.journal
+
+import std.container.map
+import std.traits::Clone
+import engine.core
+import engine.ecs
+import engine.scene
+import engine.scene.cells
+import engine.scene.io
+import engine.roads.marks
+
+/** A node or a street as an entity has it. */
+pack RoadRecord derives Clone {
+    var key: String = ""
+    var node: Bool = false
+    /** Its components as `componentsAzon` writes them; empty where there is none. */
+    var text: String = ""
+    /** Whether it is in the squares of the world, and not in the scene. */
+    var cells: Bool = false
+    /** The components of all that is set along it, in the order in which that stands under it. */
+    var marks: Array<String> = []
+}
+
+impl RoadRecord {
+    /** Whether [other] is the same node or street, and as this one is. */
+    func &.isAs(other: RoadRecord&): Bool = self.text == other.text && self.marks == other.marks
+}
+
+/** What was changed since somebody opened it; there is none as long as nobody wants to know. */
+@Resource
+pack RoadJournal {
+    var before: Array<RoadRecord> = []
+    /** The places in [before], by [recordName]. */
+    var rows: HashMap<String, Int> = .()
+    /** The squares of the world that somebody has there who shapes the land under them. */
+    var opened: Array<CellPlace> = []
+}
+
+/** What node, or street, [key] is called among others of both kinds. */
+func recordName(key: String, node: Bool): String = if node then "node ${key}" else key
+
+/** Node, or street, [key] as [entity] is it. */
+func recordOf(world: World!, entity: Entity, key: String, node: Bool): RoadRecord {
+    var record: RoadRecord = .(key, node, componentsAzon(world, entity),
+        storageHas<Streamed>(ensureStorage<Streamed>(world), entity))
+    if !node then for mark in markEntities(world, entity) then record.marks.add(componentsAzon(world, mark))
+    return take record
+}
+
+/** Has [entity], and what stands under it, be as [record] says. */
+func putRecordOn(world: World!, entity: Entity, record: RoadRecord&) {
+    if componentsAzon(world, entity) != record.text then setComponents(world, entity, record.text)
+    if record.node then return
+    fin there = markEntities(world, entity)
+    for i in 0..<record.marks.size {
+        var mark = if i < there.size then there[i] else world.spawn()
+        if i >= there.size then world.setParent(mark, entity)
+        if componentsAzon(world, mark) != record.marks[i] then setComponents(world, mark, record.marks[i])
+    }
+    for i in record.marks.size..<there.size then world.despawnTree(there[i])
+}
+
+/** Takes the node or the street [entity] away, with what is set along it; whatever else stands under it stays. */
+func takeAway(world: World!, entity: Entity) {
+    for mark in markEntities(world, entity) then world.despawnTree(mark)
+    world.despawn(entity)
+}
+
+/** Notes node, or street, [key], which [entity] is, if somebody wants to know and does not yet: it is to be changed. */
+func noteRoad(world: World!, entity: Entity, key: String, node: Bool) {
+    if !hasResource<RoadJournal>(world) then return
+    fin name = recordName(key, node)
+    if borrowResource<RoadJournal>(world).rows.containsKey(name) then return
+    fin record = recordOf(world, entity, key, node)
+    let journal = editResource<RoadJournal>(world)
+    journal.rows.put(name, journal.before.size)
+    journal.before.add(take record)
+}
+
+/** Whether somebody notes what is changed, and has noted node, or street, [key]. */
+func isNoted(world: World&, key: String, node: Bool): Bool = hasResource<RoadJournal>(world) &&
+    borrowResource<RoadJournal>(world).rows.containsKey(recordName(key, node))
+
+/** Whether somebody notes what is changed: a stroke, or an edit, is under way. */
+func isShaping(world: World&): Bool = hasResource<RoadJournal>(world)
+
+/** From now on whatever is changed is noted. */
+func openJournal(world: World!) {
+    if !hasResource<RoadJournal>(world) then insertResource(world, RoadJournal())
+}
+
+/** All that was changed since [openJournal], as it was before; nobody notes anything after that. */
+func closeJournal(world: World!): Array<RoadRecord> {
+    if !hasResource<RoadJournal>(world) then return []
+    fin journal = takeResource<RoadJournal>(world)
+    return journal.before.clone()
+}

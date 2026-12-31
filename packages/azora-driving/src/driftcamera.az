@@ -1,0 +1,183 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * A camera behind a car that goes by where the car goes, and not by where its nose points.
+ *
+ * In a bend the two are the same, and it stays fixed behind the car. In a drift the car turns in front of it: it is
+ * seen from the side while the road ahead stays in the middle. The view gets wider with speed, the car gets away from
+ * it while it gains speed, and comes nearer while it brakes. Only what a drift adds is eased, over the same time
+ * however many pictures there are, so the camera never comes after the car in a bend.
+ *
+ * ```azora
+ * var chase: DriftCameraController = .()
+ * chase.follow(yaw, moves, speed, driftOf(world, car), seconds)
+ * // chase.heading, chase.distance, chase.fov, chase.sway: the caller keeps it out of the walls and sets its camera
+ * ```
+ *
+ * @since 0.1.0
+ */
+module engine.driving.driftcamera
+
+import std.math
+import std.serializer::SerialIgnore
+import std.traits::Clone
+import engine.core
+import engine.ecs
+import engine.math
+import engine.math.vec
+import engine.scene
+import engine.vehicles
+
+/** How a camera follows a car that drifts, and where it is by now. Angles are in degrees, but for [heading]. */
+@Experimental(since: "0.1")
+@Component
+@Inspectable(title: "Drift Camera", serializedName: "DriftCamera", icon: "video", category: "Driving", order: 45)
+pack DriftCameraController derives Clone {
+    /** How far behind the car it is at a steady speed, in metres. */
+    @Range(min: 1.0, max: 40.0, step: 0.1)
+    var behind: Double = 7.2
+    /** How much of a drift it looks along the way: 1 for the way itself, 0 for the nose. */
+    @Range(min: 0.0, max: 1.0, step: 0.05)
+    var alongWay: Double = 0.75
+    /** How fast it turns to that, as the share that is made up for in a second, and back out of a drift. */
+    @Range(min: 1.0, max: 30.0, step: 0.5)
+    var turns: Double = 9.0
+    @Range(min: 1.0, max: 30.0, step: 0.5)
+    var returns: Double = 6.0
+    /** What a car slides in a bend without a drift, which moves no view. */
+    @Range(min: 0.0, max: 20.0, step: 0.5)
+    var plainSlide: Double = 4.0
+    /** How wide it sees at rest, and how much wider at [fastSpeed] m/s and faster. */
+    @Range(min: 20.0, max: 110.0, step: 1.0)
+    var fov: Double = 50.0
+    @Range(min: 0.0, max: 50.0, step: 1.0)
+    var fastFov: Double = 14.0
+    @Range(min: 5.0, max: 120.0, step: 1.0)
+    var fastSpeed: Double = 42.0
+    /** How much farther behind it falls for each m/s gained in a moment, in metres, and the most it comes and goes. */
+    @Range(min: 0.0, max: 2.0, step: 0.02)
+    var leftBehind: Double = 0.42
+    @Range(min: 0.0, max: 5.0, step: 0.1)
+    var nearerBy: Double = 0.9
+    @Range(min: 0.0, max: 8.0, step: 0.1)
+    var fartherBy: Double = 2.0
+    /** How much the tyres shake it in a drift, in metres. */
+    @Range(min: 0.0, max: 0.2, step: 0.002)
+    var shakes: Double = 0.012
+
+    /** Where it looks, as a yaw in radians, how far behind it is and how wide it sees by now. */
+    @SerialIgnore
+    var heading: Double = 0.0
+    @SerialIgnore
+    var distance: Double = 7.2
+    @SerialIgnore
+    var wide: Double = 50.0
+    /** How far beside its place and above it the shaking has it, in metres. */
+    @SerialIgnore
+    var swayX: Double = 0.0
+    @SerialIgnore
+    var swayY: Double = 0.0
+    /** How far beside the nose it looks, the speed of a moment ago, and how long it has followed. */
+    @SerialIgnore
+    var aside: Double = 0.0
+    @SerialIgnore
+    var pace: Double = 0.0
+    @SerialIgnore
+    var age: Double = 0.0
+    @SerialIgnore
+    var fresh: Bool = true
+}
+
+/** How long the moment is that a gain of speed is measured over, in seconds. */
+inline fin paceMoment: Double = 0.55
+/** A change of the speed by more than this from one picture to the next is a blow or a reset, not driving. */
+inline fin paceJump: Double = 20.0
+
+impl DriftCameraController {
+    /**
+     * Goes on by [seconds] behind a car whose nose points along [yaw], that moves by [moves] over the ground, drives at
+     * [speed] m/s along its nose, and drifts so much, from 0 to 1.
+     */
+    func !.follow(yaw: Double, moves: Vec3&, speed: Double, drift: Double, seconds: Double) {
+        fin nose = vehicleForward(yaw)
+        fin slides = if hypot(moves.x, moves.z) < 4.0 || speed < 0.0 then 0.0
+            else atan2(nose.x * moves.z - nose.z * moves.x, nose.x * moves.x + nose.z * moves.z)
+        fin plain = self.plainSlide * degreesToRadians
+        fin beyond = if slides > plain then slides - plain else if slides < -plain then slides + plain else 0.0
+        fin wanted = clamp(beyond, -1.0, 1.0) * self.alongWay
+        fin hurry = if absValue(wanted) >= absValue(self.aside) then self.turns else self.returns
+        if self.fresh || absValue(speed - self.pace) > paceJump then self.pace = speed
+        self.aside = if self.fresh then wanted else self.aside + (wanted - self.aside) * (1.0 - exp(-hurry * seconds))
+        self.heading = yaw - self.aside
+        self.pace += (speed - self.pace) * (1.0 - exp(-seconds / paceMoment))
+        fin gained = clamp((speed - self.pace) * self.leftBehind, -self.nearerBy, self.fartherBy)
+        self.distance = self.behind + gained
+        fin fast = clamp(absValue(speed) / max(self.fastSpeed, 1.0), 0.0, 1.0)
+        self.wide = self.fov + self.fastFov * fast + 1.6 * max(gained, 0.0)
+        self.age += seconds
+        // Two waves that never meet again: it trembles, and is where it was a moment later.
+        fin shake = self.shakes * drift * (0.4 + 0.6 * fast)
+        self.swayX = shake * (sin(self.age * 47.0) + 0.6 * sin(self.age * 71.3))
+        self.swayY = shake * (sin(self.age * 53.7) + 0.6 * sin(self.age * 83.1))
+        self.fresh = false
+    }
+}
+
+test scope {
+    /** Follows a car for a second whose nose points [aside] degrees to the right of its way, [rate] times a second. */
+    func testChase(aside: Double, rate: Double, seconds: Double = 1.0): DriftCameraController {
+        var chase: DriftCameraController = .()
+        // It goes towards -z.
+        chase.follow(0.0, .(0.0, 0.0, -30.0), 30.0, 0.0, 1.0 / rate)
+        for i in 0..<round(seconds * rate) as Int {
+            chase.follow(-aside * degreesToRadians, .(0.0, 0.0, -30.0), 30.0, if aside > 10.0 then 1.0 else 0.0, 1.0 / rate)
+        }
+        return take chase
+    }
+}
+
+test "in a bend it is fixed behind the car, in a drift it looks along the way" {
+    fin bend = testChase(3.0, 60.0, 0.05)
+    assert absValue(bend.heading + 3.0 * degreesToRadians) < 0.0001 panic "It comes after the car in a bend: ${bend.heading}"
+    fin drift = testChase(35.0, 60.0)
+    // The nose is 35 degrees to the right, the way 0.
+    fin looks = -drift.heading / degreesToRadians
+    assert looks > 5.0 && looks < 15.0 panic "It looks ${looks} degrees beside the way"
+    fin soon = -testChase(35.0, 60.0, 0.1).heading / degreesToRadians
+    assert soon > looks + 5.0 && soon < 35.0 panic "It jumps: ${soon}"
+    assert absValue(drift.swayX) + absValue(drift.swayY) < 0.05 panic "It shakes by ${drift.swayX}"
+}
+
+test "it does the same however many pictures there are" {
+    fin few = testChase(35.0, 30.0)
+    fin many = testChase(35.0, 144.0)
+    assert absValue(few.heading - many.heading) < 0.002 panic "${few.heading} and ${many.heading}"
+}
+
+test "the car gets away from it while it gains speed, and comes nearer while it brakes" {
+    for side in [1.0 as Double, -1.0] {
+        var chase: DriftCameraController = .()
+        for i in 0..<60 {
+            fin speed = 30.0 + side * 8.0 * (i as Double) / 60.0
+            chase.follow(0.0, .(0.0, 0.0, -speed), speed, 0.0, 1.0 / 60.0)
+        }
+        fin off = (chase.distance - chase.behind) * side
+        assert off > 0.4 && off <= 2.0 panic "${chase.distance} m behind"
+        for i in 0..<240 then chase.follow(0.0, .(0.0, 0.0, -30.0), 30.0, 0.0, 1.0 / 60.0)
+        assert absValue(chase.distance - chase.behind) < 0.02 panic "It stays ${chase.distance} m behind"
+    }
+}

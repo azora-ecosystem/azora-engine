@@ -1,0 +1,134 @@
+/**
+ * Grass. A plant is a tuft of blades that stand round a place, each a strip of a few steps that narrows to its tip,
+ * bows its own way and gives in the wind. The farther a tuft is, the fewer of its blades are drawn, and the wider
+ * those are, so that as much of the ground is covered. Where a tuft is down to one blade, it is tufts that go.
+ *
+ * Two rows a tuft: where it is in the land's plan, how high there, and how high it grows; what tells it from others,
+ * how much the ground rises along the world's x and z, and how far from its middle its blades stand, in metres.
+ */
+@Execution("GPU")
+module engine.shaders.foliage.grass
+
+import engine.lighting.photon
+import engine.shaders.foliage.grassLook
+import engine.shaders.foliage.planted
+
+/** How far from its middle a tuft's blades stand that has all the room it wants, in metres. */
+inline fin tuftRoom = 0.5
+/** So near, in metres, all blades of a tuft are there. */
+inline fin allBlades = 5.0
+/** So near, in metres, all tufts are there; beyond, ever fewer in the order of [tuftRank], down to one of eight. */
+inline fin allTufts = 50.0
+/** How wide a blade is at its foot, in metres. */
+inline fin bladeWidth = 0.011
+/** A blade stands for so many at most that are gone, and is as wide as those. */
+inline fin widest = 20.0
+pack GrassPoint {
+    @Position
+    var clip: Float4
+    @Location(0)
+    var world: Float3
+    @Location(1)
+    var normal: Float3
+    /** How far up the blade, how dry it is, how light, and how much of the look is of single blades. */
+    @Location(2)
+    var look: Float4
+}
+
+/** When the tuft with [index] goes, of each eight in a row: 7 is the first. What is left is always spread evenly. */
+func tuftRank(index: Int): Float {
+    fin at = index % 8
+    return Float((at % 2) * 4 + (at / 2 % 2) * 2 + at / 4)
+}
+
+@Vertex
+func grassVertex(id: @VertexIndex UInt, instance: @InstanceIndex UInt, plants: @ReadOnlyStorage(0) Float4,
+    u: @Uniform(1) FoliageU, ground: @ReadOnlyStorage(2) Float): GrassPoint {
+    // Of these tufts one of so many is drawn; the others are gone at that distance.
+    fin index = Int(instance) * Int(u.drift.z)
+    fin first = plants[index * 2]
+    fin second = plants[index * 2 + 1]
+    fin seed = second.x
+    // A strip of steps, two triangles each but the last, which is the tip.
+    fin steps = Int(u.options.w)
+    fin corners = steps * 6 - 3
+    fin blade = Float(Int(id) / corners)
+    fin corner = Int(id) % corners
+    fin c = corner % 6
+    fin upper = c == 2 || c == 3 || c == 5
+    fin t = Float(corner / 6 + (if upper then 1 else 0)) / Float(steps)
+    fin side = if c == 0 || c == 2 || c == 3 then -1.0 else 1.0
+
+    fin high = if u.options.x < 0.0 then first.z else plantedHeight(first.xy, ground, u)
+    var foot = (u.terrain * Float4(first.x, high, first.y, 1.0)).xyz
+    fin around = fract(seed * 3.17 + blade * 0.5698403) * 6.2831853
+    fin aside = circle(around) * (sqrt(fract(seed * 7.31 + blade * 0.7548777)) * second.w)
+    foot += Float3(aside.x, dot(aside, second.yz) - 0.012, aside.y)
+    fin away = distance(foot, u.eye.xyz)
+
+    // Of a tuft as many blades are there as its distance wants, the last of them on its way.
+    fin wants = u.shape.w * mix(0.3, 1.0, saturate(second.w / tuftRoom)) * min(1.0, pow(allBlades / max(away, 0.01), 1.2))
+    fin share = max(min(1.0, allTufts * allTufts / max(away * away, 0.01)), 0.125)
+    fin over = (1.0 - smoothstep(u.shape.x * (1.0 - u.shape.y), u.shape.x, away)) *
+        saturate(share * 8.0 - tuftRank(index + Int(u.options.y)))
+    fin there = saturate(wants - blade) * over
+    if there <= 0.0 && blade > 0.5 || over <= 0.0 {
+        return GrassPoint(Float4(2.0, 2.0, 2.0, 1.0), foot, Float3(0.0, 1.0, 0.0), Float4(0.0))
+    }
+    // Where the ground is good it stands higher; elsewhere it is short and dry.
+    fin rich = richAt(foot.xz)
+    fin tall = first.w * (0.5 + 0.85 * fract(seed * 11.7 + blade * 0.3819660) * fract(seed * 2.9 + blade * 0.7320508)) * (0.7 + 0.6 * rich) *
+        (if blade > 0.5 then there else over)
+
+    // It bows away from its tuft, and with the wind.
+    fin way = circle(around + (fract(seed * 5.3 + blade * 0.2360680) - 0.5) * 3.0)
+    fin wind = u.wind.xy
+    fin speed = length(wind)
+    fin strong = 1.0 - exp(-speed / 9.0)
+    fin gust = gustAt(foot.xz, u.drift.xy)
+    fin beat = fract(seed * 17.9 + blade * 0.1458980) * 6.2831853
+    fin quiver = sin(u.wind.z * (5.0 + 3.0 * fract(beat)) + beat) * (0.015 + 0.1 * strong * gust)
+    var lean = way * (0.22 + 0.5 * fract(seed * 5.9 + blade * 0.6180340)) +
+        wind / max(speed, 0.01) * (strong * (0.18 + 0.85 * gust)) + Float2(way.y, -way.x) * quiver
+    lean *= min(1.0, 1.15 / max(length(lean), 0.001))
+    fin bowed = dot(lean, lean)
+    fin place = foot + Float3(lean.x * t * t, t * (1.0 - 0.42 * bowed * t), lean.y * t * t) * tall
+    fin along = normalize(Float3(lean.x * t * 2.0, 1.0 - 0.84 * bowed * t, lean.y * t * 2.0) + Float3(0.0, 0.001, 0.0))
+
+    // Its flat side turns a little to whoever looks, so that none is seen only from its edge.
+    fin look = normalize(u.eye.xyz - foot + Float3(0.0, 0.0001, 0.0))
+    fin facing = normalize(cross(along, look) + Float3(0.00001, 0.0, 0.0))
+    var across = Float3(-way.y, 0.0, way.x)
+    across = normalize(mix(across * (if dot(across, facing) < 0.0 then -1.0 else 1.0), facing, 0.4))
+    fin fewer = min(u.shape.w / (max(wants, 0.5) * share), widest)
+    fin wide = max(bladeWidth * (0.7 + 0.6 * fract(beat * 3.0)) * fewer, 1.1 * away / u.shape.z)
+    fin world = place + across * (side * 0.5 * wide * (1.0 - t * t))
+
+    var n = normalize(cross(across, along))
+    if n.y < 0.0 then n = -n
+    // Round over its width; and from afar what is seen is the meadow, not a blade.
+    fin level = normalize(Float3(-second.y, 1.0, -second.z))
+    fin afar = saturate(away / 45.0)
+    n = normalize(mix(n + across * (side * 0.45), level, 0.35 + 0.5 * afar))
+    fin dry = dryOn(rich) + (if fract(seed * 23.3 + blade * 0.3247180) > 0.93 then 0.7 else 0.0)
+    return GrassPoint(u.viewProj * Float4(world, 1.0), world, n,
+        Float4(t, saturate(dry), 0.82 + 0.36 * fract(seed * 13.1 + blade * 0.4142136), 1.0 - afar))
+}
+
+@Fragment
+func grassFragment(input: GrassPoint, u: @Uniform(1) FoliageU, photons: @ReadOnlyStorage(2) Float,
+    baked: @ReadOnlyStorage(3) Float, detailLight: @Constant(4) Float4, spots: @Constant(5) Float4,
+    env: @Constant(6) Float4, detail: @Texture(30) DepthTexture2D, clouds: @Texture(31) Texture2D): Float4 {
+    fin t = input.look.x
+    fin dry = input.look.y
+    fin near = input.look.w
+    fin n = normalize(input.normal)
+    fin l = normalize(u.light.xyz)
+
+    fin albedo = grassColor(t, dry, near) * input.look.z
+    if u.eye.w > 0.5 then return Float4(albedo, 1.0)
+
+    fin p = scenePhotonLight(photons, baked, detail, detailLight, input.world + l * 0.04, l, u.drift.w, u.sun.xyz)
+    fin sun = p.visibility * cloudShade(env, clouds, input.world)
+    return Float4(grassLit(albedo, t, near, input.world, n, u.eye.xyz, .(u.light, p, sun, u.fog, u.fogShape), spots, env), 1.0)
+}

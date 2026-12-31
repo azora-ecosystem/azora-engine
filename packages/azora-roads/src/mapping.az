@@ -1,0 +1,247 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0.
+ */
+
+/** The streets of a world on its map: see `engine.scene.mapsheet`. */
+module engine.roads.mapping
+
+import std.math
+import std.traits::{Copy, Clone}
+import engine.ecs
+import engine.math
+import engine.roads.curve
+import engine.roads.network
+import engine.roads.nettable
+import engine.roads.parts
+import engine.roads.solve
+import engine.roads.types
+import engine.scene.mapsheet
+
+/** A street that is meant to be driven faster than this, in metres a second, is a fast one: 90 km/h. */
+inline fin fastFrom: Double = 25.0
+/** So far apart are the places that a street is measured at, and so far may the map be beside it, in metres. */
+inline fin mapStep: Double = 3.0
+inline fin mapOff: Double = 0.2
+/** Two streets go on as one where the ways they leave a node by are as good as opposite: the cosine between them. */
+inline fin straightOn: Double = -0.98
+
+/** What a street of [type] is on a map. */
+func mapKindOf(type: RoadType&): MapKind {
+    if type.lanes(.Forward) + type.lanes(.Backward) == 0 then return .Track
+    return if type.speed > fastFrom then .FastStreet else .Street
+}
+
+/** How wide it is there: all that wheels go on and what is between, without the sidewalks and verges beside it. */
+func mapWidthOf(type: RoadType&): Double {
+    var first = -1
+    var last = -1
+    for i in 0..<type.strips.size {
+        fin use = type.strips[i].use
+        if use != .Lane && use != .Parking && use != .Bike && use != .Shoulder && use != .Gutter then continue
+        if first < 0 then first = i
+        last = i
+    }
+    if first < 0 then return type.width
+    var wide: Double = 0.0
+    for i: Int in first..last then wide += type.strips[i].width
+    return wide
+}
+
+/** How a street that [hold]s itself lies to the others. */
+func mapLevelOf(hold: RoadHold): Int = when hold {
+    .Bridge then 1
+    .Tunnel then -1
+    .Ground then 0
+}
+
+/** Every street from the ring of a roundabout or the middle of a node to the next, and the nodes. */
+@MapSource
+func mapStreets(world: World!, sheet: MapSheet!) {
+    planRoads(world, whole: true)
+    if !hasResource<RoadNet>(world) then return
+    let types = roadTypes(world)
+    let net = borrowResource<RoadNet>(world)
+    for segment in net.segments {
+        if segment.holders.size == 0 || !segment.solved || segment.typeRow < 0 then continue
+        fin type = types.known[segment.typeRow].type.&
+        fin long = segment.measure.length
+        fin from = ringAt(net, segment.startNode)
+        fin to = long - ringAt(net, segment.endNode)
+        if to - from < 0.1 then continue
+        fin kind = mapKindOf(type)
+        fin width = mapWidthOf(type)
+        fin count = max(ceil((to - from) / mapStep) as Int, 1)
+        var points: Array<MapSpot> = []
+        var level = mapLevelOf(holdAt(segment.heights, from))
+        for i in 0..count {
+            fin along = from + (to - from) * (i as Double) / (count as Double)
+            fin at = segment.curve.pointAt(segment.curve.partAt(segment.measure, along))
+            points.add(.(at.x, at.z))
+            fin now = mapLevelOf(holdAt(segment.heights, along))
+            if now == level || i == 0 || i == count then continue
+            sheet.lines.add(.(kind, width, level, fewerSpots(points, mapOff)))
+            points = [.(at.x, at.z)]
+            level = now
+        }
+        sheet.lines.add(.(kind, width, level, fewerSpots(points, mapOff)))
+    }
+    for i in 0..<net.nodes.size then if net.nodes[i].holders.size > 0 then mapNode(types, net, i, sheet)
+}
+
+/** How far the ring of node [i] of [net] is from its middle, where it is a roundabout. */
+func ringAt(net: RoadNet&, i: Int): Double {
+    if i < 0 then return 0.0
+    fin round = net.nodes[i].shape.round
+    return max(round.radius - round.width * 0.5, 0.0)
+}
+
+/** What a street with [heights] is held by, so many metres [along]. */
+func holdAt(heights: RoadHeights&, along: Double): RoadHold {
+    if heights.holds.size == 0 then return .Ground
+    return heights.holds[clamp(round(along / heights.step) as Int, 0, heights.holds.size - 1)]
+}
+
+/** A street that comes to a node: how it is drawn, and the way it leaves. */
+pack MapEnd derives (Copy, Clone) {
+    fin kind: MapKind
+    fin width: Double
+    fin level: Int
+    fin x: Double
+    fin z: Double
+}
+
+/** Every street of [net] that ends at node [i]; twice, where it comes back to it. */
+func mapEndsAt(types: RoadTypes&, net: RoadNet&, i: Int): Array<MapEnd> {
+    var ends: Array<MapEnd> = []
+    for segment in net.segments {
+        if segment.holders.size == 0 || !segment.solved || segment.typeRow < 0 then continue
+        fin type = types.known[segment.typeRow].type.&
+        fin long = segment.measure.length
+        for last in [false, true] {
+            if (if last then segment.endNode else segment.startNode) != i then continue
+            fin end = if last then long else 0.0
+            fin a = segment.curve.pointAt(segment.curve.partAt(segment.measure, end))
+            fin b = segment.curve.pointAt(segment.curve.partAt(segment.measure, absValue(end - min(mapStep, long))))
+            fin away = max(hypot(b.x - a.x, b.z - a.z), 1.0e-9)
+            ends.add(.(mapKindOf(type), mapWidthOf(type), mapLevelOf(holdAt(segment.heights, end)),
+                (b.x - a.x) / away, (b.z - a.z) / away))
+        }
+    }
+    return take ends
+}
+
+/**
+ * A node: the ring of a roundabout, or what rounds off where streets meet. It is as wide as the second widest of them,
+ * so that it is seen beyond none, and on the ground where any of them is.
+ */
+func mapNode(types: RoadTypes&, net: RoadNet&, i: Int, sheet: MapSheet!) {
+    fin ends = mapEndsAt(types, net, i)
+    if ends.size == 0 then return
+    fin middle = net.nodes[i].place.clone()
+    var kind: MapKind = .Land
+    var widest: Double = 0.0
+    var wide: Double = 0.0
+    var level = ends[0].level
+    for end in ends {
+        if end.kind.value > kind.value then kind = end.kind
+        if end.level == 0 then level = 0
+        if end.width > widest {
+            wide = widest
+            widest = end.width
+        } else if end.width > wide { wide = end.width }
+    }
+    fin round = net.nodes[i].shape.round
+    if round.radius <= 0.0 {
+        // One street goes on as the other: there is nothing to round off.
+        if ends.size == 2 && absValue(widest - wide) < 0.1 && ends[0].kind == ends[1].kind &&
+            ends[0].x * ends[1].x + ends[0].z * ends[1].z < straightOn then return
+        sheet.lines.add(.(kind, if ends.size == 1 then widest else wide, level, [.(middle.x, middle.z)]))
+        return
+    }
+    fin sides = 40
+    fin away = ringAt(net, i)
+    var ring: Array<MapSpot> = []
+    for k in 0..<sides {
+        fin turn = (k as Double) / (sides as Double) * PI * 2.0
+        ring.add(.(middle.x + cos(turn) * away, middle.z + sin(turn) * away))
+    }
+    sheet.lines.add(.(kind, round.width, level, take ring, true))
+}
+
+// ── Tests ───────────────────────────────────────────────────────────────
+
+test "a crossing is four streets and what they meet on, as wide as what is driven on" {
+    var world = testCrossing()
+    fin sheet = drawMapSheet(world)
+    var nodes = 0
+    var streets = 0
+    var long: Double = 0.0
+    for line in sheet.lines {
+        if line.points.size == 1 { nodes++ } else {
+            streets++
+            for i in 1..<line.points.size then long += hypot(line.points[i].x - line.points[i - 1].x,
+                line.points[i].z - line.points[i - 1].z)
+        }
+        assert line.kind == .Street && line.width == 7.0 panic "${line.width} m wide, without its sidewalks"
+    }
+    assert streets == 5 && nodes == 5 panic "${streets} streets and ${nodes} nodes"
+    assert absValue(long - 500.0) < 1.0 panic "${long} m of streets"
+}
+
+test "a roundabout is a ring, and its streets end at it" {
+    var world = testCrossing()
+    planRoads(world, whole: true)
+    fin node = borrowResource<RoadNet>(world).nodes[borrowResource<RoadNet>(world).nodeAt.getOrDefault("m", -1)]
+        .holders[0]
+    storageInsert<Roundabout>(ensureStorage<Roundabout>(world), node, .())
+    fin sheet = drawMapSheet(world)
+    fin round = borrowResource<RoadNet>(world).nodes[borrowResource<RoadNet>(world).nodeAt.getOrDefault("m", -1)]
+        .shape.round
+    assert round.radius > 5.0 panic "the node is round: ${round.radius}"
+    var rings = 0
+    var nearest: Double = 1.0e30
+    for line in sheet.lines {
+        if line.closed then rings++
+        if line.closed || line.points.size < 2 then continue
+        for point in line.points {
+            fin away = hypot(point.x, point.z)
+            assert away > round.inner panic "a street goes on to ${away} m from the middle"
+            nearest = min(nearest, away)
+        }
+    }
+    assert rings == 1 panic "${rings} rings"
+    assert nearest < round.radius panic "the streets end ${nearest} m from the middle, before the ring"
+}
+
+test "a node is no wider than what goes through it, and is not there where one street goes on" {
+    var world = testCrossing()
+    planRoads(world, whole: true)
+    let types = roadTypes(world)
+    let net = borrowResource<RoadNet>(world)
+    fin middle = net.nodeAt.getOrDefault("m", -1)
+    assert mapEndsAt(types, net, middle).size == 4 panic "four streets meet"
+    var sheet: MapSheet = .()
+    for i in 0..<net.nodes.size {
+        fin ends = mapEndsAt(types, net, i)
+        fin before = sheet.lines.size
+        mapNode(types, net, i, sheet)
+        fin goesOn = ends.size == 2 && ends[0].x * ends[1].x + ends[0].z * ends[1].z < straightOn
+        assert (sheet.lines.size == before) == goesOn panic "${ends.size} ends"
+    }
+}
+
+test "what is held up is above, and what is in a tunnel below" {
+    var world = testCrossing()
+    planRoads(world, whole: true)
+    fin street = testSegment(world, borrowResource<RoadNet>(world).segments[0].key).holders[0]
+    storageInsert<RoadElevation>(ensureStorage<RoadElevation>(world), street, .(.Tunnel))
+    var under = 0
+    fin sheet = drawMapSheet(world)
+    for line in sheet.lines then if line.level < 0 && line.points.size > 1 then under++
+    assert under == 1 panic "${under} tunnels"
+    storageInsert<RoadElevation>(ensureStorage<RoadElevation>(world), street, .(.Bridge))
+    fin again = drawMapSheet(world)
+    for line in again.lines then assert line.level >= 0 panic "no tunnel any more"
+}

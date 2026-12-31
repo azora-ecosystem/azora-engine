@@ -436,7 +436,7 @@ impl App {
     /**
      * Binds what the scene's lighting reads in the fragment stage, for the
      * draws that follow: the Photon Field (buffer 2), its baked shadows (3),
-     * the sun's sharp cascade (4, texture 30), the local lights (5), the
+     * the sun's sharp cascades (4, texture 30), the local lights (5), the
      * weather (6) and the clouds' shadow (texture 31). Without [lighting]
      * (or with flat materials) the field and baked shadows are left out.
      */
@@ -454,7 +454,7 @@ impl App {
         } else {
             gfxSetFragmentBytes(gpu.enc, empty, 4, 3)
         }
-        if gpu.detailLight != 0 then gfxSetFragmentBytes(gpu.enc, gpu.detailLight, 80, 4)
+        if gpu.detailLight != 0 then gfxSetFragmentBytes(gpu.enc, gpu.detailLight, sunCascadeBytes * 2, 4)
         if gpu.detailMap != 0 then gfxSetFragmentTexture(gpu.enc, gpu.detailMap, 30)
         if gpu.lamps.at >= 0 then gfxSetFragmentBuffer(gpu.enc, gpu.lamps.memory.buffer, gpu.lamps.at as Long, 5)
         else gfxSetFragmentBytes(gpu.enc, empty, 16, 5)

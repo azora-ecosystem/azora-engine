@@ -209,14 +209,16 @@ bash tools/build.sh templates/third-person run
 | --- | --- |
 | Application and scheduling | [Host](packages/azora-app/src/app.az), [ECS](packages/azora-ecs/README.md), [jobs](packages/azora-jobs/src/), [scene runtime](packages/azora-game/src/) |
 | Voxel worlds | [Voxel](packages/azora-voxel/README.md) supports block edits, box fills, spherical cuts and exposed faces in a single chunk. |
-| Roads | [Roads](packages/azora-roads/README.md): streets between nodes, road types, crossings, lane lines, bridges, lanes for traffic |
+| Roads | [Roads](packages/azora-roads/README.md): streets between nodes, road types, crossings and what is painted there, heights that follow the land, bridges, lanes for traffic |
 | Playing | [Gameplay](packages/azora-gameplay/README.md): actions, character, seats, camera, interaction, objectives, saves |
 | Driving and racing | [Driving](packages/azora-driving/README.md): drivers, traffic, races, gates, starting grids |
 | Chases | [Pursuit](packages/azora-pursuit/README.md): who is after whom, heat levels, tactics, roadblocks, spike strips |
+| Trees and grass | [Vegetation](packages/azora-vegetation/README.md): trees and woods that grow by themselves; [foliage](packages/azora-foliage/src/): grass and firs |
+| Map | [Map](packages/azora-map/README.md): a map in the corner that is drawn from the scene, and marks on it |
 | Window and interaction | [Platform](packages/azora-platform/), [input](packages/azora-input/), [UI](packages/azora-ui/src/) |
 | Rendering | [GPU resources and drawing](packages/azora-gpu/src/), [rendering](packages/azora-render/src/), [materials](packages/azora-material-fusion/README.md), [decals](packages/azora-decals/README.md), [Photon Field](packages/azora-photon-field/README.md) |
 | Animation and 2D | [Animation Core](packages/azora-animation-core/README.md), [sprite animation](packages/azora-animation-2d/src/), [TileMap](packages/azora-tilemap/README.md), [2D physics](packages/azora-physics-2d/src/) |
-| Simulation and sound | [3D physics](packages/azora-physics-3d/src/), [vehicles](packages/azora-vehicles/src/), [audio](packages/azora-audio/src/), [offline speech](runtime/voice/README.md) |
+| Simulation and sound | [3D physics](packages/azora-physics-3d/src/), [vehicles](packages/azora-vehicles/src/), [skids](packages/azora-skids/README.md), [audio](packages/azora-audio/src/), [offline speech](runtime/voice/README.md) |
 | Native integration | [Runtime bindings](runtime/src/), [Vulkan driver](runtime/src/vulkan/), [packaging](tools/package.sh) |
 
 For a world assembled from several packages, follow the

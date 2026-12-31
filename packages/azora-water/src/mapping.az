@@ -1,0 +1,239 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0.
+ */
+
+/** The lakes and rivers of a world on its map: see `engine.scene.mapsheet`. */
+module engine.water.mapping
+
+import std.math
+import std.traits
+import engine.ecs
+import engine.math
+import engine.scene
+import engine.scene.ground
+import engine.scene.mapsheet
+import engine.scene.transforms
+import engine.water.components
+
+/** So many squares a lake is measured in from its middle to where it may end, and how large the least of them is. */
+inline fin lakeSquares: Int = 96
+inline fin leastSquare: Double = 2.0
+
+/** Every lake, as far as the land around it is lower than its water, and every river, as wide as its points say. */
+@MapSource
+func mapWaters(world: World!, sheet: MapSheet!) {
+    let lakes = ensureStorage<Lake>(world)
+    for i in 0..<storageLength<Lake>(lakes) {
+        fin entity = storageEntityAt<Lake>(lakes, i)
+        if !lakes.values[i].enabled || !visibleInWorld(world, entity) then continue
+        fin at = worldPosition(world, entity)
+        var basin = basinAround(world, at, lakes.values[i].reach)
+        for shore in basin.shores() then sheet.areas.add(.(.Water, fewerSpots(shore, basin.cell * 0.2)))
+        for island in basin.islands() then sheet.areas.add(.(.Land, fewerSpots(island, basin.cell * 0.2)))
+    }
+    let rivers = ensureStorage<River>(world)
+    for i in 0..<storageLength<River>(rivers) {
+        fin entity = storageEntityAt<River>(rivers, i)
+        if rivers.values[i].enabled && visibleInWorld(world, entity) then mapRiver(world, entity, sheet)
+    }
+}
+
+/** A river from point to point: each length of it as wide as its two ends are on average. */
+func mapRiver(world: World!, river: Entity, sheet: MapSheet!) {
+    let points = ensureStorage<RiverPoint>(world)
+    var course: Array<Entity> = []
+    for i in 0..<storageLength<RiverPoint>(points) {
+        fin entity = storageEntityAt<RiverPoint>(points, i)
+        if world.getParent(entity) != river then continue
+        // By their order, which few enough of them are in for this.
+        var place = course.size
+        while place > 0 && points.values[storageIndexOf<RiverPoint>(points, course[place - 1])].order >
+            points.values[i].order then place--
+        course.insert(place, entity)
+    }
+    for i in 1..<course.size {
+        fin a = worldPosition(world, course[i - 1])
+        fin b = worldPosition(world, course[i])
+        fin wide = (points.values[storageIndexOf<RiverPoint>(points, course[i - 1])].width +
+            points.values[storageIndexOf<RiverPoint>(points, course[i])].width) * 0.5
+        sheet.lines.add(.(.Water, wide, 0, [.(a.x, a.z), .(b.x, b.z)]))
+        sheet.lines.add(.(.Water, wide, 0, [.(b.x, b.z)]))
+    }
+}
+
+// ── A lake's basin ──────────────────────────────────────────────────────
+
+/** The land around a lake at places [cell] metres apart, by how much it is above the water. */
+pack LakeBasin {
+    var west: Double = 0.0
+    var north: Double = 0.0
+    var cell: Double = 1.0
+    var side: Int = 0
+    var above: Array<Double> = []
+    /** Whether the water gets there from the middle. */
+    var wet: Array<Bool> = []
+}
+
+/** The basin with [middle] in its water, which spreads no farther than [reach]. */
+func basinAround(world: World!, middle: Vec3&, reach: Double): LakeBasin {
+    fin cell = max(reach / (lakeSquares as Double), leastSquare)
+    fin half = ceil(reach / cell) as Int + 1
+    fin side = half * 2 + 1
+    var basin: LakeBasin = .(middle.x - (half as Double) * cell, middle.z - (half as Double) * cell, cell, side)
+    basin.above = .[side * side]
+    basin.wet = .[side * side]
+    for row in 0..<side {
+        for column in 0..<side {
+            fin x = basin.west + (column as Double) * cell
+            fin z = basin.north + (row as Double) * cell
+            fin land = naturalLand(world, x, z)
+            // Without land there is no shore, and beyond its reach there is no water.
+            fin dry = !land.found || hypot(x - middle.x, z - middle.z) > reach
+            basin.above[row * side + column] = if dry then cell else land.height - middle.y
+        }
+    }
+    basin.flood(half * side + half)
+    return take basin
+}
+
+impl LakeBasin {
+    /** Lets the water in at the place [start], and from there wherever the land is lower than it. */
+    func !.flood(start: Int) {
+        if self.above[start] >= 0.0 then return
+        var next: Array<Int> = [start]
+        self.wet[start] = true
+        while next.size > 0 {
+            fin at = next[next.size - 1]
+            next.removeAt(next.size - 1)
+            for way: Int in 0..3 {
+                fin to = at + (if way == 0 then 1 else if way == 1 then -1 else if way == 2 then self.side else -self.side)
+                // The outermost places are beyond its reach, so nothing leaves the grid.
+                if self.wet[to] || self.above[to] >= 0.0 then continue
+                self.wet[to] = true
+                next.add(to)
+            }
+        }
+    }
+
+    /** The lines that the water ends at with land around them. */
+    func &.shores(): Array<Array<MapSpot>> = self.rings(true)
+
+    /** The lines around land that is in the water. */
+    func &.islands(): Array<Array<MapSpot>> = self.rings(false)
+
+    /** Every closed line between water and land; those with the water within them where [outer], else the others. */
+    func &.rings(outer: Bool): Array<Array<MapSpot>> {
+        var found: Array<Array<MapSpot>> = []
+        // An edge of the grid from a wet place to a dry one is crossed once; it is known by its place and way.
+        var seen: Array<Bool> = .[self.side * self.side * 4]
+        for row: Int in 1..<self.side - 1 {
+            for column: Int in 1..<self.side - 1 {
+                fin at = row * self.side + column
+                if !self.wet[at] || self.wet[at - 1] || seen[at * 4 + 3] then continue
+                var ring = self.walk(at, seen)
+                if ring.size > 2 && (areaOf(ring) > 0.0) == outer then found.add(take ring)
+            }
+        }
+        return take found
+    }
+
+    /**
+     * Goes along the shore from the wet place [start], whose neighbour in the west is dry, with the land on the left,
+     * and marks the edges it crosses. The four ways are north, east, south and west.
+     */
+    func &.walk(start: Int, seen: Array<Bool>!): Array<MapSpot> {
+        var ring: Array<MapSpot> = []
+        var at = start
+        var way = 3
+        while !seen[at * 4 + way] {
+            seen[at * 4 + way] = true
+            ring.add(self.crossing(at, way))
+            // Around the corner on the right of that edge: the land may go on, end, or meet the water aslant.
+            fin turned = (way + 1) % 4
+            fin beside = at + self.stepOf(turned)
+            if !self.wet[beside] {
+                way = turned
+                continue
+            }
+            fin across = beside + self.stepOf(way)
+            if self.wet[across] {
+                at = across
+                way = (way + 3) % 4
+            } else { at = beside }
+        }
+        return take ring
+    }
+
+    func &.stepOf(way: Int): Int = when way {
+        0 then -self.side
+        1 then 1
+        2 then self.side
+        else -1
+    }
+
+    /** Where the land comes out of the water between the wet place [at] and its dry neighbour that [way]. */
+    func &.crossing(at: Int, way: Int): MapSpot {
+        fin deep = -self.above[at]
+        fin high = max(self.above[at + self.stepOf(way)], 0.0)
+        fin part = clamp(deep / max(deep + high, 1.0e-9), 0.05, 0.95) * self.cell
+        fin x = self.west + ((at % self.side) as Double) * self.cell
+        fin z = self.north + ((at / self.side) as Double) * self.cell
+        return when way {
+            0 then MapSpot(x, z - part)
+            1 then MapSpot(x + part, z)
+            2 then MapSpot(x, z + part)
+            else MapSpot(x - part, z)
+        }
+    }
+}
+
+/** How large the area within [ring] is; below zero where it goes against the clock, as seen on the map. */
+func areaOf(ring: Array<MapSpot>&): Double {
+    var twice: Double = 0.0
+    for i in 0..<ring.size {
+        fin next = ring[(i + 1) % ring.size]
+        twice += ring[i].x * next.z - next.x * ring[i].z
+    }
+    return twice * 0.5
+}
+
+// ── Tests ───────────────────────────────────────────────────────────────
+
+test scope {
+    /** A basin of [side] places a side, a metre apart, whose land is as [height] says. */
+    func testBasin(side: Int, height: (Double, Double) -> Double): LakeBasin {
+        var basin: LakeBasin = .(0.0, 0.0, 1.0, side)
+        basin.above = .[side * side]
+        basin.wet = .[side * side]
+        for i in 0..<side * side then basin.above[i] = height((i % side) as Double, (i / side) as Double)
+        return take basin
+    }
+
+    /** A round hollow of 20 m with a round hill of 5 m in it, so far from its middle. */
+    func hollow(away: Double): Double = if away < 12.0 then (5.0 - away) * 0.3 else (away - 20.0) * 0.2
+}
+
+test "a lake ends where the land comes out of it, and its island is land" {
+    var basin = testBasin(51, { x, z -> hollow(hypot(x - 25.0, z - 25.0)) })
+    basin.flood(25 * 51 + 35)
+    fin shores = basin.shores()
+    fin islands = basin.islands()
+    assert shores.size == 1 && islands.size == 1 panic "${shores.size} shores and ${islands.size} islands"
+    for point in shores[0] {
+        fin away = hypot(point.x - 25.0, point.z - 25.0)
+        assert absValue(away - 20.0) < 0.6 panic "the shore is ${away} m from the middle"
+    }
+    assert absValue(areaOf(shores[0]) - 1256.6) < 40.0 panic "${areaOf(shores[0])} square metres"
+    assert absValue(areaOf(islands[0]) + 78.5) < 8.0 panic "${areaOf(islands[0])} square metres of island"
+}
+
+test "water that does not reach a hollow is not in it" {
+    // Two hollows with a ridge between.
+    var basin = testBasin(41, { x, z -> min(hypot(x - 10.0, z - 20.0), hypot(x - 30.0, z - 20.0)) - 6.0 })
+    basin.flood(20 * 41 + 10)
+    fin shores = basin.shores()
+    assert shores.size == 1 panic "${shores.size} lakes"
+    for point in shores[0] then assert point.x < 17.0 panic "it got over the ridge, to ${point.x}"
+}

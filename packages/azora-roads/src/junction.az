@@ -82,7 +82,9 @@ func buildJunction(plan: JunctionPlan&): JunctionSkin {
                 if station < lines.grid.stations - 1 then skin.rim.add(edge.clone())
             }
         }
-        underCorner(skin, plan, corner, cut, next, lines)
+        fin land = if plan.walled && k < plan.lands.size then plan.lands[k] else PlanPoint(noLand, noLand)
+        if land.x != noLand then skin.walls.add(cornerWall(lines, land))
+        underCorner(skin, plan, corner, cut, next, lines, land.x != noLand)
     }
     outline.close()
     underArms(skin, plan, cuts)

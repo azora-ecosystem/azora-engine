@@ -1,0 +1,106 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0.
+ */
+
+/**
+ * Triangles gathered in arrays of numbers: a place and the way it faces for each corner. Who gathers them says how large
+ * things are; nothing here knows what they are for.
+ */
+module engine.tunnels.shapes
+
+import std.math
+import engine.math
+
+/** To the left and to the right of a middle; or before and behind it. */
+fin bothSides: Array<Double> = [-1.0, 1.0]
+
+/** A corner of a triangle and the way it faces. */
+func putCorner(into: Array<Double>!, x: Double, y: Double, z: Double, nx: Double, ny: Double, nz: Double) {
+    into.add(x)
+    into.add(y)
+    into.add(z)
+    into.add(nx)
+    into.add(ny)
+    into.add(nz)
+}
+
+/** Four corners in a row around a flat face that looks along [n]. */
+func putFace(into: Array<Double>!, a: Vec3&, b: Vec3&, c: Vec3&, d: Vec3&, n: Vec3&) {
+    for p in [a, b, c, a, c, d] then putCorner(into, p.x, p.y, p.z, n.x, n.y, n.z)
+}
+
+/** A box between two corners. */
+func putBox(into: Array<Double>!, x0: Double, y0: Double, z0: Double, x1: Double, y1: Double, z1: Double) {
+    putFace(into, .(x0, y0, z0), .(x1, y0, z0), .(x1, y0, z1), .(x0, y0, z1), .(0.0, -1.0, 0.0))
+    putFace(into, .(x0, y1, z0), .(x0, y1, z1), .(x1, y1, z1), .(x1, y1, z0), .(0.0, 1.0, 0.0))
+    putFace(into, .(x0, y0, z0), .(x0, y1, z0), .(x1, y1, z0), .(x1, y0, z0), .(0.0, 0.0, -1.0))
+    putFace(into, .(x0, y0, z1), .(x1, y0, z1), .(x1, y1, z1), .(x0, y1, z1), .(0.0, 0.0, 1.0))
+    putFace(into, .(x0, y0, z0), .(x0, y0, z1), .(x0, y1, z1), .(x0, y1, z0), .(-1.0, 0.0, 0.0))
+    putFace(into, .(x1, y0, z0), .(x1, y1, z0), .(x1, y1, z1), .(x1, y0, z1), .(1.0, 0.0, 0.0))
+}
+
+/** [way] one metre long. */
+func madeUnit(way: Vec3&): Vec3 = way.scale(1.0 / max(sqrt(way.x * way.x + way.y * way.y + way.z * way.z), 0.000001))
+
+/** A bar from [a] to [b], [thick] metres either way. */
+func putBar(into: Array<Double>!, a: Vec3&, b: Vec3&, thick: Double) {
+    fin way = madeUnit(b.subtract(a))
+    fin side = madeUnit((if absValue(way.y) > 0.9 then Vec3(1.0, 0.0, 0.0) else Vec3(0.0, 1.0, 0.0)).cross(way))
+    fin up = way.cross(side)
+    for turn: Int in 0..3 {
+        fin one = barEdge(side, up, turn, thick)
+        fin next = barEdge(side, up, (turn + 1) % 4, thick)
+        fin n = madeUnit(one.add(next))
+        putFace(into, a.add(one), a.add(next), b.add(next), b.add(one), n)
+    }
+}
+
+func barEdge(side: Vec3&, up: Vec3&, turn: Int, thick: Double): Vec3 = when turn {
+    0 then side.scale(thick).add(up.scale(thick))
+    1 then up.scale(thick).subtract(side.scale(thick))
+    2 then side.scale(-thick).subtract(up.scale(thick))
+    else side.scale(thick).subtract(up.scale(thick))
+}
+
+/** Around the axis (x, y): what turns from radius [r0] at [z0] to [r1] at [z1], seen from outside or from [within]. */
+func putRing(into: Array<Double>!, x: Double, y: Double, z0: Double, r0: Double, z1: Double, r1: Double, within: Bool) {
+    fin steps = 28
+    fin slope = hypot(z1 - z0, r1 - r0)
+    fin side: Double = if within then -1.0 else 1.0
+    fin away = side * (z1 - z0) / slope
+    fin along = side * (r0 - r1) / slope
+    for i: Int in 0..<steps {
+        fin a = 6.2831853 * (i as Double) / (steps as Double)
+        fin b = 6.2831853 * ((i + 1) as Double) / (steps as Double)
+        putCorner(into, x + cos(a) * r0, y + sin(a) * r0, z0, cos(a) * away, sin(a) * away, along)
+        putCorner(into, x + cos(b) * r0, y + sin(b) * r0, z0, cos(b) * away, sin(b) * away, along)
+        putCorner(into, x + cos(b) * r1, y + sin(b) * r1, z1, cos(b) * away, sin(b) * away, along)
+        putCorner(into, x + cos(a) * r0, y + sin(a) * r0, z0, cos(a) * away, sin(a) * away, along)
+        putCorner(into, x + cos(b) * r1, y + sin(b) * r1, z1, cos(b) * away, sin(b) * away, along)
+        putCorner(into, x + cos(a) * r1, y + sin(a) * r1, z1, cos(a) * away, sin(a) * away, along)
+    }
+}
+
+/** Half a ball at (x, y, z) of [radius], that bulges along z by [way]. */
+func putDome(into: Array<Double>!, x: Double, y: Double, z: Double, radius: Double, way: Double) {
+    for i in 0..<6 {
+        fin a = 1.5707963 * (i as Double) / 6.0
+        fin b = 1.5707963 * ((i + 1) as Double) / 6.0
+        putRing(into, x, y, z + way * sin(a) * radius, cos(a) * radius, z + way * sin(b) * radius,
+            max(cos(b) * radius, 0.0001), way < 0.0)
+    }
+}
+
+/** A pipe or a cable along z. */
+func putPipe(into: Array<Double>!, x: Double, y: Double, radius: Double, z0: Double, z1: Double) {
+    fin sides = 8
+    for i: Int in 0..<sides {
+        fin a = 6.2831853 * (i as Double) / (sides as Double)
+        fin b = 6.2831853 * ((i + 1) as Double) / (sides as Double)
+        fin way: Vec3 = .(cos((a + b) * 0.5), sin((a + b) * 0.5), 0.0)
+        putFace(into, .(x + cos(a) * radius, y + sin(a) * radius, z0), .(x + cos(b) * radius, y + sin(b) * radius, z0),
+            .(x + cos(b) * radius, y + sin(b) * radius, z1), .(x + cos(a) * radius, y + sin(a) * radius, z1), way)
+    }
+}

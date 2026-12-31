@@ -1,0 +1,44 @@
+module engine.render.roofs
+
+import engine.gpu
+import engine.gpu.draw
+import engine.gpu.roofs
+import engine.io
+import engine.math
+import engine.math.mat
+import engine.objc.device
+import engine.platform
+import engine.render.scene
+
+impl App {
+    /**
+     * Opens the picture of what keeps rain and snow off, where the frame asked for one (`AzGpu.roofs`): until
+     * [endRoofs], draws go into it as they do into the sun's cascade, by the same casters.
+     */
+    func !.beginRoofs(): SunCascade {
+        var picture: SunCascade = .(reach: roofReach)
+        fin asked = self.gpu.roofs.asked
+        self.gpu.roofs.asked = false
+        if !asked || self.gpu.mobilePerformance || !self.gpu.hasEncoder || self.gpu.detailPipeline == 0 {
+            self.gpu.roofs.ready = false
+            return take picture
+        }
+        if self.gpu.roofs.map == 0 {
+            self.gpu.roofs.map = sceneTexture(self.gpu.device, 252, roofSide, roofSide)
+            self.gpu.roofs.seen = azAlloc(64)
+        }
+        if self.gpu.roofs.map == 0 then return take picture
+        fin falls: Vec3 = .(self.gpu.roofs.fallX, self.gpu.roofs.fallY, self.gpu.roofs.fallZ)
+        fin eye: Vec3 = .(self.gpu.roofs.eyeX, self.gpu.roofs.eyeY, self.gpu.roofs.eyeZ)
+        self.openDepthPicture(picture, self.gpu.roofs.map, falls.normalized.scale(-1.0), eye, roofHalf)
+        return take picture
+    }
+
+    /** Closes the picture [beginRoofs] opened: what falls from the next frame on is kept off by what is in it. */
+    func !.endRoofs(picture: SunCascade!) {
+        if !picture.open then return
+        self.closeDepthPicture(picture)
+        pokeMat4(self.gpu.roofs.seen, 0, picture.light)
+        self.gpu.roofs.ready = true
+    }
+}

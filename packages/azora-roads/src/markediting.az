@@ -1,0 +1,191 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0.
+ */
+
+/**
+ * What somebody does to the [StreetMarks] of a street: a height is held or let go of, a stretch is locked as it is, the
+ * whole is lifted, and walls are put beside it or kept away. Where something is set, whatever was set there before
+ * makes room for it, so that no two marks ever say different things of one place.
+ */
+module engine.roads.markediting
+
+import std.math
+import std.traits::{Copy, Clone}
+import engine.math
+import engine.roads.curve
+import engine.roads.marks
+import engine.roads.parts
+import engine.roads.profile
+import engine.roads.solve
+
+/** A stretch of one side of a street with what is said of the bank there. */
+pack SideMark derives (Copy, Clone) {
+    var from: Double = 0.0
+    var to: Double = 0.0
+    var kind: BankKind = .Wall
+}
+
+impl StreetMarks {
+    /** The place in [pins] of the one nearest to what is [along] the street, within [reach] metres; -1 for none. */
+    func &.pinNear(along: Double, reach: Double): Int {
+        var best = -1
+        var nearest = reach
+        for i in 0..<self.pins.size {
+            fin away = absValue(self.pins[i].along - along)
+            if away > nearest then continue
+            nearest = away
+            best = i
+        }
+        return best
+    }
+
+    /** Whether anything holds the height of the street between [from] and [to]. */
+    func &.holds(from: Double, to: Double): Bool {
+        for pin in self.pins then if pin.along >= from && pin.along <= to then return true
+        for lock in self.locks then if lock.to > from && lock.from < to then return true
+        return false
+    }
+
+    /** Holds the street at [height] where it is [along] metres from its start. */
+    func !.hold(along: Double, height: Double) {
+        self.letGo(along - markRoom, along + markRoom)
+        self.addPin(.(along, height))
+    }
+
+    /** Has nothing hold the height of the street between [from] and [to]; what a lock holds beyond it stays. */
+    func !.letGo(from: Double, to: Double) {
+        fin before = self.clone()
+        self.pins = []
+        self.locks = []
+        for pin in before.pins then if pin.along < from || pin.along > to then self.addPin(pin)
+        for lock in before.locks {
+            if lock.to <= from || lock.from >= to {
+                self.addLock(lock.clone())
+                continue
+            }
+            for rest in [lock.part(lock.from, from, 0.0), lock.part(to, lock.to, 0.0)]
+                then if rest.heights.size > 1 then self.addLock(rest.clone())
+        }
+    }
+
+    /** Keeps the street between [from] and [to] as high as it is in [heights]. */
+    func !.lock(from: Double, to: Double, heights: RoadHeights&) {
+        if to - from < markRoom then return
+        self.letGo(from, to)
+        fin count = max(ceil((to - from) / heightStep) as Int, 1)
+        var kept: LockedHeights = .(from, to)
+        for i: Int in 0..(count)
+            then kept.heights.add(heights.heightAt(from + (to - from) * (i as Double) / (count as Double)))
+        self.addLock(take kept)
+    }
+
+    /** Lifts all that is held by [rise] metres. */
+    func !.lift(rise: Double) {
+        for i in 0..<self.pins.size then self.pins[i].height = settled(self.pins[i].height + rise)
+        for i in 0..<self.locks.size then for k in 0..<self.locks[i].heights.size
+            then self.locks[i].heights[k] = settled(self.locks[i].heights[k] + rise)
+    }
+
+    /** What is said of the banks on the left, or on the right. */
+    func &.sideMarks(side: RoadSide): Array<SideMark> {
+        var marks: Array<SideMark> = []
+        for bank in self.banks then if bank.side == side || bank.side == .Both
+            then marks.add(.(bank.from, bank.to, bank.kind))
+        return take marks
+    }
+
+    /** Leaves the banks between [from] and [to] on [side] to the rules again. */
+    func !.freeBank(from: Double, to: Double, side: RoadSide) {
+        fin left = if side == .Right then self.sideMarks(.Left) else outsideOf(self.sideMarks(.Left), from, to)
+        fin right = if side == .Left then self.sideMarks(.Right) else outsideOf(self.sideMarks(.Right), from, to)
+        self.putSides(left, right)
+    }
+
+    /** Has the land end as [kind] says between [from] and [to] on [side]. */
+    func !.setBank(from: Double, to: Double, side: RoadSide, kind: BankKind) {
+        if to - from < markRoom then return
+        self.freeBank(from, to, side)
+        var left = self.sideMarks(.Left)
+        var right = self.sideMarks(.Right)
+        if side != .Right then addSide(left, .(from, to, kind))
+        if side != .Left then addSide(right, .(from, to, kind))
+        self.putSides(left, right)
+    }
+
+    /** Has [left] and [right] be all that is said of banks; what is the same on both sides is one mark. */
+    func !.putSides(left: Array<SideMark>&, right: Array<SideMark>&) {
+        self.banks = []
+        for one in left {
+            fin both = hasSide(right, one)
+            self.addBank(.(one.from, one.to, if both then .Both else .Left, one.kind))
+        }
+        for one in right then if !hasSide(left, one) then self.addBank(.(one.from, one.to, .Right, one.kind))
+    }
+}
+
+/** Whether [mark] is said in [marks] already, for all of its stretch. */
+func hasSide(marks: Array<SideMark>&, mark: SideMark): Bool {
+    for one in marks then if one.from == mark.from && one.to == mark.to && one.kind == mark.kind then return true
+    return false
+}
+
+/** What [marks] leave of themselves outside of [from] to [to]. */
+func outsideOf(marks: Array<SideMark>&, from: Double, to: Double): Array<SideMark> {
+    var rest: Array<SideMark> = []
+    for one in marks {
+        if min(one.to, from) - one.from >= markRoom then rest.add(.(one.from, min(one.to, from), one.kind))
+        if one.to - max(one.from, to) >= markRoom then rest.add(.(max(one.from, to), one.to, one.kind))
+    }
+    return take rest
+}
+
+/** Adds [mark], as one with those of its kind that it touches. */
+func addSide(marks: Array<SideMark>!, mark: SideMark) {
+    var whole = mark
+    var k = marks.size
+    while k > 0 {
+        k--
+        fin one = marks[k]
+        if one.kind != whole.kind || one.from > whole.to + 0.01 || one.to < whole.from - 0.01 then continue
+        whole.from = min(whole.from, one.from)
+        whole.to = max(whole.to, one.to)
+        marks.removeAt(k)
+    }
+    marks.add(whole)
+}
+
+test "a height that is held makes room for itself, and a lock that is cut keeps the rest" {
+    var marks: StreetMarks = .()
+    marks.hold(30.0, 12.0)
+    marks.hold(30.4, 13.0)
+    assert marks.pins.size == 1 && marks.pins[0].height == 13.0 panic "two pins on one place"
+    fin even: RoadHeights = .(10.0, [10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0, 17.0, 18.0, 19.0, 20.0])
+    marks.lock(20.0, 80.0, even)
+    assert marks.pins.size == 0 && marks.locks.size == 1 panic "a pin within a lock"
+    assert absValue(marks.locks[0].heightAt(50.0) - 15.0) < 0.001 panic "${marks.locks[0].heightAt(50.0)} m"
+    assert marks.holds(70.0, 90.0) && !marks.holds(81.0, 100.0) panic "what is held"
+    marks.hold(50.0, 18.0)
+    assert marks.locks.size == 2 && marks.locks[0].to == 49.0 && marks.locks[1].from == 51.0 panic "both sides of it"
+    marks.lift(2.0)
+    assert marks.pins[0].height == 20.0 && absValue(marks.locks[1].heightAt(60.0) - 18.0) < 0.001 panic "all of it"
+    assert marks.pinNear(53.0, 4.0) == 0 && marks.pinNear(60.0, 4.0) == -1 panic "the one that is meant"
+    marks.letGo(0.0, 100.0)
+    assert marks.none panic "nothing is held"
+}
+
+test "walls are set on one side without the other, and touch as one" {
+    var marks: StreetMarks = .()
+    marks.setBank(10.0, 60.0, .Both, .Wall)
+    marks.setBank(30.0, 40.0, .Left, .Bank)
+    fin left = marks.sideMarks(.Left)
+    assert left.size == 3 && marks.sideMarks(.Right).size == 1 panic "${left.size} on the left"
+    marks.setBank(20.0, 50.0, .Left, .Wall)
+    assert marks.banks.size == 1 && marks.banks[0].side == .Both && marks.banks[0].to == 60.0 panic
+        "it is what it was: ${marks.banks.size}"
+    marks.freeBank(0.0, 30.0, .Right)
+    assert marks.banks.size == 2 && marks.sideMarks(.Right)[0].from == 30.0 panic "a part of one side"
+    marks.freeBank(0.0, 100.0, .Both)
+    assert marks.none panic "all by rule"
+}

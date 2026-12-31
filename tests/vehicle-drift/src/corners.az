@@ -1,0 +1,115 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/** The bends a drift is for, each driven by hands that look at where the car goes, and no more. */
+module corners
+
+import std.math
+import engine.core
+import engine.ecs
+import engine.math
+import engine.vehicles
+import trial
+
+/** Drifts round until its nose points [degrees] to the right, lets go, and says how far it went in the bend. */
+func corner(run: Trial!, degrees: Double, hand: Bool): Vec3 {
+    fin from = run.place
+    if hand {
+        run.hold(0.1, 1.0, 1.0)
+        run.hold(0.3, 0.0, 1.0, true)
+    } else run.tap(1.0)
+    // The way comes after the nose, and the nose goes on for a moment.
+    for i in 0..<600 {
+        if run.nose + run.turns / degreesToRadians * 0.12 >= degrees then break
+        run.hold(1.0 / 60.0, 1.0, 1.0)
+    }
+    fin wide = run.place.subtract(from)
+    run.hold(1.6, 1.0, 0.0)
+    return take wide
+}
+
+func bends() {
+    for kmh in [60.0 as Double, 80.0, 100.0] {
+        var run = trial(kmh)
+        fin wide = corner(run, 90.0, false)
+        check("a corner of 90 degrees at ${shown(kmh)} km/h", absValue(run.way - 90.0) < 12.0 && run.state == .NormalGrip,
+            "went ${shown(run.way)} degrees")
+        check("  within a street and out faster than half", wide.length < kmh * 0.75 && run.leastSpeed * 3.6 > kmh * 0.6,
+            "${shown(wide.length)} m, ${shown(run.leastSpeed * 3.6)} km/h at the least")
+    }
+    for kmh in [50.0 as Double, 70.0] {
+        var run = trial(kmh)
+        fin wide = corner(run, 180.0, true)
+        check("a hairpin at ${shown(kmh)} km/h", absValue(run.way - 180.0) < 15.0 && run.state == .NormalGrip,
+            "went ${shown(run.way)} degrees")
+        // As wide as the same car needs that holds the road, or less.
+        var holds = trial(kmh)
+        fin from = holds.place
+        for i in 0..<600 {
+            if holds.way >= 180.0 then break
+            holds.hold(1.0 / 60.0, 1.0, 1.0)
+        }
+        fin other = holds.place.subtract(from)
+        check("  is no wider than without a drift", absValue(wide.x) < absValue(other.x) * 1.05,
+            "${shown(wide.x)} and ${shown(other.x)} m")
+    }
+    // A long bend at speed: the car hangs in it with part of the wheel, and hardly slows.
+    for kmh in [130.0 as Double, 170.0, 210.0] {
+        var run = trial(kmh)
+        run.hands = .(standing: 0.0, fast: 0.0)
+        run.tap(1.0)
+        run.hold(0.7, 1.0, 0.6)
+        run.watch()
+        run.hold(3.0, 1.0, 0.6)
+        check("a sweeper at ${shown(kmh)} km/h", run.state == .ActiveDrift && run.mostSlip < 34.0 && run.way > 25.0,
+            "${run.state}, ${shown(run.mostSlip)} degrees aside, ${shown(run.way)} round")
+        check("  and hardly slows", run.leastSpeed * 3.6 > kmh * 0.8, "${shown(run.leastSpeed * 3.6)} km/h")
+    }
+    // Left, right and left again, never out of the drift, and straight at the end.
+    var snake = trial(100.0)
+    snake.tap(-1.0)
+    snake.hold(0.9, 1.0, -1.0)
+    fin first = snake.way
+    snake.hold(2.2, 1.0, 1.0)
+    fin second = snake.way
+    snake.hold(2.0, 1.0, -1.0)
+    fin third = snake.way
+    snake.hold(1.6, 1.0, 0.0)
+    check("a snake of three bends", first < -20.0 && second > first + 30.0 && third < second - 20.0 && !snake.was(.Spinout) &&
+        snake.state == .NormalGrip, "${shown(first)}, ${shown(second)}, ${shown(third)}, ${snake.state}")
+}
+
+func drivenWheels() {
+    var aside: Array<Double> = []
+    for front in [0.0 as Double, 0.4, 1.0] {
+        var run = trial(90.0, .(sport: true, frontDrive: front))
+        run.tap(1.0)
+        run.hold(2.0, 1.0, 1.0)
+        fin slip = run.slip
+        aside.add(slip)
+        check("driven ${shown(front * 100.0)} % in front it drifts", run.state == .ActiveDrift && slip > 15.0 && slip < 45.0 &&
+            !run.was(.Spinout), "${run.state}, ${shown(slip)} degrees")
+        run.watch()
+        run.hold(1.6, 1.0, 0.0)
+        check("  and ends", run.state == .NormalGrip && absValue(run.slip) < 1.5, "${run.state}, ${shown(run.slip)}")
+    }
+    check("pulled by its front wheels it points less aside", aside[2] < aside[0] - 3.0, "${shown(aside[2])}, ${shown(aside[0])}")
+    // Every car has its own.
+    var wild = trial(90.0, .(sport: true), .(angle: 55.0, fastAngle: 45.0))
+    wild.tap(1.0)
+    wild.hold(1.5, 1.0, 1.0)
+    check("its own settings make it point farther", wild.slip > aside[1] + 8.0 && !wild.was(.Spinout), "${shown(wild.slip)}")
+}

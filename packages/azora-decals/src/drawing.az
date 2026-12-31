@@ -403,7 +403,10 @@ func drawLaid(app: App!, state: DecalsDrawn!, settings: DecalSettings&, marks: D
     gfxSetFragmentBytes(app.gpu.enc, table, ((count + 4) / 4 * 16) as Long, 7)
     gfxSetFragmentTexture(app.gpu.enc, state.materials.colors, 1)
     gfxSetFragmentTexture(app.gpu.enc, state.materials.surfaces, 2)
+    // From below nobody sees the road either: they are wound as what they lie on is.
+    beginMeshCulling(app.gpu.enc, mat4Identity())
     gfxDraw(app.gpu.enc, 3, 0, marks.count as Long)
+    endMeshCulling(app.gpu.enc)
     // The next mesh sets its own.
     app.gpu.mode = -1
     app.gpu.meshPipeline = 0

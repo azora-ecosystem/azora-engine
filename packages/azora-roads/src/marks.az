@@ -1,0 +1,372 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0.
+ */
+
+/**
+ * What somebody set along a street: heights that are held at a place ([HeightPin]) or over a stretch ([HeightLock]),
+ * and how the land ends beside it ([RoadBank]).
+ *
+ * In a scene each is an entity below that of its street, so that it is seen, selected and removed as anything else is.
+ * Whoever solves or changes streets has them as [StreetMarks]: numbers, in the order in which they come along it.
+ */
+module engine.roads.marks
+
+import std.math
+import std.traits::{Copy, Clone}
+import engine.core
+import engine.ecs
+import engine.io
+import engine.math
+import engine.scene
+import engine.roads.curve
+import engine.roads.parts
+import engine.roads.profile
+
+/** How the land ends beside a stretch of a street, as somebody wants it. */
+pack BankMark derives (Copy, Clone) {
+    var from: Double = 0.0
+    var to: Double = 0.0
+    var side: RoadSide = .Both
+    var kind: BankKind = .Wall
+}
+
+/** All that is set along a street, each by how far along it is. */
+pack StreetMarks derives Clone {
+    var pins: Array<HeldHeight> = []
+    var locks: Array<LockedHeights> = []
+    var banks: Array<BankMark> = []
+}
+
+impl StreetMarks {
+    prop &.none: Bool = self.pins.size == 0 && self.locks.size == 0 && self.banks.size == 0
+
+    /** Another value for others; 0 for none. */
+    prop &.stamp: Long {
+        if self.none then return 0
+        var print: Fingerprint = .()
+        for pin in self.pins then for value in [pin.along, pin.height] then print.add(millimetres(value))
+        for lock in self.locks {
+            print.addInt(1)
+            for value in [lock.from, lock.to] then print.add(millimetres(value))
+            for height in lock.heights then print.add(millimetres(height))
+        }
+        for bank in self.banks {
+            print.addInt(2 + bank.side.value * 4 + bank.kind.value)
+            for value in [bank.from, bank.to] then print.add(millimetres(value))
+        }
+        return print.value
+    }
+
+    /**
+     * What a street of [length] metres comes to first from its [last] end, or from its start: a height that somebody
+     * holds, as far as that is from there, or its other end, which is [end] metres high.
+     */
+    func &.nextFrom(length: Double, last: Bool, end: Double): HeldHeight {
+        var next: HeldHeight = .(length, end)
+        for pin in self.pins {
+            fin away = if last then length - pin.along else pin.along
+            if away > 0.01 && away < next.along then next = .(away, pin.height)
+        }
+        for lock in self.locks {
+            fin near = if last then lock.to else lock.from
+            fin away = if last then length - near else near
+            if away > 0.01 && away < next.along
+                then next = .(away, lock.heights[if last then lock.heights.size - 1 else 0])
+        }
+        return next
+    }
+
+    func !.addPin(pin: HeldHeight) {
+        var at = self.pins.size
+        while at > 0 && self.pins[at - 1].along > pin.along then at--
+        self.pins.insert(at, .(settled(pin.along), settled(pin.height)))
+    }
+
+    func !.addLock(lock: LockedHeights) {
+        var kept = take lock
+        kept.from = settled(kept.from)
+        kept.to = settled(kept.to)
+        for i in 0..<kept.heights.size then kept.heights[i] = settled(kept.heights[i])
+        var at = self.locks.size
+        while at > 0 && self.locks[at - 1].from > kept.from then at--
+        self.locks.insert(at, take kept)
+    }
+
+    func !.addBank(bank: BankMark) {
+        var at = self.banks.size
+        while at > 0 && self.banks[at - 1].from > bank.from then at--
+        self.banks.insert(at, .(settled(bank.from), settled(bank.to), bank.side, bank.kind))
+    }
+
+    /** The place in [locks] of the one that holds what is [along] the street; -1 for none. */
+    func &.lockAt(along: Double): Int {
+        for i in 0..<self.locks.size
+            then if along >= self.locks[i].from && along <= self.locks[i].to then return i
+        return -1
+    }
+}
+
+// ── With their street ───────────────────────────────────────────────────
+
+/** What is set nearer to an end of a street than this, in metres, is not on it any more. */
+inline fin markRoom: Double = 1.0
+
+/** A mark that no street has a place for any more. */
+pack LostMark derives Clone {
+    /** What it was: [pinName], [lockName] or [bankName]. */
+    var name: String = ""
+    var at: PlanPoint = .()
+}
+
+impl LockedHeights {
+    /** What of it is between [from] and [to], where it was before; [off] is taken from how far along that is. */
+    func &.part(from: Double, to: Double, off: Double): LockedHeights {
+        fin first = max(from, self.from)
+        fin last = min(to, self.to)
+        if last - first < markRoom then return .()
+        if first == self.from && last == self.to then return .(first - off, last - off, self.heights.clone())
+        fin step = (self.to - self.from) / (max(self.heights.size - 1, 1) as Double)
+        fin count = max(ceil((last - first) / step) as Int, 1)
+        var part: LockedHeights = .(first - off, last - off)
+        for i in 0..count
+            then part.heights.add(self.heightAt(first + (last - first) * (i as Double) / (count as Double)))
+        return take part
+    }
+}
+
+impl StreetMarks {
+    /** What is set between [from] and [to] along a street, for one that begins at [from]. */
+    func &.between(from: Double, to: Double): StreetMarks {
+        var part: StreetMarks = .()
+        for pin in self.pins then if pin.along > from + markRoom && pin.along < to - markRoom
+            then part.addPin(.(pin.along - from, pin.height))
+        for lock in self.locks {
+            fin kept = lock.part(from, to, from)
+            if kept.heights.size > 1 then part.addLock(kept.clone())
+        }
+        for bank in self.banks {
+            fin first = max(from, bank.from)
+            fin last = min(to, bank.to)
+            if last - first > markRoom then part.addBank(.(first - from, last - from, bank.side, bank.kind))
+        }
+        return take part
+    }
+
+    /** All that is set along two streets of which the second begins [length] metres after the first. */
+    func &.followedBy(next: StreetMarks&, length: Double): StreetMarks {
+        var all = self.clone()
+        for pin in next.pins then all.addPin(.(pin.along + length, pin.height))
+        for lock in next.locks then all.addLock(.(lock.from + length, lock.to + length, lock.heights.clone()))
+        for bank in next.banks then all.addBank(.(bank.from + length, bank.to + length, bank.side, bank.kind))
+        return take all
+    }
+
+    /** All of it seen from the other end of a street of [length] metres. */
+    func &.turned(length: Double): StreetMarks {
+        var all: StreetMarks = .()
+        for pin in self.pins then all.addPin(.(length - pin.along, pin.height))
+        for lock in self.locks {
+            var heights: Array<Double> = []
+            for i in 0..<lock.heights.size then heights.add(lock.heights[lock.heights.size - 1 - i])
+            all.addLock(.(length - lock.to, length - lock.from, take heights))
+        }
+        for bank in self.banks {
+            fin side: RoadSide = when bank.side {
+                .Left then .Right
+                .Right then .Left
+                .Both then .Both
+            }
+            all.addBank(.(length - bank.to, length - bank.from, side, bank.kind))
+        }
+        return take all
+    }
+
+    /**
+     * All of it on a street that went along [was] and goes along [now]: each at the place nearest to where it was. What
+     * comes to an end of it there, or to nothing, is [lost].
+     */
+    func &.moved(was: RoadCurve&, wasMeasure: CurveMeasure&, now: RoadCurve&, nowMeasure: CurveMeasure&,
+        lost: Array<LostMark>!): StreetMarks {
+        var all: StreetMarks = .()
+        for pin in self.pins {
+            fin at = was.pointAt(was.partAt(wasMeasure, pin.along))
+            fin along = nearestAlong(at, now, nowMeasure)
+            if along > markRoom && along < nowMeasure.length - markRoom then all.addPin(.(along, pin.height))
+            else lost.add(.(pinName, at))
+        }
+        for lock in self.locks {
+            fin from = alongNow(lock.from, was, wasMeasure, now, nowMeasure)
+            fin to = alongNow(lock.to, was, wasMeasure, now, nowMeasure)
+            if to - from > markRoom then all.addLock(.(from, to, lock.heights.clone()))
+            else lost.add(.(lockName, was.pointAt(was.partAt(wasMeasure, (lock.from + lock.to) * 0.5))))
+        }
+        for bank in self.banks {
+            fin from = alongNow(bank.from, was, wasMeasure, now, nowMeasure)
+            fin to = alongNow(bank.to, was, wasMeasure, now, nowMeasure)
+            if to - from > markRoom then all.addBank(.(from, to, bank.side, bank.kind))
+            else lost.add(.(bankName, was.pointAt(was.partAt(wasMeasure, (bank.from + bank.to) * 0.5))))
+        }
+        return take all
+    }
+}
+
+/** How far along [curve] the place nearest to [at] is, in metres. */
+func nearestAlong(at: PlanPoint, curve: RoadCurve&, measure: CurveMeasure&): Double =
+    curve.distanceTo(measure, curve.nearest(at).part)
+
+/** Where on [now] is what was [along] the curve [was]; what was at an end of that is at the same end. */
+func alongNow(along: Double, was: RoadCurve&, wasMeasure: CurveMeasure&, now: RoadCurve&,
+    nowMeasure: CurveMeasure&): Double {
+    if along < 0.01 then return 0.0
+    if along > wasMeasure.length - 0.01 then return nowMeasure.length
+    return nearestAlong(was.pointAt(was.partAt(wasMeasure, along)), now, nowMeasure)
+}
+
+/** [value] metres in whole millimetres. */
+func millimetres(value: Double): Long = nearestWhole(value * 1000.0) as Long
+
+/** Another number whenever a mark was added, changed or taken away in [world]. */
+func marksRevision(world: World!): Long = ensureStorage<HeightPin>(world).revision +
+    ensureStorage<HeightLock>(world).revision * 3 + ensureStorage<RoadBank>(world).revision * 5
+
+/** How many marks there are in [world]. */
+func marksCount(world: World!): Int = storageLength<HeightPin>(ensureStorage<HeightPin>(world)) +
+    storageLength<HeightLock>(ensureStorage<HeightLock>(world)) +
+    storageLength<RoadBank>(ensureStorage<RoadBank>(world))
+
+/** Whether [entity] is a mark. */
+func isMark(world: World!, entity: Entity): Bool = storageHas<HeightPin>(ensureStorage<HeightPin>(world), entity) ||
+    storageHas<HeightLock>(ensureStorage<HeightLock>(world), entity) ||
+    storageHas<RoadBank>(ensureStorage<RoadBank>(world), entity)
+
+/** The marks that stand under [street], in the order in which they do. */
+func markEntities(world: World!, street: Entity): Array<Entity> {
+    var marks: Array<Entity> = []
+    if world.getChildCount(street) == 0 then return take marks
+    for child in world.childrenOf(street) then if isMark(world, child) then marks.add(child)
+    return take marks
+}
+
+/** What is set along the street of entity [street]. */
+func marksUnder(world: World!, street: Entity): StreetMarks {
+    var marks: StreetMarks = .()
+    for entity in markEntities(world, street) then marks.addFrom(world, entity)
+    return take marks
+}
+
+impl StreetMarks {
+    /** Adds what [entity] says, if it is a mark that says something. */
+    func !.addFrom(world: World!, entity: Entity) {
+        if storageHas<HeightPin>(ensureStorage<HeightPin>(world), entity) {
+            fin pin = storageGet<HeightPin>(ensureStorage<HeightPin>(world), entity).&
+            self.addPin(.(pin.along, pin.height))
+        }
+        if storageHas<HeightLock>(ensureStorage<HeightLock>(world), entity) {
+            fin lock = storageGet<HeightLock>(ensureStorage<HeightLock>(world), entity).&
+            if lock.to > lock.from && lock.heights.size > 1
+                then self.addLock(.(lock.from, lock.to, lock.heights.clone()))
+        }
+        if storageHas<RoadBank>(ensureStorage<RoadBank>(world), entity) {
+            fin bank = storageGet<RoadBank>(ensureStorage<RoadBank>(world), entity).&
+            if bank.to > bank.from then self.addBank(.(bank.from, bank.to, bank.side, bank.kind))
+        }
+    }
+}
+
+/** What a mark is called in the list of a scene. */
+inline fin pinName: String = "Height Pin"
+inline fin lockName: String = "Height Lock"
+inline fin bankName: String = "Road Bank"
+
+/** Has just [marks] stand under [street]: those that are there already stay the entities they are. */
+func putMarks(world: World!, street: Entity, marks: StreetMarks&) {
+    var pins: Array<Entity> = []
+    var locks: Array<Entity> = []
+    var banks: Array<Entity> = []
+    for entity in markEntities(world, street) {
+        if storageHas<HeightPin>(ensureStorage<HeightPin>(world), entity) then pins.add(entity)
+        else if storageHas<HeightLock>(ensureStorage<HeightLock>(world), entity) then locks.add(entity)
+        else banks.add(entity)
+    }
+    for i in 0..<marks.pins.size {
+        fin entity = if i < pins.size then pins[i] else newMark(world, street, pinName)
+        storageInsert<HeightPin>(ensureStorage<HeightPin>(world), entity, .(marks.pins[i].along, marks.pins[i].height))
+    }
+    for i in 0..<marks.locks.size {
+        fin entity = if i < locks.size then locks[i] else newMark(world, street, lockName)
+        fin lock = marks.locks[i].&
+        storageInsert<HeightLock>(ensureStorage<HeightLock>(world), entity, .(lock.from, lock.to, lock.heights.clone()))
+    }
+    for i in 0..<marks.banks.size {
+        fin entity = if i < banks.size then banks[i] else newMark(world, street, bankName)
+        fin bank = marks.banks[i]
+        storageInsert<RoadBank>(ensureStorage<RoadBank>(world), entity, .(bank.from, bank.to, bank.side, bank.kind))
+    }
+    for i in marks.pins.size..<pins.size then world.despawnTree(pins[i])
+    for i in marks.locks.size..<locks.size then world.despawnTree(locks[i])
+    for i in marks.banks.size..<banks.size then world.despawnTree(banks[i])
+}
+
+/** A new entity called [name] below [street]. */
+func newMark(world: World!, street: Entity, name: String): Entity {
+    fin entity = world.spawn()
+    storageInsert<Name>(ensureStorage<Name>(world), entity, .(name))
+    storageInsert<Transform>(ensureStorage<Transform>(world), entity, .())
+    world.setParent(entity, street)
+    return entity
+}
+
+test "marks stand under their street, and what is set is what comes back" {
+    var world: World = .()
+    fin street = world.spawn()
+    var marks: StreetMarks = .()
+    marks.addPin(.(60.0, 12.5))
+    marks.addPin(.(20.0, 11.0))
+    marks.addLock(.(70.0, 90.0, [12.0, 13.0, 13.5]))
+    marks.addBank(.(0.0, 30.0, .Left, .Wall))
+    putMarks(world, street, marks)
+    fin back = marksUnder(world, street)
+    assert back.pins.size == 2 && back.pins[0].along == 20.0 && back.locks[0].heights.size == 3 panic "in their order"
+    assert back.banks[0].side == .Left && back.stamp == marks.stamp && back.stamp != 0 panic "all of it"
+    fin first = markEntities(world, street)[0]
+    marks.pins.removeAt(0)
+    marks.pins[0].height = 14.0
+    putMarks(world, street, marks)
+    assert marksCount(world) == 3 && world.childrenOf(street).size == 3 panic "one is gone"
+    assert markEntities(world, street)[0] == first && marksUnder(world, street).stamp == marks.stamp panic "the rest is"
+    assert marksUnder(world, street).stamp != back.stamp && StreetMarks().stamp == 0 panic "another print"
+    assert marks.lockAt(80.0) == 0 && marks.lockAt(60.0) == -1 panic "what is locked"
+}
+
+test "marks go with their street when it is split, joined, turned round and bent" {
+    var marks: StreetMarks = .()
+    marks.addPin(.(20.0, 5.0))
+    marks.addPin(.(70.0, 8.0))
+    marks.addLock(.(40.0, 80.0, [6.0, 7.0, 8.0]))
+    marks.addBank(.(10.0, 60.0, .Left, .Wall))
+    fin first = marks.between(0.0, 50.0)
+    fin second = marks.between(50.0, 100.0)
+    assert first.pins.size == 1 && second.pins[0].along == 20.0 && second.banks[0].to == 10.0 panic "each has its own"
+    fin step = second.locks[0].heightAt(0.0) - first.locks[0].heightAt(50.0)
+    assert first.locks[0].to == 50.0 && absValue(step) < 0.001 panic
+        "a lock that is cut is as high on both sides: ${second.locks[0].heightAt(0.0)} m"
+    fin whole = first.followedBy(second, 50.0)
+    assert whole.pins.size == 2 && whole.pins[1].along == 70.0 && whole.locks.size == 2 panic "and together again"
+    fin back = marks.turned(100.0)
+    assert back.pins[0].along == 30.0 && back.locks[0].from == 20.0 && back.locks[0].heights[0] == 8.0 &&
+        back.banks[0].side == .Right panic "from the other end"
+    assert back.turned(100.0).stamp == marks.stamp panic "turned twice it is what it was"
+    // The street gets shorter, and is bent.
+    fin was = straightCurve(.(0.0, 0.0), .(100.0, 0.0))
+    fin now: RoadCurve = .(.(0.0, 0.0), .(20.0, 6.0), .(40.0, 6.0), .(60.0, 0.0))
+    var lost: Array<LostMark> = []
+    fin moved = marks.moved(was, measured(was), now, measured(now), lost)
+    assert moved.pins.size == 1 panic "${moved.pins.size} pins of one that has a place, and one that has none"
+    fin stays = now.pointAt(now.partAt(measured(now), moved.pins[0].along))
+    assert absValue(stays.x - 20.0) < 2.5 panic "it stays beside where it was"
+    assert lost.size == 1 && lost[0].name == pinName && absValue(lost[0].at.x - 70.0) < 0.01 panic
+        "and the one that is lost is named"
+    assert absValue(moved.locks[0].to - measured(now).length) < 0.01 panic "as far as there is any of it"
+}

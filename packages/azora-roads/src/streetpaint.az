@@ -1,0 +1,458 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * The paint on streets: the coats and the signs of their strips, and their lines, laid on what `engine.roads.surface`
+ * has paved as marks of `engine.decals.laid`.
+ *
+ * All of it is measured along itself, so that a bend draws nothing out, and lies the same however a street is parted
+ * into squares.
+ */
+module engine.roads.streetpaint
+
+import std.math
+import std.traits::Clone
+import engine.core
+import engine.decals.laid
+import engine.io
+import engine.math
+import engine.scene.ground
+import engine.roads.corners::eased01
+import engine.roads.curve
+import engine.roads.laneways::TurnArrow
+import engine.roads.nodelines
+import engine.roads.pieces
+import engine.roads.section
+import engine.roads.types
+
+// ── What it looks like ──────────────────────────────────────────────────
+
+/** The paint of lines that are a little used, as sets of textures below the project. */
+inline fin whitePaint: String = "Textures/Decals/paint-white/surface.aztexture"
+inline fin yellowPaint: String = "Textures/Decals/paint-yellow/surface.aztexture"
+/** Paint that a strip says the wear of: white, and coloured by its mark. The signs are of the same. */
+inline fin wearingPaint: String = "Textures/Decals/paint-coat/surface.aztexture"
+inline fin bicycleSign: String = "Textures/Decals/paint-bicycle/surface.aztexture"
+inline fin walkerSign: String = "Textures/Decals/paint-walker/surface.aztexture"
+inline fin arrowSign: String = "Textures/Decals/paint-arrow/surface.aztexture"
+
+/** Lines can be seen from this far away, in metres. */
+inline fin lineSight: Double = 700.0
+
+/** How worn a coat or a sign is on a strip that does not say it. */
+inline fin littleUsed: Double = 0.12
+
+/** The wear of the paint on [strip]. */
+func wearOf(strip: RoadStrip&): Double = if strip.wear < 0.0 then littleUsed else strip.wear
+
+/** The paint of the line of [strip]. */
+func lineLook(strip: RoadStrip&): MarkLook {
+    fin yellow = strip.paint == .Yellow
+    if strip.wear < 0.0 then return .(if yellow then yellowPaint else whitePaint, relief: 1.0, fadeDistance: lineSight)
+    return .(wearingPaint, if yellow then .(0.955, 0.51, 0.027, 1.0) else .(1.0, 1.0, 1.0, 1.0), relief: 1.0,
+        fadeDistance: lineSight, wear: strip.wear)
+}
+
+/** The colour of [coat], as light that comes back from it. */
+func coatColor(coat: RoadCoat): Rgba = when coat {
+    .Red then .(0.46, 0.052, 0.04, 1.0)
+    .Green then .(0.045, 0.19, 0.115, 1.0)
+    else .(1.0, 1.0, 1.0, 1.0)
+}
+
+func coatLook(coat: RoadCoat): MarkLook =
+    .(wearingPaint, coatColor(coat), relief: 0.5, fadeDistance: lineSight, wear: littleUsed)
+
+/** All pictures that streets with [strips] can be painted with, at their nodes too, each once. */
+func paintOf(strips: Array<RoadStrip>&): Array<String> {
+    var pictures: Array<String> = []
+    for strip in strips {
+        if strip.line != .None then addPicture(pictures, lineLook(strip).material)
+        if strip.coat != .None then addPicture(pictures, wearingPaint)
+        for part in signParts(strip.sign, strip.width) then addPicture(pictures, part.picture)
+        if strip.use != .Lane then continue
+        // The crossings, and the arrows: a node can give a street of any width lanes to turn from.
+        addPicture(pictures, if strip.wear < 0.0 then whitePaint else wearingPaint)
+        for left in [false, true] then for ahead in [false, true] then for right in [false, true]
+            then if left || ahead || right
+                then addPicture(pictures, arrowPicture(.(left: left, ahead: ahead, right: right)))
+    }
+    return take pictures
+}
+
+func addPicture(pictures: Array<String>!, picture: String) {
+    if !pictures.contains(picture) then pictures.add(picture)
+}
+
+/** So many metres of a coat its picture shows, each way. */
+inline fin coatPicture: Double = 2.0
+
+/** So far apart, in metres, a coat can be much worn at one place and little at another. */
+inline fin wornPatch: Double = 6.0
+
+/**
+ * How worn paint is at a place where it is [wear] all in all: here more and there less, by where it lies. What is new
+ * is new everywhere, and what is gone is gone.
+ */
+func wornAt(wear: Double, x: Double, z: Double): Double {
+    fin column = floor(x / wornPatch)
+    fin row = floor(z / wornPatch)
+    fin u = eased01(x / wornPatch - column)
+    fin v = eased01(z / wornPatch - row)
+    fin i = column as Long
+    fin k = row as Long
+    fin near = scattered(i, k) + (scattered(i + 1, k) - scattered(i, k)) * u
+    fin far = scattered(i, k + 1) + (scattered(i + 1, k + 1) - scattered(i, k + 1)) * u
+    return clamp(wear + (near + (far - near) * v - 0.5) * 1.3 * min(wear, 1.0 - wear), 0.0, 1.0)
+}
+
+/** A number from 0 to 1 for the corner [i], [k] of a grid, without any order in them. */
+func scattered(i: Long, k: Long): Double {
+    fin seed = i * 374761393 + k * 668265263
+    fin mixed = (seed ^ (seed >>> 13)) * 1274126177
+    return (((mixed ^ (mixed >>> 16)) & 65535) as Double) / 65535.0
+}
+
+// ── Coats and signs ─────────────────────────────────────────────────────
+
+/** [coat] as it is in the middle of stretch [k]. */
+func coatIn(piece: PavedPiece&, k: Int, coat: SectionCoat&): RoadStrip =
+    if piece.stations[k - 1].part + piece.stations[k].part < 1.0 then coat.first.clone() else coat.last.clone()
+
+/** Paints the strips of stretch [k] that have a coat. */
+func layCoats(tile: BuiltTile!, piece: PavedPiece&, k: Int) {
+    for coat in piece.section.coats {
+        fin strip = coatIn(piece, k, coat)
+        if strip.coat == .None then continue
+        fin look = coatLook(strip.coat)
+        fin wear = wearOf(strip)
+        for i in coat.from..<coat.to {
+            fin a = skinAt(piece, k - 1, i)
+            fin b = skinAt(piece, k - 1, i + 1)
+            fin c = skinAt(piece, k, i + 1)
+            fin d = skinAt(piece, k, i)
+            fin near = skinNormal(piece, k - 1, i)
+            fin far = skinNormal(piece, k, i)
+            coverWith(tile, look, wear, a, b, c, [near.clone(), near.clone(), far.clone()])
+            coverWith(tile, look, wear, a, c, d, [near.clone(), far.clone(), far.clone()])
+        }
+    }
+}
+
+/** Paints one triangle of a strip, if there is anything of it. */
+func coverWith(tile: BuiltTile!, look: MarkLook&, wear: Double, a: Vec3&, b: Vec3&, c: Vec3&, ups: Array<Vec3>&) {
+    if (b.z - a.z) * (c.x - a.x) - (b.x - a.x) * (c.z - a.z) < 0.000000001 then return
+    tile.marks.cover(a, b, c, ups, look, coatPicture,
+        [wornAt(wear, a.x, a.z), wornAt(wear, b.x, b.z), wornAt(wear, c.x, c.z)])
+}
+
+/** One picture of a sign: its size, and how far ahead of the middle of the sign its own is, in metres. */
+pack SignPart {
+    var picture: String = ""
+    var width: Double = 0.0
+    var length: Double = 0.0
+    var ahead: Double = 0.0
+}
+
+/** Of a strip its signs take this part at most, and they are no wider than this, in metres. */
+inline fin signShare: Double = 0.62
+inline fin widestSign: Double = 1.1
+
+/** What [sign] shows on a strip [width] metres wide, in the order in which one comes to it. */
+func signParts(sign: RoadSign, width: Double): Array<SignPart> {
+    fin wide = min(width * signShare, widestSign)
+    var parts: Array<SignPart> = []
+    when sign {
+        .None then return take parts
+        .Bicycle, .BicycleArrow then parts.add(.(bicycleSign, wide, wide * 1.3))
+        .Walker, .WalkerArrow then parts.add(.(walkerSign, wide * 0.7, wide * 1.6))
+        .Arrow then parts.add(.(arrowSign, wide * 0.6, wide * 1.44))
+    }
+    if sign != .BicycleArrow && sign != .WalkerArrow then return take parts
+    fin arrow: SignPart = .(arrowSign, wide * 0.6, wide * 1.44)
+    fin gap = wide * 0.35
+    fin whole = parts[0].length + gap + arrow.length
+    parts[0].ahead = (parts[0].length - whole) * 0.5
+    parts.add(.(arrow.picture, arrow.width, arrow.length, (whole - arrow.length) * 0.5))
+    return take parts
+}
+
+/**
+ * Paints what stretch [k], whose triangles are in [tile] from [first] on, has of the signs of its strips. They are
+ * spread evenly over a street, about as far apart as the strip says, and lie along it as their strip goes.
+ */
+func laySigns(tile: BuiltTile!, piece: PavedPiece&, k: Int, first: Int) {
+    fin count = piece.section.coats.size
+    fin from = max(k - 2, 0)
+    fin to = min(k + 1, piece.stations.size - 1)
+    for row in 0..<count {
+        fin coat = piece.section.coats[row].&
+        fin strip = coatIn(piece, k, coat)
+        fin parts = signParts(strip.sign, strip.width)
+        if parts.size == 0 then continue
+        fin start = piece.coatLengths[(k - 1) * count + row]
+        fin whole = piece.coatLengths[(piece.stations.size - 1) * count + row]
+        fin signs = round(whole / max(strip.signEvery, closestSigns)) as Int
+        if signs == 0 then continue
+        fin each = whole / (signs as Double)
+        var points: Array<Vec3> = []
+        for i in from..to then points.add(coatMiddle(piece, i, coat))
+        fin line = markLine(points)
+        fin before = start - line.lengths[k - 1 - from]
+        fin end = piece.coatLengths[k * count + row]
+        fin reach = strip.width * 2.0
+        for i in max(floor((start - reach) / each) as Int, 0)..min(floor((end + reach) / each) as Int, signs - 1) {
+            fin middle = ((i as Double) + 0.5) * each
+            // Where one may go either way the signs take turns.
+            fin turned = strip.way == .Backward || (strip.way == .Both && i % 2 == 1)
+            fin way: Double = if turned then -1.0 else 1.0
+            for part in parts {
+                fin at = middle + part.ahead * way
+                if at + part.length * 0.5 <= start || at - part.length * 0.5 >= end then continue
+                fin look: MarkLook = .(part.picture, relief: 1.0, fadeDistance: lineSight, wear: wearOf(strip))
+                fin place: MarkPlace = .(at - before, 0.0, part.length, part.width, turned)
+                for t: Int in first..<tile.sheet.triangles.size {
+                    fin triangle = tile.sheet.triangles[t].&
+                    if pavedNormal(triangle).y > 0.9 && touches(triangle, line, part.width)
+                        then tile.marks.layAlong(triangle, line, look, place)
+                }
+            }
+        }
+    }
+}
+
+/** How long and how wide the arrow on a lane is, in metres. */
+inline fin arrowLength: Double = 5.0
+inline fin arrowWidth: Double = 1.25
+
+/** The picture of [arrow]. */
+func arrowPicture(arrow: TurnArrow&): String {
+    fin name = if arrow.left && arrow.right then (if arrow.ahead then "all" else "both")
+        else if arrow.ahead then (if arrow.left then "ahead-left" else if arrow.right then "ahead-right" else "ahead")
+        else if arrow.left then "left"
+        else "right"
+    return "Textures/Decals/paint-turn-${name}/surface.aztexture"
+}
+
+/** Paints what stretch [k], whose triangles are in [tile] from [first] on, has of the arrows of its lanes. */
+func layArrows(tile: BuiltTile!, piece: PavedPiece&, k: Int, first: Int) {
+    fin start = piece.stations[k - 1].along
+    fin end = piece.stations[k].along
+    for arrow in piece.arrows {
+        if arrow.along + arrowLength * 0.5 <= start || arrow.along - arrowLength * 0.5 >= end then continue
+        fin from = max(k - 2, 0)
+        fin to = min(k + 1, piece.stations.size - 1)
+        var points: Array<Vec3> = []
+        for i in from..to {
+            fin at = piece.stations[i]
+            points.add(.(at.x + at.rightX * arrow.aside, at.y, at.z + at.rightZ * arrow.aside))
+        }
+        fin line = markLine(points)
+        // In a bend the lane is longer or shorter than the middle of the street.
+        fin before = line.lengths[k - 1 - from]
+        fin stretched = (line.lengths[k - from] - before) / max(end - start, 0.001)
+        fin place: MarkPlace = .(before + (arrow.along - start) * stretched, 0.0, arrowLength, arrowWidth, arrow.turned)
+        fin look: MarkLook = .(arrow.picture, relief: 1.0, fadeDistance: lineSight,
+            wear: if arrow.wear < 0.0 then littleUsed else arrow.wear)
+        for t: Int in first..<tile.sheet.triangles.size {
+            fin triangle = tile.sheet.triangles[t].&
+            if pavedNormal(triangle).y > 0.9 && touches(triangle, line, arrowWidth)
+                then tile.marks.layAlong(triangle, line, look, place)
+        }
+    }
+}
+
+// ── Lines ───────────────────────────────────────────────────────────────
+
+/** Lays the lines of stretch [k], whose triangles are in [tile] from [first] on. */
+func layLines(tile: BuiltTile!, piece: PavedPiece&, k: Int, first: Int) {
+    if piece.section.lines.size == 0 then return
+    fin from = max(k - 2, 0)
+    fin to = min(k + 1, piece.stations.size - 1)
+    fin end = tile.sheet.triangles.size
+    fin count = piece.section.lines.size
+    for row in 0..<count {
+        fin line = piece.section.lines[row].&
+        // Where this stretch of it begins, and how long all of it is.
+        fin start = piece.lineLengths[(k - 1) * count + row]
+        fin whole = piece.lineLengths[(piece.stations.size - 1) * count + row]
+        var points: Array<Vec3> = []
+        for i in from..to then points.add(skinAt(piece, i, line.at))
+        fin border = markLine(points)
+        fin a = border.lengths[k - 1 - from]
+        fin b = border.lengths[k - from]
+        if b - a < 0.001 then continue
+        fin look = if piece.stations[k - 1].part + piece.stations[k].part < 1.0 then line.first.& else line.last.&
+        fin mark = lineLook(look)
+        var triangles: Array<Int> = []
+        for t: Int in first..<end {
+            fin triangle = tile.sheet.triangles[t].&
+            // On what lies flat, and not up the face of a curb.
+            if pavedNormal(triangle).y > 0.9 && touches(triangle, border, look.lineWidth * 1.5) then triangles.add(t)
+        }
+        for side: Int in 0..1 {
+            fin solid = look.line == .Solid || look.line == .Double ||
+                look.line == (if side == 0 then RoadLine.SolidDashed else RoadLine.DashedSolid)
+            fin twice = look.line == .Double || look.line == .SolidDashed || look.line == .DashedSolid
+            if side == 1 && !twice then continue
+            fin aside: Double = if !twice then 0.0 else if side == 0 then -look.lineWidth else look.lineWidth
+            if solid {
+                // The triangles end it where the next stretch goes on.
+                layOn(tile, triangles, border, mark, (a + b) * 0.5, aside, b - a + 1.0, look.lineWidth, start - a)
+                continue
+            }
+            layDashes(tile, triangles, border, mark, look, aside, a, b, start - a, whole)
+        }
+    }
+}
+
+/** Lays [line] on [carriage], the triangles in [tile] that a node has for those who drive. */
+func layAcross(tile: BuiltTile!, line: NodeLine&, carriage: Array<Int>&) {
+    if line.points.size < 2 then return
+    var points: Array<Vec3> = []
+    var low: PlanPoint = line.points[0]
+    var high = low
+    for at in line.points {
+        points.add(.(at.x, 0.0, at.z))
+        low = .(min(low.x, at.x), min(low.z, at.z))
+        high = .(max(high.x, at.x), max(high.z, at.z))
+    }
+    fin border = markLine(points)
+    fin look = line.look.&
+    fin room = look.lineWidth * 1.5
+    var triangles: Array<Int> = []
+    for t in carriage {
+        fin triangle = tile.sheet.triangles[t].&
+        if max(max(triangle.x0, triangle.x1), triangle.x2) < low.x - room ||
+            min(min(triangle.x0, triangle.x1), triangle.x2) > high.x + room ||
+            max(max(triangle.z0, triangle.z1), triangle.z2) < low.z - room ||
+            min(min(triangle.z0, triangle.z1), triangle.z2) > high.z + room then continue
+        if pavedNormal(triangle).y > 0.9 && touches(triangle, border, room) then triangles.add(t)
+    }
+    fin whole = border.length
+    if line.isCoat {
+        fin coat = coatLook(look.coat)
+        fin wear = wearOf(look)
+        fin place: MarkPlace = .(whole * 0.5, 0.0, whole, look.lineWidth)
+        for t in triangles {
+            // Its picture lies as on the streets: along the line it would be another one, and drawn out in a corner.
+            fin up = pavedNormal(tile.sheet.triangles[t])
+            fin kept = pieceAlong(tile.sheet.triangles[t], border, place)
+            for i in 1..<kept.size - 1 then coverWith(tile, coat, wear, kept[0].place, kept[i].place,
+                kept[i + 1].place, [up.clone(), up.clone(), up.clone()])
+        }
+        return
+    }
+    fin mark = lineLook(look)
+    if look.line != .Dashed {
+        layOn(tile, triangles, border, mark, whole * 0.5, 0.0, whole, look.lineWidth)
+        return
+    }
+    // Half a dash at either end: the streets have the other half.
+    fin pace = dashesOn(whole, look)
+    for i in 0..pace.count {
+        fin from = max(pace.each * (i as Double) - pace.painted * 0.5, 0.0)
+        fin to = min(pace.each * (i as Double) + pace.painted * 0.5, whole)
+        layOn(tile, triangles, border, mark, (from + to) * 0.5, 0.0, to - from, look.lineWidth)
+    }
+}
+
+/** How the dashes of a line follow each other. */
+pack DashPace {
+    var count: Int = 1
+    /** From the middle of one to the middle of the next. */
+    var each: Double = 0.0
+    var painted: Double = 0.0
+}
+
+/**
+ * The dashes of a line [whole] metres long. As many as fit go from its one end to the other, each end in the middle of
+ * one: so they go on in the next street. What does not come out even goes into the gaps, and a dash keeps its length
+ * for as long as half of its gap is left beside it.
+ */
+func dashesOn(whole: Double, look: RoadStrip&): DashPace {
+    fin period = look.dash + look.gap
+    fin count = max(round(whole / period) as Int, 1)
+    fin each = whole / (count as Double)
+    return .(count, each, min(look.dash, max(each - look.gap * 0.5, each * look.dash / period)))
+}
+
+/**
+ * Dashes are measured along their own line, which is [whole] metres long: one on the outside of a bend is as long as
+ * one on the inside, and there are more of them. The stretch goes from [a] to [b] along [border], [before] metres
+ * further along the line.
+ */
+func layDashes(tile: BuiltTile!, triangles: Array<Int>&, border: MarkLine&, mark: MarkLook&, look: RoadStrip&,
+    aside: Double, a: Double, b: Double, before: Double, whole: Double) {
+    fin pace = dashesOn(whole, look)
+    fin half = pace.painted * 0.5
+    fin first = floor((a + before - half) / pace.each) as Int
+    fin last = ceil((b + before + half) / pace.each) as Int
+    for i in first..last {
+        fin middle = pace.each * (i as Double) - before
+        if middle + half <= a || middle - half >= b then continue
+        layOn(tile, triangles, border, mark, middle, aside, pace.painted, look.lineWidth, before)
+    }
+}
+
+/** How much of the road a picture of paint shows, in metres each way. */
+inline fin paintPicture: Double = 1.0
+/** The part of it at either side that no line has: it is ragged there. */
+inline fin paintEdge: Double = 0.05
+/** A line goes from one side of the picture to the other in so many metres, and back in as many. */
+inline fin paintLeg: Double = 6.0
+/** The second of two lines beside each other is this much further along in the picture. */
+inline fin paintApart: Double = 3.3
+
+/**
+ * Lays one mark of paint, whose middle is [along] the border, and [before] metres further from where its line begins.
+ * A line shows as much of the picture as it is wide, so that the paint is not drawn out along it. It goes on from mark
+ * to mark, and slanting through the picture, or it would wear the same way every metre.
+ */
+func layOn(tile: BuiltTile!, triangles: Array<Int>&, border: MarkLine&, mark: MarkLook&, along: Double, aside: Double,
+    length: Double, width: Double, before: Double = 0.0) {
+    fin shown = min(width / paintPicture, 1.0 - paintEdge * 2.0)
+    fin room = 1.0 - paintEdge * 2.0 - shown
+    fin further = before + (if aside > 0.0 then paintApart else 0.0)
+    fin start = along + further - length * 0.5
+    fin end = start + length
+    for leg in (floor(start / paintLeg) as Int)..(floor(end / paintLeg) as Int) {
+        fin begins = (leg as Double) * paintLeg
+        fin from = max(start, begins)
+        fin to = min(end, begins + paintLeg)
+        if to - from < 0.0001 then continue
+        fin near = (from - begins) / paintLeg
+        fin far = (to - begins) / paintLeg
+        fin back = leg % 2 != 0
+        fin foot = paintEdge + room * (if back then 1.0 - near else near)
+        var look = mark.clone()
+        look.repeatX = shown
+        look.repeatZ = (to - from) / paintPicture
+        look.fromX = paintEdge + room * (if back then 1.0 - far else far)
+        look.fromZ = ceil(to / paintPicture) - to / paintPicture
+        look.slantX = foot - look.fromX
+        fin place: MarkPlace = .((from + to) * 0.5 - further, aside, to - from, width)
+        for t in triangles then tile.marks.layAlong(tile.sheet.triangles[t], border, look, place)
+    }
+}
+
+/** Whether a triangle comes within [reach] of the line. */
+func touches(t: PavedTriangle&, line: MarkLine&, reach: Double): Bool {
+    fin a = line.placeOf(t.x0, t.z0).aside
+    fin b = line.placeOf(t.x1, t.z1).aside
+    fin c = line.placeOf(t.x2, t.z2).aside
+    return min(min(a, b), c) < reach && max(max(a, b), c) > -reach
+}

@@ -3,8 +3,11 @@ module engine.vehicles.contacts
 import std.math
 import engine.core
 import engine.ecs
+import engine.gameplay.solids
 import engine.math
+import engine.math.vec
 import engine.landscape.collision
+import engine.landscape.staticcollision
 import engine.physics.core
 import engine.physics.d3
 import engine.physics.d3.fracture
@@ -17,6 +20,38 @@ pack VehicleSweep {
     var impact: Impact3D = .()
 }
 
+/** Whether anything stands in [world] that a vehicle can drive into. */
+func anythingSolid(world: World!): Bool = storageLength<CollisionMesh>(ensureStorage(world)) > 0 ||
+    (hasResource<Solids>(world) &&
+    borrowResource<Solids>(world).list.size + borrowResource<Solids>(world).rooted.size > 0)
+
+/**
+ * What an upright body of [radius] and [halfHeight] meets first on its way: a cooked mesh, or a box. A ramp is none of
+ * its business, nor is a box it is already in, which it can leave.
+ */
+func sweepSolids(world: World!, from: Vec3&, motion: Vec3&, radius: Double, halfHeight: Double): IndexedCollisionHit {
+    var first = sweepSceneCollision(world,from,motion,radius,halfHeight)
+    if !hasResource<Solids>(world) then return take first
+    fin far = motion.length + radius + halfHeight
+    fin solids = borrowResource<Solids>(world)
+    for solid in solids.list then nearerSolid(first,solid,from,motion,radius,halfHeight,far)
+    for rooted in solids.rooted {
+        var near: Array<Int> = []
+        rooted.near(from,motion.length+radius,near)
+        for i in near then nearerSolid(first,rooted.list[i],from,motion,radius,halfHeight,far)
+    }
+    return take first
+}
+
+/** Puts [solid] in the place of [first] where the body of [sweepSolids] meets it sooner. */
+func nearerSolid(first: IndexedCollisionHit!, solid: Solid&, from: Vec3&, motion: Vec3&, radius: Double,
+                 halfHeight: Double, far: Double) {
+    if solid.ramp || (solid.center - from).length > solid.reach + far then return
+    fin met = solid.struck(from,motion,radius,halfHeight)
+    if !met.met || met.normal.length < 0.5 || (first.hit && met.part > first.t) then return
+    first = .(met.part,met.normal.x,met.normal.y,met.normal.z,0.0,true,met.entity)
+}
+
 /** Sweep both ends of a chassis, then spend the remaining time sliding or
  * rebounding. Repeat for corners where the exit direction hits a second wall. */
 func sweepVehicle(world: World!, position: Vec3&, velocity: Vec3&, travel: Vec3&, front: Vec3&, radius: Double,
@@ -25,8 +60,8 @@ func sweepVehicle(world: World!, position: Vec3&, velocity: Vec3&, travel: Vec3&
     var displacement = travel.clone()
     for pass: Int in 0..<3 {
         fin center = result.position.add(.(0.0,centerY,0.0))
-        fin a = sweepSceneCollision(world,center.add(front),displacement,radius,halfHeight)
-        fin b = sweepSceneCollision(world,center.subtract(front),displacement,radius,halfHeight)
+        fin a = sweepSolids(world,center.add(front),displacement,radius,halfHeight)
+        fin b = sweepSolids(world,center.subtract(front),displacement,radius,halfHeight)
         if !a.hit && !b.hit {
             result.position = result.position.add(displacement)
             break
@@ -52,4 +87,40 @@ func sweepVehicle(world: World!, position: Vec3&, velocity: Vec3&, travel: Vec3&
         if displacement.dot(displacement) < 0.00000001 then break
     }
     return take result
+}
+
+test "a car is stopped by the trunk of a tree as by a house" {
+    var world: World = .()
+    keepRooted(world, "wood", [Solid(Entity(9,0),false,.(0.3,1.5,-8.0),.(1.0,0.0,0.0),.(0.0,1.0,0.0),.(0.0,0.0,1.0),
+        .(0.25,2.0,0.25))])
+    assert anythingSolid(world) panic "there is a tree"
+    fin into = sweepVehicle(world,.(0.0,0.0,0.0),.(0.0,0.0,-20.0),.(0.0,0.0,-9.0),.(0.0,0.0,-1.2),0.9,0.7,0.5,1400.0,
+        VehicleHandling())
+    assert absReal(into.position.z + 5.65) < 0.03 && into.impact.target == Entity(9,0) panic "at ${into.position.z}"
+    fin past = sweepVehicle(world,.(2.5,0.0,0.0),.(0.0,0.0,-20.0),.(0.0,0.0,-9.0),.(0.0,0.0,-1.2),0.9,0.7,0.5,1400.0,
+        VehicleHandling())
+    assert past.position.z == -9.0 panic "it passes beside it, to ${past.position.z}"
+}
+
+test "a car is stopped by a house, slides along it, and drives over what is low" {
+    var world: World = .()
+    fin handling = VehicleHandling()
+    fin ahead: Vec3 = .(0.0,0.0,-1.0)
+    insertResource(world, Solids([
+        Solid(Entity(7,0),false,.(0.0,5.0,-10.0),.(1.0,0.0,0.0),.(0.0,1.0,0.0),.(0.0,0.0,1.0),.(20.0,5.0,2.0))
+        Solid(Entity(8,0),false,.(0.0,0.05,-3.0),.(1.0,0.0,0.0),.(0.0,1.0,0.0),.(0.0,0.0,1.0),.(20.0,0.05,0.5))
+    ]))
+    assert anythingSolid(world) panic "there is a house"
+    // Its middle is 0.7 m high and it is 1 m high: over the sill, and with its nose to the wall, 1.2 m and 0.9 m on.
+    fin straight = sweepVehicle(world,.(0.0,0.0,0.0),.(0.0,0.0,-30.0),.(0.0,0.0,-9.0),ahead.scale(1.2),0.9,0.7,0.5,
+        1400.0,handling)
+    assert absReal(straight.position.z + 5.9) < 0.02 && straight.impact.speed == 30.0 &&
+        straight.impact.target == Entity(7,0) panic "It is at ${straight.position.z}"
+    fin along = sweepVehicle(world,.(0.0,0.0,-5.0),.(20.0,0.0,-5.0),.(4.0,0.0,-1.0),ahead.scale(1.2),0.9,0.7,0.5,
+        1400.0,handling)
+    assert along.position.x > 3.0 && along.position.z > -5.95 panic "It slides to ${along.position.x}"
+    // Whoever is inside already gets out.
+    fin leaves = sweepVehicle(world,.(0.0,0.0,-10.0),.(0.0,0.0,30.0),.(0.0,0.0,4.0),ahead.scale(1.2),0.9,0.7,0.5,
+        1400.0,handling)
+    assert leaves.position.z > -6.1 panic "It is held at ${leaves.position.z}"
 }

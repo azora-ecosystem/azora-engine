@@ -1,0 +1,74 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0.
+ */
+
+/** What trees are drawn with, made once for all of a kind: their triangles, and the pictures of leaves and bark. */
+module engine.vegetation.nursery
+
+import engine.core
+import engine.vegetation.growing
+import engine.vegetation.leaves
+import engine.vegetation.planting
+import engine.vegetation.species
+import std.parallelism.sync::{atomicAddWord, atomicLoadWord}
+import std.traits::Clone
+
+/** Texels along a side of the pictures. */
+inline fin plantTexels: Int = 256
+
+/** What a [NurseryJob] makes. */
+enum NurseryWork: Int { Kind(0) Leaf(1) Bark(2) }
+
+/** Something to make for the kind [kind]. A thread has its address, so it stays where it is until it is [ready]. */
+pack NurseryJob {
+    fin work: NurseryWork
+    fin kind: TreeKind
+    /** The trees of a kind: every sort at every detail, from the nearest on. */
+    var meshes: Array<PlantMesh> = []
+    /** Pictures for the layers from the first of the leaf or the bark on, two to each. */
+    var pictures: Array<PlantPicture> = []
+    /** Becomes 1 once whoever makes them has let go of this. */
+    var done: Int^
+}
+
+impl NurseryJob {
+    dtor .() { purge self.done }
+
+    prop &.ready: Bool = atomicLoadWord(self.done) != 0
+
+    func !.run() {
+        fin form = treeForm(self.kind)
+        when self.work {
+            .Kind { self.growAll() }
+            .Leaf {
+                self.pictures.add(paintedSpray(form.leaf, plantTexels))
+                self.pictures.add(paintedClump(form.leaf, plantTexels))
+            }
+            .Bark { self.pictures.add(paintedBark(form.bark, plantTexels)) }
+        }
+        atomicAddWord(self.done, 1)
+    }
+
+    func !.growAll() {
+        for sort: Int in 0..<treeVariants {
+            // The same numbers for no two kinds.
+            fin seed = (self.kind.value * 1009 + sort * 53 + 7) as Long
+            self.meshes.add(grownTree(self.kind, seed, .Near))
+            self.meshes.add(grownTree(self.kind, seed, .Middle))
+            self.meshes.add(grownTree(self.kind, seed, .Far))
+        }
+    }
+}
+
+test "a nursery makes every sort at every detail, and the pictures of a leaf" {
+    var kind: NurseryJob = .(.Kind, .Birch, done: alloc^ 0)
+    kind.run()
+    assert kind.ready && kind.meshes.size == treeVariants * plantDetails panic "${kind.meshes.size} meshes"
+    for sort: Int in 0..<treeVariants
+        then assert kind.meshes[sort * plantDetails].count > kind.meshes[sort * plantDetails + 2].count panic "Sort ${sort}"
+    var leaf: NurseryJob = .(.Leaf, .Birch, done: alloc^ 0)
+    leaf.run()
+    assert leaf.pictures.size * 2 == layersOfLeaf panic "${leaf.pictures.size} pictures"
+}

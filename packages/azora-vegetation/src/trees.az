@@ -1,0 +1,80 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0.
+ */
+
+/** What a scene says about its trees: single ones, and woods of many kinds. */
+module engine.vegetation.trees
+
+import engine.core
+import engine.ecs
+import engine.scene
+import engine.vegetation.species
+import std.traits::{Copy, Clone}
+
+/** Which trees grow together. */
+@SceneEnum
+enum WoodKind: Int { Mixed(0) Oaks(1) Beeches(2) Birches(3) Riverside(4) Conifers(5) Park(6) Thicket(7) }
+
+/** One tree, where its entity is. */
+@Component
+@Inspectable(title: "Tree", serializedName: "Tree", icon: "tree-deciduous", category: "Landscape", order: 20)
+pack Tree derives Clone {
+    var enabled: Bool = true
+    var kind: TreeKind = .Maple
+    /** How high it is, in metres; 0 for what its kind usually is. */
+    @Range(min: 0.0, max: 60.0, step: 0.1)
+    var height: Double = 0.0
+    /**
+     * Whether it stands on the land, or on the green strip of a street, wherever its entity is above or below that.
+     * Where a road, a sidewalk or a deck takes its room it is not there, and comes back once that is gone.
+     */
+    var onGround: Bool = true
+    /** Trees of one kind with another seed have other limbs, and are turned another way. */
+    var seed: Int = 1
+}
+
+/**
+ * A wood that grows by itself round its entity: on the land, wherever that is not too steep and nothing was built.
+ * A car or a person runs into its trunks, and the scene's Wind and its Wind Zones move it.
+ */
+@Component
+@Inspectable(title: "Tree Grove", serializedName: "TreeGrove", icon: "trees", category: "Landscape", order: 21)
+pack TreeGrove derives Clone {
+    var enabled: Bool = true
+    var wood: WoodKind = .Mixed
+    var seed: Int = 831
+    @Range(min: 4.0, max: 1000.0, step: 1.0)
+    var radius: Double = 60.0
+    /** How many trees there are at most: they keep apart, so a small grove may have no room for all of them. */
+    @Range(min: 1.0, max: 5000.0, step: 1.0)
+    var trees: Int = 120
+    /** How high its trees are, against what is usual for their kind. */
+    @Range(min: 0.1, max: 3.0, step: 0.05)
+    var height: Double = 1.0
+    /** Bushes and young trees between them, for each tree. */
+    @Range(min: 0.0, max: 4.0, step: 0.05)
+    var undergrowth: Double = 0.6
+    /** No tree on ground that rises more than this over its run. */
+    @Range(min: 0.0, max: 3.0, step: 0.05)
+    var maxSlope: Double = 1.0
+    /** How far trunks stay at least from the edge of a road, in metres; those with low limbs as far as these reach. */
+    @Range(min: 0.0, max: 30.0, step: 0.1)
+    var roadMargin: Double = 2.5
+}
+
+/** How trees are drawn, for the whole scene. */
+@Component
+@Inspectable(title: "Tree Settings", serializedName: "TreeSettings", icon: "trees", category: "Landscape", order: 22)
+pack TreeSettings derives Clone {
+    /** How far trees are drawn, in metres. */
+    @Range(min: 50.0, max: 20000.0, step: 50.0)
+    var viewDistance: Double = 2500.0
+    /** Multiplies the distances they have all their twigs and leaves at. */
+    @Range(min: 0.25, max: 4.0, step: 0.05)
+    var detail: Double = 1.0
+    /** How far they throw shadows; no farther than the sun's sharp shadows go. */
+    @Range(min: 0.0, max: 1000.0, step: 5.0)
+    var shadowDistance: Double = 400.0
+}

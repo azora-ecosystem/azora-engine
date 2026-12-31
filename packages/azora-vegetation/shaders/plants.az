@@ -1,0 +1,230 @@
+/**
+ * Trees. A vertex and how it is packed: `growing.az`; the pictures: `leaves.az`. All trees of one kind and detail that
+ * a view shows are one draw.
+ *
+ * Three rows a tree: its foot and its size; the cosine and sine of its turn, what tells it from its neighbours, and
+ * how much of it is there while it changes to another detail (below zero, what the other one leaves of it); the wind
+ * at it along x and z in metres a second, how high its kind is, and how much that gives in the wind.
+ *
+ * The row of the wind: how far through their cycle its slow, middle and quick swings are, and where the gusts have
+ * got to, in radians.
+ */
+@Execution("GPU")
+module engine.vegetation.shaders
+
+import engine.atmosphere.fog
+import engine.lighting.photon
+import engine.shaders.sceneUniforms
+
+inline fin plantSampler = Sampler(.Linear, .Repeat, .Linear)
+/** Layers of pictures that are of leaves; those of bark follow. */
+inline fin leafLayers = 40.0
+/** Texels along a side of a picture. */
+inline fin plantTexels = 256.0
+inline fin wholeTurn = 6.2831853
+
+pack PlantPoint {
+    @Position
+    var clip: Float4
+    @Location(0)
+    var world: Float3
+    @Location(1)
+    var normal: Float3
+    @Location(2)
+    var uv: Float2
+    /** The layer, how open it lies to the light, what tells the tree from others, how much of it is there. */
+    @Location(3)
+    var look: Float4
+}
+
+func wayOf(number: Float): Float3 {
+    fin first = floor(number / 4096.0)
+    fin x = first / 4095.0 * 2.0 - 1.0
+    fin z = (number - first * 4096.0) / 4095.0 * 2.0 - 1.0
+    fin y = 1.0 - abs(x) - abs(z)
+    if y >= 0.0 then return normalize(Float3(x, y, z))
+    return normalize(Float3((1.0 - abs(z)) * (if x < 0.0 then -1.0 else 1.0), y,
+        (1.0 - abs(x)) * (if z < 0.0 then -1.0 else 1.0)))
+}
+
+/** The parts from 0 to 1 that `packedParts` put in one number. */
+func partsOf(number: Float): Float3 {
+    fin first = floor(number / 65536.0)
+    fin rest = number - first * 65536.0
+    fin second = floor(rest / 256.0)
+    return Float3(first, second, rest - second * 256.0) / 255.0
+}
+
+/** How far the wind takes a place [up], from 0 to 1, of a tree [tall] metres high at [foot]. */
+func trunkSway(wind: Float2, breeze: Float4, foot: Float2, up: Float, tall: Float, limber: Float, seed: Float): Float2 {
+    fin speed = length(wind)
+    if speed < 0.01 then return Float2(0.0)
+    fin way = wind / speed
+    // Gusts run over the land with the wind, so neighbours bow one after the other.
+    fin gust = 0.55 + 0.3 * sin(dot(foot, way) * 0.085 - breeze.w) +
+        0.15 * sin(dot(foot, Float2(-way.y, way.x)) * 0.21 - breeze.w * 2.0)
+    fin give = tall * limber * 0.0011 * min(speed, 28.0) * (0.35 + speed * 0.022)
+    fin swing = sin(breeze.x + seed * wholeTurn)
+    fin aside = sin(breeze.x * 2.0 + seed * 17.0)
+    return (way * (give * (gust + 0.28 * swing)) + Float2(-way.y, way.x) * (give * 0.2 * aside)) * up * up
+}
+
+@Vertex
+func plantVertex(id: @VertexIndex UInt, instance: @InstanceIndex UInt, verts: @ReadOnlyStorage(0) Float,
+    u: @Uniform(1) U3, trees: @ReadOnlyStorage(2) Float4, breeze: @Constant(3) Float4): PlantPoint {
+    fin k = Int(id) * 8
+    fin row = Int(instance) * 3
+    fin place = trees[row]
+    fin turn = trees[row + 1]
+    fin air = trees[row + 2]
+    fin own = Float3(verts[k], verts[k + 1], verts[k + 2]) * place.w
+    fin n = wayOf(verts[k + 3])
+    fin uv = Float2(verts[k + 4], verts[k + 5])
+    // Its phase, how far it swings, and how much it flutters.
+    fin moves = partsOf(verts[k + 6])
+    fin layer = floor(verts[k + 7] / 256.0)
+    fin open = (verts[k + 7] - layer * 256.0) / 255.0
+    fin p = Float3(own.x * turn.x - own.z * turn.y, own.y, own.x * turn.y + own.z * turn.x)
+    fin facing = Float3(n.x * turn.x - n.z * turn.y, n.y, n.x * turn.y + n.z * turn.x)
+    fin tall = air.z * place.w
+    fin limber = air.w
+    fin speed = length(air.xy)
+    fin strong = min(speed, 25.0)
+    fin way = air.xy / max(speed, 0.01)
+    fin leaf = layer < leafLayers
+    // Clumps have the odd layer of their surface.
+    fin clump = leaf && fract(layer * 0.5) > 0.25
+    // The trunk bows, limbs swing each in its own time, and leaves flutter.
+    fin sway = trunkSway(air.xy, breeze[0], place.xz, saturate(p.y / tall), tall, limber, turn.z)
+    fin beat = (moves.x + turn.z) * wholeTurn
+    fin give = moves.y * strong * limber
+    fin limb = sin(breeze[0].y + beat) * give * 0.0085 * min(tall * 0.12, 1.6)
+    fin lift = cos(breeze[0].y * 2.0 + beat * 3.0) * give * 0.0045
+    var world = place.xyz + p + Float3(sway.x + way.x * limb, lift - dot(sway, sway) / max(tall, 1.0),
+        sway.y + way.y * limb)
+    var normal = facing
+    if clump {
+        // A clump stands across the look of whoever sees it.
+        fin right = normalize(Float3(u.viewProj[0][0], u.viewProj[1][0], u.viewProj[2][0]))
+        fin up = normalize(Float3(u.viewProj[0][1], u.viewProj[1][1], u.viewProj[2][1]))
+        fin tilt = (moves.x - 0.5) * 1.6 + limb * 0.3
+        fin corner = Float2(uv.x - 0.5, 0.5 - uv.y)
+        fin across = right * (corner.x * cos(tilt) - corner.y * sin(tilt)) + up * (corner.x * sin(tilt) + corner.y * cos(tilt))
+        world += across * (moves.z * 8.0 * place.w)
+        normal = normalize(facing + across * 0.6)
+    } else if leaf {
+        fin shiver = sin(breeze[0].z + (moves.x * 5.0 + uv.x * 0.6 + turn.z) * wholeTurn)
+        world += facing * (shiver * moves.z * min(speed * 0.006, 0.07))
+        normal = normalize(facing + Float3(shiver, 0.0, -shiver) * (moves.z * min(speed * 0.02, 0.25)))
+    }
+    return PlantPoint(u.viewProj * Float4(world, 1.0), world, normal, uv,
+        Float4(if clump then layer - 1.0 else layer, open, turn.z, turn.w))
+}
+
+/** From which smaller copy a pixel that spans so much of a picture reads it. */
+func plantLod(uv: Float2): Float {
+    fin dx = dpdx(uv)
+    fin dy = dpdy(uv)
+    return max(log2(max(max(length(dx), length(dy)) * plantTexels, 1.0e-4)), 0.0)
+}
+
+/** A number from 0 to 1 for the pixel [at], of which neighbours have different ones, in frame [turn] of some. */
+func grainAt(at: Float2, turn: Float): Float =
+    fract(52.9829189 * fract(dot(floor(at) + turn * 5.588238, Float2(0.06711056, 0.00583715))))
+
+/** Whether a tree that is [there] so far shows a pixel with [grain]. */
+func showsThere(there: Float, grain: Float): Bool = if there >= 0.0 then grain < there else grain >= -there
+
+/**
+ * Whether a leaf is at a pixel with [grain]: near by its outline; of a picture [lod] times halved, whose texels are
+ * leaves and gaps at once, as many pixels show it as there is leaf in them.
+ */
+func leafThere(share: Float, lod: Float, grain: Float): Bool {
+    // Some grain keeps the edges of leaves soft, and only what has no edges any more is all grain.
+    fin loose = mix(0.16, 0.43, saturate(lod * 0.4 - 1.0)) * saturate(lod)
+    return share > mix(0.45, 0.5, saturate(lod * 0.4 - 1.0)) + (grain * 2.0 - 1.0) * loose
+}
+
+@Fragment
+func plantFragment(input: PlantPoint, u: @Uniform(1) U3, photons: @ReadOnlyStorage(2) Float,
+    baked: @ReadOnlyStorage(3) Float, detailLight: @Constant(4) Float4, spots: @Constant(5) Float4,
+    env: @Constant(6) Float4, turn: @Uniform(7) Float4, pictures: @Texture(1) Texture2DArray, detail: @Texture(30) DepthTexture2D,
+    clouds: @Texture(31) Texture2D): Float4 {
+    fin lod = plantLod(input.uv)
+    fin dx = dpdx(input.world)
+    fin dy = dpdy(input.world)
+    fin ux = dpdx(input.uv)
+    fin uy = dpdy(input.uv)
+    fin layer = UInt(input.look.x + 0.5)
+    fin leaf = input.look.x < leafLayers
+    fin picture = pictures.sampleLevel(plantSampler, input.uv, layer, lod)
+    if !showsThere(input.look.w, grainAt(input.clip.xy, 0.0)) then discardFragment()
+    fin v = normalize(u.eye.xyz - input.world)
+    if leaf {
+        // A card that is seen along itself is a line where there are leaves: it fades.
+        fin across = abs(dot(normalize(cross(dx, dy)), v))
+        if !leafThere(picture.a * smoothstep(0.04, 0.3, across), lod, grainAt(input.clip.yx, turn.x)) then discardFragment()
+    }
+    fin surface = pictures.sampleLevel(plantSampler, input.uv, layer + 1, lod)
+
+    fin l = normalize(u.light.xyz)
+    // The ways the picture's x and y run on what it lies on.
+    fin smooth = normalize(input.normal)
+    fin alongX = cross(dy, smooth) * ux.x + cross(smooth, dx) * uy.x
+    fin alongY = cross(dy, smooth) * ux.y + cross(smooth, dx) * uy.y
+    fin scale = 1.0 / sqrt(max(max(dot(alongX, alongX), dot(alongY, alongY)), 1.0e-20))
+    fin lean = surface.xy * 2.0 - 1.0
+    fin fine = 1.0 / (1.0 + lod * 0.5)
+    fin n = normalize(smooth + (alongX * lean.x + alongY * lean.y) * scale * (if leaf then 0.75 * fine else 1.1))
+
+    fin seed = input.look.z
+    var albedo = picture.rgb
+    var open = input.look.y * mix(1.0, surface.w, 0.5)
+    fin wet = sceneWetness(env, n)
+    fin snow = sceneSnow(env, n, input.world) * (if leaf then 0.8 else 0.5)
+    if leaf {
+        // No two trees have quite the same green.
+        albedo *= mix(Float3(0.86, 0.94, 0.84), Float3(1.18, 1.06, 0.98), seed)
+    }
+    albedo = mix(albedo * (1.0 - 0.3 * wet), Float3(0.86, 0.9, 0.94), snow)
+
+    // What is asked for its shadow lies a little out towards the sun: a leaf is not in its own.
+    fin asks = if leaf then l else n
+    fin p = scenePhotonLight(photons, baked, detail, detailLight, input.world + l * (if leaf then 0.1 else 0.02), asks,
+        u.eye.w, u.sun.xyz)
+    fin sun = p.visibility * cloudShade(env, clouds, input.world)
+    fin facing = dot(n, l)
+    var falls = Float3(max(facing, 0.0))
+    if leaf {
+        // Light wraps round what is soft, and what falls on the back of a leaf comes through it yellower.
+        fin through = surface.z * (0.42 * saturate(-facing * 0.8 + 0.2) + 0.5 * pow(saturate(-dot(v, l)), 4.0))
+        falls = Float3(saturate((facing + 0.25) / 1.25)) * 0.95 + Float3(1.25, 1.2, 0.45) * through
+        // Leaves in the depth of a crown have others above them.
+        falls *= 0.35 + 0.65 * open
+    }
+    fin ambient = clamp(u.light.w, 0.0, 1.0)
+    fin sky = 0.8 + 0.2 * n.y
+    var light = Float3(ambient * sky * (if leaf then mix(0.6, 1.1, open) else open)) + p.indirect * open + sceneFlash(env, n)
+    light += (1.0 - ambient) * falls * sun * p.sunColor
+    if leaf {
+        // Light that came through the leaves above, from one to the other.
+        light += (1.0 - ambient) * p.sunColor * Float3(0.22, 0.26, 0.1) * (cloudShade(env, clouds, input.world) *
+            saturate(l.y * 3.0) * (0.4 + 0.6 * open))
+    }
+    var lit = albedo * light + localLights(spots, input.world, n, v, albedo, Float3(0.03))
+    // The wax on a leaf, and the water on it.
+    fin h = normalize(l + v)
+    fin shine = pow(saturate(dot(n, h)), if leaf then 22.0 else 12.0) * (if leaf then 0.07 + 0.2 * wet else 0.02 + 0.2 * wet)
+    lit += p.sunColor * (sun * shine * open * saturate(facing * 4.0) * (1.0 - snow))
+    fin haze = heightFog(u.eye.xyz, input.world, u.fog.w, u.fogShape)
+    return Float4(mix(lit, u.fog.xyz, haze), 1.0)
+}
+
+/** Into a picture of depth alone: the holes between the leaves let light through. */
+@Fragment
+func plantShade(input: PlantPoint, pictures: @Texture(1) Texture2DArray): Float4 {
+    fin lod = plantLod(input.uv)
+    fin picture = pictures.sampleLevel(plantSampler, input.uv, UInt(input.look.x + 0.5), lod)
+    if input.look.x < leafLayers && !leafThere(picture.a, lod, grainAt(input.clip.xy, 0.0)) then discardFragment()
+    return Float4(0.0)
+}

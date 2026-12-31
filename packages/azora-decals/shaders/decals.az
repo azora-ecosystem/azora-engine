@@ -31,28 +31,54 @@ pack DecalSurface {
     var cover: Float
 }
 
-/** A layer of [map] at [uv], for a pixel that spans [dx] and [dy] of it. */
-func decalRead(map: Texture2DArray, layer: UInt, uv: Float2, dx: Float2, dy: Float2, texels: Float): Float4 {
+/** How many times a pixel that spans [dx] and [dy] of a picture reads it, and from which of its smaller copies. */
+func decalReach(dx: Float2, dy: Float2, texels: Float): Float2 {
     fin a = length(dx) * texels
     fin b = length(dy) * texels
     fin longer = max(a, b)
     fin shorter = max(min(a, b), 1.0e-4)
     fin count = clamp(ceil(longer / max(shorter, 1.0)), 1.0, Float(decalReads))
-    fin along = (if a > b then dx else dy) / count
-    fin lod = log2(max(max(longer / count, shorter), 1.0))
+    return Float2(count, log2(max(max(longer / count, shorter), 1.0)))
+}
+
+/** A layer of [map] at [uv], for a pixel that spans [dx] and [dy] of it. */
+func decalRead(map: Texture2DArray, layer: UInt, uv: Float2, dx: Float2, dy: Float2, texels: Float): Float4 {
+    fin reach = decalReach(dx, dy, texels)
+    fin count = reach.x
+    fin along = (if length(dx) > length(dy) then dx else dy) / count
+    fin lod = reach.y
     var sum = Float4(0.0)
     for i in 0..<Int(count)
         then sum += map.sampleLevel(decalSampler, uv + along * (Float(i) + 0.5 - count * 0.5), layer, lod)
     return sum / count
 }
 
-/** Lays a decal over what [under] has. [right] and [front] are the ways its picture's x and y run in the world. */
+/**
+ * How much is left of paint that is [worn] so far, 0 to 1, where it [lasts] so long. From afar, at the [lod] of a small
+ * copy of its picture, single texels are not told apart: as much of it is gone there as in all of the picture.
+ */
+func paintLeft(lasts: Float, worn: Float, lod: Float): Float {
+    fin soft = 0.06
+    fin gone = worn * (1.0 + 2.0 * soft) - soft
+    return mix(smoothstep(gone - soft, gone + soft, lasts), 1.0 - worn, saturate((lod - 1.0) / 3.0))
+}
+
+/**
+ * Lays a decal over what [under] has. [right] and [front] are the ways its picture's x and y run in the world. One that
+ * is [worn], and not below 0, has how long its paint lasts in place of its occlusion.
+ */
 func layDecal(under: DecalSurface, colors: Texture2DArray, surfaces: Texture2DArray, layer: UInt, uv: Float2,
-    dx: Float2, dy: Float2, texels: Float, tint: Float4, relief: Float, right: Float3, front: Float3): DecalSurface {
+    dx: Float2, dy: Float2, texels: Float, tint: Float4, relief: Float, right: Float3, front: Float3,
+    worn: Float): DecalSurface {
     fin picture = decalRead(colors, layer, uv, dx, dy, texels)
-    fin cover = picture.a * tint.a
+    var cover = picture.a * tint.a
     if cover < 0.002 then return under
-    fin surface = decalRead(surfaces, layer, uv, dx, dy, texels)
+    var surface = decalRead(surfaces, layer, uv, dx, dy, texels)
+    if worn >= 0.0 {
+        cover *= paintLeft(surface.w, worn, decalReach(dx, dy, texels).y)
+        if cover < 0.002 then return under
+        surface.w = 1.0
+    }
     fin lean = (surface.xy * 2.0 - 1.0) * relief
     fin left = 1.0 - cover
     return DecalSurface(under.color * left + pow(picture.rgb, Float3(2.2)) * tint.rgb * cover,
@@ -153,7 +179,7 @@ func decalsFragment(input: DecalPoint, u: @Uniform(1) U3, photons: @ReadOnlyStor
         made = layDecal(made, colors, surfaces, UInt(more.x), (Float2(local.x, local.z) + 0.5) * repeat,
             Float2(dot(right, dx), dot(front, dx)) * repeat * footprint,
             Float2(dot(right, dy), dot(front, dy)) * repeat * footprint, block[7].x, tint, more.w,
-            normalize(right), normalize(front))
+            normalize(right), normalize(front), -1.0)
     }
     if made.cover < 0.004 then discardFragment()
     return lightDecals(made, MaterialVertex(input.clip, n, p, p), u, photons, baked, detailLight, spots, env, detail,
@@ -171,14 +197,14 @@ pack LaidPoint {
     var uv: Float2
     @Location(3)
     var tint: Float4
-    /** Which of its mesh's materials, and its relief. */
+    /** Which of its mesh's materials, its relief, and how worn its paint is; below 0 where its picture says that. */
     @Location(4)
-    var look: Float2
+    var look: Float3
 }
 
 /**
  * A corner of a laid mark, sixteen floats: position, normal, place in the picture, colour, opacity, material, relief,
- * the distance it is gone at, one unused. It is pulled a little towards the eye, by a part of its distance, so that it
+ * the distance it is gone at, and 1 more than how worn its paint is, or 0. It is pulled a little towards the eye, by a part of its distance, so that it
  * lies on its surface from wherever it is looked at.
  */
 @Vertex
@@ -191,7 +217,8 @@ func laidVertex(id: @VertexIndex UInt, corners: @ReadOnlyStorage(0) Float, u: @U
     fin seen = saturate((gone - distance(p, u.eye.xyz)) / max(gone * 0.2, 1.0e-3))
     fin tint = Float4(corners[k + 8], corners[k + 9], corners[k + 10], corners[k + 11] * seen)
     return LaidPoint(clip, Float3(corners[k + 3], corners[k + 4], corners[k + 5]), p,
-        Float2(corners[k + 6], corners[k + 7]), tint, Float2(corners[k + 12], corners[k + 13]))
+        Float2(corners[k + 6], corners[k + 7]), tint,
+        Float3(corners[k + 12], corners[k + 13], corners[k + 15] - 1.0))
 }
 
 /** [layers]: texels along a side of a layer first, then the layer of each of the mesh's materials, below 0 for none. */
@@ -216,7 +243,8 @@ func laidFragment(input: LaidPoint, u: @Uniform(1) U3, photons: @ReadOnlyStorage
     fin front = normalize((py * dx.x - px * dy.x) * turn + Float3(1.0e-9))
     fin footprint = if u.sun.w > 0.0 then u.sun.w else 1.0
     fin made = layDecal(DecalSurface(Float3(0.0), Float3(0.0), 0.0, 0.0, 0.0), colors, surfaces, UInt(layer), input.uv,
-        dx * footprint, dy * footprint, layers[0].x, input.tint, input.look.y, right, front)
+        dx * footprint, dy * footprint, layers[0].x, input.tint, input.look.y, right, front,
+        input.look.z)
     if made.cover < 0.004 then discardFragment()
     return lightDecals(made, MaterialVertex(input.clip, n, input.world, input.world), u, photons, baked, detailLight,
         spots, env, detail, clouds)

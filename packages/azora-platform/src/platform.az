@@ -198,7 +198,8 @@ func appInit(title: String, width: Int, height: Int): App {
 
     // NSApplication as a regular, activatable app.
     fin nsapp = send0(cls("NSApplication"), sel("sharedApplication"))
-    // AZORA_WINDOW_BEHIND=1 opens behind all other windows and leaves them the keyboard: for tests on a desk in use.
+    // AZORA_WINDOW_BEHIND=1 opens behind all other windows, leaves them the keyboard and is not heard
+    // (`AudioOutput`): for tests on a desk in use.
     fin behind = envVar("AZORA_WINDOW_BEHIND") == "1"
     send1(nsapp, sel("setActivationPolicy:"), if behind then 1 else 0)
 

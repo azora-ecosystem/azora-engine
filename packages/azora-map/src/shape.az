@@ -1,0 +1,247 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0.
+ */
+
+/**
+ * A map's sheet as triangles, in the order they are drawn in: areas, then lines from the lowest level to the highest,
+ * and of each level the edges of all its lines before what is within them, so that streets that meet are one.
+ */
+module engine.map.shape
+
+import std.math
+import std.traits::{Copy, Clone}
+import engine.math
+import engine.scene.mapsheet
+
+/** Floats of a corner: see `mapVertex` in `worldmap.az`. */
+inline fin mapCornerFloats: Int = 8
+
+/** Which of a map's colours something has: their numbers in `worldmap.az`; streets have 3 or more. */
+enum MapStyle: Int { Land(0) Water(1) Building(2) Edge(3) Track(4) Street(5) FastStreet(6) }
+
+/** How much is seen of what is under the land. */
+inline fin buriedLeft: Double = 0.4
+/** Into so many parts a round place is cut. */
+inline fin roundParts: Int = 20
+/** A bend's outer corner is at most so many times as far out as the line is wide. */
+inline fin longestCorner: Double = 2.0
+
+/** Corners of triangles, [mapCornerFloats] each. */
+pack MapShape derives Clone {
+    var floats: Array<Double> = []
+}
+
+func styleOf(kind: MapKind): MapStyle = when kind {
+    .Land then .Land
+    .Water then .Water
+    .Building then .Building
+    .Track then .Track
+    .Street then .Street
+    .FastStreet then .FastStreet
+}
+
+/** All of [sheet]. */
+func shapeOf(sheet: MapSheet&): MapShape {
+    var shape: MapShape = .()
+    // A river goes into its lake, and an island is in that.
+    for area in sheet.areas then if area.kind == .Water then shape.addArea(area)
+    for line in sheet.lines then if line.kind.value < MapKind.Track.value then shape.addLine(line, styleOf(line.kind))
+    for area in sheet.areas then if area.kind == .Land then shape.addArea(area)
+    for area in sheet.areas then if area.kind.value > MapKind.Water.value then shape.addArea(area)
+    var lowest = 0
+    var highest = 0
+    for line in sheet.lines {
+        lowest = min(lowest, line.level)
+        highest = max(highest, line.level)
+    }
+    for level: Int in lowest..highest {
+        for line in sheet.lines
+            then if line.level == level && line.kind.value >= MapKind.Track.value then shape.addLine(line, .Edge)
+        for kind: Int in MapKind.Track.value..MapKind.FastStreet.value {
+            for line in sheet.lines
+                then if line.level == level && line.kind.value == kind then shape.addLine(line, styleOf(line.kind))
+        }
+    }
+    return take shape
+}
+
+impl MapShape {
+    prop &.corners: Int = self.floats.size / mapCornerFloats
+
+    func !.corner(at: MapSpot, way: MapSpot, half: Double, side: Double, style: MapStyle, left: Double) {
+        self.floats.add(at.x)
+        self.floats.add(at.z)
+        self.floats.add(way.x * side)
+        self.floats.add(way.z * side)
+        self.floats.add(half)
+        self.floats.add(side)
+        self.floats.add(style.value as Double)
+        self.floats.add(left)
+    }
+
+    func !.addLine(line: MapLine&, style: MapStyle) {
+        fin half = line.width * 0.5
+        fin left = if line.level < 0 then buriedLeft else 1.0
+        if line.points.size == 1 then self.addRound(line.points[0], half, style, left)
+        else self.addRibbon(line.points, line.closed, half, style, left)
+    }
+
+    func !.addRound(at: MapSpot, half: Double, style: MapStyle, left: Double) {
+        for i in 0..<roundParts {
+            fin a = (i as Double) / (roundParts as Double) * PI * 2.0
+            fin b = ((i + 1) as Double) / (roundParts as Double) * PI * 2.0
+            self.corner(at, .(), half, 0.0, style, left)
+            self.corner(at, .(cos(a), sin(a)), half, 1.0, style, left)
+            self.corner(at, .(cos(b), sin(b)), half, 1.0, style, left)
+        }
+    }
+
+    func !.addRibbon(points: Array<MapSpot>&, closed: Bool, half: Double, style: MapStyle, left: Double) {
+        fin count = points.size
+        if count < 2 then return
+        var outward: Array<MapSpot> = []
+        for i in 0..<count then outward.add(cornerWay(points, i, closed))
+        for i in 0..<(if closed then count else count - 1) {
+            fin next = (i + 1) % count
+            self.corner(points[i], outward[i], half, 1.0, style, left)
+            self.corner(points[i], outward[i], half, -1.0, style, left)
+            self.corner(points[next], outward[next], half, 1.0, style, left)
+            self.corner(points[next], outward[next], half, 1.0, style, left)
+            self.corner(points[i], outward[i], half, -1.0, style, left)
+            self.corner(points[next], outward[next], half, -1.0, style, left)
+        }
+    }
+
+    /** What is within an area, and a hair's breadth around it whose edge is smooth. */
+    func !.addArea(area: MapArea&) {
+        fin style = styleOf(area.kind)
+        for i in trianglesIn(area.points) then self.corner(area.points[i], .(), 0.0, 0.0, style, 1.0)
+        self.addRibbon(area.points, true, 0.0, style, 1.0)
+    }
+}
+
+/** The way out of a line's right side at its point [i], as long as it takes for both its lengths to be as wide. */
+func cornerWay(points: Array<MapSpot>&, i: Int, closed: Bool): MapSpot {
+    fin count = points.size
+    fin first = i == 0 && !closed
+    fin last = i == count - 1 && !closed
+    fin before = if first then beside(points[0], points[1]) else beside(points[(i + count - 1) % count], points[i])
+    fin after = if last then before else beside(points[i], points[(i + 1) % count])
+    fin x = before.x + after.x
+    fin z = before.z + after.z
+    fin long = hypot(x, z)
+    // Straight back: there is no corner to go around.
+    if long < 0.01 then return after
+    fin more = min(2.0 / long, longestCorner)
+    return .(x / long * more, z / long * more)
+}
+
+/** One metre to the right of the way from [a] to [b]. */
+func beside(a: MapSpot, b: MapSpot): MapSpot {
+    fin long = hypot(b.x - a.x, b.z - a.z)
+    return if long < 1.0e-9 then .() else .((a.z - b.z) / long, (b.x - a.x) / long)
+}
+
+/** Twice the area of a triangle, above zero with the clock. */
+func turnOf(a: MapSpot, b: MapSpot, c: MapSpot): Double = (b.x - a.x) * (c.z - a.z) - (c.x - a.x) * (b.z - a.z)
+
+/** The triangles that fill a [ring] that does not cross itself: the numbers of its points, three by three. */
+func trianglesIn(ring: Array<MapSpot>&): Array<Int> {
+    var found: Array<Int> = []
+    var sum: Double = 0.0
+    for i in 0..<ring.size then sum += turnOf(.(), ring[i], ring[(i + 1) % ring.size])
+    var left: Array<Int> = []
+    for i in 0..<ring.size then left.add(if sum > 0.0 then i else ring.size - 1 - i)
+    // One corner after another is cut off, where nothing else is in the way.
+    var at = 0
+    var misses = 0
+    while left.size > 2 && misses < left.size {
+        fin a = left[(at + left.size - 1) % left.size]
+        fin b = left[at % left.size]
+        fin c = left[(at + 1) % left.size]
+        if isEar(ring, left, a, b, c) {
+            found.add(a)
+            found.add(b)
+            found.add(c)
+            left.removeAt(at % left.size)
+            misses = 0
+            // Not twice at one corner, or all triangles would be slivers from there.
+            at = if left.size > 0 then (at + 1) % left.size else 0
+        } else {
+            at = (at + 1) % left.size
+            misses++
+        }
+    }
+    return take found
+}
+
+/** Whether the corner [b] of what is [left] of [ring] can be cut off. */
+func isEar(ring: Array<MapSpot>&, left: Array<Int>&, a: Int, b: Int, c: Int): Bool {
+    if turnOf(ring[a], ring[b], ring[c]) <= 0.0 then return false
+    for i in left {
+        if i == a || i == b || i == c then continue
+        if turnOf(ring[a], ring[b], ring[i]) >= 0.0 && turnOf(ring[b], ring[c], ring[i]) >= 0.0 &&
+            turnOf(ring[c], ring[a], ring[i]) >= 0.0 then return false
+    }
+    return true
+}
+
+// ── Tests ───────────────────────────────────────────────────────────────
+
+test scope {
+    func filled(ring: Array<MapSpot>&): Double {
+        var sum: Double = 0.0
+        fin found = trianglesIn(ring)
+        for i in 0..<found.size / 3
+            then sum += turnOf(ring[found[i * 3]], ring[found[i * 3 + 1]], ring[found[i * 3 + 2]]) * 0.5
+        return sum
+    }
+}
+
+test "an area is filled once, whichever way its points go" {
+    // An L of three squares of ten metres.
+    fin l: Array<MapSpot> = [.(0.0, 0.0), .(20.0, 0.0), .(20.0, 10.0), .(10.0, 10.0), .(10.0, 20.0), .(0.0, 20.0)]
+    assert trianglesIn(l).size == 12 && absValue(filled(l) - 300.0) < 1.0e-9 panic "${filled(l)} square metres"
+    var back: Array<MapSpot> = []
+    for i in 0..<l.size then back.add(l[l.size - 1 - i])
+    assert trianglesIn(back).size == 12 && absValue(filled(back) - 300.0) < 1.0e-9 panic "${filled(back)} backwards"
+    // A star of five points.
+    var star: Array<MapSpot> = []
+    for i in 0..<10 {
+        fin a = (i as Double) * PI / 5.0
+        fin away = if i % 2 == 0 then 10.0 else 4.0
+        star.add(.(cos(a) * away, sin(a) * away))
+    }
+    fin size = 10.0 * 0.5 * 10.0 * 4.0 * sin(PI / 5.0)
+    assert absValue(filled(star) - size) < 1.0e-6 panic "${filled(star)} of ${size}"
+}
+
+test "a line is as wide in its bend as before it" {
+    fin bend: Array<MapSpot> = [.(0.0, 0.0), .(10.0, 0.0), .(10.0, 10.0)]
+    fin first = cornerWay(bend, 0, false)
+    assert absValue(first.x) < 1.0e-9 && absValue(first.z - 1.0) < 1.0e-9 panic "right is south, going east"
+    fin way = cornerWay(bend, 1, false)
+    assert absValue(way.x + 1.0) < 1.0e-9 && absValue(way.z - 1.0) < 1.0e-9 panic "${way.x}, ${way.z}"
+    fin square: Array<MapSpot> = [.(0.0, 0.0), .(10.0, 0.0), .(10.0, 10.0), .(0.0, 10.0)]
+    fin closed = cornerWay(square, 0, true)
+    assert absValue(closed.x - 1.0) < 1.0e-9 && absValue(closed.z - 1.0) < 1.0e-9 panic "${closed.x}, ${closed.z}"
+}
+
+test "edges come before what is within them, and a bridge over the street below" {
+    var sheet: MapSheet = .()
+    sheet.lines.add(.(.FastStreet, 10.0, 1, [.(0.0, -50.0), .(0.0, 50.0)]))
+    sheet.lines.add(.(.Street, 7.0, 0, [.(-50.0, 0.0), .(50.0, 0.0)]))
+    sheet.lines.add(.(.Street, 7.0, 0, [.(50.0, 0.0)]))
+    sheet.areas.add(.(.Building, [.(0.0, 0.0), .(5.0, 0.0), .(5.0, 5.0)]))
+    fin shape = shapeOf(sheet)
+    var order: Array<Int> = []
+    for i in 0..<shape.corners {
+        fin style = shape.floats[i * mapCornerFloats + 6] as Int
+        if order.size == 0 || order[order.size - 1] != style then order.add(style)
+    }
+    fin wanted: Array<Int> = [2, 3, 5, 3, 6]
+    assert order.size == wanted.size panic "${order.size} parts"
+    for i in 0..<wanted.size then assert order[i] == wanted[i] panic "part ${i} is ${order[i]}"
+}

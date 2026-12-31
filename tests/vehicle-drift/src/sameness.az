@@ -1,0 +1,87 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/** That a drift is the same drift however fast the pictures come, and every time. */
+module sameness
+
+import std.math
+import engine.core
+import engine.driving
+import engine.driving.stepping
+import engine.ecs
+import engine.math
+import engine.physics.core::Gravity
+import engine.physics.d3
+import engine.scene
+import engine.vehicles
+import trial
+
+/** What the keys are [at] so many seconds: throttle, wheel and handbrake. A drift to the right, one over it, and out. */
+func keys(at: Double): DriveInput {
+    if at < 3.0 then return .(1.0, 0.0, false)
+    if at < 3.1 then return .(1.0, 1.0, false)
+    if at < 3.25 then return .(-1.0, 1.0, false)
+    if at < 4.75 then return .(1.0, 1.0, false)
+    if at < 6.25 then return .(1.0, -1.0, false)
+    return .(1.0, 0.0, false)
+}
+
+/** Drives those keys in a world whose pictures come [rate] times a second, and says where the car was at 8 s. */
+func drawn(rate: Double, plan: SystemPlan&): Transform3D {
+    var world: World = .()
+    world.setFixedTimestep(1.0 / 120.0)
+    fin down = world.spawn()
+    world.insert(down, Gravity())
+    fin car = world.spawn()
+    world.insert(car, Transform(.(0.0, 1.0, 0.0)))
+    world.insert(car, VehicleSetup(sport: true, flatGround: true))
+    world.insert(car, ArcadeGrip())
+    world.insert(car, DriftSettings())
+    world.insert(car, DrivenVehicle())
+    var at: Double = 0.0
+    for i in 0..<round(8.0 * rate) as Int {
+        world.insert(car, keys(at + 0.000001))
+        world.progress(1.0 / rate)
+        runSystems(plan, world)
+        at += 1.0 / rate
+    }
+    return world.get<Transform3D>(car).clone()
+}
+
+func sameEverywhere(plan: SystemPlan&) {
+    fin once = drawn(60.0, plan)
+    fin twice = drawn(60.0, plan)
+    check("the same keys make the same drift", once.position == twice.position && once.rotation == twice.rotation,
+        "${once.position.distanceTo(twice.position)} m apart")
+    for rate in [30.0 as Double, 144.0, 240.0] {
+        fin other = drawn(rate, plan)
+        fin apart = other.position.distanceTo(once.position)
+        fin turned = absValue(about((other.rotation.y - once.rotation.y) / degreesToRadians))
+        check("at ${shown(rate)} pictures a second it is the drift of 60", apart < 4.0 && turned < 3.0,
+            "${shown(apart)} m and ${shown(turned)} degrees apart after 8 s")
+    }
+    // Nor does it depend on how fine the steps are.
+    var ways: Array<Double> = []
+    for rate in [60.0 as Double, 120.0, 240.0] {
+        var run = trial(90.0, step: 1.0 / rate)
+        run.tap(1.0)
+        run.hold(1.5, 1.0, 1.0)
+        run.hold(1.6, 1.0, 0.0)
+        ways.add(run.way)
+    }
+    check("nor do finer steps change it", absValue(ways[0] - ways[1]) < 10.0 && absValue(ways[2] - ways[1]) < 5.0,
+        "${shown(ways[0])}, ${shown(ways[1])}, ${shown(ways[2])} degrees")
+}

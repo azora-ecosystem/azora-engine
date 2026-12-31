@@ -29,7 +29,9 @@ import engine.roads.corners
 import engine.roads.curve
 import engine.roads.fill
 import engine.roads.junctionparts
+import engine.roads.limits
 import engine.roads.section
+import engine.roads.sidewalls
 import engine.roads.solve
 import engine.roads.types
 
@@ -53,6 +55,14 @@ func underArms(skin: JunctionSkin!, plan: JunctionPlan&, cuts: Array<ArmCut>&) {
             if corner.from == i then right = min(right, other)
             if corner.to == i then left = min(left, edge)
         }
+        // No bank of it is to go on beyond a wall around a corner of it.
+        var wallLeft: Double = 0.0
+        var wallRight: Double = 0.0
+        if plan.walled then for k: Int in 0..<plan.lands.size then if plan.lands[k].x != noLand {
+            fin outer = cut.section.points - 1
+            if plan.corners[k].from == i then wallRight = cut.section.asideFirst[outer] + wallAway
+            if plan.corners[k].to == i then wallLeft = wallAway - cut.section.asideFirst[0]
+        }
         fin pieces = if cut.track.straight then 1 else max(ceil(arm.cut / armPiece) as Int, 1)
         for piece: Int in 0..<pieces {
             fin s0 = arm.cut * (piece as Double) / (pieces as Double)
@@ -71,10 +81,39 @@ func underArms(skin: JunctionSkin!, plan: JunctionPlan&, cuts: Array<ArmCut>&) {
             fin rise = (y1 - y0) / max(b.distanceTo(a), 0.01)
             skin.strips.add(GroundStrip(a.x - way.x * before, y0 - rise * before, a.z - way.z * before,
                 b.x + way.x * after, y1 + rise * after, b.z + way.z * after, side.x, side.z, left, right,
-                fall: arm.fall, bed: patchBed * 2.0, cuts: !plan.held, fineBed: patchBed, tilt: plan.lean.dot(side)))
+                fall: arm.fall, bed: patchBed * 2.0, cuts: !plan.held || !plan.banks.saved,
+                slope: plan.banks.cut, fill: plan.banks.fill, fills: !plan.held, fineBed: patchBed,
+                tilt: plan.lean.dot(side), wallLeft: wallLeft, wallRight: wallRight))
         }
     }
 }
+
+/** The wall around the corner that [lines] go around, with the land beyond it going from [land] to [land]. */
+func cornerWall(lines: RaisedLines&, land: PlanPoint): CornerWall {
+    fin outer = lines.grid.lines - 1
+    var places: Array<Vec3> = []
+    for station: Int in 0..<lines.grid.stations {
+        fin at = lines.at(station, outer)
+        if places.size == 0 || places[places.size - 1].distanceTo(at) > 0.05 then places.add(at.clone())
+    }
+    var whole: Double = 0.0
+    for i in 1..<places.size then whole += places[i].distanceTo(places[i - 1])
+    var wall: CornerWall = .()
+    var along: Double = 0.0
+    for i in 0..<places.size {
+        if i > 0 then along += places[i].distanceTo(places[i - 1])
+        fin way = places[min(i + 1, places.size - 1)].subtract(places[max(i - 1, 0)])
+        fin part = if whole > 0.0 then along / whole else 0.0
+        // What is between its ends is not looked at: the farther from them, the more may be missed.
+        fin more = min(part, 1.0 - part) * whole * cornerSpare
+        wall.cuts.add(WallCut(places[i].clone(), pavedUnit(way.z, 0.0, -way.x),
+            land.x + (land.z - land.x) * part + more))
+    }
+    return take wall
+}
+
+/** How much higher a wall around a corner is for each metre to the nearer one of its ends. */
+inline fin cornerSpare: Double = 0.02
 
 /** How far a piece that goes [way] has to go on, for each metre it is wide, where its arm bends [along] metres out. */
 func bendSpare(track: ArmTrack&, along: Double, way: PlanPoint): Double {
@@ -85,7 +124,7 @@ func bendSpare(track: ArmTrack&, along: Double, way: PlanPoint): Double {
 
 /** Cuts the land under a corner: its border, and as far into the junction as the arms leave free. */
 func underCorner(skin: JunctionSkin!, plan: JunctionPlan&, corner: CornerShape, a: ArmCut&, b: ArmCut&,
-    lines: RaisedLines&) {
+    lines: RaisedLines&, walled: Bool) {
     fin one = plan.arms[corner.from].&
     fin other = plan.arms[corner.to].&
     fin edge = a.section.asideFirst[a.rightEdge]
@@ -132,8 +171,10 @@ func underCorner(skin: JunctionSkin!, plan: JunctionPlan&, corner: CornerShape, 
             skin.strips.add(GroundStrip(p.x + way.x * from - along.x * before, first.y + (second.y - first.y) * from,
                 p.z + way.z * from - along.z * before, p.x + way.x * to + along.x * after,
                 first.y + (second.y - first.y) * to, p.z + way.z * to + along.z * after, right.x, right.z,
-                max(left - 0.1, 0.0), into, bed: patchBed * 2.0 + max(raise, 0.0) + lean * into, cuts: !plan.held,
-                fineBed: patchBed + max(raise, 0.0) + lean * into))
+                max(left - 0.1, 0.0), into, bed: patchBed * 2.0 + max(raise, 0.0) + lean * into,
+                cuts: !plan.held || !plan.banks.saved, slope: plan.banks.cut, fill: plan.banks.fill, fills: !plan.held,
+                fineBed: patchBed + max(raise, 0.0) + lean * into,
+                wallLeft: if walled then left + wallAway else 0.0))
         }
     }
 }
@@ -233,7 +274,8 @@ func underMiddle(skin: JunctionSkin!, plan: JunctionPlan&, outline: RaisedOutlin
                 fin a: PlanPoint = .(begin - gapRows, z)
                 fin b: PlanPoint = .(end + gapRows, z)
                 skin.strips.add(GroundStrip(a.x, plan.level(a) + off, z, b.x, plan.level(b) + off, z, 0.0, 1.0,
-                    gapRows, gapRows, bed: patchBed * 2.0, fineBed: patchBed, tilt: plan.lean.z))
+                    gapRows, gapRows, blend: if plan.walled then 0.0 else plan.banks.reach, bed: patchBed * 2.0,
+                    fineBed: patchBed, tilt: plan.lean.z, slope: plan.banks.cut, fill: plan.banks.fill))
                 begin = 1.0e30
             }
         }

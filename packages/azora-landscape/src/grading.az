@@ -31,6 +31,12 @@ import engine.landscape.field
 /** Land beside a road ends this far under its edge, so the edge is seen; under it is the road's bed. */
 inline fin verge: Double = 0.05
 
+/** The land behind a wall begins so far behind its face, in metres. */
+inline fin wallHides: Double = 0.1
+
+/** How much deeper the land is cut right before a wall, for each metre of the margin beside a road. */
+inline fin wallDeeper: Double = 0.4
+
 /** How much steeper than its slope a bank becomes beyond its reach. */
 inline fin wallSlope: Double = 4.0
 
@@ -80,9 +86,15 @@ pack GradeSide {
     /** Metres from what asks for it, and how much it falls or rises there in a metre. */
     var away: Double = 0.0
     var slope: Double = 0.0
-    /** Metres to the nearest wall: see [GroundWall]. Only a cut ends there; what is filled up goes on under it. */
+    /**
+     * Metres to the nearest wall, below 0 beyond it. At the mouth of a tunnel only a cut ends: see [GroundWall]; what
+     * is filled up ends at the walls of a [GroundStrip].
+     */
     var wall: Double = 1.0e9
 }
+
+/** How far under a surface land is taken away that nobody fills up there. */
+inline fin nowhere: Double = 1.0e9
 
 impl GradeSide {
     /** Over how many cells it rounds off into the land: not at a road's edge, nor at a wall. */
@@ -96,25 +108,53 @@ pack GradeColumn {
     var cut: GradeSide = .(1.0e9)
     /** Whether something lies right over it: then both are its bed. */
     var covered: Bool = false
+    /** Right beyond a wall: what the land goes straight up from to its own height, or straight down. */
+    var foot: GradeSide = .(nowhere)
+    var top: GradeSide = .(-nowhere)
+    /** Under a bridge: the land is no higher than that, whoever wants it so. */
+    var under: GradeSide = .(nowhere)
 }
 
 impl GradeColumn {
-    /** Something covers the place, and wants the land at [height]. Where two do, neither is buried. */
-    func !.cover(height: Double, wall: Double) {
-        if self.covered && height >= self.fill.height then return
+    /**
+     * Something covers the place, and wants the land at [height], as far as [wall] in a cut and [edge] on what is
+     * filled up. Where two do, neither is buried, and no wall stands on the one that belongs to the other.
+     */
+    func !.cover(height: Double, wall: Double, edge: Double = 1.0e9) {
+        fin before = self.covered
         self.covered = true
-        self.fill = .(height)
-        self.cut = .(height, wall: wall)
+        fin inCut = if before then higher(wall, self.cut.wall) else wall
+        fin onFill = if before then higher(edge, self.fill.wall) else edge
+        fin lies = if before && height >= self.fill.height then self.fill.height else height
+        self.fill = .(lies, wall: onFill)
+        self.cut = .(lies, wall: inCut)
     }
 
-    /** A bank [away] metres from an edge at [height]. */
-    func !.bank(height: Double, away: Double, slope: Double, reach: Double, wall: Double) {
+    /** A bank [away] metres from an edge at [height]; [slopeDown] is for what is filled up, and is [spilt] lower. */
+    func !.bank(height: Double, away: Double, slope: Double, slopeDown: Double, reach: Double, wall: Double,
+        spilt: Double = 0.0) {
         if self.covered then return
         fin beyond = if away > reach then away - reach else 0.0
-        fin change = slope * away + wallSlope * beyond
-        fin steepness = if beyond > 0.0 then slope + wallSlope else slope
-        if height - change > self.fill.height then self.fill = .(height - change, away, steepness)
-        if height + change < self.cut.height then self.cut = .(height + change, away, steepness, wall)
+        fin up = height + slope * away + wallSlope * beyond
+        if up < self.cut.height then self.cut = .(up, away, if beyond > 0.0 then slope + wallSlope else slope, wall)
+        fin down = height - slopeDown * away - wallSlope * beyond - spilt
+        if down > self.fill.height
+            then self.fill = .(down, away, if beyond > 0.0 then slopeDown + wallSlope else slopeDown)
+    }
+
+    /** A bridge passes [away] metres from the place, and right over it at [height]. */
+    func !.keepUnder(height: Double, away: Double, slope: Double, reach: Double) {
+        fin up = height + slope * away + (if away > reach then wallSlope * (away - reach) else 0.0)
+        if up < self.under.height then self.under = .(up, away, slope)
+    }
+
+    /** A place beyond a wall beside a road that has its land at [height]: so far from that the land goes straight. */
+    func !.beyondWall(height: Double, wall: Double, edge: Double) {
+        // Of two as near as each other the one that asks for less has it, whichever is asked first.
+        if wall > self.foot.wall || self.foot.height == nowhere ||
+            (wall == self.foot.wall && height > self.foot.height) then self.foot = .(height, wall: wall)
+        if edge > self.top.wall || self.top.height == -nowhere ||
+            (edge == self.top.wall && height < self.top.height) then self.top = .(height, wall: edge)
     }
 
     /**
@@ -130,6 +170,11 @@ impl GradeColumn {
         fin slope = if apart < 0.001 then 0.0 else absValue(high - low) / apart
         self.fill = .(height, 0.0, slope)
         self.cut = .(height, 0.0, slope, self.cut.wall)
+    }
+
+    /** Has nobody fill the land up into a bridge that passes over it. */
+    func !.clearBridges() {
+        if !self.covered && self.fill.height > self.under.height then self.fill = self.under
     }
 }
 
@@ -151,16 +196,27 @@ pack StripAsked {
     /** How far under its surface the land is, and beside it. */
     var bed: Double
     var beside: Double
+    /** What its banks rise in a cut and fall from what is filled up, for each metre, and whether anything is. */
     var slope: Double
+    var fill: Double
+    var fills: Bool
+    /** How far to either side its walls are; 0 for none. */
+    var wallLeft: Double
+    var wallRight: Double
+    /** Whether the land is seen from afar, in cells as large as this; 0 where it is not. */
+    var coarse: Double
     var blend: Double
-    /** Whether land is left standing at one of its ends. */
+    /** Whether there is a [GroundWall] at one of its ends. */
     var walled: Bool
     var behind: GroundWall
     var ahead: GroundWall
 }
 
-/** [strip] for places of land that is drawn [fine], or in coarse cells; without a length it asks nothing. */
-func stripAsked(strip: GroundStrip&, fine: Bool): StripAsked {
+/**
+ * [strip] for places of land that is drawn [fine], or in coarse cells of [coarse] metres; without a length it asks
+ * nothing.
+ */
+func stripAsked(strip: GroundStrip&, fine: Bool, coarse: Double = 0.0): StripAsked {
     fin dx = strip.x1 - strip.x0
     fin dz = strip.z1 - strip.z0
     fin long = sqrt(dx * dx + dz * dz)
@@ -174,8 +230,98 @@ func stripAsked(strip: GroundStrip&, fine: Bool): StripAsked {
         fallLeft: if turned then strip.fall - strip.tilt else strip.fall + strip.tilt,
         fallRight: if turned then strip.fall + strip.tilt else strip.fall - strip.tilt,
         bed: bed, beside: if fine then lower(verge, bed) else bed, slope: clampReal(strip.slope, 0.2, 10.0),
-        blend: strip.blend, walled: strip.behind.stands || strip.ahead.stands, behind: strip.behind.clone(),
-        ahead: strip.ahead.clone())
+        fill: clampReal(if strip.fill > 0.0 then strip.fill else strip.slope, 0.2, 10.0), fills: strip.fills,
+        wallLeft: if turned then strip.wallRight else strip.wallLeft,
+        wallRight: if turned then strip.wallLeft else strip.wallRight, coarse: coarse, blend: strip.blend,
+        walled: strip.behind.stands || strip.ahead.stands, behind: strip.behind.clone(), ahead: strip.ahead.clone())
+}
+
+impl StripAsked {
+    /** Whether something stands beside it, or at its ends. */
+    prop &.stands: Bool = self.walled || self.wallLeft > 0.0 || self.wallRight > 0.0
+
+    /** Metres past its ends, and metres beside it with [margin], of ([x], [z]) in the plan. */
+    func &.beyond(x: Double, z: Double, margin: Double): (Double, Double, Double) {
+        fin offX = x - self.x
+        fin offZ = z - self.z
+        fin along = offX * self.alongX + offZ * self.alongZ
+        fin over = offZ * self.alongX - offX * self.alongZ
+        fin side = if over >= 0.0 then self.right else self.left
+        fin level = higher(magnitude(over) - side - margin, 0.0)
+        return (higher(higher(-along, along - self.long), 0.0), level, magnitude(over))
+    }
+}
+
+/**
+ * The strips that have a say in a few places beside each other, out of all that reach the column of blocks. There are
+ * hundreds of those at a crossing, and the highest fill and the lowest cut come from very few.
+ */
+pack StripsNear {
+    /** Their places in the list that was given. */
+    var rows: Array<Int> = []
+    /** For each strip of the list the lowest that its cut can be here, and the highest that its fill can. */
+    var cuts: Array<Double> = []
+    var fills: Array<Double> = []
+    /** There is a cut nowhere above that, and a fill nowhere below. */
+    var cut: Double = 0.0
+    var fill: Double = 0.0
+}
+
+impl StripsNear {
+    /** Finds those of [strips] that matter within [radius] of ([x], [z]): see [gradeStrip] for the rest. */
+    func !.find(strips: Array<StripAsked>&, x: Double, z: Double, radius: Double, margin: Double, cell: Double) {
+        self.rows.clear()
+        self.cuts.clear()
+        self.fills.clear()
+        self.cut = 1.0e9
+        self.fill = -1.0e9
+        for i in 0..<strips.size then self.ask(strips[i], x, z, radius, margin, cell)
+        for i in 0..<strips.size
+            then if self.cuts[i] <= self.cut || self.fills[i] >= self.fill then self.rows.add(i)
+    }
+
+    func !.keep(cut: Double, fill: Double) {
+        self.cuts.add(cut)
+        self.fills.add(fill)
+    }
+
+    /** Between what [strip] can ask for around a place, from what it asks there. */
+    func !.ask(strip: StripAsked&, x: Double, z: Double, radius: Double, margin: Double, cell: Double) {
+        fin (past, level, lateral) = strip.beyond(x, z, margin)
+        fin end = strip.blend + bankEnd
+        if strip.stands || !strip.fills {
+            // Beside a wall the land is asked for as far as that is still cut straight.
+            fin wall = higher(strip.wallLeft, strip.wallRight) + wallThick + strip.coarse + band * cell
+            fin gone = past - radius > higher(end, margin) || (level - radius > end && lateral - radius > wall + margin)
+            self.keep(if gone then 1.0e30 else -1.0e30, if gone then -1.0e30 else 1.0e30)
+            return
+        }
+        fin away = if past == 0.0 then level else if level == 0.0 then past else sqrt(level * level + past * past)
+        fin near = higher(away - radius, 0.0)
+        fin far = away + radius
+        if near >= end || near == 0.0 {
+            // It asks for nothing here, or may lie right over some of it.
+            self.keep(if near == 0.0 then -1.0e30 else 1.0e30, if near == 0.0 then 1.0e30 else -1.0e30)
+            return
+        }
+        fin along = clampReal(((x - strip.x) * strip.alongX + (z - strip.z) * strip.alongZ) / strip.long, 0.0, 1.0)
+        fin right = (z - strip.z) * strip.alongX - (x - strip.x) * strip.alongZ >= 0.0
+        fin surface = strip.y + along * strip.rise -
+            lower(lateral, if right then strip.right else strip.left) * (if right then strip.fallRight
+            else strip.fallLeft)
+        // So much another height it may have at the edge of what is asked for, and a hair for the rounding of numbers.
+        fin other = (magnitude(strip.rise) / strip.long + higher(magnitude(strip.fallLeft),
+            magnitude(strip.fallRight))) * radius + 0.000001
+        fin low = surface - other - higher(strip.bed, strip.beside)
+        fin high = surface + other - lower(strip.bed, strip.beside)
+        self.keep(low + strip.slope * near + wallSlope * higher(near - strip.blend, 0.0),
+            high - strip.fill * near - wallSlope * higher(near - strip.blend, 0.0))
+        // Only one that asks for something at every place says what others have to be better than.
+        if far >= end then return
+        fin steeper = wallSlope * higher(far - strip.blend, 0.0)
+        self.cut = lower(self.cut, high + strip.slope * far + steeper)
+        self.fill = higher(self.fill, low - strip.fill * far - steeper)
+    }
 }
 
 /** What [strip] asks at a place. [margin] is how far beside it its land is level: at least a cell and a half. */
@@ -187,19 +333,42 @@ func gradeStrip(column: GradeColumn!, strip: StripAsked&, x: Double, z: Double, 
     fin over = offZ * strip.alongX - offX * strip.alongZ
     fin lateral = magnitude(over)
     fin side = if over >= 0.0 then strip.right else strip.left
+    fin stands = if over >= 0.0 then strip.wallRight else strip.wallLeft
+    if stands > 0.0 {
+        // The next piece of the road says what is beside that one, and nothing goes on straight past a bend.
+        if past > margin then return
+        // From afar the land goes up or down within a whole cell: what is filled up stays all behind the wall, and of a
+        // cut no more than half is before it, where the land is cut deeper.
+        fin spare = wallHides + strip.coarse
+        fin wall = lower(stands + wallThick * 0.5 - wallHides, side + margin) - lateral + strip.coarse * 0.5
+        fin edge = stands + wallThick * 0.5 - spare - lateral
+        fin part = clampReal(along / strip.long, 0.0, 1.0)
+        fin height = strip.y + part * strip.rise -
+            lower(lateral, side) * (if over >= 0.0 then strip.fallRight else strip.fallLeft) -
+            (if lateral > side then strip.beside else strip.bed) -
+            // Where the land turns up it is rounded: that is to be below the edge of the road, beside the wall itself.
+            (if past == 0.0 && lateral > side - margin then margin * wallDeeper else 0.0)
+        fin mouth = if strip.walled then lower(strip.behind.mouth(x, z), strip.ahead.mouth(x, z)) else 1.0e9
+        if higher(wall, edge) > 0.0 then column.cover(height, lower(wall, mouth), edge)
+        else column.beyondWall(height, lower(wall, mouth), edge)
+        return
+    }
     fin level = higher(lateral - side - margin, 0.0)
     // Whatever lies right over the place is all that counts there.
-    if column.covered && (level > 0.0 || past > 0.0) then return
+    if column.covered && strip.fills && (level > 0.0 || past > 0.0) then return
     fin end = strip.blend + bankEnd
     if level >= end || past >= end then return
     fin away = if past == 0.0 then level else if level == 0.0 then past else sqrt(level * level + past * past)
     if away >= end then return
     fin part = clampReal(along / strip.long, 0.0, 1.0)
-    fin edge = strip.y + part * strip.rise -
+    fin surface = strip.y + part * strip.rise -
         lower(lateral, side) * (if over >= 0.0 then strip.fallRight else strip.fallLeft)
-    fin height = edge - (if lateral > side then strip.beside else strip.bed)
-    fin wall = if strip.walled then lower(strip.behind.before(x, z), strip.ahead.before(x, z)) else 1.0e9
-    if away == 0.0 then column.cover(height, wall) else column.bank(height, away, strip.slope, strip.blend, wall)
+    fin height = surface - (if lateral > side then strip.beside else strip.bed)
+    fin wall = if strip.walled then lower(strip.behind.mouth(x, z), strip.ahead.mouth(x, z)) else 1.0e9
+    fin spilt = if strip.walled then higher(strip.behind.spilt(x, z), strip.ahead.spilt(x, z)) else 0.0
+    if !strip.fills then column.keepUnder(height, away, strip.slope, strip.blend)
+    else if away > 0.0 then column.bank(height, away, strip.slope, strip.fill, strip.blend, wall, spilt)
+    else column.cover(height, wall)
 }
 
 func gradeDisc(column: GradeColumn!, disc: GroundDisc&, x: Double, z: Double, margin: Double, fine: Bool) {
@@ -207,8 +376,9 @@ func gradeDisc(column: GradeColumn!, disc: GroundDisc&, x: Double, z: Double, ma
     fin away = higher(off - disc.radius - margin, 0.0)
     if away >= disc.blend + bankEnd then return
     fin height = disc.y - (if fine && off > disc.radius then lower(verge, disc.bed) else disc.bed)
+    fin slope = clampReal(disc.slope, 0.2, 10.0)
     if away == 0.0 then column.cover(height, 1.0e9)
-    else column.bank(height, away, clampReal(disc.slope, 0.2, 10.0), disc.blend, 1.0e9)
+    else column.bank(height, away, slope, slope, disc.blend, 1.0e9)
 }
 
 /** How far a point is inside a tube, in metres; below zero outside it. [spare] metres are added to either end. */
@@ -239,6 +409,8 @@ pack Shaft {
     var sculpted: Array<Long> = []
     /** 0 for blocks not written to. */
     var written: Array<Long> = []
+    /** How far off each block is because of what is not there at this level, in cells. */
+    var missing: Array<Double> = []
 }
 
 impl Shaft {
@@ -257,6 +429,13 @@ impl Shaft {
     func &.now(index: Int, j: Int): Int {
         fin block = self.written[j >> 4]
         return if block == 0 then self.natural(index, j) else blockData(block)[index + 16 * (j & 15)] as Int
+    }
+
+    /** Something [cells] high at height [j] of place [index] is not there. */
+    func !.miss(index: Int, j: Int, cells: Double) {
+        self.missing[j >> 4] = higher(self.missing[j >> 4], cells)
+        // It takes a block of its own to say so.
+        if self.written[j >> 4] == 0 then self.put(index, j, self.natural(index, j))
     }
 
     func !.put(index: Int, j: Int, units: Int) {
@@ -294,6 +473,16 @@ func groundHere(ground: Ground&, area: GroundArea&): GroundHere {
         for tube in tubesNear(layer, area) then here.tubes.add(tube.clone())
     }
     return take here
+}
+
+/** Whether [ground] may have something that reaches [area]. */
+func anythingNear(ground: Ground&, area: GroundArea&): Bool {
+    for layer in ground.layers {
+        for disc in layer.discs then if areasMeet(discArea(disc), area) then return true
+        if sheetsNear(layer, area).size + ownStripsNear(layer, area).size + ownTubesNear(layer, area).size > 0
+            then return true
+    }
+    return false
 }
 
 /** What a layer has within reach of an area, for whoever cuts the land beside the game: its sheets are only held. */
@@ -364,6 +553,7 @@ func gradedBlocks(source: Field&, here: GroundHere&, frame: LandFrame&, a: Int, 
     for b: Int in 0..<layers {
         shaft.sculpted.add(source.blockAt(a, b, c))
         shaft.written.add(0)
+        shaft.missing.add(0.0)
     }
     if here.strips.size + here.discs.size > 0 then gradeSurface(shaft, source, here, frame, a, c, coarse)
     if here.tubes.size > 0 then gradeTubes(shaft, source, here.tubes, frame, a, c)
@@ -374,7 +564,7 @@ func gradedBlocks(source: Field&, here: GroundHere&, frame: LandFrame&, a: Int, 
             continue
         }
         fin old = blockError(shaft.sculpted[b])
-        setBlockError(shaft.written[b], if coarse then higher(old, coarseCut) else old)
+        setBlockError(shaft.written[b], higher(if coarse then higher(old, coarseCut) else old, shaft.missing[b]))
         fin block = settledBlock(Block(shaft.written[b]))
         shaft.written[b] = 0
         keepBlock(block.at)
@@ -407,6 +597,10 @@ func gradeColumn(source: Field&, region: Region!, ground: Ground&, frame: LandFr
 func gradable(field: Field&, i: Int, k: Int): Bool = i <= field.cellsX && k <= field.cellsZ &&
     (!field.closed || (i > 0 && k > 0 && i < field.cellsX && k < field.cellsZ))
 
+/** A column of blocks is cut in so many squares each way, of so many places each way. */
+inline fin patchesAcross: Int = 4
+inline fin patchSide: Int = 4
+
 /** Banks and cuts. */
 func gradeSurface(shaft: Shaft!, field: Field&, here: GroundHere&, frame: LandFrame&, a: Int, c: Int, coarse: Bool) {
     fin cell = field.cell * frame.scale
@@ -414,27 +608,39 @@ func gradeSurface(shaft: Shaft!, field: Field&, here: GroundHere&, frame: LandFr
     fin fine = !coarse && cell <= 1.0
     var strips: Array<StripAsked> = []
     for strip in here.strips {
-        fin asked = stripAsked(strip, fine)
+        fin asked = stripAsked(strip, fine, if coarse then cell else 0.0)
         if asked.long >= 0.000001 then strips.add(take asked)
     }
-    for z: Int in 0..<16 {
-        for x: Int in 0..<16 {
+    var near: StripsNear = .()
+    for spot: Int in 0..<patchesAcross * patchesAcross {
+        fin x0 = (spot % patchesAcross) * patchSide
+        fin z0 = (spot / patchesAcross) * patchSide
+        fin half = ((patchSide - 1) as Double) * 0.5 * field.cell
+        fin midX = field.worldX(a * 16 + x0) + half
+        fin midZ = field.worldZ(c * 16 + z0) + half
+        fin radius = half * 1.5 * frame.scale
+        near.find(strips, frame.worldX(midX, midZ), frame.worldZ(midX, midZ), radius, margin, cell)
+        for point: Int in 0..<patchSide * patchSide {
+            fin x = x0 + point % patchSide
+            fin z = z0 + point / patchSide
             if !gradable(field, a * 16 + x, c * 16 + z) then continue
             fin lx = field.worldX(a * 16 + x)
             fin lz = field.worldZ(c * 16 + z)
             fin wx = frame.worldX(lx, lz)
             fin wz = frame.worldZ(lx, lz)
             var column: GradeColumn = .()
-            for i in 0..<strips.size then gradeStrip(column, strips[i], wx, wz, margin)
+            for i in near.rows then gradeStrip(column, strips[i], wx, wz, margin)
             for disc in here.discs then gradeDisc(column, disc, wx, wz, margin, fine)
             column.agree()
+            column.clearBridges()
             // Heights are points of the grid from here on.
             fin index = x + 256 * z
             fin base = frame.y + field.originY * frame.scale
-            if column.fill.height > -1.0e8
-                then fillUp(shaft, index, field.cellsY, (column.fill.height - base) / cell, column.fill, cell)
-            if column.cut.height < 1.0e8 && column.cut.wall > -band * cell
-                then cutDown(shaft, index, field.cellsY, (column.cut.height - base) / cell, column.cut, cell)
+            for side in [column.fill, column.top]
+                then if side.height > -1.0e8 && side.wall > -band * cell
+                then fillUp(shaft, index, field.cellsY, (side.height - base) / cell, side, cell)
+            for side in [column.cut, column.foot, column.under] then if side.height < 1.0e8 && side.wall > -band * cell
+                then cutDown(shaft, index, field.cellsY, (side.height - base) / cell, side, cell)
         }
     }
 }
@@ -453,7 +659,7 @@ func fillUp(shaft: Shaft!, index: Int, cellsY: Int, top: Double, side: GradeSide
             if natural <= 0 then reached = true
         }
         last = natural
-        fin filled = ((j as Double) - top) * flat
+        fin filled = higher(((j as Double) - top) * flat, -side.wall / cell)
         if filled < band {
             fin now = shaft.now(index, j)
             fin units = bandedUnits(-roundedMax(-(now as Double) / (landUnits as Double), -filled, width))
@@ -487,12 +693,24 @@ func cutDown(shaft: Shaft!, index: Int, cellsY: Int, bottom: Double, side: Grade
     }
 }
 
-/** What tunnels take out. One that is lower than two cells is not seen at this level, and is left closed. */
+/** A tunnel is this many cells high at least, or a level cannot hold it. */
+inline fin tubeCells: Double = 2.0
+
+/**
+ * What tunnels take out. One that is lower than [tubeCells] is opened that high: from as far as such a level is seen
+ * from, a mouth that is a little too high is better than none. Where that would be more than twice its height it is
+ * left closed, and the blocks that its mouth is in say that it is missing.
+ */
 func gradeTubes(shaft: Shaft!, field: Field&, tubes: Array<GroundTube>&, frame: LandFrame&, a: Int, c: Int) {
     fin cell = field.cell * frame.scale
     fin base = frame.y + field.originY * frame.scale
-    for tube in tubes {
-        if tube.height < cell * 2.0 then continue
+    for one in tubes {
+        if one.height * 2.0 < cell * tubeCells {
+            missTube(shaft, field, one, frame, a, c)
+            continue
+        }
+        var tube = one.clone()
+        tube.height = higher(one.height, cell * tubeCells)
         fin low = (if tube.y0 < tube.y1 then tube.y0 else tube.y1) - tube.bed
         fin high = (if tube.y0 > tube.y1 then tube.y0 else tube.y1) + tube.height
         fin from = clampInt(floor((low - base) / cell - band), 1, field.cellsY)
@@ -514,6 +732,30 @@ func gradeTubes(shaft: Shaft!, field: Field&, tubes: Array<GroundTube>&, frame: 
                     if units > shaft.now(index, j) then shaft.put(index, j, units)
                 }
             }
+        }
+    }
+}
+
+/**
+ * Notes that [tube] is missing in this column, wherever the land's surface is that it would come out of: whoever
+ * looks at it from so near that it would be seen takes a finer level there. Within a mountain nobody sees it.
+ */
+func missTube(shaft: Shaft!, field: Field&, tube: GroundTube&, frame: LandFrame&, a: Int, c: Int) {
+    fin cell = field.cell * frame.scale
+    fin base = frame.y + field.originY * frame.scale
+    fin low = (lower(tube.y0, tube.y1) - tube.bed - base) / cell
+    fin high = (higher(tube.y0, tube.y1) + tube.height - base) / cell
+    fin from = clampInt(floor(low) as Int, 0, field.cellsY - 1)
+    fin to = clampInt(floor(high) as Int + 1, 0, field.cellsY - 1)
+    for z: Int in 0..<16 then for x: Int in 0..<16 {
+        fin lx = field.worldX(a * 16 + x)
+        fin lz = field.worldZ(c * 16 + z)
+        for j: Int in from..to {
+            fin units = shaft.natural(x + 256 * z, j)
+            if units <= -landUnits || units >= landUnits then continue
+            fin at = base + (j as Double) * cell
+            if insideTube(tube, frame.worldX(lx, lz), at, frame.worldZ(lx, lz), cell) < -cell then continue
+            shaft.miss(x + 256 * z, j, tube.height / cell)
         }
     }
 }
@@ -584,6 +826,15 @@ test scope {
         for column in columnsIn(land, frame, areas) then regradeColumn(cut, land, ground, frame, column, coarse)
     }
 
+    /** The next of numbers that look random and are the same in every run. */
+    func dice(seed: Long!, from: Double, to: Double): Double {
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        return from + (to - from) * (((seed / 65536) % 1000) as Double) / 1000.0
+    }
+
+    func sameSide(a: GradeSide&, b: GradeSide&): Bool = a.height == b.height && a.away == b.away &&
+        a.slope == b.slope && a.wall == b.wall
+
     /** A road along x from [from] to [to], its surface at [y], 5 m to either side. */
     func roadAlong(y: Double, from: Double, to: Double): GroundLayer {
         var layer: GroundLayer = .("test")
@@ -619,6 +870,14 @@ test scope {
     }
 
     func uprightFrame(): LandFrame = landFrame(mat4Identity())
+
+    /** How far the surface of [field] is from the finest level's at the worst place, in metres, as it says itself. */
+    func worstOff(field: Field&): Double {
+        var most: Double = 0.0
+        for c: Int in 0..<field.blocksZ() then for b: Int in 0..<field.blocksY() then for a: Int in 0..<field.blocksX()
+            then most = higher(most, blockError(field.blockAt(a, b, c)))
+        return most * field.cell
+    }
 }
 
 test "a road in a cut and on a bank has its bed, and banks at their slope" {
@@ -721,6 +980,26 @@ test "a tunnel leaves the mountain over it, and its mouth is a wall" {
     }
 }
 
+test "a tunnel's mouth is there from afar, or the level says that it is not" {
+    for cell in [2.0 as Double, 4.0, 8.0, 16.0] {
+        fin wide = (256.0 / cell) as Int
+        var land = startingField(wide, (160.0 / cell) as Int, wide, cell, bottom: false)
+        for i in 0..<40 then brushField(land, "raise", .(0.0, 0.0, 0.0), 60.0, 1.0, 0.7, 0.0, .(), .(0.0, 1.0, 0.0))
+        var through = roadAlong(1.0, -110.0, -30.0)
+        for i in 0..<6 then through.tubes.add(.((i * 10 - 30) as Double, 1.0, 0.0, (i * 10 - 20) as Double, 1.0, 0.0,
+            0.0, 1.0, 6.0, 6.0))
+        fin cut = gradedAll(land, groundWith(take through), uprightFrame(), coarse: true)
+        fin wall = cut.raycast(-70.0, 3.5, 0.0, 1.0, 0.0, 0.0, 60.0)
+        if cell <= 4.0 then assert !wall.found panic "In cells of ${cell} m it is closed at ${wall.point.x}"
+        else assert worstOff(cut) >= 6.5 panic "In cells of ${cell} m only ${worstOff(cut)} m seem to be missing"
+        // One that comes out nowhere is not to be seen, and no reason to look closer. A larger cell reaches it.
+        var inside: GroundLayer = .("test")
+        inside.tubes.add(.(-5.0, 1.0, 0.0, 5.0, 1.0, 0.0, 0.0, 1.0, 6.0, 6.0))
+        fin whole = gradedAll(land, groundWith(take inside), uprightFrame(), coarse: true)
+        if cell == 8.0 then assert worstOff(whole) == worstOff(land) panic "Nothing of it can be seen"
+    }
+}
+
 test "the bank a road comes in on goes on under a tunnel's mouth" {
     fin land = startingField(192, 96, 192, 1.0, bottom: false)
     var layer = roadAlong(8.0, -60.0, 0.0)
@@ -753,4 +1032,139 @@ test "a coarser land stays under a road too" {
         fin height = surfaceUnder(cut, (x * 4) as Double + 0.7, 40.0, z as Double)
         assert height < -13.0 && height > -13.5 panic "At ${x}, ${z} it is at ${height}"
     }
+}
+
+test "a wall holds a cut and what is filled up, and the land beyond it stays" {
+    fin land = startingField(256, 128, 256, 1.0, bottom: false)
+    fin frame = uprightFrame()
+    for height in [-6.0 as Double, 6.0 as Double] {
+        var layer = roadAlong(height, -100.0, 100.0)
+        // To its right all the way, and to its left from -40 to 40.
+        for i in 0..<layer.strips.size {
+            layer.strips[i].wallRight = 5.475
+            if layer.strips[i].x0 >= -40.0 && layer.strips[i].x1 <= 40.0 then layer.strips[i].wallLeft = 5.475
+        }
+        fin cut = gradedAll(land, groundWith(take layer), frame)
+        for x: Int in -80..80 {
+            fin along = (x as Double) + 0.4
+            fin edge = surfaceUnder(cut, along, 40.0, 5.0)
+            assert edge < height && edge > height - 1.0 panic "Beside its pavement the land is at ${edge}"
+            fin beyond = surfaceUnder(cut, along, 40.0, 7.2)
+            assert magnitude(beyond) < 0.05 panic "Behind the wall the land is at ${beyond}, ${along} m along"
+            assert magnitude(surfaceUnder(cut, along, 40.0, 20.0)) < 0.001 panic "It reaches far beyond the wall"
+        }
+        fin rise = if height < 0.0 then 0.5 else -0.5
+        assert magnitude(surfaceUnder(cut, 0.0, 40.0, -7.2)) < 0.05 panic "And to its left"
+        // Beyond the end of that wall there is a bank, and it goes around the end of it.
+        fin past = surfaceUnder(cut, 60.0, 40.0, -11.5)
+        assert magnitude(past - height + 0.05 - rise * 5.0) < 0.1 panic "Without a wall there is a bank: ${past}"
+        fin around = surfaceUnder(cut, 36.0, 40.0, -8.0)
+        assert magnitude(around) < magnitude(height) - 1.0 && magnitude(around) > 0.5 panic
+            "Near its end the land comes down to the bank: ${around}"
+    }
+}
+
+test "around a bend nothing goes on straight past a wall" {
+    fin land = startingField(256, 128, 256, 1.0, bottom: false)
+    var layer: GroundLayer = .("test")
+    for i in 0..<20 {
+        fin a = (i as Double) * 0.12
+        fin b = ((i + 1) as Double) * 0.12
+        // To the left around the middle, 40 m from it.
+        fin way = atan2(sin(b) - sin(a), cos(b) - cos(a))
+        layer.strips.add(.(cos(a) * 40.0, -7.0, sin(a) * 40.0, cos(b) * 40.0, -7.0, sin(b) * 40.0, -sin(way),
+            cos(way), 5.0, 5.0, wallLeft: 5.475, wallRight: 5.475))
+    }
+    fin cut = gradedAll(land, groundWith(take layer), uprightFrame())
+    for i in 4..<76 {
+        fin turn = (i as Double) * 0.03
+        for away in [33.0 as Double, 47.0 as Double, 50.0 as Double, 60.0 as Double] {
+            fin there = surfaceUnder(cut, cos(turn) * away, 40.0, sin(turn) * away)
+            assert magnitude(there) < 0.05 panic "${away} m from the middle the land is at ${there}"
+        }
+        fin edge = surfaceUnder(cut, cos(turn) * 44.6, 40.0, sin(turn) * 44.6)
+        assert edge < -7.0 && edge > -8.0 panic "Beside the pavement it is at ${edge}"
+    }
+}
+
+test "nobody fills up the land into a bridge" {
+    fin land = startingField(256, 128, 256, 1.0, bottom: false)
+    var layer = roadAlong(9.0, -100.0, 100.0)
+    // Along z over the foot of that bank, 6 m above the land, and with its deck over the bank.
+    layer.strips.add(.(0.0, 6.0, 9.0, 0.0, 6.0, 60.0, 1.0, 0.0, 4.0, 4.0, fills: false))
+    fin cut = gradedAll(land, groundWith(take layer), uprightFrame())
+    fin below = surfaceUnder(cut, 0.0, 40.0, 11.0)
+    assert below < 5.7 && below > 5.3 panic "Under the bridge the bank is at ${below}"
+    fin beside = surfaceUnder(cut, 30.0, 40.0, 11.0)
+    assert beside > 6.4 panic "and beside it where it was: ${beside}"
+    assert magnitude(surfaceUnder(cut, 0.0, 40.0, 50.0)) < 0.001 panic "Nothing is filled up for the bridge"
+}
+
+test "those that matter for a few places give each of them what all do" {
+    var seed: Long = 5
+    var kept = 0
+    var asked = 0
+    for round: Int in 0..<150 {
+        fin cell: Double = if round % 3 == 0 then 2.0 else 0.5
+        fin margin = cell * 1.5
+        var strips: Array<StripAsked> = []
+        // Many, and so few that some places are reached by none.
+        for i in 0..<(if round % 5 == 1 then 3 else 40) {
+            fin x = dice(seed, -45.0, 45.0)
+            fin z = dice(seed, -45.0, 45.0)
+            fin way = dice(seed, 0.0, 6.28)
+            fin long = dice(seed, 1.0, 9.0)
+            fin y = dice(seed, -3.0, 3.0)
+            var strip: GroundStrip = .(x, y, z, x + cos(way) * long, y + dice(seed, -0.6, 0.6), z + sin(way) * long,
+                -sin(way), cos(way), dice(seed, 2.0, 7.0), dice(seed, 2.0, 7.0))
+            strip.fall = dice(seed, -0.03, 0.03)
+            strip.tilt = dice(seed, -0.05, 0.05)
+            strip.fill = dice(seed, 0.0, 1.5)
+            strip.blend = dice(seed, 4.0, 12.0)
+            strip.fills = i % 11 != 3
+            if round % 2 == 0 && i % 9 == 2 then strip.wallLeft = strip.left + 1.0
+            if round % 2 == 0 && i % 9 == 4 then strip.wallRight = strip.right + 0.6
+            strips.add(stripAsked(strip, cell < 1.0, if cell > 1.0 then cell else 0.0))
+        }
+        for patch: Int in 0..<12 {
+            fin midX = dice(seed, -30.0, 30.0)
+            fin midZ = dice(seed, -30.0, 30.0)
+            var near: StripsNear = .()
+            near.find(strips, midX, midZ, cell * 2.25, margin, cell)
+            kept += near.rows.size
+            asked += strips.size
+            for place: Int in 0..<9 {
+                fin x = midX + ((place % 3) as Double - 1.0) * 1.5 * cell
+                fin z = midZ + ((place / 3) as Double - 1.0) * 1.5 * cell
+                var all: GradeColumn = .()
+                var some: GradeColumn = .()
+                for strip in strips then gradeStrip(all, strip, x, z, margin)
+                for i in near.rows then gradeStrip(some, strips[i], x, z, margin)
+                fin wide = -band * cell
+                fin same = sameSide(all.fill, some.fill) && sameSide(all.cut, some.cut) &&
+                    sameSide(all.under, some.under) && (all.foot.wall <= wide || sameSide(all.foot, some.foot)) &&
+                    (all.top.wall <= wide || sameSide(all.top, some.top)) && all.covered == some.covered
+                assert same panic "${all.cut.height} ${some.cut.height} ${all.fill.height} ${some.fill.height}"
+            }
+        }
+    }
+    assert kept * 2 < asked panic "${kept} of ${asked} are asked"
+}
+
+test "a bank comes down steeper where a bridge begins" {
+    fin land = startingField(256, 128, 256, 1.0, bottom: false)
+    var layer = roadAlong(12.0, -80.0, 20.0)
+    for i in 0..<layer.strips.size then layer.strips[i].ahead = .(20.0, 0.0, 1.0, 0.0, 0.5)
+    fin frame = uprightFrame()
+    fin cut = gradedAll(land, groundWith(take layer), frame)
+    fin plain = gradedAll(land, groundWith(roadAlong(12.0, -80.0, 20.0)), frame)
+    // Beside the road it is what it was; before its end it falls by as much more as the line says.
+    fin beside = surfaceUnder(cut, -10.0, 40.0, 14.0) - surfaceUnder(plain, -10.0, 40.0, 14.0)
+    assert magnitude(beside) < 0.01 panic "beside it the bank is ${beside} m higher"
+    for x in [25.0 as Double, 29.0] {
+        fin less = surfaceUnder(plain, x, 40.0, 0.0) - surfaceUnder(cut, x, 40.0, 0.0)
+        assert magnitude(less - (x - 20.0) * 0.5) < 0.2 panic "at ${x} it is ${less} m lower"
+    }
+    fin foot = surfaceUnder(cut, 36.0, 40.0, 0.0)
+    assert magnitude(foot) < 0.05 && surfaceUnder(plain, 36.0, 40.0, 0.0) > 3.0 panic "it comes out later: ${foot}"
 }

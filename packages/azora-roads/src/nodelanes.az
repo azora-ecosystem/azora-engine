@@ -21,10 +21,15 @@ module engine.roads.nodelanes
 
 import std.traits::Clone
 import engine.math
+import engine.roads.curve
 import engine.roads.lanes
+import engine.roads.laneways
+import engine.roads.nettable
 import engine.roads.network
 import engine.roads.networklanes
+import engine.roads.planning
 import engine.roads.settings
+import engine.roads.solve
 import engine.roads.types
 
 /** Where a lane of a street comes to a node, or goes from it. */
@@ -99,4 +104,34 @@ test "at a crossing every lane has its end, and what is forbidden is still plann
     assert lanes.network.nodes[at].ways.size == planned.size - 1 panic "one is forbidden"
     assert lanes.plannedAt(after, borrowResource<RoadTypes>(world), at).size == planned.size panic
         "and would be there without that"
+}
+
+test scope {
+    /** The turns at a node whose arms go off to the east, the south, the west and the north. */
+    func testTurns(): NodeTurns {
+        var arms: Array<RoadArm> = []
+        fin road: RoadType = .("Road", strips: [.(.Lane, 3.5, .Backward), .(.Lane, 3.5, .Forward)])
+        for way in [PlanPoint(1.0, 0.0), PlanPoint(0.0, 1.0), PlanPoint(-1.0, 0.0), PlanPoint(0.0, -1.0)]
+            then arms.add(testArm(road, way.x, way.z))
+        return turnsOf(arms)
+    }
+}
+
+test "the lanes of an arm are counted as their drivers see them" {
+    fin strips: Array<RoadStrip> = [.(.Curb, 0.5), .(.Lane, 3.0, .Backward), .(.Lane, 3.0, .Backward),
+        .(.Median, 2.0), .(.Lane, 3.0, .Forward), .(.Lane, 3.0, .Forward), .(.Curb, 0.5)]
+    fin arm = laneArm(strips, .(cut: 12.0))
+    assert arm.arriving.size == 2 && arm.arriving[0] == -2.5 && arm.arriving[1] == -5.5 panic "${arm.arriving[0]}"
+    assert arm.leaving.size == 2 && arm.leaving[0] == 2.5 && arm.leaving[1] == 5.5 panic "${arm.leaving[0]}"
+    assert arm.room == 12.0 panic "${arm.room} m"
+}
+
+test "every lane has the arrow of where it leads, and there is none where all lead straight on" {
+    fin turns = testTurns()
+    // Who comes from the west goes on to the east; south is to his right and north to his left.
+    fin ways: Array<Movement> = [.(2, 0, 3, 0), .(2, 0, 0, 0), .(2, 1, 0, 1), .(2, 1, 1, 0), .(2, 0, 2, 0), .(0, 0, 2, 0)]
+    fin arrows = arrowsOf([-1.5, -4.5], ways, turns, 2)
+    assert arrows.size == 2 && arrows[0].left && arrows[0].ahead && !arrows[0].right panic "the inner lane"
+    assert arrows[1].right && arrows[1].ahead && !arrows[1].left && arrows[1].aside == -4.5 panic "the outer lane"
+    assert arrowsOf([-1.5, -4.5], [.(2, 0, 0, 0), .(2, 1, 0, 1)], turns, 2).size == 0 panic "nothing to choose"
 }

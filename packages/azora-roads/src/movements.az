@@ -34,6 +34,7 @@ import engine.roads.curve
 import engine.roads.islands::islandRound
 import engine.roads.lanes
 import engine.roads.planning
+import engine.roads.types
 
 /** Whether one drives on the right side of the road: the one place that says so. */
 func drivesOnTheRight(): Bool = true
@@ -668,6 +669,12 @@ pack NodeMovements {
     /** Which arms belong to the road that goes first here; none where all are alike. */
     var first: Array<Int> = []
     var meetings: Array<MovementMeeting> = []
+}
+
+/** How great a road is among those it meets: by how fast it is driven, and by its lanes; 0 where nobody drives. */
+func roadWeight(type: RoadType&): Double {
+    fin lanes = type.lanes(.Forward) + type.lanes(.Backward)
+    return if lanes == 0 then 0.0 else type.speed + lanes as Double
 }
 
 /**

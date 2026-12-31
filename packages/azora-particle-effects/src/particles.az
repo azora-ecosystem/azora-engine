@@ -112,7 +112,7 @@ pack ParticleEmitter derives Clone {
 }
 
 /** Bytes of the block every particle stage reads (`ParticleU`), of one particle, and of one collision event. */
-inline fin particleBlockBytes: Long = 480
+inline fin particleBlockBytes: Long = 560
 inline fin particleBytes: Long = 32
 inline fin particleEventBytes: Long = 32
 
@@ -216,7 +216,7 @@ func makeParticlePipelines(device: Long): ParticlePipelines {
  * float4x4 in memory, as shaders read them: this frame's clip transform, and
  * the transform and inverse of the frame whose [depth] collisions read.
  */
-pack ParticleView {
+pack ParticleView derives Clone {
     var commands: Long = 0
     var viewProj: Long = 0
     var previousViewProj: Long = 0
@@ -255,6 +255,14 @@ pack ParticleView {
     /** The buffer the Engine's point and spot lights are in (`lamps.az`), and where they begin; 0 for none. */
     var lights: Long = 0
     var lightsAt: Long = 0
+    /**
+     * A depth picture of what is above, along the way things fall, for what a roof keeps off; 0 for none. It has
+     * [roofSide] pixels each way, its clip transform is at [roofSeen], and a metre is [roofMetre] of its depth.
+     */
+    var roofs: Long = 0
+    var roofSeen: Long = 0
+    var roofSide: Double = 1.0
+    var roofMetre: Double = 1.0
 }
 
 /** One pool of particles and the buffers it lives in. */
@@ -376,11 +384,13 @@ func writeParticleBlock(block: Long, emitter: ParticleEmitter&, view: ParticleVi
     particlePoke(block, 432, view.airRed, view.airGreen, view.airBlue, emitter.nearFade)
     particlePoke(block, 448, seed as Double, spawned as Double, perEvent as Double, eventKind as Double)
     particlePoke(block, 464, view.motionX, view.motionY, view.motionZ, eventsCapacity as Double)
+    if view.roofs != 0 then azCopy(block + 480, view.roofSeen, 64)
+    particlePoke(block, 544, if view.roofs != 0 then 1.0 else 0.0, view.roofSide, view.roofMetre, 0.0)
 }
 
 /** Runs [kernel] over [threads] threads (groups of 256), the block at 1 and the system's pool at 0. */
 func particleDispatch(pipes: ParticlePipelines&, commands: Long, kernel: Long, system: ParticleSystem&, threads: Int,
-                      depth: Long, source: ParticleSystem&) {
+                      depth: Long, roofs: Long, source: ParticleSystem&) {
     if threads <= 0 then return
     fin encoder = gfxComputeCommandEncoder(commands)
     gfxSetComputePipelineState(encoder, kernel)
@@ -390,6 +400,9 @@ func particleDispatch(pipes: ParticlePipelines&, commands: Long, kernel: Long, s
         gfxSetBuffer(encoder, system.counters, 256, 2)
         gfxSetBuffer(encoder, system.events, 0, 3)
         if depth != 0 then gfxSetComputeTexture(encoder, depth, 0)
+        // Without a picture of what is above it is not read, but something has to be there.
+        fin above = if roofs != 0 then roofs else depth
+        if above != 0 then gfxSetComputeTexture(encoder, above, 1)
     } else {
         gfxSetBuffer(encoder, system.counters, 0, 2)
         if kernel == pipes.spawnEvents {
@@ -441,11 +454,11 @@ func ParticleSystem!.simulate(pipes: ParticlePipelines&, emitter: ParticleEmitte
     gfxFillBuffer(blit, self.counters, 256, 4, 0)
     gfxEndEncoding(blit)
     if box && !self.filled {
-        particleDispatch(pipes, view.commands, pipes.fill, self, self.capacity, 0, self)
+        particleDispatch(pipes, view.commands, pipes.fill, self, self.capacity, 0, 0, self)
         self.filled = true
     }
-    particleDispatch(pipes, view.commands, pipes.spawn, self, spawned, 0, self)
-    particleDispatch(pipes, view.commands, pipes.update, self, self.capacity, view.depth, self)
+    particleDispatch(pipes, view.commands, pipes.spawn, self, spawned, 0, 0, self)
+    particleDispatch(pipes, view.commands, pipes.update, self, self.capacity, view.depth, view.roofs, self)
 }
 
 /**
@@ -461,9 +474,9 @@ func ParticleSystem!.spawnFromHits(pipes: ParticlePipelines&, emitter: ParticleE
     self.frames++
     fin origin: Vec3 = .(view.eyeX, view.eyeY, view.eyeZ)
     writeParticleBlock(pipes.block, emitter, view, origin, self.capacity, self.capacity, 0, self.frames, perEvent, kind, source.eventsCapacity)
-    particleDispatch(pipes, view.commands, pipes.spawnEvents, self, source.eventsCapacity * perEvent, 0, source)
+    particleDispatch(pipes, view.commands, pipes.spawnEvents, self, source.eventsCapacity * perEvent, 0, 0, source)
     // Spawned from several sources in one step, a system moves once: [step] on the last of them.
-    if step then particleDispatch(pipes, view.commands, pipes.update, self, self.capacity, view.depth, self)
+    if step then particleDispatch(pipes, view.commands, pipes.update, self, self.capacity, view.depth, 0, self)
 }
 
 /** Draws the system's live particles into [encoder] (a pass over the drawable), soft against [depth]. */

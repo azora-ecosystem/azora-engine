@@ -627,3 +627,29 @@ test "a cave given up halfway leaves nothing behind" {
     settleField(field, box)
     assert blocksHeld(field) == held panic "${blocksHeld(field) - held} blocks stayed behind"
 }
+
+test "the highest surface over a place is what a ray finds from above" {
+    var field = startingField(140, 96, 140, 0.5, bottom: false)
+    var seed: Long = 11
+    var places: Array<Double> = []
+    for i in 0..<400 {
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        places.add((((seed / 65536) % 7200) as Double) * 0.01 - 36.0)
+    }
+    for i in 0..<30 {
+        fin tool = if i % 3 == 0 then "dig" else if i % 3 == 1 then "raise" else "cave"
+        brushField(field, tool, .(places[i], places[i + 40] * 0.3, places[i + 80]), 9.0, 2.0, 0.6, 0.3, .(),
+            .(0.0, 1.0, 0.0))
+    }
+    var found = 0
+    for i in 0..<199 {
+        fin top = field.worldY(field.cellsY)
+        fin hit = field.raycast(places[i], top, places[i + 200], 0.0, -1.0, 0.0, top - field.originY)
+        fin high = field.highestAt(places[i], places[i + 200], -1000.0)
+        assert hit.found == (high > -999.0) panic "One of them found nothing at ${places[i]} ${places[i + 200]}"
+        if !hit.found then continue
+        found++
+        assert magnitude(hit.point.y - high) < 0.001 panic "${high} instead of ${hit.point.y}"
+    }
+    assert found > 150 && found < 199 panic "Only ${found} places are over the land"
+}

@@ -31,6 +31,7 @@ module engine.driving.controls
 
 import std.container.array
 import std.math
+import std.traits::Clone
 import engine.core
 import engine.driving.drivers
 import engine.ecs
@@ -38,7 +39,10 @@ import engine.gameplay.actions
 import engine.gameplay.possession
 import engine.gameplay.session
 import engine.input::{GamepadAxis, GamepadButton, KeyCode, MouseButton}
+import engine.landscape.collision::CollisionSurface
 import engine.math
+import engine.physics.d3
+import engine.scene
 import engine.vehicles
 
 /** Adds what somebody does at the wheel to [actions]: on a keyboard and on a gamepad. */
@@ -64,6 +68,40 @@ func driveActions(): Actions {
 func howFar(actions: Actions&, name: String): Double =
     if actions.indexOf(name) < 0 then 0.0 else actions.value(name)
 
+/**
+ * How quickly keys turn the wheel of the vehicle they steer; one without this has these numbers. A key is down or it is
+ * not, and hands on a wheel take time: the more of it the faster the vehicle is, so that a short press is a small
+ * correction at any speed, and a long one the whole lock.
+ *
+ * Whatever is held somewhere between, as a stick is, goes to the wheel as it is.
+ */
+@Experimental(since: "0.1")
+@Component
+@Inspectable(title: "Key Steering", icon: "gamepad-2", category: "Driving", order: 42)
+pack KeySteering derives Clone {
+    /** Seconds from the middle all the way over while it stands. */
+    @Range(min: 0.0, max: 3.0, step: 0.05)
+    var standing: Double = 0.2
+    /** The same at 40 m/s and above; between the two it grows evenly. */
+    @Range(min: 0.0, max: 5.0, step: 0.05)
+    var fast: Double = 0.45
+    /** How many times as quickly the wheel goes back. */
+    @Range(min: 0.5, max: 10.0, step: 0.1)
+    var back: Double = 2.0
+}
+
+impl KeySteering {
+    /** Where the wheel is after so many [seconds] at [speed], from where it [was], for keys that ask for [wanted]. */
+    func &.turned(was: Double, wanted: Double, speed: Double, seconds: Double): Double {
+        fin full = wanted == 0.0 || absValue(wanted) == 1.0
+        fin time = self.standing + (self.fast - self.standing) * clamp(absValue(speed) / 40.0, 0.0, 1.0)
+        if !full || time <= 0.0 then return wanted
+        fin leaving = wanted == 0.0 || wanted * was < 0.0
+        fin step = seconds / time * (if leaving then self.back else 1.0)
+        return was + clamp(wanted - was, -step, step)
+    }
+}
+
 /** Drives what each player controls. One that has a `DriverSkill` drives itself. */
 @System(phase: .PreUpdate, inSet: "DrivePlayers", runAfter: "SteerPlayers")
 func drivePlayers(world: World!, players: @query [Player&]) {
@@ -77,10 +115,134 @@ func drivePlayers(world: World!, players: @query [Player&]) {
         fin pedals = clamp(howFar(actions, "throttle") - howFar(actions, "brake"), -1.0, 1.0)
         fin wheel = clamp(howFar(actions, "steer"), -1.0, 1.0)
         fin hand = howFar(actions, "handbrake") > 0.5
+        fin hands = if world.has<KeySteering>(what) then world.get<KeySteering>(what).clone() else KeySteering()
+        fin speed = if world.has<Vehicle>(what) then world.get<Vehicle>(what).speed else 0.0
+        fin seconds = world.deltaTime
         let input = world.edit<DriveInput>(what)
         input.throttle = pedals
-        input.steer = wheel
+        input.steer = hands.turned(input.steer, wheel, speed, seconds)
         input.brake = hand
         input.footBrake = 0.0
+    }
+}
+
+test "a short press is a small correction at any speed, and a long one the whole lock" {
+    fin hands = KeySteering()
+    for speed in [0.0 as Double, 14.0, 25.0, 60.0] {
+        var wheel: Double = 0.0
+        for i in 0..<6 then wheel = hands.turned(wheel, 1.0, speed, 1.0 / 120.0)
+        assert wheel > 0.1 && wheel < 0.26 panic "After 0.05 s at ${speed} m/s it is at ${wheel}"
+        // However many pictures there are in that time.
+        var coarse: Double = 0.0
+        for i in 0..<3 then coarse = hands.turned(coarse, 1.0, speed, 1.0 / 60.0)
+        assert absValue(coarse - wheel) < 0.000001 panic "With fewer pictures it is at ${coarse}, not at ${wheel}"
+        for i in 0..<200 then wheel = hands.turned(wheel, 1.0, speed, 1.0 / 120.0)
+        assert wheel == 1.0 panic "It never gets there: ${wheel}"
+        // Back in half the time, and not past the middle.
+        fin time = 0.2 + 0.25 * min(speed / 40.0, 1.0)
+        for i in 0..<ceil(time * 60.0) as Int then wheel = hands.turned(wheel, 0.0, speed, 1.0 / 120.0)
+        assert absValue(wheel) < 0.000001 panic "It stays at ${wheel}"
+    }
+    assert hands.turned(0.0, 0.4, 30.0, 0.01) == 0.4 panic "A stick is the wheel"
+    assert KeySteering(standing: 0.0, fast: 0.0).turned(0.0, -1.0, 30.0, 0.01) == -1.0 panic "And so are keys, if asked"
+}
+
+test "at 90 km/h a tap of a key does not throw the car aside, and holding it takes the whole grip" {
+    for held in [10, 240] {
+        var world: World = .()
+        fin start = world.spawn()
+        storageInsert<PlayerStart>(ensureStorage<PlayerStart>(world), start, .())
+        storageInsert<Transform>(ensureStorage<Transform>(world), start, .(translation: .(0.0, 1.0, 0.0)))
+        storageInsert<VehicleSetup>(ensureStorage<VehicleSetup>(world), start, .(sport: true, flatGround: true))
+        fin nothing: Array<CollisionSurface> = []
+        fin car = spawnVehicle(world, start, nothing)
+        settleVehicle(world, car, nothing, gravity3d())
+        fin way = vehicleForward(world.get<Vehicle>(car).yaw)
+        storageInsert<Velocity3D>(ensureStorage<Velocity3D>(world), car, velocity3d(way.scale(25.0)))
+        fin radius = configuredVehicle(world, car, .Car).wheelRadius
+        for i in 0..<4 then world.edit<Vehicle>(car).wheels[i].omega = 25.0 / radius
+        var wheel: Double = 0.0
+        var most: Double = 0.0
+        for i in 0..<240 {
+            wheel = KeySteering().turned(wheel, if i < held then 1.0 else 0.0, 25.0, 1.0 / 120.0)
+            simulateVehicle(world, car, nothing, .(0.3, wheel, false), gravity3d(), 1.0 / 120.0)
+            most = max(most, absValue(world.get<Velocity3D>(car).angular.y) * world.get<Vehicle>(car).speed / 9.81)
+        }
+        if held == 10 then assert most > 0.1 && most < 0.75 panic "A tap of a twelfth of a second makes ${most} g"
+        else assert most > 1.0 && most < 1.45 panic "Holding it makes ${most} g"
+    }
+}
+
+test scope {
+    /** Drives a car, on flat ground from 25 m/s on. */
+    pack TestDrive {
+        var world: World = .()
+        var car: Entity = ::invalid
+        var wheel: Double = 0.0
+    }
+
+    func testDrive(speed: Double, helped: Bool): TestDrive {
+        var drive: TestDrive = .()
+        fin start = drive.world.spawn()
+        drive.world.insert(start, PlayerStart())
+        drive.world.insert(start, Transform(translation: .(0.0, 1.0, 0.0)))
+        drive.world.insert(start, VehicleSetup(sport: true, flatGround: true))
+        fin nothing: Array<CollisionSurface> = []
+        drive.car = spawnVehicle(drive.world, start, nothing)
+        settleVehicle(drive.world, drive.car, nothing, gravity3d())
+        if helped then drive.world.insert(drive.car, ArcadeGrip())
+        fin way = vehicleForward(drive.world.get<Vehicle>(drive.car).yaw)
+        drive.world.insert(drive.car, velocity3d(way.scale(speed)))
+        fin radius = configuredVehicle(drive.world, drive.car, .Car).wheelRadius
+        for i in 0..<4 then drive.world.edit<Vehicle>(drive.car).wheels[i].omega = speed / radius
+        return take drive
+    }
+
+    impl TestDrive {
+        /** So many [seconds] with these keys down. */
+        func !.hold(seconds: Double, throttle: Double, steer: Double, hand: Bool = false) {
+            fin nothing: Array<CollisionSurface> = []
+            for i in 0..<round(seconds * 120.0) as Int {
+                self.wheel = KeySteering().turned(self.wheel, steer, self.fast, 1.0 / 120.0)
+                simulateVehicle(self.world, self.car, nothing, .(throttle, self.wheel, hand), gravity3d(), 1.0 / 120.0)
+            }
+        }
+
+        prop &.fast: Double {
+            fin v = self.world.get<Velocity3D>(self.car).linear
+            return sqrt(v.x * v.x + v.z * v.z)
+        }
+
+        /** The angle from the nose to where it goes, in degrees, to the right. */
+        prop &.slide: Double {
+            fin v = self.world.get<Velocity3D>(self.car).linear.clone()
+            fin nose = vehicleForward(self.world.get<Vehicle>(self.car).yaw)
+            return atan2(nose.x * v.z - nose.z * v.x, nose.x * v.x + nose.z * v.z) / degreesToRadians
+        }
+
+        /** How fast it turns to the right, in radians a second. */
+        prop &.turns: Double = -self.world.get<Velocity3D>(self.car).angular.y
+    }
+}
+
+test "with the grip of a game a car takes a bend that is half as wide, and goes straight when the wheel is let go" {
+    for speed in [14.0 as Double, 25.0, 38.0] {
+        var wide: Array<Double> = []
+        for helped in [false, true] {
+            var drive = testDrive(speed, helped)
+            fin from = drive.world.get<Transform3D>(drive.car).position.clone()
+            var turned: Double = 0.0
+            for i in 0..<600 {
+                if turned >= PI * 0.5 then break
+                drive.hold(1.0 / 120.0, 0.5, 1.0)
+                turned += drive.turns / 120.0
+                assert absValue(drive.slide) < 8.0 panic "It slides ${drive.slide} degrees where nobody asked it to"
+            }
+            assert turned >= PI * 0.5 panic "At ${speed} m/s it does not get round"
+            wide.add(drive.world.get<Transform3D>(drive.car).position.distanceTo(from))
+            drive.hold(1.0, 0.5, 0.0)
+            assert absValue(drive.turns) < 0.05 && absValue(drive.slide) < 1.0 panic "It turns on: ${drive.turns}"
+        }
+        assert wide[1] < wide[0] * 0.66 panic "At ${speed} m/s it needs ${wide[1]} m, and ${wide[0]} without help"
     }
 }

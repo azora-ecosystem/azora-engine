@@ -1,0 +1,677 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * Streets on a land that changes under them: that they follow it as far as they can be driven, that nothing far away
+ * moves, and that after any changes everything is as if it had been made in one go.
+ */
+
+import std.io
+import std.math
+import engine.core
+import engine.ecs
+import engine.math
+import engine.scene
+import engine.scene.ground
+import engine.scene.landnews
+import engine.scene.transforms
+import engine.roads
+import engine.roads.contour
+import engine.roads.convert
+import engine.roads.curve
+import engine.roads.edit
+import engine.roads.following
+import engine.roads.heightchecks
+import engine.roads.journal
+import engine.roads.marks
+import engine.roads.network
+import engine.roads.profile::LockedHeights
+import engine.roads.profileline
+import engine.roads.sidewalls
+import engine.roads.sketch
+import engine.roads.snapping
+import engine.roads.types
+import nets
+
+/** That streets climb a hill that is raised under them, and those far away do not notice. */
+func theHill() {
+    var world = field(4)
+    planRoads(world, 1, whole: true)
+    fin before = allHeights(world)
+    for height in before then assert height == 10.0 panic "${height} m on a level land of 10"
+    fin revision = borrowResource<RoadNet>(world).revision
+    // Under the middle of a street, and wide enough for the node beside it.
+    sculpt(world, .(60.0, 0.0, 12.0, 90.0))
+    assert planRoads(world, 2, whole: true) panic "nobody noticed"
+    fin climbs = segmentOf(world, "h01").&
+    fin top = climbs.heights.heightAt(climbs.length * 0.5)
+    assert top > 13.0 && climbs.heights.steepest < 0.11 panic "${top} m in the middle, ${climbs.heights.steepest} steep"
+    assert climbs.heights.heights[0] > 10.5 panic "its node went with the land: ${climbs.heights.heights[0]} m"
+    assert segmentOf(world, "h33").revision <= revision && segmentOf(world, "v33").revision <= revision panic
+        "the far corner was solved again"
+    fin reach = borrowResource<RoadNet>(world).reach
+    assert reach.streets > 1 && reach.streets < 16 && reach.length > 100.0 panic "${reach.streets} streets"
+    assert !planRoads(world, 3, whole: true) panic "there is something new with nothing done"
+    var clean = cleanCopy(world)
+    planRoads(clean, 1, whole: true)
+    fin off = differs(world, clean)
+    assert off == "" panic "from the beginning it is another: ${off}"
+    // Taken back, all of it is as it was, whoever brings back what.
+    sculpt(world, .(60.0, 0.0, 12.0, 90.0), .Undone)
+    planRoads(world, 4, whole: true)
+    assert allHeights(world) == before panic "it is not what it was before the hill"
+    println("a hill under a street: ${formatDecimal(top, 2)} m up, ${reach.streets} streets of 24 and " +
+        "${formatDecimal(reach.length, 0)} m were looked at again")
+}
+
+/** That whoever lifts a crossing is told who goes along with it, and that they stay when it is let go. */
+func whoGoesAlong() {
+    var world = field(4)
+    planRoads(world, 1, whole: true)
+    fin before = written(world)
+    var draft: RoadDraft = .()
+    var sketch = sketchOf(world)
+    fin middle = sketch.nodeAt(.(120.0, 120.0), 1.0)
+    sketch.raise(world, middle, 12.0)
+    draft.show(world, sketch)
+    fin gently = draft.followers(world).size
+    sketch.rollBack()
+    sketch.raise(world, middle, 26.0)
+    draft.show(world, sketch)
+    fin much = draft.followers(world).size
+    assert much > gently && much > 4 && much < 21 panic "${gently} go along with 2 m, and ${much} with 16 m"
+    draft.takeBack(world)
+    assert written(world) == before panic "it was only shown, and something stays"
+    println("a crossing is lifted by 2 m and by 16 m: ${gently} and ${much} streets beyond its own go along")
+}
+
+/** That a game does not move its streets, and an editor does not move those of before until their land is shaped. */
+func whoFollows() {
+    var game = field(2)
+    planRoads(game, 1, whole: true)
+    takeResource<FollowLand>(game)
+    sculpt(game, .(60.0, 0.0, 12.0, 90.0))
+    assert !planRoads(game, 2, whole: true) panic "a crater moved a street"
+    var world: World = .()
+    keepRoadType(world, "street", plainStreet())
+    savedNode(world, "a", 0.0, 10.0, 0.0)
+    savedNode(world, "b", 100.0, 10.4, 0.0)
+    savedNode(world, "c", 200.0, 14.0, 0.0)
+    streetOf(world, "ab", "a", "b")
+    streetOf(world, "bc", "b", "c")
+    planRoads(world, 1, whole: true)
+    fin saved = allHeights(world)
+    insertResource(world, Hills())
+    insertResource(world, FollowLand())
+    planRoads(world, 2, whole: true)
+    assert allHeights(world) == saved && segmentOf(world, "ab").asSaved panic "opening it changed something"
+    // The land under the last two, but not under the first.
+    sculpt(world, .(200.0, 0.0, 3.0, 130.0))
+    planRoads(world, 3, whole: true)
+    fin net = borrowResource<RoadNet>(world)
+    assert net.nodes[0].rule == .Saved && net.nodes[0].place.y == 10.0 panic "the first one is as it was"
+    assert net.nodes[1].rule == .Land && net.nodes[2].rule == .Held && net.nodes[2].place.y == 14.0 panic
+        "one stood on the land, and one did not"
+    assert ruleOf(world, net.nodes[1].holders[0]) == .Land && !segmentOf(world, "ab").asSaved panic "it is kept"
+}
+
+/** That after many changes everything is as if it had been made in one go. */
+func manyChanges() {
+    var world = field(5)
+    var seed = 11
+    planRoads(world, 1, whole: true)
+    var strained = 0
+    for round: Int in 0..<40 {
+        seed = (seed * 75 + 74) % 65537
+        fin x = ((seed % 97) as Double) * 5.0
+        fin z = ((seed / 97 % 97) as Double) * 5.0
+        fin row = seed % 5
+        fin column = seed / 5 % 5
+        when round % 5 {
+            1 {
+                // Somebody holds a node, or lets it go.
+                fin node = holdersOf(world, "n${row}${column}", true)[0]
+                fin held = ruleOf(world, node) == .Held
+                storageInsert<RoadHeight>(ensureStorage<RoadHeight>(world), node, .(if held then .Land else .Held))
+                putAt(world, node, .((column as Double) * 120.0, 10.0 + ((seed % 23) as Double) * 0.5,
+                    (row as Double) * 120.0))
+            }
+            2 {
+                fin street = holdersOf(world, "h${row}${max(column, 1)}", false)[0]
+                var marks: StreetMarks = .()
+                if marksUnder(world, street).none then marks.addPin(.(60.0, 11.0 + ((seed % 7) as Double)))
+                putMarks(world, street, marks)
+            }
+            else {
+                sculpt(world, .(x, z, ((seed % 41) as Double) - 20.0, 40.0 + ((seed % 90) as Double)))
+            }
+        }
+        planRoads(world, round + 2, whole: true)
+        var clean = cleanCopy(world)
+        planRoads(clean, 1, whole: true)
+        fin off = differs(world, clean)
+        assert off == "" panic "round ${round}: ${off}"
+        for node in borrowResource<RoadNet>(world).nodes then if !node.level.atEase then strained++
+    }
+    assert strained > 20 panic "only ${strained} nodes had to give way: nothing was tried"
+    println("40 changes: all of it as if made in one go, ${strained} times a node gave way")
+}
+
+/** That a street that is held over another stays over it, and there is room for whoever drives below. */
+func oneOverAnother() {
+    var world: World = .()
+    keepRoadType(world, "street", plainStreet())
+    insertResource(world, Hills())
+    insertResource(world, FollowLand())
+    stand(world, "a", -200.0, 0.0, .Land)
+    stand(world, "b", 200.0, 0.0, .Land)
+    stand(world, "c", 0.0, -200.0, .Held, 18.0)
+    stand(world, "d", 0.0, 200.0, .Held, 18.0)
+    streetOf(world, "ab", "a", "b")
+    streetOf(world, "cd", "c", "d")
+    planRoads(world, 1, whole: true)
+    assert segmentOf(world, "cd").overText == "ab" && segmentOf(world, "ab").over.size == 0 panic "who is over whom"
+    fin low = segmentOf(world, "ab").heights.heightAt(200.0)
+    assert absValue(low - 10.0) < 0.01 panic "eight metres are enough: ${low}"
+    // The land comes up below, further than there is room.
+    sculpt(world, .(0.0, 0.0, 7.0, 150.0))
+    planRoads(world, 2, whole: true)
+    fin under = segmentOf(world, "ab").heights.heightAt(200.0)
+    fin deck = segmentOf(world, "cd").heights.heightAt(200.0)
+    assert deck - under > 5.7 && segmentOf(world, "cd").overText == "ab" panic "${deck - under} m between them"
+    assert segmentOf(world, "ab").heights.heightAt(120.0) > under + 0.3 panic "and only there it is lower"
+    // From the side one sees the same.
+    fin sketch = sketchOf(world)
+    fin others = crossingsOf(world, lineOf(borrowResource<RoadNet>(world), sketch, "cd"))
+    assert others.size == 1 && others[0].key == "ab" && absValue(others[0].along - 200.0) < 0.1 panic "one crosses it"
+    assert absValue(others[0].height - under) < 0.01 && others[0].room >= others[0].needs - 0.05 panic
+        "${others[0].room} m of room, and ${others[0].needs} m are needed"
+    fin earth = earthOf(world, borrowResource<RoadNet>(world).segmentAt.getOrDefault("cd", -1))
+    assert earth.bridged > 40.0 && earth.tunnelled == 0.0 && earth.highest > 1.0 && earth.cut < 1.0 panic
+        "${earth.bridged} m of bridge, ${earth.highest} m of fill, ${earth.cut} m³ of cut"
+    var clean = cleanCopy(world)
+    planRoads(clean, 1, whole: true)
+    fin off = differs(world, clean)
+    assert off == "" panic "${off}"
+    // Somebody takes the upper one down below the other, and it is the lower one from then on.
+    fin moved = segmentOf(world, "cd").holders[0]
+    var marks: StreetMarks = .()
+    marks.addPin(.(200.0, 5.0))
+    putMarks(world, moved, marks)
+    planRoads(world, 3, whole: true)
+    fin above = segmentOf(world, "ab").heights.heightAt(200.0) - segmentOf(world, "cd").heights.heightAt(200.0)
+    assert segmentOf(world, "ab").overText == "cd" && above > 5.7 panic "${above} m, and it was brought below"
+    // The land is a metre below where it was: that alone does not bring it over the other again.
+    putMarks(world, moved, .())
+    planRoads(world, 4, whole: true)
+    assert segmentOf(world, "ab").overText == "cd" panic "a metre is no reason to go over the other"
+    for key in ["c", "d"] then putHeight(world, nodeOf(world, key).holders[0], 26.0)
+    planRoads(world, 5, whole: true)
+    assert segmentOf(world, "cd").overText == "ab" panic "it was brought over it again"
+    // Without the one above it is where the land has it.
+    fin upper = segmentOf(world, "cd").holders[0]
+    world.despawn(upper)
+    planRoads(world, 6, whole: true)
+    assert segmentOf(world, "ab").heights.heightAt(200.0) > under + 1.0 panic "nobody told it"
+    println("one over the other: ${formatDecimal(deck - under, 2)} m from the one to the other")
+}
+
+/** The text of all nodes and streets of [world], with what was solved for them. */
+func written(world: World!): String {
+    var all = ""
+    if !hasResource<RoadNet>(world) then return all
+    fin net = borrowResource<RoadNet>(world)
+    for node in net.nodes then if node.holders.size > 0 then all += roadRecord(world, node.key, true).text + "\n"
+    for segment in net.segments then if segment.holders.size > 0 {
+        fin record = roadRecord(world, segment.key, false)
+        all += record.text + "\n"
+        for mark in record.marks then all += "  ${mark}\n"
+    }
+    return all
+}
+
+/** That streets drawn over hills stand on them, meet there, and can be drawn, sculpted under and all of it undone. */
+func drawnAndUndone() {
+    var world: World = .()
+    keepRoadType(world, "street", plainStreet())
+    insertResource(world, Hills())
+    insertResource(world, FollowLand())
+    sculpt(world, .(0.0, 0.0, 9.0, 160.0))
+    planRoads(world, 1, whole: true)
+    fin nothing = written(world)
+    var draft: RoadDraft = .()
+    var sketch = sketchOf(world)
+    fin first = sketch.draw(world, .(.(-200.0, 10.0, 0.0)), .(.(200.0, 10.0, 0.0)),
+        straightCurve(.(-200.0, 0.0), .(200.0, 0.0)), "street")
+    assert first.size == 1 && sketch.streets[first[0]].heights.heightAt(200.0) > 17.0 panic
+        "it goes through the hill and not over it"
+    draft.show(world, sketch)
+    fin one = draft.finish(world)
+    fin alone = written(world)
+    sketch = sketchOf(world)
+    // Its ends are 10 m high, and it goes up the hill to the other.
+    sketch.draw(world, .(.(0.0, 10.0, -200.0)), .(.(0.0, 10.0, 200.0)),
+        straightCurve(.(0.0, -200.0), .(0.0, 200.0)), "street")
+    draft.show(world, sketch)
+    fin two = draft.finish(world)
+    fin middle = sketchOf(world).nodeAt(.(0.0, 0.0), 1.0)
+    assert middle >= 0 panic "on top of the hill they do not meet"
+    fin net = borrowResource<RoadNet>(world)
+    fin crossing = net.nodes[middle].clone()
+    assert crossing.rule == .Land && crossing.arms.size == 4 && crossing.place.y > 17.0 panic
+        "the crossing is ${crossing.place.y} m up, with ${crossing.arms.size} streets"
+    fin both = written(world)
+    beginShaping(world)
+    sculpt(world, .(40.0, 0.0, -6.0, 100.0))
+    planRoads(world, 5, whole: true)
+    // A tool that is over the view and shows nothing does not end what the brush began.
+    var idle: RoadDraft = .()
+    idle.show(world, RoadSketch())
+    sculpt(world, .(0.0, 60.0, 5.0, 80.0))
+    fin stroke = endShaping(world)
+    fin sculpted = written(world)
+    assert stroke.after.size >= 5 && sculpted != both panic "only ${stroke.after.size} were told of the stroke"
+    // The land first, and the streets with it.
+    sculpt(world, .(0.0, 60.0, 5.0, 80.0), .Undone)
+    sculpt(world, .(40.0, 0.0, -6.0, 100.0), .Undone)
+    putRoads(world, stroke.after, stroke.before)
+    planRoads(world, 6, whole: true)
+    assert written(world) == both panic "the stroke is taken back, and the streets are not"
+    let land = editResource<Hills>(world)
+    land.hills = [Hill(0.0, 0.0, 9.0, 160.0), Hill(40.0, 0.0, -6.0, 100.0), Hill(0.0, 60.0, 5.0, 80.0)]
+    putRoads(world, stroke.before, stroke.after)
+    assert written(world) == sculpted panic "done again it is another"
+    land.hills = [Hill(0.0, 0.0, 9.0, 160.0)]
+    land.told.add(.(.(-200.0, -200.0, 200.0, 200.0), .Undone))
+    putRoads(world, stroke.after, stroke.before)
+    putRoads(world, two.after, two.before)
+    assert written(world) == alone panic "without the second street the first one is not what it was"
+    putRoads(world, one.after, one.before)
+    assert written(world) == nothing panic "something is left"
+    println("drawn over a hill: a crossing ${formatDecimal(crossing.place.y, 2)} m up, and all of it can be undone")
+}
+
+/** That a road of before becomes streets that are as high as it was, whatever becomes of the land. */
+func converted() {
+    var world: World = .()
+    insertResource(world, Hills(rises: 0.02))
+    insertResource(world, FollowLand())
+    fin road = world.spawn()
+    storageInsert<Transform>(ensureStorage<Transform>(world), road, .())
+    storageInsert<SplineRoad>(ensureStorage<SplineRoad>(world), road, .())
+    fin heights: Array<Double> = [4.0, 9.0, 15.0, 11.0, 16.0]
+    for i in 0..<heights.size {
+        fin point = world.spawn()
+        storageInsert<Transform>(ensureStorage<Transform>(world), point,
+            .(Vec3((i as Double) * 90.0 - 180.0, heights[i], ((i * i) as Double) * 8.0)))
+        storageInsert<RoadPoint>(ensureStorage<RoadPoint>(world), point, .(i))
+        world.setParent(point, road)
+    }
+    fin style: SplineRoad = .()
+    keepRoadType(world, "converted", typeOf(style))
+    var sketch = sketchOf(world)
+    fin made = convertRoad(world, sketch, road, "converted")
+    var draft: RoadDraft = .()
+    draft.show(world, sketch)
+    draft.finish(world)
+    planRoads(world, 2, whole: true)
+    fin before = offRoad(world, middleLine(world, road, style))
+    sculpt(world, .(0.0, 100.0, 12.0, 200.0))
+    planRoads(world, 3, whole: true)
+    fin after = offRoad(world, middleLine(world, road, style))
+    assert before < 0.25 && after == before panic "${before} m from where it was, and ${after} m after the land rose"
+    println("a road of before is ${made.streets.size} streets, as high as it was: ${after < 0.25}")
+}
+
+/** How far the streets of [world] are above or below [line], at most. */
+func offRoad(world: World!, line: Array<Vec3>&): Double {
+    var most: Double = 0.0
+    fin net = borrowResource<RoadNet>(world)
+    for at in line {
+        var away: Double = 1.0e30
+        var rise: Double = 0.0
+        for segment in net.segments then if segment.holders.size > 0 {
+            fin there = segment.curve.nearest(.(at.x, at.z))
+            if there.away >= away then continue
+            away = there.away
+            rise = absValue(segment.heights.heightAt(segment.curve.distanceTo(segment.measure, there.part)) - at.y)
+        }
+        most = max(most, rise)
+    }
+    return most
+}
+
+/** That heights which no road can keep are built as well as can be, and that somebody says which, where and why. */
+func cannotBe() {
+    var world: World = .()
+    keepRoadType(world, "street", plainStreet())
+    insertResource(world, Hills())
+    insertResource(world, FollowLand())
+    stand(world, "a", 0.0, 0.0, .Held, 10.0)
+    stand(world, "b", 200.0, 0.0, .Held, 12.0)
+    fin street = streetOf(world, "ab", "a", "b")
+    planRoads(world, 1, whole: true)
+    assert roadHeightChecks(world).size == 0 panic "something is wrong with a level street"
+    var marks: StreetMarks = .()
+    marks.addPin(.(60.0, 12.0))
+    marks.addPin(.(90.0, 20.0))
+    putMarks(world, street, marks)
+    planRoads(world, 2, whole: true)
+    fin checks = roadHeightChecks(world)
+    var held = 0
+    var steep = 0
+    for check in checks {
+        if check.fault == .Held {
+            held++
+            assert check.from == 60.0 && check.to == 90.0 && check.heavy panic check.reason
+            assert absValue(check.at.x - 75.0) < 0.1 panic "it is not where it says"
+        }
+        // Out of so steep a climb it is steeper than it should be for a while, but nobody would call that heavy.
+        if check.fault == .Steep && check.heavy {
+            steep++
+            assert check.from > 40.0 && check.to < 120.0 panic check.reason
+        }
+    }
+    assert held == 1 && steep == 1 panic "${held} pairs that contradict each other, ${steep} stretches far too steep"
+    fin heights = segmentOf(world, "ab").heights.clone()
+    assert absValue(heights.heightAt(60.0) - 12.0) < 0.05 && absValue(heights.heightAt(90.0) - 20.0) < 0.05 panic
+        "a pin was moved in secret: ${heights.heightAt(60.0)} and ${heights.heightAt(90.0)}"
+    // Whoever keeps an eye on them looks only at what changed, and knows the same.
+    var watch: HeightWatch = .()
+    assert watch.look(world) && watch.all().size == checks.size && !watch.look(world) panic "${watch.all().size} known"
+    putMarks(world, street, .())
+    planRoads(world, 3, whole: true)
+    assert watch.look(world) && watch.all().size == 0 panic "nothing is held any more, and it says so"
+    putMarks(world, street, marks)
+    planRoads(world, 4, whole: true)
+    watch.look(world)
+    world.despawn(street)
+    planRoads(world, 5, whole: true)
+    assert watch.look(world) && watch.all().size == 0 panic "a street that is gone has nothing wrong with it"
+    println(checks[0].reason)
+}
+
+/** That what is held between two ends that go with the land is not said to be right if it takes them far from that. */
+func farAway() {
+    var world: World = .()
+    keepRoadType(world, "street", plainStreet())
+    insertResource(world, Hills())
+    insertResource(world, FollowLand())
+    fin start = stand(world, "a", -100.0, 0.0, .Land)
+    fin end = stand(world, "b", 100.0, 0.0, .Land)
+    fin street = streetOf(world, "ab", "a", "b")
+    var marks: StreetMarks = .()
+    marks.addPin(.(100.0, 13.0))
+    putMarks(world, street, marks)
+    planRoads(world, 1, whole: true)
+    assert roadHeightChecks(world).size == 0 panic "three metres are no harm: ${roadHeightChecks(world)[0].reason}"
+    marks = .()
+    marks.addPin(.(100.0, 40.0))
+    putMarks(world, street, marks)
+    planRoads(world, 2, whole: true)
+    fin checks = awayIn(world)
+    assert checks.size == 2 && checks[0].heavy panic "${checks.size} say that the ends are in the air"
+    assert checks[0].from == 0.0 && absValue(checks[1].from - 200.0) < 0.01 && checks[0].at.y > 20.0 panic
+        "one is at ${checks[0].from} m, ${checks[0].at.y} m high, and one at ${checks[1].from} m"
+    // Whoever wants a road up there says so.
+    for entity in [start, end] {
+        putHeight(world, entity, 32.0)
+        storageInsert<RoadHeight>(ensureStorage<RoadHeight>(world), entity, .(.Held))
+    }
+    planRoads(world, 3, whole: true)
+    assert awayIn(world).size == 0 panic "held it is what somebody wants: ${awayIn(world)[0].reason}"
+    println(checks[0].reason)
+}
+
+/** The ends in [world] that are far from the land without anybody holding them there. */
+func awayIn(world: World!): Array<HeightCheck> {
+    var found: Array<HeightCheck> = []
+    for check in roadHeightChecks(world) then if check.fault == .Away then found.add(check.clone())
+    return take found
+}
+
+/** That what is set along a street goes with it when the street is taken away, and comes back with it. */
+func marksGoAlong() {
+    var world: World = .()
+    keepRoadType(world, "street", plainStreet())
+    insertResource(world, Hills())
+    insertResource(world, FollowLand())
+    planRoads(world, 1, whole: true)
+    var sketch = sketchOf(world)
+    fin curve = straightCurve(.(-60.0, 0.0), .(60.0, 0.0))
+    sketch.draw(world, .(.(-60.0, 0.0, 0.0)), .(.(60.0, 0.0, 0.0)), curve, "street")
+    var marks: StreetMarks = .()
+    marks.addPin(.(60.0, 12.0))
+    sketch.mark(world, 0, take marks)
+    var draft: RoadDraft = .()
+    draft.show(world, sketch)
+    fin edit = draft.finish(world)
+    fin pins = storageLength<HeightPin>(ensureStorage<HeightPin>(world))
+    assert pins == 1 panic "${pins} pins"
+    putRoads(world, edit.after, edit.before)
+    fin left = storageLength<HeightPin>(ensureStorage<HeightPin>(world))
+    assert left == 0 && storageLength<Transform>(ensureStorage<Transform>(world)) == 0 panic "${left} pins are left"
+    putRoads(world, edit.before, edit.after)
+    fin back = storageLength<HeightPin>(ensureStorage<HeightPin>(world))
+    assert back == 1 panic "${back} pins came back"
+}
+
+/** That a short street behind a crossing goes along with it, and is not a ramp to an end that stays behind. */
+func aShortOne() {
+    var world: World = .()
+    keepRoadType(world, "street", plainStreet())
+    insertResource(world, Hills())
+    insertResource(world, FollowLand())
+    fin west = stand(world, "west", -80.0, 0.0, .Land)
+    stand(world, "middle", 0.0, 0.0, .Land)
+    stand(world, "east", 40.0, 0.0, .Land)
+    stand(world, "north", 0.0, -70.0, .Land)
+    fin south = stand(world, "south", 0.0, 26.0, .Land)
+    for name in ["west", "east", "north", "south"] then streetOf(world, name, name, "middle")
+    planRoads(world, 1, whole: true)
+    fin taken = segmentOf(world, "south").last.flat
+    assert taken > 5.0 panic "the crossing takes ${taken} m of it"
+    fin before = storageGet<Transform>(ensureStorage<Transform>(world), west).translation.y
+    putHeight(world, west, before + 9.0)
+    storageInsert<RoadHeight>(ensureStorage<RoadHeight>(world), west, .(.Held))
+    planRoads(world, 2, whole: true)
+    fin checks = roadHeightChecks(world)
+    assert checks.size == 0 panic "${checks[0].street}: ${checks[0].reason}"
+    fin risen = storageGet<Transform>(ensureStorage<Transform>(world), south).translation.y - before
+    assert risen > 0.5 panic "its end is ${risen} m higher"
+    var clean = cleanCopy(world)
+    planRoads(clean, 1, whole: true)
+    fin off = differs(world, clean)
+    assert off == "" panic "from the beginning they are others: ${off}"
+    println("a street of 26 m, of which a crossing takes ${formatDecimal(taken, 1)} m: its end goes along " +
+        "${formatDecimal(risen, 2)} m")
+}
+
+/** That walls stand where no bank has room, where somebody wants them, and nowhere else. */
+func theWalls() {
+    var world: World = .()
+    keepRoadType(world, "street", plainStreet())
+    insertResource(world, Hills())
+    insertResource(world, FollowLand())
+    // One on the land, and one 4 m above it with 2.5 m between the two; then one far away on a bank of its own.
+    for one in ["a", "b", "c"] {
+        fin z = when one {
+            "a" then 0.0 as Double
+            "b" then 14.0 as Double
+            else 300.0 as Double
+        }
+        stand(world, "${one}0", 0.0, z, .Held, if one == "a" then 10.0 else 14.0)
+        stand(world, "${one}1", 160.0, z, .Held, if one == "a" then 10.0 else 14.0)
+        streetOf(world, one, "${one}0", "${one}1")
+    }
+    planRoads(world, 1, whole: true)
+    assert segmentOf(world, "a").walls.size == 0 && segmentOf(world, "c").walls.size == 0 panic
+        "one on the land needs none, and one with room has a bank"
+    fin upper = segmentOf(world, "b").walls.clone()
+    // It goes to the east, so that the lower one is to its left.
+    assert upper.size == 1 && upper[0].span.left && upper[0].span.from < 0.1 && upper[0].span.to > 159.9 panic
+        "the upper one has ${upper.size} walls"
+    assert absValue(upper[0].landAt(80.0) - 10.0) < 0.1 panic "down to ${upper[0].landAt(80.0)} m"
+    assert upper[0].landAt(0.0) > 13.7 panic "at its end the bank comes round it: ${upper[0].landAt(0.0)} m"
+    // Somebody wants one on the far one, and a bank in the middle of the other.
+    fin c = segmentOf(world, "c").holders[0]
+    var marks: StreetMarks = .()
+    marks.banks.add(.(20.0, 60.0, .Right, .Wall))
+    putMarks(world, c, marks)
+    var none: StreetMarks = .()
+    none.banks.add(.(50.0, 90.0, .Both, .Bank))
+    putMarks(world, segmentOf(world, "b").holders[0], none)
+    planRoads(world, 2, whole: true)
+    fin wanted = segmentOf(world, "c").walls.clone()
+    assert wanted.size == 1 && !wanted[0].span.left && wanted[0].span.from == 20.0 && wanted[0].span.to == 60.0 panic
+        "${wanted.size} by hand"
+    fin parted = segmentOf(world, "b").walls.clone()
+    assert parted.size == 2 && parted[0].span.to == 50.0 && parted[1].span.from == 90.0 panic "${parted.size} are left"
+    var clean = cleanCopy(world)
+    planRoads(clean, 1, whole: true)
+    var off = differs(world, clean)
+    assert off == "" panic "from the beginning they are others: ${off}"
+    // On a steep hillside there is no way out for a bank, to either side.
+    sculpt(world, .(80.0, 345.0, 30.0, 60.0))
+    planRoads(world, 3, whole: true)
+    fin beside = segmentOf(world, "c").walls.clone()
+    var walled: Double = 0.0
+    for wall in beside then if !wall.span.left then walled += wall.span.to - wall.span.from
+    assert walled > 60.0 panic "beside a steep hill there are ${walled} m"
+    // Without the lower one there is room for a bank.
+    putMarks(world, segmentOf(world, "b").holders[0], .())
+    world.despawn(segmentOf(world, "a").holders[0])
+    planRoads(world, 4, whole: true)
+    assert segmentOf(world, "b").walls.size == 0 panic "nobody is beside it any more"
+    clean = cleanCopy(world)
+    planRoads(clean, 1, whole: true)
+    off = differs(world, clean)
+    assert off == "" panic "and in the end they are others: ${off}"
+    println("walls: ${formatDecimal(upper[0].span.to, 0)} m by rule, 40 m by hand, " +
+        "${formatDecimal(walled, 0)} m beside a steep hill")
+}
+
+/** That a line of even height is one, and that whoever wants it draws along it; and that a lift is held. */
+func alongTheSlope() {
+    var world: World = .()
+    keepRoadType(world, "street", plainStreet())
+    insertResource(world, Hills(hills: [Hill(0.0, 0.0, 30.0, 200.0)]))
+    insertResource(world, FollowLand())
+    fin start: PlanPoint = .(80.0, 0.0)
+    fin level = naturalLand(world, start.x, start.z).height
+    fin ring = contourLine(world, start, 600.0)
+    assert ring.size > 60 && ring.size < 100 panic "${ring.size} places around a hill"
+    for at in ring {
+        fin off = absValue(naturalLand(world, at.x, at.z).height - level)
+        assert off < 0.03 && absValue(at.length - 80.0) < 0.5 panic "${off} m off it, ${at.length} m from the top"
+    }
+    var sketch = sketchOf(world)
+    fin hand: Vec3 = .(3.0, naturalLand(world, 3.0, 84.0).height, 84.0)
+    fin from: SnapFrom = .(true, start)
+    fin end = snapEnd(world, sketch, hand, from, .(contour: true, angles: false), 5.0)
+    assert end.kind == .Contour && absValue(end.end.place.y - level) < 0.03 && !end.end.held panic
+        "as high as the start: ${end.end.place.y} m, not ${level} m"
+    fin off = snapEnd(world, sketch, .(3.0, 40.0, 30.0), from, .(contour: true, angles: false), 5.0)
+    assert off.kind == .Nothing panic "far from it something else is meant"
+    fin over = snapEnd(world, sketch, hand, from, .(angles: false), 5.0, lift: 6.0)
+    assert over.end.held && absValue(over.end.place.y - hand.y - 6.0) < 0.001 panic "somebody says how high"
+    sketch.draw(world, end.end, over.end, straightCurve(.(end.end.place.x, end.end.place.z), .(60.0, 120.0)), "street")
+    assert sketch.nodes[0].rule == .Land && sketch.nodes[1].rule == .Held panic "the one goes with the land"
+    assert contourLine(world, .(900.0, 0.0), 100.0).size == 0 panic "level land has no such line"
+    println("around a hill at one height: ${ring.size} places, and an end is put there")
+}
+
+/**
+ * That a road up a mountain, back and forth through hairpins, goes with the land that is raised and lowered across one
+ * of them, that a grade that somebody locked holds, and that nothing drifts however often all is made anew.
+ */
+func aMountainPass() {
+    var world: World = .()
+    keepRoadType(world, "street", plainStreet())
+    insertResource(world, Hills(rises: 0.2))
+    insertResource(world, FollowLand())
+    fin turns: Array<PlanPoint> = [.(0.0, 0.0), .(15.0, 180.0), .(45.0, 180.0), .(60.0, 0.0), .(90.0, 0.0),
+        .(105.0, 180.0), .(120.0, 480.0), .(135.0, 780.0)]
+    for i in 0..<turns.size {
+        stand(world, "p${i}", turns[i].x, turns[i].z, .Land)
+        if i == 0 then continue
+        // From leg to leg it turns back on itself: away from the one, and into the other.
+        fin away: Vec3 = if i == 2 then .(3.0, 0.0, 40.0) else if i == 4 then .(3.0, 0.0, -40.0) else .(0.0, 0.0, 0.0)
+        fin back: Vec3 = if i == 2 then .(-3.0, 0.0, 40.0) else if i == 4 then .(-3.0, 0.0, -40.0) else .(0.0, 0.0, 0.0)
+        storageInsert<RoadSegment>(ensureStorage<RoadSegment>(world), world.spawn(),
+            .("s${i}", "p${i - 1}", "p${i}", "street", away, back))
+    }
+    planRoads(world, 1, whole: true)
+    assert roadHeightChecks(world).size == 0 panic "a pass that can be driven: ${roadHeightChecks(world)[0].reason}"
+    fin before = segmentOf(world, "s7").heights.heights.clone()
+    fin seen = segmentOf(world, "s7").revision
+    // A hundred metres of the leg above the hairpin are to stay as they are.
+    var locked: LockedHeights = .(40.0, 140.0)
+    for k: Int in 0..20 then locked.heights.add(segmentOf(world, "s3").heights.heightAt(40.0 + (k as Double) * 5.0))
+    var marks: StreetMarks = .()
+    marks.addLock(take locked)
+    putMarks(world, segmentOf(world, "s3").holders[0], marks)
+    planRoads(world, 2, whole: true)
+    fin held = segmentOf(world, "s3").heights.clone()
+    var highest: Double = 0.0
+    var lowest: Double = 0.0
+    for round: Int in 0..3 {
+        // Up, and the next time down, across the hairpin and what is before and behind it.
+        fin was = segmentOf(world, "s2").heights.heightAt(segmentOf(world, "s2").length * 0.5)
+        sculpt(world, .(30.0, 200.0, if round % 2 == 0 then 9.0 else -14.0, 90.0))
+        planRoads(world, 3 + round, whole: true)
+        fin moved = segmentOf(world, "s2").heights.heightAt(segmentOf(world, "s2").length * 0.5) - was
+        highest = max(highest, moved)
+        lowest = min(lowest, moved)
+        for along: Int in 40..140 {
+            fin off = segmentOf(world, "s3").heights.heightAt(along as Double) - held.heightAt(along as Double)
+            // Only where it begins and ends does it bend into what is beside it.
+            fin edge = along < 64 || along > 116
+            assert absValue(off) < (if edge then 0.02 else 0.001) panic
+                "round ${round}: what is locked moved by ${off} m at ${along} m"
+        }
+        for check in roadHeightChecks(world) then assert check.reason != "" panic "nobody says what is wrong"
+        assert segmentOf(world, "s7").revision == seen && segmentOf(world, "s7").heights.heights == before panic
+            "round ${round}: six hundred metres away somebody noticed"
+    }
+    assert highest > 4.0 && lowest < -4.0 panic "the hairpin went up by ${highest} m and down by ${lowest} m"
+    var again = cleanCopy(world)
+    for round: Int in 1..10 {
+        planRoads(again, 1, whole: true)
+        fin off = differs(world, again)
+        assert off == "" panic "made anew ${round} times it is another: ${off}"
+        again = cleanCopy(again)
+    }
+    println("a mountain pass: its hairpin went ${formatDecimal(highest, 1)} m up and ${formatDecimal(-lowest, 1)} m " +
+        "down with the land, ${roadHeightChecks(world).size} places are said to be wrong")
+}
+
+func main() {
+    alongTheSlope()
+    cannotBe()
+    drawnAndUndone()
+    converted()
+    theHill()
+    aMountainPass()
+    whoGoesAlong()
+    whoFollows()
+    manyChanges()
+    oneOverAnother()
+    farAway()
+    aShortOne()
+    marksGoAlong()
+    theWalls()
+}

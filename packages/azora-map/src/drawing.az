@@ -1,0 +1,388 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0.
+ */
+
+/** Maps on the screen: read once from their files, drawn over the finished picture, enlarged by their key. */
+module engine.map.drawing
+
+import std.math
+import std.traits::{Copy, Clone}
+import engine.core
+import engine.ecs
+import engine.gpu
+import engine.gpu.draw
+import engine.input::KeyCode
+import engine.io
+import engine.map.components
+import engine.map.shape
+import engine.math
+import engine.math.mat
+import engine.objc.device
+import engine.objc.shader
+import engine.platform
+import engine.scene
+import engine.scene.mapsheet
+import engine.scene.transforms
+
+/** Bytes of the block of `worldmap.az`, floats of a mark in it, and so many marks at most are drawn at once. */
+inline fin mapBlockBytes: Long = 192
+inline fin markFloats: Int = 12
+inline fin marksAtOnce: Int = 64
+
+/** A sheet on the GPU. */
+pack DrawnSheet {
+    var path: String = ""
+    var buffer: Long = 0
+    var corners: Int = 0
+    var frame: MapFrame = .()
+}
+
+impl DrawnSheet {
+    dtor .() { if self.buffer != 0 then gfxRelease(self.buffer) }
+}
+
+/** What drawing maps takes. */
+@Resource
+pack MapsDrawn {
+    var sheets: Array<DrawnSheet> = []
+    var lines: Long = 0
+    var marks: Long = 0
+    /** Whether the programs were looked for: without them only the panels are drawn. */
+    var tried: Bool = false
+    var memory: Long = 0
+}
+
+impl MapsDrawn {
+    dtor .() {
+        if self.lines != 0 then gfxRelease(self.lines)
+        if self.marks != 0 then gfxRelease(self.marks)
+        if self.memory != 0 then azFree(self.memory)
+    }
+}
+
+/** Where a map is on the screen, in points, and what of the world it shows there. */
+pack MapView derives (Copy, Clone) {
+    /** The middle of its panel, and half its size. */
+    var x: Double = 0.0
+    var y: Double = 0.0
+    var halfWide: Double = 0.0
+    var halfHigh: Double = 0.0
+    var radius: Double = 0.0
+    /** The place in its middle, how far it is turned, and points in a metre. */
+    var eastward: Double = 0.0
+    var southward: Double = 0.0
+    var yaw: Double = 0.0
+    var scale: Double = 1.0
+}
+
+/** Whom a map is centred on: where he is, and which way he looks. */
+pack MapFollowed derives (Copy, Clone) {
+    var found: Bool = false
+    var x: Double = 0.0
+    var z: Double = 0.0
+    var yaw: Double = 0.0
+}
+
+// ── The key ─────────────────────────────────────────────────────────────
+
+/** Makes a map large when its key is pressed, and small again; the wheel then says how much of the world it shows. */
+@System(phase: .PreUpdate)
+func openMaps(app: App!, maps: @query [WorldMap!]) {
+    maps.unpack { _, map ->
+        if !map.enabled then return
+        fin key = keyNamed(map.key)
+        if key != null && app.keyJustPressed(key ?? .M) {
+            map.large = !map.large
+            map.zoom = 1.0
+        }
+        if map.large then map.zoom = clamp(map.zoom * exp(app.scrollY() * map.zoomStep), 1.0, 40.0)
+    }
+}
+
+/** The key called [name], as `KeyCode` calls it or as it is written on it; none where nobody knows it. */
+func keyNamed(name: String): KeyCode? {
+    if name == "" then return null
+    for at: Int in 0..255 {
+        fin key = at as? KeyCode
+        if key == null then continue
+        fin called = sceneCaseName("${key ?? KeyCode.M}")
+        if called == name || called == "Digit${name}" then return key
+    }
+    return null
+}
+
+// ── Where it is ─────────────────────────────────────────────────────────
+
+/** The view of a small [map] in a window of so many points, with [followed] in its middle. */
+func smallView(map: WorldMap&, width: Double, height: Double, followed: MapFollowed): MapView {
+    fin half = min(map.size * height, min(width, height) - map.margin * 2.0) * 0.5
+    fin left = map.place == .TopLeft || map.place == .BottomLeft
+    fin top = map.place == .TopLeft || map.place == .TopRight
+    fin off = map.margin + half
+    return .(if left then off else width - off, if top then off else height - off, half, half,
+        half * clamp(map.roundness, 0.0, 1.0), followed.x, followed.z, if map.turns then followed.yaw else 0.0,
+        half / max(map.reach, 1.0))
+}
+
+/**
+ * The view of a large [map]: all of [frame] with north up, and the nearer it is the more it is about [followed].
+ */
+func largeView(map: WorldMap&, width: Double, height: Double, frame: MapFrame, followed: MapFollowed): MapView {
+    fin halfWide = width * map.largeSize * 0.5
+    fin halfHigh = height * map.largeSize * 0.5
+    fin room = 24.0
+    fin whole = min((halfWide - room) * 2.0 / max(frame.east - frame.west, 1.0),
+        (halfHigh - room) * 2.0 / max(frame.south - frame.north, 1.0))
+    var x = (frame.west + frame.east) * 0.5
+    var z = (frame.north + frame.south) * 0.5
+    if followed.found {
+        // Twice as near it is all about him, and on the way there he does not jump.
+        fin near = clamp(map.zoom - 1.0, 0.0, 1.0)
+        x += (followed.x - x) * near
+        z += (followed.z - z) * near
+    }
+    return .(width * 0.5, height * 0.5, halfWide, halfHigh, 18.0, x, z, 0.0, whole * map.zoom)
+}
+
+/** The first enabled mark that maps follow. */
+func followedIn(world: World!): MapFollowed {
+    let marks = ensureStorage<MapMark>(world)
+    for i in 0..<storageLength<MapMark>(marks) {
+        if !marks.values[i].enabled || !marks.values[i].follow then continue
+        fin at = worldMatrix(world, storageEntityAt<MapMark>(marks, i))
+        return .(true, at.m03, at.m23, atan2(at.m02, at.m22))
+    }
+    return .()
+}
+
+// ── Drawing ─────────────────────────────────────────────────────────────
+
+/** The small maps, below what else is drawn over the picture. */
+@System(phase: .Render, order: -10)
+func drawSmallMaps(app: App!, world: World!) {
+    drawMaps(app, world, false)
+}
+
+/** The large ones, over all of it. */
+@System(phase: .Render, order: 100)
+func drawLargeMaps(app: App!, world: World!) {
+    drawMaps(app, world, true)
+}
+
+func drawMaps(app: App!, world: World!, large: Bool) {
+    let maps = ensureStorage<WorldMap>(world)
+    for i in 0..<storageLength<WorldMap>(maps) {
+        fin map = maps.values[i].clone()
+        if !map.enabled || map.large != large then continue
+        if !hasResource<MapsDrawn>(world) then insertResource(world, MapsDrawn())
+        var drawn = takeResource<MapsDrawn>(world)
+        drawMap(app, world, drawn, map)
+        insertResource(world, take drawn)
+    }
+}
+
+func drawMap(app: App!, world: World!, drawn: MapsDrawn!, map: WorldMap&) {
+    fin width = app.width() as Double
+    fin height = app.height() as Double
+    fin followed = followedIn(world)
+    fin row = drawn.sheetAt(app.gpu.device, map.sheet)
+    fin frame = drawn.sheets[row].frame
+    fin view = if map.large then largeView(map, width, height, frame, followed)
+        else smallView(map, width, height, followed)
+    fin left = view.x - view.halfWide
+    fin top = view.y - view.halfHigh
+    if map.large then app.uiRect(0.0, 0.0, width, height, 0.0, 0.0, 0.0, 0.45)
+    app.uiRoundRect(left, top, view.halfWide * 2.0, view.halfHigh * 2.0, view.radius,
+        map.land.r, map.land.g, map.land.b, map.land.a)
+    if drawn.prepare(app.gpu) && app.gpu.hasEncoder {
+        fin encoder = app.gpu.enc
+        writeBlock(drawn.memory, app.gpu, map, view)
+        if drawn.sheets[row].corners > 0 {
+            gfxSetRenderPipelineState(encoder, drawn.lines)
+            gfxSetDepthStencilState(encoder, app.gpu.depthOff)
+            gfxSetVertexBuffer(encoder, drawn.sheets[row].buffer, 0, 0)
+            gfxSetVertexBytes(encoder, drawn.memory, mapBlockBytes, 1)
+            gfxSetFragmentBytes(encoder, drawn.memory, mapBlockBytes, 1)
+            gfxDraw(encoder, 3, 0, drawn.sheets[row].corners as Long)
+        }
+        drawMarks(app.gpu, world, drawn, encoder)
+        app.gpu.mode = -1
+        app.gpu.meshPipeline = 0
+    }
+    app.uiRoundRectStroke(left, top, view.halfWide * 2.0, view.halfHigh * 2.0, view.radius, 1.5,
+        map.border.r, map.border.g, map.border.b, map.border.a)
+}
+
+/** Every mark of the world: areas first, and whoever the map follows last. */
+func drawMarks(gpu: AzGpu!, world: World!, drawn: MapsDrawn!, encoder: Long) {
+    let marks = ensureStorage<MapMark>(world)
+    fin data = drawn.memory + mapBlockBytes
+    var count = 0
+    for turn: Int in 0..2 {
+        for i in 0..<storageLength<MapMark>(marks) {
+            fin mark = marks.values[i].&
+            fin its = if mark.follow then 2 else if mark.symbol == .Area then 0 else 1
+            if !mark.enabled || its != turn then continue
+            fin entity = storageEntityAt<MapMark>(marks, i)
+            if !visibleInWorld(world, entity) then continue
+            writeMark(data + (count * markFloats * 4) as Long, mark, worldMatrix(world, entity), gpu.scale)
+            count++
+            if count < marksAtOnce then continue
+            sendMarks(gpu, drawn, encoder, count)
+            count = 0
+        }
+    }
+    if count > 0 then sendMarks(gpu, drawn, encoder, count)
+}
+
+func sendMarks(gpu: AzGpu!, drawn: MapsDrawn!, encoder: Long, count: Int) {
+    gfxSetRenderPipelineState(encoder, drawn.marks)
+    gfxSetDepthStencilState(encoder, gpu.depthOff)
+    gfxSetVertexBytes(encoder, drawn.memory + mapBlockBytes, (count * markFloats * 4) as Long, 0)
+    gfxSetVertexBytes(encoder, drawn.memory, mapBlockBytes, 1)
+    gfxSetFragmentBytes(encoder, drawn.memory, mapBlockBytes, 1)
+    gfxDrawInstanced(encoder, 4, 0, 4, count as Long)
+}
+
+/** See `markVertex`. Whatever stands in a scene goes toward its -Z. */
+func writeMark(at: Long, mark: MapMark&, place: Mat4&, pixels: Double) {
+    fin area = mark.symbol == .Area
+    fin long = max(hypot(place.m02, place.m22), 1.0e-9)
+    fin numbers: Array<Double> = [
+        place.m03, place.m23, if area then mark.radius else mark.radius * pixels, mark.symbol.value as Double,
+        mark.color.r, mark.color.g, mark.color.b, mark.color.a,
+        -place.m02 / long, -place.m22 / long, if mark.waits then 1.0 else 0.0, if area then 1.0 else 0.0
+    ]
+    for i in 0..<numbers.size then azPokeF32(at, (i * 4) as Long, numbers[i])
+}
+
+/** See the head of `worldmap.az`. */
+func writeBlock(block: Long, gpu: AzGpu!, map: WorldMap&, view: MapView) {
+    fin s = gpu.scale
+    pokeVector(block, 0, gpu.depthW as Double, gpu.depthH as Double, view.scale * s, 1.4 * s)
+    pokeVector(block, 16, view.eastward, view.southward, cos(view.yaw), sin(view.yaw))
+    pokeVector(block, 32, view.x * s, view.y * s, view.halfWide * s, view.halfHigh * s)
+    pokeVector(block, 48, view.radius * s, 1.1 * s, 1.0, 0.0)
+    fin colors: Array<Rgba> = [Rgba(map.land.r, map.land.g, map.land.b, 1.0), map.water.clone(), map.building.clone(),
+        map.edge.clone(), map.track.clone(), map.street.clone(), map.fastStreet.clone(), map.border.clone()]
+    for i in 0..<colors.size
+        then pokeVector(block, 64 + (i * 16) as Long, colors[i].r, colors[i].g, colors[i].b, colors[i].a)
+}
+
+func pokeVector(at: Long, offset: Long, x: Double, y: Double, z: Double, w: Double) {
+    azPokeF32(at, offset, x)
+    azPokeF32(at, offset + 4, y)
+    azPokeF32(at, offset + 8, z)
+    azPokeF32(at, offset + 12, w)
+}
+
+impl MapsDrawn {
+    /** Whether there are programs to draw with; looks for them the first time. */
+    func !.prepare(gpu: AzGpu&): Bool {
+        if !self.tried {
+            self.tried = true
+            self.memory = azAlloc(mapBlockBytes + (marksAtOnce * markFloats * 4) as Long)
+            fin library = shaderLibrary(gpu.device, "worldmap")
+            if library != 0 {
+                self.lines = mapPipeline(gpu.device, library, "mapVertex", "mapFragment")
+                self.marks = mapPipeline(gpu.device, library, "markVertex", "markFragment")
+                gfxRelease(library)
+            }
+        }
+        return self.lines != 0 && self.marks != 0
+    }
+
+    /** The row of the sheet at [path]; reads it the first time. */
+    func !.sheetAt(device: Long, path: String): Int {
+        for i in 0..<self.sheets.size then if self.sheets[i].path == path then return i
+        fin sheet = if path == "" then MapSheet() else readMapSheet(textAt(path))
+        if path != "" && sheet.isEmpty then println("azora-engine: no map in ${path}")
+        fin shape = shapeOf(sheet)
+        var row: DrawnSheet = .(path, corners: shape.corners, frame: sheet.frame())
+        if row.corners > 0 {
+            row.buffer = gfxCreateBuffer(device, (shape.floats.size * 4) as Long, 0)
+            fin at = gfxContents(row.buffer)
+            for i in 0..<shape.floats.size then azPokeF32(at, (i * 4) as Long, shape.floats[i])
+        }
+        self.sheets.add(take row)
+        return self.sheets.size - 1
+    }
+}
+
+func textAt(path: String): String {
+    var data = readFile(path)
+    defer { data.release() }
+    return if data.ok() then data.text(0, data.size) else ""
+}
+
+/** A pipeline of `worldmap.az` that lays its colours over the picture. */
+func mapPipeline(device: Long, library: Long, vertex: String, fragment: String): Long {
+    fin first = gfxFunction(library, vertex)
+    fin second = gfxFunction(library, fragment)
+    defer {
+        if first != 0 then gfxRelease(first)
+        if second != 0 then gfxRelease(second)
+    }
+    if first == 0 || second == 0 then return 0
+    fin descriptor = gfxRenderPipelineDescriptor()
+    defer { gfxRelease(descriptor) }
+    gfxSetVertexFunction(descriptor, first)
+    gfxSetFragmentFunction(descriptor, second)
+    fin color = gfxColor(descriptor, 0)
+    gfxSetPixelFormat(color, 80)
+    gfxSetBlendingEnabled(color, 1)
+    // By its alpha, and the picture stays as solid as it was.
+    gfxSetSourceRGBBlendFactor(color, 4)
+    gfxSetDestinationRGBBlendFactor(color, 5)
+    gfxSetSourceAlphaBlendFactor(color, 1)
+    gfxSetDestinationAlphaBlendFactor(color, 5)
+    gfxSetDepthAttachmentPixelFormat(descriptor, 252)
+    return gfxRenderPipeline(device, descriptor, 0)
+}
+
+// ── Tests ───────────────────────────────────────────────────────────────
+
+test "a map is in its corner, and as large as it is said to be" {
+    fin map: WorldMap = .(size: 0.25, margin: 10.0, reach: 100.0, turns: false)
+    fin view = smallView(map, 1600.0, 1000.0, .(true, 50.0, 60.0, 0.7))
+    assert view.halfWide == 125.0 && view.x == 1465.0 && view.y == 135.0 panic "at ${view.x}, ${view.y}"
+    assert view.scale == 1.25 && view.eastward == 50.0 && view.yaw == 0.0 panic "${view.scale} points in a metre"
+    fin other: WorldMap = .(size: 0.25, margin: 10.0, place: .BottomLeft)
+    fin low = smallView(other, 1600.0, 1000.0, .(true, 0.0, 0.0, 0.7))
+    assert low.x == 135.0 && low.y == 865.0 && low.yaw == 0.7 panic "at ${low.x}, ${low.y}"
+}
+
+test "a large map has all of it, and near it is about whom it follows" {
+    var map: WorldMap = .(largeSize: 0.8, large: true)
+    fin frame: MapFrame = .(-1000.0, -500.0, 3000.0, 500.0)
+    fin whole = largeView(map, 1600.0, 1000.0, frame, .(true, 2900.0, 400.0, 1.0))
+    assert whole.eastward == 1000.0 && whole.southward == 0.0 && whole.yaw == 0.0 panic "its middle, north up"
+    assert 4000.0 * whole.scale <= whole.halfWide * 2.0 && 1000.0 * whole.scale <= whole.halfHigh * 2.0 panic "all of it"
+    map.zoom = 2.0
+    fin near = largeView(map, 1600.0, 1000.0, frame, .(true, 2900.0, 400.0, 1.0))
+    assert near.eastward == 2900.0 && near.southward == 400.0 && near.scale == whole.scale * 2.0 panic "about him"
+}
+
+test "keys have the names that are on them" {
+    assert (keyNamed("M") ?? .A) == KeyCode.M && (keyNamed("Tab") ?? .A) == KeyCode.Tab panic "M and Tab"
+    assert (keyNamed("3") ?? .A) == KeyCode.Digit3 panic "a digit"
+    assert keyNamed("") == null && keyNamed("Moon") == null panic "no such keys"
+}
+
+test "an arrow points where it goes" {
+    // Turned a quarter to the left of north, it goes west.
+    var world: World = .()
+    fin car = world.spawn()
+    world.insert(car, Transform(translation: .(7.0, 0.0, -3.0), rotation: .(0.0, 90.0, 0.0)))
+    fin turned = worldMatrix(world, car)
+    fin at = azAlloc((markFloats * 4) as Long)
+    writeMark(at, MapMark(symbol: .Arrow, radius: 9.0), turned, 2.0)
+    assert absValue(peekFloat32(at, 0) - 7.0) < 0.001 && absValue(peekFloat32(at, 4) + 3.0) < 0.001 panic "stands elsewhere"
+    assert absValue(peekFloat32(at, 8) - 18.0) < 0.001 panic "as large as ${peekFloat32(at, 8)}"
+    fin x = peekFloat32(at, 32)
+    fin z = peekFloat32(at, 36)
+    assert x < -0.999 && absValue(z) < 0.001 panic "goes ${x}, ${z}"
+    azFree(at)
+}

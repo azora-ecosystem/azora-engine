@@ -1,0 +1,82 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0.
+ */
+
+/** The buildings of a world on its map: see `engine.scene.mapsheet`. */
+module engine.landscape.mapping
+
+import std.math
+import std.traits
+import engine.ecs
+import engine.landscape.staticcollision
+import engine.math
+import engine.math.mat
+import engine.scene
+import engine.scene.mapsheet
+import engine.scene.transforms
+
+/** A box that stands still is a building from this height on, and where it is as long and as wide, in metres. */
+inline fin leastStorey: Double = 2.5
+inline fin leastSide: Double = 4.0
+
+/** Every solid box that is as large as a house, as it stands on the land. */
+@MapSource
+func mapBuildings(world: World!, sheet: MapSheet!) {
+    let boxes = ensureStorage<Collision>(world)
+    let shapes = ensureStorage<Mesh3d>(world)
+    for i in 0..<storageLength<Collision>(boxes) {
+        fin entity = storageEntityAt<Collision>(boxes, i)
+        fin row = storageIndexOf<Mesh3d>(shapes, entity)
+        if !boxes.values[i].enabled || boxes.values[i].shape != .Box || row < 0 then continue
+        // The solid part of a house is often a box that is not seen itself, beneath the house that is.
+        fin whole = world.getParent(entity)
+        if !visibleInWorld(world, entity) && (!world.isAlive(whole) || !visibleInWorld(world, whole)) then continue
+        fin half = shapes.values[row].size * 0.5
+        fin at = worldMatrix(world, entity)
+        // One that leans is no house.
+        if absValue(at.m11) < 0.98 * hypot(hypot(at.m01, at.m11), at.m21) then continue
+        fin right: MapSpot = .(at.m00 * half, at.m20 * half)
+        fin back: MapSpot = .(at.m02 * half, at.m22 * half)
+        fin wide = hypot(right.x, right.z) * 2.0
+        fin deep = hypot(back.x, back.z) * 2.0
+        if min(wide, deep) < leastSide || absValue(at.m11) * half * 2.0 < leastStorey then continue
+        sheet.areas.add(.(.Building, [
+            .(at.m03 - right.x - back.x, at.m23 - right.z - back.z),
+            .(at.m03 + right.x - back.x, at.m23 + right.z - back.z),
+            .(at.m03 + right.x + back.x, at.m23 + right.z + back.z),
+            .(at.m03 - right.x + back.x, at.m23 - right.z + back.z)
+        ]))
+    }
+}
+
+test "a house is on the map, turned as it stands, and a kerb is not" {
+    var world: World = .()
+    fin house = world.spawn()
+    world.insert(house, Transform(translation: .(100.0, 6.0, -40.0), scale: .(20.0, 12.0, 10.0)))
+    world.insert(house, Mesh3d(size: 1.0))
+    world.insert(house, Collision(shape: .Box))
+    // Its walls, that are not seen themselves, beneath a house that is; and beneath one that is not.
+    for shown in [true, false] {
+        fin seen = world.spawn()
+        world.insert(seen, Transform(translation: .(0.0, 0.0, 200.0)))
+        world.insert(seen, Visibility(shown))
+        fin walls = world.spawn()
+        world.setParent(walls, seen)
+        world.insert(walls, Transform(translation: .(0.0, 6.0, 0.0), scale: .(20.0, 12.0, 10.0)))
+        world.insert(walls, Mesh3d(size: 1.0))
+        world.insert(walls, Collision(shape: .Box))
+        world.insert(walls, Visibility(false))
+    }
+    fin kerb = world.spawn()
+    world.insert(kerb, Transform(translation: .(0.0, 0.1, 0.0), scale: .(60.0, 0.2, 10.0)))
+    world.insert(kerb, Mesh3d(size: 1.0))
+    world.insert(kerb, Collision(shape: .Box))
+    var sheet: MapSheet = .()
+    mapBuildings(world, sheet)
+    assert sheet.areas.size == 2 panic "${sheet.areas.size} houses"
+    fin frame = MapSheet(areas: [sheet.areas[0].clone()]).frame()
+    assert absValue(frame.west - 90.0) < 0.001 && absValue(frame.east - 110.0) < 0.001 &&
+        absValue(frame.north + 45.0) < 0.001 && absValue(frame.south + 35.0) < 0.001 panic "from ${frame.west}"
+}
