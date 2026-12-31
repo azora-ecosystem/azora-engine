@@ -1,0 +1,35 @@
+/** What the scene's alpha says of the surface a pixel shows, for the passes that light it further (engine.post). */
+@Execution("GPU")
+module engine.shaders.surfaceCode
+
+import gpustdlib.color
+
+/**
+ * Alpha for a pixel of a surface: 1 and more, which a scene of eight bits a colour keeps as 1. Half floats from 1 up hold
+ * fourteen bits exactly, and in them are
+ * - [sun], how much of the pixel's light came straight from the sun, 0 to 1, in 64 steps;
+ * - [gloss], how smooth the surface is, 0 to 1, in 32;
+ * - [mirror], what it reflects of light that meets it head on, in 8 from 0.04, as stone does, to 1.
+ * Plain 1 says nothing of it: a surface without sun that mirrors nothing.
+ */
+func surfaceCode(sun: Float, gloss: Float, mirror: Float): Float {
+    fin steps = clamp(log(max(mirror, 0.04) / 0.04) / 3.2188758, 0.0, 1.0)
+    fin code = UInt(saturate(sun) * 63.0 + 0.5) * 256 + UInt(saturate(gloss) * 31.0 + 0.5) * 8 + UInt(steps * 7.0 + 0.5)
+    return asFloat(((code >> 10) + 127) << 23 | ((code & 1023) << 13))
+}
+
+/** The same, with the sun's part of [light] told by the light itself. */
+func surfaceAlpha(light: Float3, sun: Float3, gloss: Float, mirror: Float): Float =
+    surfaceCode(luminance(sun) / max(luminance(light), 1.0e-5), gloss, mirror)
+
+/** The same for a look that adds light up as a display shows it, not as it is: [light] of which [sun] is the sun's. */
+func surfaceAlphaShown(light: Float3, sun: Float3, gloss: Float, mirror: Float): Float =
+    surfaceCode(1.0 - pow(saturate(1.0 - luminance(sun) / max(luminance(light), 1.0e-5)), 2.2), gloss, mirror)
+
+/** What [surfaceCode] was given, of the alpha it made: the sun's part, how smooth, and what is mirrored. */
+func readSurface(alpha: Float): Float3 {
+    if alpha < 1.0 then return Float3(0.0, 0.0, 0.04)
+    fin bits = asUInt(alpha)
+    fin code = (((bits >> 23) - 127) << 10 | ((bits >> 13) & 1023)) & 16383
+    return Float3(Float(code / 256) / 63.0, Float((code / 8) % 32) / 31.0, 0.04 * exp(Float(code % 8) / 7.0 * 3.2188758))
+}

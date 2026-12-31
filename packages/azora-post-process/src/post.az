@@ -1,0 +1,408 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * How the finished light of a scene becomes a picture: the eye that gets used to it, the lens it comes through, and the
+ * film it falls on.
+ *
+ * All of it is in one component, [PostProcessVolume]. Put on an entity it holds for the whole view; with [everywhere] off
+ * it holds inside the box at the entity's transform, and comes in little by little on the way there. A scene without one
+ * is drawn as it always was, and pays nothing.
+ *
+ * ```azora
+ * fin look = world.spawn()
+ * storageInsert<PostProcessVolume>(ensureStorage(world), look, .())
+ * ```
+ *
+ * As it is made it is Natural Realism: what a good camera and an eye do to light, and nothing that is there to be seen
+ * for itself.
+ */
+module engine.post
+
+import std.math
+import std.reflection
+import std.traits::Clone
+import engine.core
+import engine.ecs
+import engine.math
+import engine.scene
+import engine.scene.transforms
+
+/** How much work goes into each pass. None of them changes how strong an effect is, only how clean. */
+@SceneEnum
+enum PostQuality: Int { Low(0) Medium(1) High(2) Ultra(3) }
+
+/** What brings the light of a scene, which has no end, under the white of a display. */
+@SceneEnum
+enum ToneMapper: Int {
+    /** Colours pale on their way to white, as film does it: no hue turns into another however bright it is. */
+    AgX(0)
+    /** The film look of the Academy's reference rendering: deeper blacks, more contrast, warmer highlights. */
+    Aces(1)
+    /** Light brighter than white is white. */
+    Off(2)
+}
+
+/** What a view shows in place of the picture, to see what a pass makes. */
+@SceneEnum
+enum PostDebug: Int {
+    Off(0)
+    /** The way each surface faces, as the passes know it from the depth. */
+    Normals(1)
+    /** How far each surface is, from white near by to black at 200 m. */
+    Depth(2)
+    /** How far each thing moves in a frame: red across, green up and down. */
+    Motion(3)
+    /** What ambient occlusion leaves of the light. */
+    Occlusion(4)
+    ContactShadows(5)
+    Reflections(6)
+    /** How smooth surfaces are, and in green what of their light is the sun's. */
+    Surfaces(7)
+    /** The light itself, in stops: each colour is one, green the middle grey the exposure aims at. */
+    Luminance(8)
+    /** What local exposure adds, warm where it lightens and cold where it darkens. */
+    LocalExposure(9)
+    Bloom(10)
+    /** Out of focus: red behind, blue before what is sharp. */
+    Focus(11)
+    /** Where the last frame could not be used: what came into sight, and what changed. */
+    History(12)
+}
+
+/** The look of the view, whole or inside a box. Where several hold at once the one of higher [priority] is laid on top. */
+@Component
+@Inspectable(title: "Post Process Volume", icon: "aperture", category: "Rendering", order: 14)
+pack PostProcessVolume derives Clone {
+    var enabled: Bool = true
+    var quality: PostQuality = .High
+
+    // Where it holds.
+    @Section("Volume")
+    var everywhere: Bool = true
+    /** The box it holds in, about the entity and turned with it, in metres of its own scale. */
+    var size: Vec3 = .(20.0, 10.0, 20.0)
+    /** How far outside its box it begins, in metres. */
+    @Range(min: 0.0, max: 500.0, step: 0.5)
+    var blendDistance: Double = 6.0
+    @Range(min: 0.0, max: 1.0, step: 0.01)
+    var weight: Double = 1.0
+    @Range(min: -100, max: 100, step: 1)
+    var priority: Int = 0
+
+    // The film.
+    @Section("Tone Mapping")
+    var toneMapper: ToneMapper = .AgX
+    /** Lighter or darker than the exposure says, in stops: each doubles the light. */
+    @Range(min: -8.0, max: 8.0, step: 0.05)
+    var exposureCompensation: Double = 0.0
+
+    // The eye.
+    @Section("Automatic Exposure")
+    var autoExposure: Bool = true
+    /** How much of the way to an evenly lit picture it goes. Under 1, night stays darker than day. */
+    @Range(min: 0.0, max: 1.0, step: 0.01)
+    var adaptation: Double = 0.55
+    /** The most it darkens, and lightens, in stops. */
+    @Range(min: -10.0, max: 0.0, step: 0.1)
+    var minExposure: Double = -2.5
+    @Range(min: 0.0, max: 10.0, step: 0.1)
+    var maxExposure: Double = 2.0
+    /** How fast it gets used to more light, and to less, in stops a second. An eye is slower in the dark. */
+    @Range(min: 0.05, max: 20.0, step: 0.05)
+    var speedToBright: Double = 3.0
+    @Range(min: 0.05, max: 20.0, step: 0.05)
+    var speedToDark: Double = 1.4
+    /** The darkest and the brightest part of the picture that are left out of the mean, in percent. */
+    @Range(min: 0.0, max: 90.0, step: 1.0)
+    var ignoreDarkest: Double = 30.0
+    @Range(min: 0.0, max: 50.0, step: 1.0)
+    var ignoreBrightest: Double = 5.0
+    /** How much more the middle of the view counts than its edges. */
+    @Range(min: 0.0, max: 1.0, step: 0.05)
+    var centerWeight: Double = 0.4
+
+    @Section("Local Exposure")
+    var localExposure: Bool = true
+    /**
+     * How much of the difference between bright parts of the view and its middle grey stays: 1 is all of it. Only what is
+     * more than a stop or two away is changed, so a view with little contrast stays as it is.
+     */
+    @Range(min: 0.2, max: 1.0, step: 0.01)
+    var highlightContrast: Double = 0.7
+    /** The same for its dark parts. */
+    @Range(min: 0.2, max: 1.0, step: 0.01)
+    var shadowContrast: Double = 0.75
+    /** How strong what is fine stays, whatever happens to what is large. */
+    @Range(min: 0.0, max: 2.0, step: 0.01)
+    var detail: Double = 1.0
+
+    // The glass in front of it.
+    @Section("Bloom")
+    var bloom: Bool = true
+    /** The part of the light that a lens spreads around where it should be. */
+    @Range(min: 0.0, max: 1.0, step: 0.005)
+    var bloomIntensity: Double = 0.035
+    /** How much of that goes far: 0 stays close to what is bright, 1 fills the view. */
+    @Range(min: 0.0, max: 1.0, step: 0.01)
+    var bloomSpread: Double = 0.6
+
+    @Section("Color Grading")
+    var grading: Bool = true
+    /** The light that is to look white, in kelvin: lower for the light of lamps, which makes the picture colder. */
+    @Range(min: 1500.0, max: 15000.0, step: 50.0)
+    var temperature: Double = 6500.0
+    /** From green, below 0, to magenta. */
+    @Range(min: -1.0, max: 1.0, step: 0.01)
+    var tint: Double = 0.0
+    @Range(min: 0.0, max: 2.0, step: 0.01)
+    var contrast: Double = 1.0
+    @Range(min: 0.0, max: 2.0, step: 0.01)
+    var saturation: Double = 1.0
+    /** Saturation for what has little of it alone. */
+    @Range(min: -1.0, max: 1.0, step: 0.01)
+    var vibrance: Double = 0.0
+    /** Times the light of dark parts, of middling ones and of bright ones; alpha lightens or darkens them, 1 as it is. */
+    var shadows: Rgba = .(1.0, 1.0, 1.0, 1.0)
+    var midtones: Rgba = .(1.0, 1.0, 1.0, 1.0)
+    var highlights: Rgba = .(1.0, 1.0, 1.0, 1.0)
+    /** A `.cube` file below the project, laid over the finished colours. */
+    var lookupTable: String = ""
+    @Range(min: 0.0, max: 1.0, step: 0.01)
+    var lookupStrength: Double = 1.0
+
+    // Light the scene does not have of itself.
+    @Section("Ambient Occlusion")
+    var ambientOcclusion: Bool = true
+    @Range(min: 0.0, max: 1.0, step: 0.01)
+    var occlusionIntensity: Double = 0.85
+    /** How far away something may stand and still keep light off, in metres. */
+    @Range(min: 0.05, max: 10.0, step: 0.05)
+    var occlusionRadius: Double = 0.9
+
+    @Section("Contact Shadows")
+    var contactShadows: Bool = true
+    @Range(min: 0.0, max: 1.0, step: 0.01)
+    var contactIntensity: Double = 0.8
+    /** How far towards the sun something is looked for, in metres. */
+    @Range(min: 0.02, max: 3.0, step: 0.01)
+    var contactLength: Double = 0.35
+
+    @Section("Screen Space Reflections")
+    var reflections: Bool = true
+    @Range(min: 0.0, max: 1.0, step: 0.01)
+    var reflectionIntensity: Double = 1.0
+    /** Surfaces rougher than this mirror nothing: 0 is a mirror, 1 chalk. */
+    @Range(min: 0.0, max: 1.0, step: 0.01)
+    var roughestReflection: Double = 0.5
+    /** How far a reflection is followed, in metres. */
+    @Range(min: 1.0, max: 500.0, step: 1.0)
+    var reflectionDistance: Double = 80.0
+
+    // Movement and focus.
+    @Section("Motion Blur")
+    var motionBlur: Bool = true
+    /** How long the shutter is open, in thousandths of a second. A camera at 1/250 s has 4. */
+    @Range(min: 0.0, max: 50.0, step: 0.5)
+    var shutter: Double = 4.0
+    /** The longest a streak gets, in percent of the picture's height. */
+    @Range(min: 0.0, max: 10.0, step: 0.1)
+    var longestBlur: Double = 2.0
+
+    @Section("Depth of Field")
+    var depthOfField: Bool = false
+    /** Focus on what is in the middle of the view, in place of [focusDistance]. */
+    var autoFocus: Bool = false
+    @Range(min: 0.1, max: 1000.0, step: 0.1)
+    var focusDistance: Double = 12.0
+    /** The opening of the lens: a low number blurs more. */
+    @Range(min: 0.7, max: 32.0, step: 0.1)
+    var aperture: Double = 4.0
+    /** The height of the film, in millimetres: 24 for a full-frame camera. The view's angle says how long the lens is. */
+    @Range(min: 4.0, max: 70.0, step: 0.5)
+    var filmHeight: Double = 24.0
+    /** The largest blur, in percent of the picture's height. */
+    @Range(min: 0.0, max: 5.0, step: 0.05)
+    var largestBlur: Double = 1.6
+
+    @Section("Temporal Anti-Aliasing")
+    var antiAliasing: Bool = true
+    /** How much of each pixel is of the frames before: more is calmer, less is quicker. */
+    @Range(min: 0.5, max: 0.98, step: 0.01)
+    var stability: Double = 0.9
+
+    @Section("Sharpening")
+    var sharpening: Bool = true
+    @Range(min: 0.0, max: 1.0, step: 0.01)
+    var sharpness: Double = 0.35
+
+    @Section("Lens and Film")
+    var vignette: Bool = true
+    /** How much darker the corners are. */
+    @Range(min: 0.0, max: 1.0, step: 0.01)
+    var vignetteIntensity: Double = 0.12
+    var filmGrain: Bool = true
+    @Range(min: 0.0, max: 1.0, step: 0.01)
+    var grainIntensity: Double = 0.06
+    var chromaticAberration: Bool = false
+    /** How far red and blue part at the corners, in thousandths of the picture's height. */
+    @Range(min: 0.0, max: 10.0, step: 0.05)
+    var aberration: Double = 0.6
+    var lensDistortion: Bool = false
+    /** Below 0 straight lines bend outwards, as a wide lens does it; above, inwards. */
+    @Range(min: -0.5, max: 0.5, step: 0.005)
+    var distortion: Double = -0.02
+
+    @Section("Debug")
+    var debugView: PostDebug = .Off
+    /** Lists how long the GPU takes for each pass, over the view. */
+    var showTimings: Bool = false
+}
+
+/** What a view is drawn with: every volume that holds there, laid one over another. */
+pack PostSettings derives Clone {
+    /** Whether any holds. */
+    var active: Bool = false
+    /** The settings as they come out. An effect that is off has no strength, so that one that is on comes in evenly. */
+    var look: PostProcessVolume = .()
+    /** While one film turns into another, the one it was, and how much of the new one there is. */
+    var formerMapper: ToneMapper = .Off
+    var mapped: Double = 1.0
+}
+
+/** [volume] with nothing of what it has off. */
+func settled(volume: PostProcessVolume&): PostProcessVolume {
+    var look = volume.clone()
+    if !look.autoExposure then look.adaptation = 0.0
+    if !look.localExposure {
+        look.highlightContrast = 1.0
+        look.shadowContrast = 1.0
+        look.detail = 1.0
+    }
+    if !look.bloom then look.bloomIntensity = 0.0
+    if !look.grading {
+        fin plain: PostProcessVolume = .()
+        look.temperature = plain.temperature
+        look.tint = 0.0
+        look.contrast = 1.0
+        look.saturation = 1.0
+        look.vibrance = 0.0
+        look.shadows = plain.shadows
+        look.midtones = plain.midtones
+        look.highlights = plain.highlights
+        look.lookupStrength = 0.0
+    }
+    if look.lookupTable == "" then look.lookupStrength = 0.0
+    if !look.ambientOcclusion then look.occlusionIntensity = 0.0
+    if !look.contactShadows then look.contactIntensity = 0.0
+    if !look.reflections then look.reflectionIntensity = 0.0
+    if !look.motionBlur then look.shutter = 0.0
+    if !look.depthOfField then look.largestBlur = 0.0
+    if !look.sharpening then look.sharpness = 0.0
+    if !look.vignette then look.vignetteIntensity = 0.0
+    if !look.filmGrain then look.grainIntensity = 0.0
+    if !look.chromaticAberration then look.aberration = 0.0
+    if !look.lensDistortion then look.distortion = 0.0
+    return look
+}
+
+/** The look a volume is laid over where no other holds: a scene as it is drawn without any. */
+func plainLook(): PostProcessVolume = settled(.(toneMapper: .Off, autoExposure: false, localExposure: false, bloom: false
+    grading: false, ambientOcclusion: false, contactShadows: false, reflections: false, motionBlur: false
+    depthOfField: false, sharpening: false, vignette: false, filmGrain: false))
+
+/** Lays [over], settled, on what [settings] hold, [amount] of it: 0 for nothing, 1 for all. */
+func PostSettings!.lay(over: PostProcessVolume&, amount: Double) {
+    if amount <= 0.0 then return
+    if !self.active then self.look = plainLook()
+    self.active = true
+    if over.toneMapper != self.look.toneMapper {
+        self.formerMapper = self.look.toneMapper
+        self.mapped = amount
+    } else if self.mapped < 1.0 then self.mapped += (1.0 - self.mapped) * amount
+    // A table is taken from whichever has one; between two, from the one there is more of.
+    fin table = if self.look.lookupStrength <= 0.0 || (amount >= 0.5 && over.lookupStrength > 0.0) then over.lookupTable
+        else self.look.lookupTable
+    // What is sharp and how far a pass reaches is of the one that has the effect at all.
+    fin focused = self.look.depthOfField
+    inline for f in reflect<PostProcessVolume>.fields {
+        inline if f.typeName == "Double" {
+            self.look.${f.name} += (over.${f.name} - self.look.${f.name}) * amount
+        }
+        inline if f.typeName == "Rgba" {
+            self.look.${f.name}.r += (over.${f.name}.r - self.look.${f.name}.r) * amount
+            self.look.${f.name}.g += (over.${f.name}.g - self.look.${f.name}.g) * amount
+            self.look.${f.name}.b += (over.${f.name}.b - self.look.${f.name}.b) * amount
+            self.look.${f.name}.a += (over.${f.name}.a - self.look.${f.name}.a) * amount
+        }
+        // On where either is: the strengths say how much.
+        inline if f.typeName == "Bool" {
+            self.look.${f.name} = self.look.${f.name} || over.${f.name}
+        }
+    }
+    if !focused {
+        self.look.focusDistance = over.focusDistance
+        self.look.aperture = over.aperture
+        self.look.filmHeight = over.filmHeight
+    }
+    self.look.autoFocus = if amount >= 0.5 || !focused then over.autoFocus else self.look.autoFocus
+    self.look.toneMapper = over.toneMapper
+    self.look.lookupTable = table
+    if amount >= 0.5 || !self.look.enabled then self.look.quality = over.quality
+    if over.debugView != .Off then self.look.debugView = over.debugView
+}
+
+/** How much of [volume], on [entity], holds at [eye]: 1 inside its box, 0 beyond its [PostProcessVolume.blendDistance]. */
+func holdsAt(world: World!, entity: Entity, volume: PostProcessVolume&, eye: Vec3&): Double {
+    fin most = max(0.0, min(volume.weight, 1.0))
+    if volume.everywhere then return most
+    fin place = worldMatrix(world, entity)
+    fin local = mat4Inverse(place).transformPoint(eye)
+    // Metres along each of the box's own axes, whatever its scale.
+    fin wide = sqrt(place.m00 * place.m00 + place.m10 * place.m10 + place.m20 * place.m20)
+    fin high = sqrt(place.m01 * place.m01 + place.m11 * place.m11 + place.m21 * place.m21)
+    fin deep = sqrt(place.m02 * place.m02 + place.m12 * place.m12 + place.m22 * place.m22)
+    fin x = max(0.0, abs(local.x) - volume.size.x * 0.5) * wide
+    fin y = max(0.0, abs(local.y) - volume.size.y * 0.5) * high
+    fin z = max(0.0, abs(local.z) - volume.size.z * 0.5) * deep
+    fin away = sqrt(x * x + y * y + z * z)
+    if away <= 0.0 then return most
+    if away >= volume.blendDistance then return 0.0
+    fin near = 1.0 - away / volume.blendDistance
+    return most * near * near * (3.0 - 2.0 * near)
+}
+
+/** What the view from [eye] is drawn with, of all the volumes of [world]. */
+func postSettingsAt(world: World!, eye: Vec3&): PostSettings {
+    var settings: PostSettings = .()
+    let all = ensureStorage<PostProcessVolume>(world)
+    fin count = storageLength<PostProcessVolume>(all)
+    if count == 0 then return settings
+    // In the order of their priority; of two alike the one that was there first.
+    var laid: Array<Bool> = []
+    for i in 0..<count then laid.add(false)
+    for step in 0..<count {
+        var next = -1
+        for i in 0..<count then if !laid[i] && (next < 0 || all.values[i].priority < all.values[next].priority) then next = i
+        if next < 0 then break
+        laid[next] = true
+        fin entity = storageEntityAt<PostProcessVolume>(all, next)
+        if !all.values[next].enabled || !world.isAlive(entity) then continue
+        fin volume = all.values[next].clone()
+        settings.lay(settled(volume), holdsAt(world, entity, volume, eye))
+    }
+    return settings
+}

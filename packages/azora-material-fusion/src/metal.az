@@ -6,6 +6,7 @@ import std.serializer
 import engine.core
 import engine.io
 import engine.objc.device
+import engine.objc.scenepipeline
 import engine.objc.shader
 import engine.material.fusion
 
@@ -16,6 +17,11 @@ pack FusionPipeline derives Clone {
     var textures: Array<Long> = []
     /** The same for meshes drawn many at once; 0 where the material places its vertices itself. */
     var instanced: Long = 0
+    /** Where it was compiled to, and the two for a scene in `brightColors`, made when one is first drawn with it. */
+    var compiled: String = ""
+    var bright: Long = 0
+    var brightInstanced: Long = 0
+    var brightTried: Bool = false
 }
 
 pack FusionPipelineEntry derives Clone {
@@ -42,7 +48,7 @@ func fusionReadText(path: String, limit: Int = 262144): String {
 }
 
 func buildFusionPipeline(device: Long, compiled: String, alphaBlend: Bool = false,
-    instanced: Bool = false): FusionPipeline {
+    instanced: Bool = false, format: Long = shownColors): FusionPipeline {
     if device == 0 then return .(diagnostic: "A graphics device is required")
     fin library = loadShaderLibrary(device, compiled)
     if library == 0 then return .(diagnostic: "Could not load ${compiled}")
@@ -62,7 +68,7 @@ func buildFusionPipeline(device: Long, compiled: String, alphaBlend: Bool = fals
     gfxSetVertexFunction(descriptor, vertex)
     gfxSetFragmentFunction(descriptor, fragment)
     fin attachment = gfxColor(descriptor, 0)
-    gfxSetPixelFormat(attachment, 80)
+    gfxSetPixelFormat(attachment, format)
     if alphaBlend {
         // Source-over, straight alpha. Opaque shaders retain their previous pipeline.
         gfxSetBlendingEnabled(attachment, 1)
@@ -77,7 +83,8 @@ func buildFusionPipeline(device: Long, compiled: String, alphaBlend: Bool = fals
     defer { azFree(diagnostic) }
     azPoke64(diagnostic, 0, 0)
     fin pipeline = gfxRenderPipeline(device, descriptor, diagnostic)
-    return if pipeline == 0 then .(diagnostic: metalError(diagnostic, "Render pipeline creation failed")) else .(handle: pipeline)
+    return if pipeline == 0 then .(diagnostic: metalError(diagnostic, "Render pipeline creation failed"))
+        else .(handle: pipeline, compiled: compiled)
 }
 
 func loadMaterialBindings(compiled: String, root: String, device: Long, queue: Long, built: FusionPipeline!,
@@ -128,6 +135,8 @@ func releaseFusionPipeline(pipeline: FusionPipeline&) {
     for texture in pipeline.textures then gfxRelease(texture)
     if pipeline.handle != 0 then gfxRelease(pipeline.handle)
     if pipeline.instanced != 0 then gfxRelease(pipeline.instanced)
+    if pipeline.bright != 0 then gfxRelease(pipeline.bright)
+    if pipeline.brightInstanced != 0 then gfxRelease(pipeline.brightInstanced)
 }
 
 impl FusionLibrary {
@@ -176,10 +185,41 @@ impl FusionLibrary {
         return if fusionAssetPath(path) then self.reload(device, path, alphaBlend).handle else 0
     }
 
+    /**
+     * What draws the material of [pipeline]: itself, or its like for a scene in `brightColors`; 0 where that failed. A
+     * pipeline that is no material's is its owner's, who picked it for the scene.
+     */
+    func !.drawn(device: Long, pipeline: Long, bright: Bool): Long {
+        if !bright then return pipeline
+        fin index = self.brightIndex(device, pipeline)
+        return if index < 0 then pipeline else self.items[index].pipeline.bright
+    }
+
     /** The pipeline that draws many meshes at once with the material of [pipeline]; 0 where there is none. */
-    func &.instancesOf(pipeline: Long): Long {
+    func !.instancesOf(device: Long, pipeline: Long, bright: Bool = false): Long {
+        if bright {
+            fin index = self.brightIndex(device, pipeline)
+            return if index < 0 then 0 else self.items[index].pipeline.brightInstanced
+        }
         for item in self.items then if item.pipeline.handle == pipeline then return item.pipeline.instanced
         return 0
+    }
+
+    /** Where the material of [pipeline] is, its bright pipelines made; -1 for none. */
+    func !.brightIndex(device: Long, pipeline: Long): Int {
+        for i in 0..<self.items.size {
+            if self.items[i].pipeline.handle != pipeline then continue
+            if !self.items[i].pipeline.brightTried {
+                fin compiled = self.items[i].pipeline.compiled
+                fin alphaBlend = self.items[i].alphaBlend
+                self.items[i].pipeline.brightTried = true
+                self.items[i].pipeline.bright = buildFusionPipeline(device, compiled, alphaBlend, format: brightColors).handle
+                if self.items[i].pipeline.instanced != 0 then self.items[i].pipeline.brightInstanced =
+                    buildFusionPipeline(device, compiled, instanced: true, format: brightColors).handle
+            }
+            return i
+        }
+        return -1
     }
 
     func !.reloadAll(device: Long) {

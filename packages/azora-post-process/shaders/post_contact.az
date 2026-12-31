@@ -1,0 +1,45 @@
+/** Contact shadows: what stands between a surface and the sun within a hand's breadth, where a shadow map is too coarse. */
+@Execution("GPU")
+module engine.post.shaders.contact
+
+import engine.shaders.surfaceCode
+import engine.post.shaders.common
+
+/** [p]: steps, length in metres. Writes what is left of the sun. */
+@Compute(8, 8, 1)
+func postContact(id: @GlobalInvocationId UInt3, v: @Uniform(0) PostView, p: @Constant(1) Float4, scene: @Texture(0) Texture2D,
+    far: @Texture(1) Texture2D, facing: @Texture(2) Texture2D, into: @Texture(3, Rg8Unorm) WriteTexture2D) {
+    if any(Float2(id.xy) >= v.size.xy) then return
+    into.write(Float4(1.0, 0.0, 0.0, 0.0), id.xy)
+    fin z = far.read(id.xy, 0).r
+    if z >= postSky then return
+    // Only where the sun falls at all is there something to take away.
+    if readSurface(scene.read(id.xy + UInt2(v.origin.xy)).a).x < 0.02 then return
+    fin n = readFacing(facing.read(id.xy).xy)
+    fin toSun = v.sun.xyz
+    fin facingSun = dot(n, toSun)
+    if facingSun <= 0.0 then return
+    // A pixel far away covers more than the length is: then the ray is as long as a few of them.
+    fin pixel = 2.0 * v.lens.y * z * v.size.w
+    fin long = max(p[0].y, pixel * 5.0) * smoothstep(120.0, 60.0, z)
+    if long < 1.0e-3 then return
+    fin steps = Int(p[0].x)
+    fin start = viewPlace(v, Float2(id.xy) + 0.5, z) + n * (pixel * 0.75 + z * 0.0008)
+    fin noise = steadyNoise(Float2(id.xy), v.jitter.z)
+    fin thick = max(long * 0.45, pixel * 2.0)
+    for i in 0..<steps {
+        fin part = (Float(i) + noise) / Float(steps)
+        fin there = start + toSun * (long * part)
+        if there.z <= v.lens.z then return
+        fin at = viewPixel(v, there)
+        if any(at < 0.0) || any(at >= v.size.xy) then return
+        fin behind = there.z - far.read(UInt2(at), 0).r
+        if behind > pixel * 0.35 + there.z * 0.0006 && behind < thick {
+            // The farther off it stands the softer, as the sun is not a point; and it ends without an edge.
+            fin edge = saturate(min(min(at.x, at.y), min(v.size.x - at.x, v.size.y - at.y)) / 16.0)
+            fin shade = (1.0 - part * part) * edge * smoothstep(0.0, 0.12, facingSun)
+            into.write(Float4(1.0 - shade, 0.0, 0.0, 0.0), id.xy)
+            return
+        }
+    }
+}

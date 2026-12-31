@@ -18,6 +18,7 @@ import engine.gpu
 import engine.io
 import engine.math
 import engine.math.mat
+import engine.objc.scenepipeline
 import engine.objc.device
 import engine.objc.shader
 
@@ -29,7 +30,7 @@ inline fin meadowUniformBytes: Long = 64
 /** A landscape's painted grass on the GPU, and what its picture was made from. */
 @Component
 pack MeadowGpu {
-    var pipeline: Long = 0
+    var pipeline: ScenePipeline = .()
     /** Where its grass is; 0 where it is the same all over. */
     var picture: Long = 0
     var strokes: String = ""
@@ -40,12 +41,12 @@ pack MeadowGpu {
 
 impl MeadowGpu {
     dtor .() {
-        if self.pipeline != 0 then gfxRelease(self.pipeline)
+        self.pipeline.release()
         if self.picture != 0 then gfxRelease(self.picture)
     }
 }
 
-func meadowPipeline(device: Long): Long {
+func meadowPipeline(device: Long, format: Long): Long {
     fin library = shaderLibrary(device, "meadow")
     if library == 0 then return 0
     defer { gfxRelease(library) }
@@ -61,7 +62,7 @@ func meadowPipeline(device: Long): Long {
     gfxSetVertexFunction(descriptor, vertex)
     gfxSetFragmentFunction(descriptor, fragment)
     fin color = gfxColor(descriptor, 0)
-    gfxSetPixelFormat(color, 80)
+    gfxSetPixelFormat(color, format)
     gfxSetBlendingEnabled(color, 1)
     // Over the land by its alpha; the scene's own alpha stays, it tells where the scene is.
     gfxSetSourceRGBBlendFactor(color, 4)
@@ -93,9 +94,10 @@ func startMeadow(gpu: AzGpu!, world: World!, landscape: Entity, plan: Mat4&): Me
 
     let stores = ensureStorage<MeadowGpu>(world)
     if !storageHas<MeadowGpu>(stores, landscape)
-        then storageInsert<MeadowGpu>(stores, landscape, .(pipeline: meadowPipeline(gpu.device)))
+        then storageInsert<MeadowGpu>(stores, landscape, .())
     let meadow: MeadowGpu! = stores.values[storageIndexOf<MeadowGpu>(stores, landscape)]
-    if meadow.pipeline == 0 then return .()
+    fin pipeline = meadow.pipeline.of(gpu.device, gpu.inBright) { device: Long, format: Long -> meadowPipeline(device, format) }
+    if pipeline == 0 then return .()
     fin density = paint.grassDensity * kind.density
     if meadow.strokes != paint.strokes || meadow.density != density || meadow.width != width || meadow.length != length {
         meadow.strokes = paint.strokes
@@ -122,7 +124,7 @@ func startMeadow(gpu: AzGpu!, world: World!, landscape: Entity, plan: Mat4&): Me
     if gpu.environment == 0 then pokeRow(data, 48, 0.0, 0.0, 0.0, 0.0) else azCopy(data + 48, gpu.environment + 48, 16)
     gfxSetFragmentBytes(gpu.enc, data, meadowUniformBytes, 7)
     gfxSetFragmentTexture(gpu.enc, if meadow.picture == 0 then gpu.whiteTexture else meadow.picture, 0)
-    return .(meadow.pipeline, begins)
+    return .(pipeline, begins)
 }
 
 func pokeRow(data: Long, at: Long, x: Double, y: Double, z: Double, w: Double) {

@@ -27,6 +27,7 @@ import engine.landscape.land::{nearestFirst}
 import engine.math
 import engine.math.mat
 import engine.objc.device
+import engine.objc.scenepipeline
 import engine.objc.shader
 import engine.platform
 import engine.render.clip
@@ -61,10 +62,8 @@ impl DrawnMarks {
 /** What drawing a world's decals takes: the programs, the pictures, and the cells of the view at hand. */
 @Resource
 pack DecalsDrawn {
-    var projected: Long = 0
-    var laid: Long = 0
-    /** Whether the programs were looked for: where there are none, no decal is drawn. */
-    var tried: Bool = false
+    var projected: ScenePipeline = .()
+    var laid: ScenePipeline = .()
     var materials: DecalMaterials = .()
     var cells: ViewCells = .()
     var memory: FrameMemory = .()
@@ -75,8 +74,8 @@ pack DecalsDrawn {
 
 impl DecalsDrawn {
     dtor .() {
-        if self.projected != 0 then gfxRelease(self.projected)
-        if self.laid != 0 then gfxRelease(self.laid)
+        self.projected.release()
+        self.laid.release()
         self.memory.release()
     }
 }
@@ -85,11 +84,14 @@ impl DecalsDrawn {
 inline fin decalFloats: Int = 28
 inline fin decalEntries: Int = 65536
 
-/** A pipeline of `decals.az` that lays its colour over the scene's; [depth] where it is depth tested. */
-func decalPipeline(device: Long, library: Long, vertex: String, fragment: String, depth: Bool): Long {
+/** A pipeline of `decals.az` that lays its colour over the scene's, in [format]; [depth] where it is depth tested. */
+func decalPipeline(device: Long, vertex: String, fragment: String, depth: Bool, format: Long): Long {
+    fin library = if gfxLayers then shaderLibrary(device, "decals") else 0
+    if library == 0 then return 0
     fin first = gfxFunction(library, vertex)
     fin second = gfxFunction(library, fragment)
     defer {
+        gfxRelease(library)
         if first != 0 then gfxRelease(first)
         if second != 0 then gfxRelease(second)
     }
@@ -99,7 +101,7 @@ func decalPipeline(device: Long, library: Long, vertex: String, fragment: String
     gfxSetVertexFunction(descriptor, first)
     gfxSetFragmentFunction(descriptor, second)
     fin color = gfxColor(descriptor, 0)
-    gfxSetPixelFormat(color, 80)
+    gfxSetPixelFormat(color, format)
     gfxSetBlendingEnabled(color, 1)
     // Over what is there by its alpha; the scene's own alpha stays, it tells where the scene is.
     gfxSetSourceRGBBlendFactor(color, 4)
@@ -110,19 +112,14 @@ func decalPipeline(device: Long, library: Long, vertex: String, fragment: String
     return gfxRenderPipeline(device, descriptor, 0)
 }
 
-/** Whether [state] can draw; looks for the programs the first time. Never on a driver whose textures have no layers. */
-func readyToDraw(gpu: AzGpu&, state: DecalsDrawn!): Bool {
-    if !state.tried {
-        state.tried = true
-        fin library = if gfxLayers then shaderLibrary(gpu.device, "decals") else 0
-        if library != 0 {
-            state.projected = decalPipeline(gpu.device, library, "decalsVertex", "decalsFragment", false)
-            state.laid = decalPipeline(gpu.device, library, "laidVertex", "laidFragment", true)
-            gfxRelease(library)
-        }
-    }
-    return state.projected != 0 && state.laid != 0
-}
+/** What draws projected decals into the scene at hand, and laid ones; 0 on a driver whose textures have no layers. */
+func projectedPipe(gpu: AzGpu&, state: DecalsDrawn!): Long = state.projected.of(gpu.device, gpu.bright) { device: Long, format: Long -> projectedPipeline(device, format) }
+func laidPipe(gpu: AzGpu&, state: DecalsDrawn!): Long = state.laid.of(gpu.device, gpu.bright) { device: Long, format: Long -> laidPipeline(device, format) }
+func projectedPipeline(device: Long, format: Long): Long = decalPipeline(device, "decalsVertex", "decalsFragment", false, format)
+func laidPipeline(device: Long, format: Long): Long = decalPipeline(device, "laidVertex", "laidFragment", true, format)
+
+/** Whether [state] can draw; looks for the programs the first time. */
+func readyToDraw(gpu: AzGpu&, state: DecalsDrawn!): Bool = projectedPipe(gpu, state) != 0 && laidPipe(gpu, state) != 0
 
 /**
  * The projected decals that the view shows from [eye], those that ride on something [moving] or the others:
@@ -239,7 +236,7 @@ func drawProjected(app: App!, world: World!, state: DecalsDrawn!, settings: Deca
     app.gpu.enc = gfxRenderEncoder(app.gpu.cmd, pass)
     fin rect = app.gpu.scenePass.&
     app.setScissor(rect.rectX, rect.rectY, rect.rectWidth, rect.rectHeight)
-    gfxSetRenderPipelineState(app.gpu.enc, state.projected)
+    gfxSetRenderPipelineState(app.gpu.enc, projectedPipe(app.gpu, state))
     app.writeSceneUniforms(app.gpu.scratch, mat4Identity(), 1.0, 1.0, 1.0)
     gfxSetFragmentBytes(app.gpu.enc, app.gpu.scratch, sceneUniformBytes, 1)
     app.bindSceneLighting()
@@ -392,7 +389,7 @@ func drawLaid(app: App!, state: DecalsDrawn!, settings: DecalSettings&, marks: D
     }
     if !ready then return
     azPokeF32(table, 0, state.materials.texels as Double)
-    gfxSetRenderPipelineState(app.gpu.enc, state.laid)
+    gfxSetRenderPipelineState(app.gpu.enc, laidPipe(app.gpu, state))
     // At least as near as what is there, and leaving its depth as it is.
     gfxSetDepthStencilState(app.gpu.enc, app.gpu.velocityDepth)
     app.writeSceneUniforms(app.gpu.scratch, mat4Identity(), 1.0, 1.0, 1.0)

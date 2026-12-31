@@ -5,7 +5,7 @@ import engine.objc.device
 import engine.objc.shader
 import engine.io
 
-func compileWater(device: Long): Long {
+func compileWater(device: Long, format: Long): Long {
     fin failure = azAlloc(8)
     defer { azFree(failure) }
     azPoke64(failure, 0, 0)
@@ -24,7 +24,7 @@ func compileWater(device: Long): Long {
     gfxSetVertexFunction(descriptor, vertex)
     gfxSetFragmentFunction(descriptor, fragment)
     fin color = gfxColor(descriptor, 0)
-    gfxSetPixelFormat(color, 80)
+    gfxSetPixelFormat(color, format)
     gfxSetDepthAttachmentPixelFormat(descriptor, 252)
     fin pipeline = gfxRenderPipeline(device, descriptor, failure)
     if pipeline == 0 {

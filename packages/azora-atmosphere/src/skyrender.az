@@ -8,6 +8,7 @@ import engine.atmosphere.view
 import engine.io
 import engine.math
 import engine.objc.device
+import engine.objc.scenepipeline
 import engine.objc.shader
 import engine.atmosphere.components
 import engine.atmosphere.celestial
@@ -18,7 +19,6 @@ inline fin aetherUniformBytes: Long = 464
 
 /** Pixel formats and usages the passes use. */
 inline fin halfFloatRgba: Long = 115
-inline fin displayBgra: Long = 80
 inline fin depthFloat: Long = 252
 
 /**
@@ -34,6 +34,9 @@ pack AetherRenderer {
     var skyViewPipeline: Long = 0
     var skyPipeline: Long = 0
     var applyPipeline: Long = 0
+    /** The same two for a scene in `brightColors`. */
+    var brightSkyPipeline: Long = 0
+    var brightApplyPipeline: Long = 0
     var aerialPipeline: Long = 0
     var transmittance: Long = 0
     var multiple: Long = 0
@@ -71,6 +74,8 @@ impl AetherRenderer {
         if self.skyViewPipeline != 0 then gfxRelease(self.skyViewPipeline)
         if self.skyPipeline != 0 then gfxRelease(self.skyPipeline)
         if self.applyPipeline != 0 then gfxRelease(self.applyPipeline)
+        if self.brightSkyPipeline != 0 then gfxRelease(self.brightSkyPipeline)
+        if self.brightApplyPipeline != 0 then gfxRelease(self.brightApplyPipeline)
         if self.aerialPipeline != 0 then gfxRelease(self.aerialPipeline)
         if self.transmittance != 0 then gfxRelease(self.transmittance)
         if self.multiple != 0 then gfxRelease(self.multiple)
@@ -168,8 +173,12 @@ func makeAetherRenderer(device: Long): AetherRenderer {
     renderer.transmittancePipeline = aetherPipeline(device, library, "aetherTransmittance", halfFloatRgba, false)
     renderer.multiplePipeline = aetherPipeline(device, library, "aetherMultiple", halfFloatRgba, false)
     renderer.skyViewPipeline = aetherPipeline(device, library, "aetherSkyView", halfFloatRgba, false)
-    renderer.skyPipeline = aetherPipeline(device, library, "aetherSky", displayBgra, true)
-    renderer.applyPipeline = aetherPipeline(device, library, "aetherApply", displayBgra, false)
+    renderer.skyPipeline = aetherPipeline(device, library, "aetherSky", shownColors, true)
+    renderer.applyPipeline = aetherPipeline(device, library, "aetherApply", shownColors, false)
+    if gfxPostProcess {
+        renderer.brightSkyPipeline = aetherPipeline(device, library, "aetherSky", brightColors, true)
+        renderer.brightApplyPipeline = aetherPipeline(device, library, "aetherApply", brightColors, false)
+    }
     renderer.aerialPipeline = aetherKernel(device, library, "aetherAerial")
     renderer.shapeKernel = aetherKernel(device, library, "cloudShapeNoise")
     renderer.detailKernel = aetherKernel(device, library, "cloudDetailNoise")
@@ -208,7 +217,7 @@ func writeAetherView(block: Long, view: SceneView&, sky: AetherSky&) {
     fin radius = groundRadius + atmosphereClamp(sky.altitude + view.eyeY, 2.0, 90000.0) / 1000.0
     pokeVector(block, 32, view.eyeX, view.eyeY, view.eyeZ, radius)
     pokeVector(block, 64, view.tangent * view.aspect, view.tangent, skyExposure * sky.exposure, sky.stars)
-    pokeVector(block, 80, view.forwardX, view.forwardY, view.forwardZ, 0.0)
+    pokeVector(block, 80, view.forwardX, view.forwardY, view.forwardZ, if view.bright then 1.0 else 0.0)
     pokeVector(block, 96, view.rightX, view.rightY, view.rightZ, 0.0)
     pokeVector(block, 112, view.upX, view.upY, view.upZ, 0.0)
     pokeVector(block, 160, view.time, aerialReach, view.width as Double, view.height as Double)
@@ -371,7 +380,8 @@ func drawAtmosphereSky(encoder: Long, depthOff: Long, renderer: AetherRenderer&,
                        scaleX: Double = 1.0, scaleY: Double = 1.0, centerX: Double = 0.0, centerY: Double = 0.0) {
     if encoder == 0 then return
     pokeVector(renderer.sizes, 0, scaleX, scaleY, centerX, centerY)
-    gfxSetRenderPipelineState(encoder, renderer.skyPipeline)
+    fin bright = peekFloat32(renderer.uniforms, 92) > 0.5
+    gfxSetRenderPipelineState(encoder, if bright then renderer.brightSkyPipeline else renderer.skyPipeline)
     gfxSetVertexBytes(encoder, renderer.sizes, 16, 0)
     gfxSetDepthStencilState(encoder, depthOff)
     gfxSetFragmentBytes(encoder, renderer.uniforms, aetherUniformBytes, 0)
@@ -400,7 +410,7 @@ func drawAtmosphereAir(view: SceneView&, renderer: AetherRenderer!) {
     gfxSetLoadAction(color, 1)
     gfxSetStoreAction(color, 1)
     fin encoder = gfxRenderEncoder(view.commands, pass)
-    gfxSetRenderPipelineState(encoder, renderer.applyPipeline)
+    gfxSetRenderPipelineState(encoder, if view.bright then renderer.brightApplyPipeline else renderer.applyPipeline)
     gfxSetFragmentBytes(encoder, renderer.uniforms, aetherUniformBytes, 0)
     gfxSetFragmentTexture(encoder, view.depth, 0)
     gfxSetFragmentTexture(encoder, renderer.aerial, 1)

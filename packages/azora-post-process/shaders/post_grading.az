@@ -1,0 +1,92 @@
+/**
+ * The film: every colour light can have, turned into the one a display shows for it, once, whenever the settings change.
+ * The picture then only looks them up.
+ */
+@Execution("GPU")
+module engine.post.shaders.grading
+
+import gpustdlib.color
+import engine.post.shaders.common
+import engine.post.shaders.ranges
+
+/**
+ * AgX: the light seen through three filters that overlap, so that a bright colour reaches all of them and pales.
+ *
+ * Its own curve is made for a film to be graded, flat and dull. This one is a little steeper about middle grey and has back
+ * the colour the filters took, so that what is neither dark nor bright looks as it is lit.
+ */
+func agx(light: Float3): Float3 {
+    fin inset = Float3x3(Float3(0.842479062253094, 0.0423282422610123, 0.0423756549057051),
+        Float3(0.0784335999999992, 0.878468636469772, 0.0784336), Float3(0.0792237451477643, 0.0791661274605434, 0.879142973793104))
+    fin outset = Float3x3(Float3(1.19687900512017, -0.0528968517574562, -0.0529716355144438),
+        Float3(-0.0980208811401368, 1.15190312990417, -0.0980434501171241),
+        Float3(-0.0990297440797205, -0.0989611768448433, 1.15107367264116))
+    fin stops = (log2(max(inset * light, 1.0e-10)) + 2.474) * 1.2 - 2.374
+    fin x = saturate((stops + 12.47393) / 16.5)
+    fin x2 = x * x
+    fin x4 = x2 * x2
+    // The sigmoid of the reference, as Benjamin Wrensch fitted it.
+    fin curved = 15.5 * x4 * x2 - 40.14 * x4 * x + 31.96 * x4 - 6.868 * x2 * x + 0.4298 * x2 + 0.1191 * x - 0.00232
+    fin film = outset * curved
+    return saturate(mix(Float3(luminance(film)), film, 1.05))
+}
+
+/** The Academy's reference and output transforms for a display, as Stephen Hill fitted them. */
+func aces(light: Float3): Float3 {
+    fin inward = Float3x3(Float3(0.59719, 0.07600, 0.02840), Float3(0.35458, 0.90834, 0.13383), Float3(0.04823, 0.01566, 0.83777))
+    fin outward = Float3x3(Float3(1.60475, -0.10208, -0.00327), Float3(-0.53108, 1.10813, -0.07276), Float3(-0.07367, -0.00605, 1.07602))
+    // Middle grey stays where it is, as with the others.
+    fin c = inward * (light * 1.6)
+    fin fitted = (c * (c + 0.0245786) - 0.000090537) / (c * (0.983729 * c + 0.4329510) + 0.238081)
+    return asShown(saturate(outward * fitted))
+}
+
+/** [light] as a display shows it, by the mapper of number [which]. */
+func mapped(light: Float3, which: Int): Float3 {
+    if which == 0 then return agx(light)
+    if which == 1 then return aces(light)
+    return saturate(asShown(light))
+}
+
+/** The colour a `.cube` table of [size] has for [c], between the eight about it. */
+func lookedUp(table: @ReadOnlyStorage Float, size: Int, c: Float3): Float3 {
+    fin place = saturate(c) * Float(size - 1)
+    fin base = min(Int3(floor(place)), Int3(size - 2))
+    fin part = place - Float3(base)
+    var sum = Float3(0.0)
+    for i in 0..<8 {
+        fin aside = Int3(i & 1, (i >> 1) & 1, i >> 2)
+        fin w = mix(1.0 - part, part, Float3(aside))
+        fin at = base + aside
+        fin k = (at.x + (at.y + at.z * size) * size) * 3
+        sum += Float3(table[k], table[k + 1], table[k + 2]) * (w.x * w.y * w.z)
+    }
+    return sum
+}
+
+/**
+ * [p]: 0 the table's side, the mapper, the one it was before and how much of the new one there is; 1 to 3 the rows that
+ * turn the light that is to look white into white; 4 contrast, saturation, vibrance; 5 to 7 dark parts, middling and
+ * bright ones; 8 the side of the `.cube` table and how much of it there is.
+ */
+@Compute(4, 4, 4)
+func postGrade(id: @GlobalInvocationId UInt3, p: @Constant(0) Float4, cube: @ReadOnlyStorage(1) Float,
+    table: @Texture(0, Rgba16Float) WriteTexture3D) {
+    if any(Float3(id) >= p[0].x) then return
+    var c = tableLight(Float3(id) / (p[0].x - 1.0))
+    c = max(Float3(dot(p[1].xyz, c), dot(p[2].xyz, c), dot(p[3].xyz, c)), 0.0)
+    // Contrast turns about middle grey, in stops, so that it neither lightens nor darkens the whole.
+    c = 0.18 * pow(c / 0.18, Float3(p[4].x))
+    fin stops = log2(max(luminance(c), 1.0e-7) / 0.18)
+    fin dark = 1.0 - smoothstep(-5.0, -0.5, stops)
+    fin bright = smoothstep(0.5, 4.0, stops)
+    c *= p[5].rgb * dark + p[6].rgb * (1.0 - dark - bright) + p[7].rgb * bright
+    fin grey = luminance(c)
+    fin high = max(c.r, max(c.g, c.b))
+    fin pure = if high > 1.0e-6 then 1.0 - min(c.r, min(c.g, c.b)) / high else 0.0
+    c = max(grey + (c - grey) * (p[4].y * (1.0 + p[4].z * (1.0 - pure))), 0.0)
+    var shown = mapped(c, Int(p[0].y))
+    if p[0].w < 1.0 then shown = mix(mapped(c, Int(p[0].z)), shown, p[0].w)
+    if p[8].x > 1.5 && p[8].y > 0.0 then shown = mix(shown, lookedUp(cube, Int(p[8].x), shown), p[8].y)
+    table.write(Float4(saturate(shown), 1.0), id)
+}

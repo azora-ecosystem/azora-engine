@@ -1,0 +1,619 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * The passes of a post-processed view, in their order.
+ *
+ * Over the opaque scene, before air, water and glass come over it (`RenderLighting`): its distances, how it faces and how
+ * it moves; ambient occlusion, contact shadows and reflections; and their light into the scene's own. Then the scene is
+ * put together at full size by the temporal super sampling the engine has anyway, and what is blended comes over it.
+ * After that, on the whole light and before the interface (`RenderPost`): the eye's exposure, motion blur, focus, bloom,
+ * and the picture.
+ *
+ * Each pass runs only while its effect has any strength. All of it is encoded into the frame's own commands: nothing
+ * waits, and nothing is made or freed while the view keeps its size.
+ */
+module engine.post.render
+
+import std.math
+import engine.core
+import engine.ecs
+import engine.math
+import engine.io
+import engine.objc.device
+import engine.objc.passes
+import engine.gpu
+import engine.gpu.timers
+import engine.platform
+import engine.atmosphere.view
+import engine.post
+import engine.post.passes
+import engine.post.film
+
+/** How the view is drawn this frame: its settings, and what of the frames before holds. */
+@Component
+pack PostFrame {
+    var settings: PostSettings = .()
+    /** Seconds since the last frame, of the clock on the wall: an eye gets used to light while the game stands still. */
+    var seconds: Double = 0.0
+    /** Whether the view is one with a lens; a plan from above has neither depth to blur nor a horizon to mirror. */
+    var lens: Bool = true
+    var number: Int = 0
+    /** Where the eye was, to tell a cut from a move. */
+    var eyeX: Double = 0.0
+    var eyeY: Double = 0.0
+    var eyeZ: Double = 0.0
+    var forwardX: Double = 0.0
+    var forwardY: Double = 0.0
+    var forwardZ: Double = 0.0
+    var seen: Bool = false
+    /** Whether the last frame showed this view from about here, so that things can be said to have moved. */
+    var known: Bool = false
+}
+
+/** What a quality asks of the passes. */
+pack PostEffort {
+    /** Slices and steps of ambient occlusion, and how many pixels wide one of its own is. */
+    var slices: Int
+    var horizonSteps: Int
+    var occlusionWide: Int
+    var occlusionBlurs: Int
+    var contactSteps: Int
+    var reflectionSteps: Int
+    var reflectionWide: Int
+    var glows: Int
+    var streak: Int
+    var rings: Int
+    var filmSide: Int
+}
+
+func effortOf(quality: PostQuality): PostEffort
+scope return when quality {
+    .Low then .(1, 2, 2, 1, 6, 16, 2, 5, 6, 3, 32)
+    .Medium then .(2, 2, 2, 1, 8, 28, 2, 6, 8, 3, 48)
+    .High then .(2, 3, 1, 1, 12, 44, 2, 6, 12, 4, 48)
+    .Ultra then .(3, 4, 1, 2, 20, 80, 1, 7, 20, 5, 64)
+}
+
+/** The world's one of each, made the first time it is asked for. */
+func postGpuOf(world: World!): PostGpu! {
+    let all = ensureStorage<PostGpu>(world)
+    if storageLength<PostGpu>(all) == 0 then storageInsert<PostGpu>(all, world.spawnResource("Post Process GPU"), .())
+    return all.values[0]
+}
+
+func postFrameOf(world: World!): PostFrame! {
+    let all = ensureStorage<PostFrame>(world)
+    if storageLength<PostFrame>(all) == 0 then storageInsert<PostFrame>(all, world.spawnResource("Post Process Frame"), .())
+    return all.values[0]
+}
+
+/**
+ * Settles how the view from [eye] towards [forward] is drawn, before its scene pass begins: whether it is
+ * post-processed at all, and with what. [seconds] are the wall's since the last frame; [lens] is whether the camera has
+ * a perspective.
+ */
+func preparePostProcess(app: App!, world: World!, eye: Vec3&, forward: Vec3&, seconds: Double, lens: Bool = true) {
+    let gpu: AzGpu! = app.gpu
+    gpu.bright = false
+    gpu.brightTemporal = false
+    if storageLength<PostProcessVolume>(ensureStorage(world)) == 0 then return
+    fin settings = postSettingsAt(world, eye)
+    if !settings.active || !gpu.canBeBright() then return
+    let made: PostGpu! = postGpuOf(world)
+    if !made.prepare(gpu.device) then return
+    let frame: PostFrame! = postFrameOf(world)
+    gpu.bright = true
+    gpu.brightTemporal = settings.look.antiAliasing
+    gpu.freshShare = 1.0 - clamp(settings.look.stability, 0.0, 0.98)
+    gpu.timers.on = settings.look.showTimings || gpu.listPasses
+    // A view that jumps has no past: what the last frame showed is somewhere else.
+    fin far = (eye.x - frame.eyeX) * (eye.x - frame.eyeX) + (eye.y - frame.eyeY) * (eye.y - frame.eyeY) +
+        (eye.z - frame.eyeZ) * (eye.z - frame.eyeZ)
+    fin turned = forward.x * frame.forwardX + forward.y * frame.forwardY + forward.z * frame.forwardZ
+    frame.known = frame.seen && far <= cutDistance * cutDistance && turned >= 0.3
+    if !frame.known {
+        gpu.scenePass.historyValid = false
+        made.mirroredKnown = false
+        made.adapted = false
+    }
+    frame.seen = true
+    frame.eyeX = eye.x
+    frame.eyeY = eye.y
+    frame.eyeZ = eye.z
+    frame.forwardX = forward.x
+    frame.forwardY = forward.y
+    frame.forwardZ = forward.z
+    frame.seconds = clamp(seconds, 0.0, 0.25)
+    frame.lens = lens
+    frame.number = (frame.number + 1) % 4096
+    frame.settings = settings
+    made.surfaced = false
+    made.followed = false
+}
+
+/** Metres between two frames that only a cut goes. */
+inline fin cutDistance = 25.0
+
+/** What every pass knows of the view (`PostView` of `post_common.az`), into [made]. */
+func writePostView(made: PostGpu!, gpu: AzGpu&, view: SceneView&, frame: PostFrame&) {
+    fin low = gpu.scale * (gpu.scenePass.width as Double) / (gpu.scenePass.fullWidth as Double)
+    fin across = gpu.scenePass.rectWidth
+    fin down = gpu.scenePass.rectHeight
+    // A view may begin within a pixel: that part of one is as if the scene had been moved by it.
+    fin left = floor(gpu.scenePass.rectX * low) as Double
+    fin top = floor(gpu.scenePass.rectY * low) as Double
+    fin fullLeft = floor(gpu.scenePass.rectX * gpu.scale + 0.5) as Double
+    fin fullTop = floor(gpu.scenePass.rectY * gpu.scale + 0.5) as Double
+    fin width = across * low
+    fin height = down * low
+    fin fullWidth = min(ceil(across * gpu.scale) as Double, (gpu.scenePass.fullWidth as Double) - fullLeft)
+    fin fullHeight = min(ceil(down * gpu.scale) as Double, (gpu.scenePass.fullHeight as Double) - fullTop)
+    made.fit(ceil(width) as Long, ceil(height) as Long, fullWidth as Long, fullHeight as Long)
+    fin block = made.view
+    pokeRow(block, 0, width, height, 1.0 / width, 1.0 / height)
+    pokeRow(block, 1, left, top, fullLeft, fullTop)
+    pokeRow(block, 2, gpu.scenePass.width as Double, gpu.scenePass.height as Double, gpu.scenePass.fullWidth as Double,
+        gpu.scenePass.fullHeight as Double)
+    pokeRow(block, 3, fullWidth, fullHeight, 1.0 / fullWidth, 1.0 / fullHeight)
+    pokeRow(block, 4, view.tangent * view.aspect, view.tangent, view.near, view.far)
+    pokeRow(block, 5, view.jitterX + gpu.scenePass.rectX * low - left, view.jitterY + gpu.scenePass.rectY * low - top,
+        (frame.number % 64) as Double, frame.seconds)
+    pokeRow(block, 6, view.eyeX, view.eyeY, view.eyeZ, 1.0)
+    pokeRow(block, 7, view.rightX, view.rightY, view.rightZ, 0.0)
+    pokeRow(block, 8, view.upX, view.upY, view.upZ, 0.0)
+    pokeRow(block, 9, view.forwardX, view.forwardY, view.forwardZ, 0.0)
+    fin toSun: Vec3 = .(gpu.lightX, gpu.lightY, gpu.lightZ)
+    pokeRow(block, 10, toSun.x * view.rightX + toSun.y * view.rightY + toSun.z * view.rightZ,
+        toSun.x * view.upX + toSun.y * view.upY + toSun.z * view.upZ,
+        toSun.x * view.forwardX + toSun.y * view.forwardY + toSun.z * view.forwardZ, 1.0)
+    pokeMat4(block, 176, if frame.known then gpu.scenePass.previous else gpu.scenePass.viewProj)
+}
+
+func pokeRow(block: Long, row: Int, x: Double, y: Double, z: Double, w: Double) {
+    fin at = (row * 16) as Long
+    azPokeF32(block, at, x)
+    azPokeF32(block, at + 4, y)
+    azPokeF32(block, at + 8, z)
+    azPokeF32(block, at + 12, w)
+}
+
+/** Reads the scene's distances and motion, for whichever passes of the frame go by them. */
+func readSurfaces(made: PostGpu!, gpu: AzGpu!, moving: Bool) {
+    made.surfacePictures()
+    fin width = made.pictures.width
+    fin height = made.pictures.height
+    if !made.surfaced {
+        made.surfaced = true
+        made.begin(gpu, "Surfaces")
+        made.use(made.programs.surfaces, [gpu.scenePass.depth, made.pictures.farOf[0], made.pictures.facing])
+        made.withView(0)
+        made.over(width, height)
+        for level in 1..<farLevels {
+            fin before = (1 << (level - 1)) as Long
+            fin wide = max(1, width / (before * 2))
+            fin high = max(1, height / (before * 2))
+            made.use(made.programs.distances, [made.pictures.farOf[level - 1], made.pictures.farOf[level]])
+            made.give(0, wide as Double, high as Double, max(1, width / before) as Double, max(1, height / before) as Double)
+            made.withNumbers(1)
+            made.over(wide, high)
+        }
+        made.end()
+    }
+    if moving && !made.followed {
+        made.followed = true
+        fin moved = drawMotion(gpu)
+        made.begin(gpu, "Motion")
+        made.use(made.programs.motion, [made.pictures.far, if moved then gpu.scenePass.velocity else made.nothing
+            made.pictures.motion])
+        made.give(0, if moved then 1.0 else 0.0)
+        made.withView(1)
+        made.over(width, height)
+        made.end()
+    }
+}
+
+/** What of the scene's light the scene's shading leaves out: over the opaque scene, whose encoder has ended. */
+@System(phase: .RenderLighting, editor: true)
+func lightPostProcess(app: App!, world: World!, view: SceneView&) {
+    let gpu: AzGpu! = app.gpu
+    if !gpu.bright || view.color == 0 || !gpu.scenePass.viewed then return
+    let made: PostGpu! = postGpuOf(world)
+    let frame: PostFrame! = postFrameOf(world)
+    writePostView(made, gpu, view, frame)
+    let look: PostProcessVolume& = frame.settings.look.&
+    fin seen = look.debugView
+    fin occluded = look.occlusionIntensity > 0.0 || seen == .Occlusion
+    fin touched = (look.contactIntensity > 0.0 && frame.lens) || seen == .ContactShadows
+    fin mirrored = (look.reflectionIntensity > 0.0 && frame.lens) || seen == .Reflections
+    // Read now, what moves too: once the view is put together the last frame's transform is forgotten.
+    fin moving = mirrored || look.shutter > 0.0 || seen == .Motion || seen == .History
+    fin deep = look.largestBlur > 0.0 || gpu.farBlur > 0.0 || seen != .Off
+    if occluded || touched || moving || deep then readSurfaces(made, gpu, moving)
+    if !occluded && !touched && !mirrored then return
+    fin effort = effortOf(look.quality)
+    fin width = made.pictures.width
+    fin height = made.pictures.height
+    // At the scene's own size only where that is not the view's: at a view's whole size half of it is as good.
+    fin wide = if gpu.scenePass.width == gpu.scenePass.fullWidth then max(effort.occlusionWide, 2) else effort.occlusionWide
+    if occluded {
+        fin across = shareOf(width, wide as Long)
+        fin down = shareOf(height, wide as Long)
+        if made.pictures.occlusion != 0 && gfxWidth(made.pictures.occlusion) != across {
+            gfxRelease(made.pictures.occlusion)
+            gfxRelease(made.pictures.occlusionSpare)
+            made.pictures.occlusion = 0
+        }
+        if made.pictures.occlusion == 0 {
+            made.pictures.occlusion = gfxWrittenTexture(made.device, PostFormat.Share.value, across, down)
+            made.pictures.occlusionSpare = gfxWrittenTexture(made.device, PostFormat.Share.value, across, down)
+        }
+        made.begin(gpu, "Ambient occlusion")
+        made.use(made.programs.occlusion, [made.pictures.far, made.pictures.facing, made.pictures.occlusion])
+        made.give(0, effort.slices as Double, effort.horizonSteps as Double, look.occlusionRadius, wide as Double)
+        made.withView(1)
+        made.over(across, down)
+        for i in 0..<effort.occlusionBlurs {
+            made.use(made.programs.occlusionBlur, [made.pictures.occlusion, made.pictures.occlusionSpare])
+            made.give(0, across as Double, down as Double)
+            made.withNumbers(1)
+            made.over(across, down)
+            fin blurred = made.pictures.occlusionSpare
+            made.pictures.occlusionSpare = made.pictures.occlusion
+            made.pictures.occlusion = blurred
+        }
+        made.end()
+    }
+    if touched {
+        if made.pictures.contact == 0 then made.pictures.contact = gfxWrittenTexture(made.device, PostFormat.Share.value, width, height)
+        made.begin(gpu, "Contact shadows")
+        made.use(made.programs.contact, [view.color, made.pictures.far, made.pictures.facing, made.pictures.contact])
+        made.give(0, effort.contactSteps as Double, look.contactLength)
+        made.withView(1)
+        made.over(width, height)
+        made.end()
+    }
+    if mirrored then traceReflections(made, gpu, view, look, effort)
+    if look.occlusionIntensity <= 0.0 && look.contactIntensity <= 0.0 && look.reflectionIntensity <= 0.0 then return
+    made.begin(gpu, "Lighting")
+    made.use(made.programs.light, [view.color, made.pictures.far, made.pictures.facing
+        if occluded then made.pictures.occlusion else made.nothing, if touched then made.pictures.contact else made.nothing
+        if mirrored then made.pictures.mirrored else made.nothing])
+    made.give(0, look.occlusionIntensity, if touched then look.contactIntensity else 0.0
+        if mirrored then look.reflectionIntensity else 0.0)
+    made.give(1, wide as Double, effort.reflectionWide as Double)
+    made.withView(2)
+    made.over(width, height)
+    made.end()
+}
+
+/** One ray for each pixel of the reflections, laid over what is kept of the frames before. */
+func traceReflections(made: PostGpu!, gpu: AzGpu!, view: SceneView&, look: PostProcessVolume&, effort: PostEffort&) {
+    fin wide = effort.reflectionWide as Long
+    fin across = shareOf(made.pictures.width, wide)
+    fin down = shareOf(made.pictures.height, wide)
+    if made.pictures.fresh != 0 && gfxWidth(made.pictures.fresh) != across {
+        for picture in [made.pictures.fresh, made.pictures.mirrored, made.pictures.mirroredSpare] then gfxRelease(picture)
+        made.pictures.fresh = 0
+        made.mirroredKnown = false
+    }
+    if made.pictures.fresh == 0 {
+        made.pictures.fresh = gfxWrittenTexture(made.device, PostFormat.Light.value, across, down)
+        made.pictures.mirrored = gfxWrittenTexture(made.device, PostFormat.Light.value, across, down)
+        made.pictures.mirroredSpare = gfxWrittenTexture(made.device, PostFormat.Light.value, across, down)
+    }
+    made.begin(gpu, "Reflections")
+    made.use(made.programs.reflect, [view.color, made.pictures.far, made.pictures.facing, made.pictures.fresh])
+    made.give(0, effort.reflectionSteps as Double, wide as Double, 1.0 - look.roughestReflection, look.reflectionDistance)
+    made.withView(1)
+    made.over(across, down)
+    made.use(made.programs.reflectBlend, [made.pictures.fresh, made.pictures.mirrored, made.pictures.motion, made.pictures.far
+        made.pictures.mirroredSpare])
+    made.give(0, 0.92, wide as Double, if made.mirroredKnown then 1.0 else 0.0)
+    made.withView(1)
+    made.over(across, down)
+    made.end()
+    fin newer = made.pictures.mirroredSpare
+    made.pictures.mirroredSpare = made.pictures.mirrored
+    made.pictures.mirrored = newer
+    made.mirroredKnown = true
+}
+
+/** Makes the picture of the frame's light: after everything of the scene, before the interface. */
+@System(phase: .RenderPost, editor: true)
+func finishPostProcess(app: App!, world: World!, view: SceneView&) {
+    let gpu: AzGpu! = app.gpu
+    if !gpu.bright || gpu.scenePass.light == 0 || !gpu.scenePass.viewed then return
+    let made: PostGpu! = postGpuOf(world)
+    let frame: PostFrame! = postFrameOf(world)
+    let look: PostProcessVolume& = frame.settings.look.&
+    fin effort = effortOf(look.quality)
+    fin fullWidth = made.pictures.fullWidth
+    fin fullHeight = made.pictures.fullHeight
+    var light = gpu.scenePass.light
+
+    fin local = look.highlightContrast != 1.0 || look.shadowContrast != 1.0 || look.detail != 1.0
+    measureLight(made, gpu, light, look, frame.seconds, local, view)
+
+    // Streaks and discs go by how far each pixel is and how it moved, in the scene's own pixels.
+    fin open = if frame.seconds > 0.0 then look.shutter * 0.001 / max(frame.seconds, 0.002) else 0.0
+    fin streaks = open > 0.0 && look.longestBlur > 0.0 && frame.lens && frame.known && made.followed
+    fin soft = (look.largestBlur > 0.0 || gpu.farBlur > 0.0) && frame.lens && made.surfaced
+    fin shown = look.debugView
+    if (streaks || soft) && made.pictures.spare == 0 {
+        made.pictures.spare = gfxWrittenTexture(made.device, brightColors, gpu.scenePass.fullWidth, gpu.scenePass.fullHeight)
+    }
+    if streaks {
+        blurMotion(made, gpu, light, look, effort, open)
+        light = made.pictures.spare
+    }
+    if soft {
+        fin into = if streaks then gpu.scenePass.light else made.pictures.spare
+        blurFocus(made, gpu, light, into, look, effort, view)
+        light = into
+    }
+    fin glow = look.bloomIntensity > 0.0 || shown == .Bloom
+    if glow then spreadLight(made, gpu, light, look, effort)
+    bakeFilm(made, gpu, frame.settings, effort.filmSide)
+
+    // The picture, over the window: what the view does not cover stays as it is.
+    made.give(0, look.bloomIntensity, look.sharpness, look.vignetteIntensity, look.grainIntensity)
+    made.give(1, look.aberration * 0.001, look.distortion, look.exposureCompensation, if local then 1.0 else 0.0)
+    made.give(2, look.highlightContrast, look.shadowContrast, look.detail)
+    made.give(3, made.filmSide as Double)
+    made.give(4, shown.value as Double)
+    fin pass = gfxRenderPassDescriptor()
+    fin color = gfxColor(pass, 0)
+    gfxSetTexture(color, gpu.target)
+    gfxSetLoadAction(color, 1)
+    gfxSetStoreAction(color, 1)
+    gpu.timers.draw(made.device, gpu.cmd, pass, "Picture")
+    fin encoder = gfxRenderEncoder(gpu.cmd, pass)
+    gfxSetViewport(encoder, made.sizes, gpu.scenePass.rectX * gpu.scale, gpu.scenePass.rectY * gpu.scale,
+        gpu.scenePass.rectWidth * gpu.scale, gpu.scenePass.rectHeight * gpu.scale)
+    gfxSetRenderPipelineState(encoder, if shown == .Off then made.programs.picture else made.programs.debug)
+    gfxSetFragmentBytes(encoder, made.view, postViewBytes, 0)
+    gfxSetFragmentBytes(encoder, made.numbers, 80, 1)
+    gfxSetFragmentBuffer(encoder, made.eye, 0, 2)
+    fin none = made.nothing
+    gfxSetFragmentTexture(encoder, light, 0)
+    gfxSetFragmentTexture(encoder, if glow then made.pictures.glows[0] else none, 1)
+    gfxSetFragmentTexture(encoder, made.film, 2)
+    gfxSetFragmentTexture(encoder, made.pictures.grid, 3)
+    gfxSetFragmentTexture(encoder, made.pictures.means, 4)
+    if shown != .Off {
+        fin others = [made.pictures.far, made.pictures.facing, made.pictures.motion, made.pictures.occlusion, made.pictures.contact
+            made.pictures.mirrored, gpu.scenePass.color
+            if gpu.scenePass.readA then gpu.scenePass.historyB else gpu.scenePass.historyA
+            if gpu.scenePass.readA then gpu.scenePass.farB else gpu.scenePass.farA]
+        for i in 0..<others.size then gfxSetFragmentTexture(encoder, if others[i] != 0 then others[i] else none, (5 + i) as Long)
+    }
+    gfxDraw(encoder, 3, 0, 3)
+    gfxEndEncoding(encoder)
+}
+
+/** The histogram and the exposure it asks for, and for local exposure how bright each part of the view is. */
+func measureLight(made: PostGpu!, gpu: AzGpu!, light: Long, look: PostProcessVolume&, seconds: Double, local: Bool, view: SceneView&) {
+    fin width = made.pictures.fullWidth
+    fin height = made.pictures.fullHeight
+    fin across = shareOf(width, 64)
+    fin down = shareOf(height, 64)
+    if made.pictures.grid == 0 {
+        fin pair = PostFormat.Moved.value
+        made.pictures.grid = gfxWrittenTexture(made.device, pair, across, down, 32)
+        made.pictures.gridSpare = gfxWrittenTexture(made.device, pair, across, down, 32)
+        made.pictures.means = gfxWrittenTexture(made.device, pair, across, down)
+        made.pictures.meansSpare = gfxWrittenTexture(made.device, pair, across, down)
+    }
+    // An eye that gets used to nothing still says so once, and where a lens is in focus every frame.
+    made.begin(gpu, "Exposure")
+    fin left = floor(gpu.scenePass.rectX * gpu.scale + 0.5) as Double
+    fin top = floor(gpu.scenePass.rectY * gpu.scale + 0.5) as Double
+    fin overWidth = 1.0 / (gpu.scenePass.fullWidth as Double)
+    fin overHeight = 1.0 / (gpu.scenePass.fullHeight as Double)
+    if look.adaptation > 0.0 {
+        made.use(made.programs.meter, [light])
+        made.give(0, left, top, overWidth, overHeight)
+        made.give(1, shareOf(width, 4) as Double, shareOf(height, 4) as Double, 4.0, look.centerWeight)
+        made.withNumbers(2)
+        gfxSetBuffer(made.encoder, made.bins, 0, 1)
+        made.over(shareOf(width, 4), shareOf(height, 4))
+    }
+    fin focusing = look.autoFocus && look.largestBlur > 0.0
+    if focusing then made.surfacePictures()
+    made.use(made.programs.adapt, [if focusing then made.pictures.far else made.nothing])
+    made.give(0, look.adaptation, min(look.minExposure, 0.0), max(look.maxExposure, 0.0), seconds)
+    made.give(1, look.speedToBright, look.speedToDark, look.ignoreDarkest * 0.01, look.ignoreBrightest * 0.01)
+    made.give(2, if made.adapted then 0.0 else 1.0, look.focusDistance, if focusing then 1.0 else 0.0)
+    made.withNumbers(3)
+    gfxSetBytes(made.encoder, made.view, postViewBytes, 1)
+    gfxSetBuffer(made.encoder, made.bins, 0, 2)
+    gfxSetBuffer(made.encoder, made.eye, 0, 3)
+    made.over(1, 1, 1, 1)
+    made.adapted = true
+    made.end()
+    if !local then return
+    made.begin(gpu, "Local exposure")
+    made.use(made.programs.grid, [light, made.pictures.grid, made.pictures.means])
+    made.give(0, left, top, overWidth, overHeight)
+    made.give(1, across as Double, down as Double, 64.0)
+    made.give(2, width as Double, height as Double)
+    made.withNumbers(3)
+    made.over(across, down, 1, 4)
+    made.use(made.programs.gridBlur, [made.pictures.grid, made.pictures.gridSpare])
+    made.withNumbers(3)
+    made.over(across, down, 32, 4, 4)
+    made.use(made.programs.means, [made.pictures.means, made.pictures.meansSpare])
+    made.withNumbers(3)
+    made.over(across, down)
+    made.end()
+    fin grid = made.pictures.gridSpare
+    made.pictures.gridSpare = made.pictures.grid
+    made.pictures.grid = grid
+    fin means = made.pictures.meansSpare
+    made.pictures.meansSpare = made.pictures.means
+    made.pictures.means = means
+}
+
+/** Spreads what moves along its way, into the spare light. [open] is the part of a frame the shutter is. */
+func blurMotion(made: PostGpu!, gpu: AzGpu!, light: Long, look: PostProcessVolume&, effort: PostEffort&, open: Double) {
+    fin across = shareOf(made.pictures.width, 16)
+    fin down = shareOf(made.pictures.height, 16)
+    if made.pictures.tiles == 0 {
+        made.pictures.tiles = gfxWrittenTexture(made.device, PostFormat.Moved.value, across, down)
+        made.pictures.tilesAround = gfxWrittenTexture(made.device, PostFormat.Moved.value, across, down)
+    }
+    made.begin(gpu, "Motion blur")
+    made.give(0, open, look.longestBlur * 0.01, effort.streak as Double)
+    made.use(made.programs.tiles, [made.pictures.motion, made.pictures.tiles])
+    made.withView(1)
+    made.over(across, down)
+    made.use(made.programs.tilesAround, [made.pictures.tiles, made.pictures.tilesAround])
+    made.withView(1)
+    made.over(across, down)
+    made.use(made.programs.motionBlur, [light, made.pictures.motion, made.pictures.far, made.pictures.tilesAround, made.pictures.spare])
+    made.withView(1)
+    made.over(made.pictures.fullWidth, made.pictures.fullHeight)
+    made.end()
+}
+
+/** Blurs what the lens is not in focus on, from [light] to [into]. */
+func blurFocus(made: PostGpu!, gpu: AzGpu!, light: Long, into: Long, look: PostProcessVolume&, effort: PostEffort&, view: SceneView&) {
+    fin across = max(1, made.pictures.fullWidth / 2)
+    fin down = max(1, made.pictures.fullHeight / 2)
+    if made.pictures.discs == 0 {
+        made.pictures.discs = gfxWrittenTexture(made.device, PostFormat.Light.value, across, down)
+        made.pictures.behind = gfxWrittenTexture(made.device, PostFormat.Light.value, across, down)
+        made.pictures.before = gfxWrittenTexture(made.device, PostFormat.Light.value, across, down)
+    }
+    // How long a lens is that sees this much on a film this high, and how wide it is open.
+    fin long = look.filmHeight * 0.5 / max(view.tangent, 0.01)
+    fin largest = look.largestBlur * 0.01
+    made.give(0, long, long / max(look.aperture, 0.5), look.filmHeight, largest)
+    made.give(1, gpu.sharpTo, gpu.farBlur)
+    made.give(2, effort.rings as Double, max(largest, gpu.farBlur) * (down as Double))
+    made.begin(gpu, "Depth of field")
+    made.use(made.programs.discs, [light, made.pictures.far, made.pictures.discs])
+    made.withView(3)
+    gfxSetBuffer(made.encoder, made.eye, 0, 2)
+    made.over(across, down)
+    made.use(made.programs.discsMet, [made.pictures.discs, made.pictures.behind, made.pictures.before])
+    made.withView(3)
+    made.over(across, down)
+    made.use(made.programs.focus, [light, made.pictures.far, made.pictures.behind, made.pictures.before, into])
+    made.withView(3)
+    gfxSetBuffer(made.encoder, made.eye, 0, 2)
+    made.over(made.pictures.fullWidth, made.pictures.fullHeight)
+    made.end()
+}
+
+/** Makes the picture smaller step by step and puts it together again from the smallest, each step a wider glow. */
+func spreadLight(made: PostGpu!, gpu: AzGpu!, light: Long, look: PostProcessVolume&, effort: PostEffort&) {
+    if made.pictures.glows.size != effort.glows {
+        for picture in made.pictures.glows then gfxRelease(picture)
+        made.pictures.glows.clear()
+        for i in 0..<effort.glows {
+            fin parts = (2 << i) as Long
+            made.pictures.glows.add(gfxWrittenTexture(made.device, PostFormat.Glow.value, max(1, made.pictures.fullWidth / parts)
+                max(1, made.pictures.fullHeight / parts)))
+        }
+    }
+    fin width = gpu.scenePass.fullWidth as Double
+    fin height = gpu.scenePass.fullHeight as Double
+    made.give(0, (floor(gpu.scenePass.rectX * gpu.scale + 0.5) as Double) / width, (floor(gpu.scenePass.rectY * gpu.scale + 0.5) as Double) / height,
+        (made.pictures.fullWidth as Double) / width, (made.pictures.fullHeight as Double) / height)
+    made.give(1, 1.0 / width, 1.0 / height)
+    made.draw(gpu, "Bloom", made.programs.bloomFirst, made.pictures.glows[0], light, 2, 0)
+    for i in 1..<made.pictures.glows.size {
+        fin from = made.pictures.glows[i - 1]
+        made.give(0, 1.0 / (gfxWidth(from) as Double), 1.0 / (gfxHeight(from) as Double))
+        made.draw(gpu, "Bloom", made.programs.bloomDown, made.pictures.glows[i], from, 1, 0)
+    }
+    for step in 1..<made.pictures.glows.size {
+        fin i = made.pictures.glows.size - 1 - step
+        fin from = made.pictures.glows[i + 1]
+        made.give(0, 1.0 / (gfxWidth(from) as Double), 1.0 / (gfxHeight(from) as Double), look.bloomSpread)
+        made.draw(gpu, "Bloom", made.programs.bloomUp, made.pictures.glows[i], from, 1, 1)
+    }
+}
+
+/** Makes the film's table again if it is not the one these settings ask for. */
+func bakeFilm(made: PostGpu!, gpu: AzGpu!, settings: PostSettings&, side: Int) {
+    let look: PostProcessVolume& = settings.look.&
+    if look.lookupStrength > 0.0 then made.cube.load(made.device, gpu.fusion.root, look.lookupTable)
+    fin key = "${side} ${look.toneMapper.value} ${settings.formerMapper.value} ${settings.mapped} ${look.temperature} ${look.tint} " +
+        "${look.contrast} ${look.saturation} ${look.vibrance} ${tones(look.shadows)} ${tones(look.midtones)} " +
+        "${tones(look.highlights)} ${look.lookupStrength} ${if look.lookupStrength > 0.0 then made.cube.path else ""}"
+    if made.filmKey == key && made.film != 0 then return
+    made.filmKey = key
+    if made.filmSide != side || made.film == 0 {
+        if made.film != 0 then gfxRelease(made.film)
+        made.film = gfxWrittenTexture(made.device, PostFormat.Light.value, side as Long, side as Long, side as Long)
+        made.filmSide = side
+    }
+    fin white = whiteBalance(look.temperature, look.tint)
+    fin cube = made.cube.buffer != 0 && look.lookupStrength > 0.0
+    made.give(0, side as Double, look.toneMapper.value as Double, settings.formerMapper.value as Double, settings.mapped)
+    made.give(1, white.m00, white.m01, white.m02)
+    made.give(2, white.m10, white.m11, white.m12)
+    made.give(3, white.m20, white.m21, white.m22)
+    made.give(4, look.contrast, look.saturation, look.vibrance)
+    giveTone(made, 5, look.shadows)
+    giveTone(made, 6, look.midtones)
+    giveTone(made, 7, look.highlights)
+    made.give(8, if cube then made.cube.side as Double else 0.0, look.lookupStrength)
+    made.begin(gpu, "Film")
+    made.use(made.programs.grade, [made.film])
+    made.withNumbers(9)
+    gfxSetBuffer(made.encoder, if cube then made.cube.buffer else made.bins, 0, 1)
+    made.over(side as Long, side as Long, side as Long, 4, 4)
+    made.end()
+}
+
+func tones(color: Rgba&): String = "${color.r} ${color.g} ${color.b} ${color.a}"
+
+func giveTone(made: PostGpu!, row: Int, color: Rgba&) { made.give(row, color.r * color.a, color.g * color.a, color.b * color.a) }
+
+/** Lists what each pass took over the view, in its lower left corner, where the settings ask for it: once the window is open again. */
+func drawPostTimings(app: App!, world: World!, left: Double, bottom: Double) {
+    if !app.gpu.timers.on || storageLength<PostFrame>(ensureStorage(world)) == 0 then return
+    let frame: PostFrame! = postFrameOf(world)
+    if !frame.settings.look.showTimings || !frame.settings.active then return
+    fin count = app.gpu.timers.passes.size
+    var whole: Double = 0.0
+    fin top = bottom - 76.0 - 18.0 * (count as Double)
+    app.uiRoundRect(left + 12.0, top + 12.0, 236.0, 52.0 + 18.0 * (count as Double), 8.0, 0.04, 0.05, 0.06, 0.72)
+    for i in 0..<count {
+        fin pass = app.gpu.timers.passes[i].clone()
+        fin y = top + 20.0 + 18.0 * (i as Double)
+        whole += pass.milliseconds
+        app.uiTextColored(pass.name, left + 24.0, y, 12.0, 0.86, 0.88, 0.9)
+        app.uiTextColored("${twoPlaces(pass.milliseconds)} ms", left + 180.0, y, 12.0, 0.86, 0.88, 0.9)
+    }
+    fin y = top + 20.0 + 18.0 * (count as Double)
+    fin eye = gfxContents(postGpuOf(world).eye)
+    app.uiTextColored("Exposure ${signed(peekFloat32(eye, 4))} EV", left + 24.0, y + 18.0, 12.0, 0.86, 0.88, 0.9)
+    app.uiTextColored("All of them", left + 24.0, y, 12.0, 1.0, 1.0, 1.0)
+    app.uiTextColored("${twoPlaces(whole)} ms", left + 180.0, y, 12.0, 1.0, 1.0, 1.0)
+}
+
+func signed(value: Double): String = if value < 0.0 then "-${twoPlaces(-value)}" else "+${twoPlaces(value)}"
+
+func twoPlaces(value: Double): String {
+    fin hundredths = (value * 100.0 + 0.5) as Int
+    fin rest = hundredths % 100
+    return "${hundredths / 100}.${if rest < 10 then "0" else ""}${rest}"
+}

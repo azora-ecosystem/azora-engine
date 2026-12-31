@@ -73,6 +73,11 @@ enum SystemPhase {
      */
     RenderOpaque
     /**
+     * In a view that is post-processed, after the opaque scene, its encoder ended, and before anything lies over it: passes
+     * that change the light of its surfaces by the scene's colour and depth (ambient occlusion, reflections).
+     */
+    RenderLighting
+    /**
      * After the opaque scene, its encoder ended: passes that read the scene's
      * colour and depth and draw over it (fog, clouds).
      */
@@ -82,6 +87,11 @@ enum SystemPhase {
      * against the scene's depth (rain, snow).
      */
     RenderTransparent
+    /**
+     * In a view that is post-processed, once all of its light is there, at full size (`AzGpu.scenePass.light`), no encoder
+     * open: passes that make the picture of it.
+     */
+    RenderPost
     /** Over the finished view: the interface. */
     Render
     /** After drawing: audio systems mix this frame's sound (it runs while paused too). */

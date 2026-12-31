@@ -1,0 +1,80 @@
+/** What every pass of engine.post knows of the view, and how a pixel of it is a place in the world. */
+@Execution("GPU")
+module engine.post.shaders.common
+
+/**
+ * The view a pass works on. Its own pictures are as large as the view; the scene's may be larger, with the view in a part
+ * of them, so a place in them is [origin] further on.
+ *
+ * View space is x to the right, y up and z ahead, in metres.
+ */
+pack PostView {
+    /** The view in the scene's pixels: width, height, and one over each. */
+    fin size: Float4
+    /** Where it begins in the scene's targets, x and y, and in those of full size, z and w. */
+    fin origin: Float4
+    /** The scene's targets, width and height, and the full ones. */
+    fin targets: Float4
+    /** The view in full pixels: width, height, and one over each. */
+    fin full: Float4
+    /** How far right and up a ray through the corner goes for each metre ahead; the nearest and farthest depth. */
+    fin lens: Float4
+    /** The scene's jitter in its pixels, the frame's number, and the seconds since the last one. */
+    fin jitter: Float4
+    fin eye: Float4
+    fin right: Float4
+    fin up: Float4
+    fin forward: Float4
+    /** To the sun, in view space, and whether it shines. */
+    fin sun: Float4
+    /** Last frame's clip transform, onto the scene's whole target. */
+    fin previous: Float4x4
+}
+
+inline fin postSky = 1.0e5
+inline fin postLinear = Sampler(.Linear, .ClampToEdge)
+inline fin postNearest = Sampler(.Nearest, .ClampToEdge)
+
+/** Metres ahead of the eye for the depth [z] of the scene, whose far plane is 0; [postSky] for the sky. */
+func metresAhead(v: @Uniform PostView, z: Float): Float =
+    if z <= 0.0 then postSky else v.lens.z * v.lens.w / (v.lens.z + z * (v.lens.w - v.lens.z))
+
+/** The place in view space that [at], in the view's scene pixels, shows at [far] metres ahead. */
+func viewPlace(v: @Uniform PostView, at: Float2, far: Float): Float3 {
+    fin uv = (at - v.jitter.xy) * v.size.zw
+    return Float3((uv.x * 2.0 - 1.0) * v.lens.x * far, (1.0 - uv.y * 2.0) * v.lens.y * far, far)
+}
+
+/** Where a place in view space is seen, in the view's scene pixels. */
+func viewPixel(v: @Uniform PostView, p: Float3): Float2 =
+    Float2(p.x / (p.z * v.lens.x) * 0.5 + 0.5, 0.5 - p.y / (p.z * v.lens.y) * 0.5) * v.size.xy + v.jitter.xy
+
+func toWorld(v: @Uniform PostView, p: Float3): Float3 =
+    v.eye.xyz + v.right.xyz * p.x + v.up.xyz * p.y + v.forward.xyz * p.z
+
+/** A direction in two numbers from -1 to 1, by the octahedron it points at. */
+func packFacing(n: Float3): Float2 {
+    fin p = n.xy / (abs(n.x) + abs(n.y) + abs(n.z))
+    if n.z >= 0.0 then return p
+    return (1.0 - abs(p.yx)) * Float2(if p.x >= 0.0 then 1.0 else -1.0, if p.y >= 0.0 then 1.0 else -1.0)
+}
+
+func readFacing(p: Float2): Float3 {
+    fin z = 1.0 - abs(p.x) - abs(p.y)
+    fin back = saturate(-z)
+    return normalize(Float3(p.x + (if p.x >= 0.0 then -back else back), p.y + (if p.y >= 0.0 then -back else back), z))
+}
+
+/** Noise that is even over any few pixels, and another each frame: what is left of it the next frames take out. */
+func steadyNoise(at: Float2, frame: Float): Float {
+    fin p = at + 5.588238 * fract(frame / 64.0) * 64.0
+    return fract(52.9829189 * fract(dot(p, Float2(0.06711056, 0.00583715))))
+}
+
+/** Two of it that have nothing to do with one another. */
+func steadyPair(at: Float2, frame: Float): Float2 =
+    Float2(steadyNoise(at, frame), steadyNoise(at.yx + Float2(47.0, 17.0), frame + 23.0))
+
+/** The scene keeps its colours as a display shows them, only brighter where they are; light adds up as it is. */
+func asLight(shown: Float3): Float3 = pow(max(shown, 0.0), Float3(2.2))
+func asShown(light: Float3): Float3 = pow(max(light, 0.0), Float3(0.45454545))

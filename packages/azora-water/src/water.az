@@ -20,6 +20,7 @@ import engine.gpu.meshfile
 import engine.io
 import engine.math.mat
 import engine.objc.device
+import engine.objc.scenepipeline
 import engine.platform
 import engine.scene
 import engine.scene.transforms
@@ -44,11 +45,11 @@ pack WaterSurface derives Clone {
 @Component
 pack WaterPipeline {
     var device: Long
-    var pipeline: Long
+    var pipeline: ScenePipeline = .()
 }
 
 impl WaterPipeline {
-    dtor .() { gfxRelease(self.pipeline) }
+    dtor .() { self.pipeline.release() }
 }
 
 @Component
@@ -68,14 +69,15 @@ impl WaterAssets {
     }
 }
 
-func waterPipeline(world: World!, device: Long): Long {
+func waterPipeline(world: World!, device: Long, bright: Bool): Long {
     let cache = ensureStorage<WaterPipeline>(world)
-    for row: Int in 0..<storageLength<WaterPipeline>(cache) {
-        if cache.values[row].device == device then return cache.values[row].pipeline
+    var found = -1
+    for row: Int in 0..<storageLength<WaterPipeline>(cache) then if cache.values[row].device == device then found = row
+    if found < 0 {
+        found = storageLength<WaterPipeline>(cache)
+        storageInsert<WaterPipeline>(cache, world.spawnResource("Water pipeline"), .(device))
     }
-    fin pipeline = compileWater(device)
-    storageInsert<WaterPipeline>(cache, world.spawnResource("Water pipeline"), .(device, pipeline))
-    return pipeline
+    return ensureStorage<WaterPipeline>(world).values[found].pipeline.of(device, bright) { device: Long, format: Long -> compileWater(device, format) }
 }
 
 func waterAssets(app: App&, world: World!, root: String, surface: WaterSurface&): Int {
@@ -98,7 +100,7 @@ impl App {
         let gpu: AzGpu! = self.gpu
         let surfaces = ensureStorage<WaterSurface>(world)
         if storageLength<WaterSurface>(surfaces) == 0 || gpu.casting || !gpu.hasEncoder then return
-        fin pipeline = waterPipeline(world, gpu.device)
+        fin pipeline = waterPipeline(world, gpu.device, gpu.inBright)
         if pipeline == 0 then return
         for row: Int in 0..<storageLength<WaterSurface>(surfaces) {
             fin entity = storageEntityAt<WaterSurface>(surfaces, row)

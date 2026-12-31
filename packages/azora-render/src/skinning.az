@@ -9,6 +9,7 @@ import engine.gpu.meshfile
 import engine.io
 import engine.math.mat
 import engine.objc.device
+import engine.objc.scenepipeline
 import engine.objc.shader
 import engine.platform
 import engine.scene
@@ -42,11 +43,11 @@ pack SkinnedMesh derives Clone {
 @Component
 pack SkinPipeline {
     var device: Long
-    var handle: Long
+    var scene: ScenePipeline = .()
 }
 
 impl SkinPipeline {
-    dtor .() { gfxRelease(self.handle) }
+    dtor .() { self.scene.release() }
 }
 
 @Component
@@ -123,14 +124,15 @@ func skinAssetIndex(app: App&, world: World!, root: String, actor: SkinnedMesh&)
     return row
 }
 
-func skinPipeline(world: World!, device: Long): Long {
+func skinPipeline(world: World!, device: Long, bright: Bool): Long {
     let pipelines = ensureStorage<SkinPipeline>(world)
-    for row: Int in 0..<storageLength<SkinPipeline>(pipelines) {
-        if pipelines.values[row].device == device then return pipelines.values[row].handle
+    var found = -1
+    for row: Int in 0..<storageLength<SkinPipeline>(pipelines) then if pipelines.values[row].device == device then found = row
+    if found < 0 {
+        found = storageLength<SkinPipeline>(pipelines)
+        storageInsert<SkinPipeline>(pipelines, world.spawnResource("Skin pipeline"), .(device))
     }
-    fin pipeline = compileSkinPipeline(device)
-    storageInsert<SkinPipeline>(pipelines, world.spawnResource("Skin pipeline"), .(device, pipeline))
-    return pipeline
+    return ensureStorage<SkinPipeline>(world).values[found].scene.of(device, bright) { device: Long, format: Long -> compileSkinPipeline(device, format) }
 }
 
 pack SkinPose {
@@ -165,7 +167,7 @@ impl App {
             fin index = skinAssetIndex(self, world, root, actor)
             let asset: SkinAsset& = ensureStorage<SkinAsset>(world).values[index].&
             if asset.mesh == 0 || asset.albedo == 0 then continue
-            fin pipeline = skinPipeline(world, gpu.device)
+            fin pipeline = skinPipeline(world, gpu.device, gpu.inBright)
             if pipeline == 0 then return
             fin pose = skinPose(asset, actor.clip, actor.playhead)
             fin previous = if actor.transition < 1.0 then skinPose(asset, actor.previousClip, actor.previousPlayhead) else pose
@@ -217,7 +219,7 @@ impl App {
     }
 }
 
-func compileSkinPipeline(device: Long): Long {
+func compileSkinPipeline(device: Long, format: Long): Long {
     fin diagnostic = azAlloc(8)
     defer { azFree(diagnostic) }
     azPoke64(diagnostic, 0, 0)
@@ -236,7 +238,7 @@ func compileSkinPipeline(device: Long): Long {
     gfxSetVertexFunction(descriptor, vertex)
     gfxSetFragmentFunction(descriptor, fragment)
     fin color = gfxColor(descriptor, 0)
-    gfxSetPixelFormat(color, 80)
+    gfxSetPixelFormat(color, format)
     gfxSetDepthAttachmentPixelFormat(descriptor, 252)
     fin pipeline = gfxRenderPipeline(device, descriptor, diagnostic)
     if pipeline == 0 {

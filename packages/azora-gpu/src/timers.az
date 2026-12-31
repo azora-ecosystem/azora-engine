@@ -1,0 +1,129 @@
+/** How long the GPU takes for each pass that asks to be timed. Nothing waits for it: a frame's times are read once it is done. */
+module engine.gpu.timers
+
+import engine.io
+import engine.objc
+import engine.objc.device
+import engine.objc.passes
+
+/** One pass: what it took in the last frames, in milliseconds, evened out; and all it took in how many. */
+pack PassTime {
+    var name: String = ""
+    var milliseconds: Double = 0.0
+    var sum: Double = 0.0
+    var count: Int = 0
+}
+
+/** The times of a frame the GPU still works on. */
+pack TimedFrame {
+    var samples: Long = 0
+    var commands: Long = 0
+    var names: Array<String> = []
+}
+
+inline fin mostTimedPasses = 64
+inline fin mostTimedFrames = 4
+
+pack GpuTimers {
+    /** Whether passes are timed. Off, they cost nothing. */
+    var on: Bool = false
+    var frames: Array<TimedFrame> = []
+    var current: Int = 0
+    var refused: Bool = false
+    var passes: Array<PassTime> = []
+}
+
+impl GpuTimers {
+    /** Room for one more pass of [commands] called [name]: where its two times go in the current frame's samples, or -1. */
+    func !.place(device: Long, commands: Long, name: String): Long {
+        if !self.on || self.refused then return -1
+        if self.frames.size == 0 || self.frames[self.current].commands != commands {
+            self.collect()
+            var free = -1
+            for i in 0..<self.frames.size then if self.frames[i].commands == 0 then free = i
+            if free < 0 {
+                // Every one is still with the GPU: this frame goes untimed.
+                if self.frames.size == mostTimedFrames then return -1
+                fin samples = gfxTimeSamples(device, mostTimedPasses * 2)
+                self.refused = samples == 0
+                if self.refused then return -1
+                self.frames.add(.(samples: samples))
+                free = self.frames.size - 1
+            }
+            self.current = free
+            self.frames[free].commands = commands
+            // Kept until it is read, so that no other can be taken for it.
+            send0(commands, sel("retain"))
+            self.frames[free].names.clear()
+        }
+        fin at = self.frames[self.current].names.size
+        if at == mostTimedPasses then return -1
+        self.frames[self.current].names.add(name)
+        return (at * 2) as Long
+    }
+
+    /** Takes in the times of every frame the GPU is through with. */
+    func !.collect() {
+        for i in 0..<self.frames.size {
+            if self.frames[i].commands == 0 || !gfxCompleted(self.frames[i].commands) then continue
+            gfxRelease(self.frames[i].commands)
+            self.frames[i].commands = 0
+            fin count = self.frames[i].names.size
+            fin times = azAlloc((count * 16) as Long)
+            if gfxReadTimes(self.frames[i].samples, (count * 2) as Long, times) {
+                for k in 0..<count {
+                    fin name = self.frames[i].names[k]
+                    if name == "" then continue
+                    // A pass that has several encoders took all of them.
+                    var whole: Double = 0.0
+                    for other in k..<count {
+                        if self.frames[i].names[other] != name then continue
+                        self.frames[i].names[other] = ""
+                        fin from = azPeek64(times, (other * 16) as Long)
+                        fin to = azPeek64(times, (other * 16 + 8) as Long)
+                        if from > 0 && to >= from && to - from < 1000000000 {
+                            whole += ((to - from) as Double) / 1000000.0
+                        }
+                    }
+                    self.record(name, whole)
+                }
+            }
+            azFree(times)
+        }
+    }
+
+    func !.record(name: String, milliseconds: Double) {
+        for i in 0..<self.passes.size {
+            if self.passes[i].name != name then continue
+            self.passes[i].milliseconds += (milliseconds - self.passes[i].milliseconds) * 0.06
+            self.passes[i].sum += milliseconds
+            self.passes[i].count++
+            return
+        }
+        self.passes.add(.(name, milliseconds, milliseconds, 1))
+    }
+
+    /** Forgets what was measured: a pass that no longer runs is not listed. */
+    func !.restart() { self.passes.clear() }
+
+    func !.release() {
+        for frame in self.frames {
+            if frame.commands != 0 then gfxRelease(frame.commands)
+            gfxRelease(frame.samples)
+        }
+        self.frames.clear()
+    }
+}
+
+/** A compute encoder on [commands], timed under [name] while passes are. */
+func GpuTimers!.compute(device: Long, commands: Long, name: String): Long {
+    fin at = self.place(device, commands, name)
+    if at < 0 then return gfxComputeCommandEncoder(commands)
+    return gfxTimedCompute(commands, self.frames[self.current].samples, at)
+}
+
+/** Has the render pass [pass], to be begun on [commands], timed under [name] while passes are. */
+func GpuTimers!.draw(device: Long, commands: Long, pass: Long, name: String) {
+    fin at = self.place(device, commands, name)
+    if at >= 0 then gfxTimeRender(pass, self.frames[self.current].samples, at)
+}

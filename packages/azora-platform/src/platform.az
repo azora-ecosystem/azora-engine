@@ -280,6 +280,8 @@ func applyRenderPreferences(gpu: AzGpu!) {
     // reconstructed, is what holds 120 FPS full screen on a laptop's panel.
     gpu.upscale = envVar("AZORA_RENDER_UPSCALING") != "native"
     gpu.timing = envVar("AZORA_GPU_TIMING") == "1"
+    gpu.listPasses = envVar("AZORA_GPU_PASSES") == "1"
+    gpu.timers.on = gpu.listPasses
 }
 
 /**
@@ -530,6 +532,9 @@ impl App {
         if self.gpu.timing && self.gpu.timedFrames > 0 {
             fin wall = (CACurrentMediaTime() - self.measuredSince) / (self.gpu.timedFrames as Double)
             println("gpu frames ${self.gpu.timedFrames} mean gpu ms ${self.gpu.gpuSeconds * 1000.0 / (self.gpu.timedFrames as Double)} mean frame ms ${wall * 1000.0} pixels ${self.gpu.depthW}x${self.gpu.depthH} upscale ${self.gpu.upscale} gi ${self.gpu.indirectLighting} virtual ${self.gpu.virtualShadows}")
+        }
+        if self.gpu.listPasses {
+            for pass in self.gpu.timers.passes then println("gpu pass ${pass.name}: ${pass.sum / (pass.count as Double)} ms")
         }
         // Discard an in-flight frame (loop exited between frame() and present()).
         if self.gpu.hasEncoder {

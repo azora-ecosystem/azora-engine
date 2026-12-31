@@ -1,0 +1,98 @@
+/** What moves while the shutter is open is spread along its way (McGuire et al. 2012, Jimenez 2014). */
+@Execution("GPU")
+module engine.post.shaders.motionBlur
+
+import gpustdlib.color
+import engine.post.shaders.common
+
+/** The longest motion in each square of 16 scene pixels. [p]: the part of a frame the shutter is open, and the longest streak in parts of the view's height. */
+@Compute(8, 8, 1)
+func postTiles(id: @GlobalInvocationId UInt3, v: @Uniform(0) PostView, p: @Constant(1) Float4, motion: @Texture(0) Texture2D,
+    into: @Texture(1, Rg16Float) WriteTexture2D) {
+    if any(Float2(id.xy) * 16.0 >= v.size.xy) then return
+    var longest = Float2(0.0)
+    var most = 0.0
+    fin shape = Float2(v.size.x * v.size.w, 1.0)
+    for y: Int in 0..<8 {
+        for x in 0..<8 {
+            fin at = min(id.xy * 16 + UInt2(UInt(x), UInt(y)) * 2 + ((UInt(x) + UInt(y)) & 1), UInt2(v.size.xy) - 1)
+            fin m = motion.read(at).xy
+            fin d = dot(m * shape, m * shape)
+            if d > most {
+                most = d
+                longest = m
+            }
+        }
+    }
+    into.write(Float4(longest, 0.0, 0.0), id.xy)
+}
+
+/** The longest motion that may reach into each square: its own or a neighbour's. */
+@Compute(8, 8, 1)
+func postTilesAround(id: @GlobalInvocationId UInt3, v: @Uniform(0) PostView, from: @Texture(0) Texture2D,
+    into: @Texture(1, Rg16Float) WriteTexture2D) {
+    fin size = Int2(ceil(v.size.xy / 16.0))
+    if any(Int2(id.xy) >= size) then return
+    var longest = Float2(0.0)
+    var most = -1.0
+    fin shape = Float2(v.size.x * v.size.w, 1.0)
+    for y: Int in -1..1 {
+        for x in -1..1 {
+            fin m = from.read(UInt2(clamp(Int2(id.xy) + Int2(x, y), Int2(0), size - 1))).xy
+            fin d = dot(m * shape, m * shape)
+            if d > most {
+                most = d
+                longest = m
+            }
+        }
+    }
+    into.write(Float4(longest, 0.0, 0.0), id.xy)
+}
+
+/** [p]: as above, then how many samples; writes what the camera saw while the shutter was open. */
+@Compute(8, 8, 1)
+func postMotionBlur(id: @GlobalInvocationId UInt3, v: @Uniform(0) PostView, p: @Constant(1) Float4, light: @Texture(0) Texture2D,
+    motion: @Texture(1) Texture2D, far: @Texture(2) Texture2D, tiles: @Texture(3) Texture2D,
+    into: @Texture(4, Rgba16Float) WriteTexture2D) {
+    if any(Float2(id.xy) >= v.full.xy) then return
+    fin at = id.xy + UInt2(v.origin.zw)
+    fin own = light.read(at)
+    fin uv = (Float2(id.xy) + 0.5) * v.full.zw
+    fin low = uv * v.size.xy
+    fin noise = steadyNoise(Float2(id.xy), v.jitter.z)
+    // The squares' borders are blurred with noise, or they would show.
+    fin tile = clamp((low + (steadyPair(Float2(id.yx), v.jitter.z) - 0.5) * 8.0) / 16.0, Float2(0.0), ceil(v.size.xy / 16.0) - 1.0)
+    var way = tiles.read(UInt2(tile)).xy * p[0].x
+    fin shape = Float2(v.full.x * v.full.w, 1.0)
+    fin long = length(way * shape)
+    if long > p[0].y then way *= p[0].y / long
+    fin pixels = min(long, p[0].y) * v.full.y
+    if pixels < 0.75 {
+        into.write(own, at)
+        return
+    }
+    fin here = UInt2(clamp(low + v.jitter.xy, Float2(0.0), v.size.xy - 1.0))
+    fin z = far.read(here, 0).r
+    fin mine = length(motion.read(here).xy * p[0].x * shape) * v.full.y
+    fin count = Int(clamp(pixels * 0.6, 4.0, p[0].z))
+    var sum = Float4(asLight(own.rgb), own.a)
+    var weights = 1.0
+    for i in 0..<count {
+        // Half of the way before now, and half after.
+        fin t = (Float(i) + noise) / Float(count) - 0.5
+        fin there = clamp(uv + way * t, v.full.zw * 0.5, 1.0 - v.full.zw * 0.5)
+        fin pixel = UInt2(clamp(there * v.size.xy + v.jitter.xy, Float2(0.0), v.size.xy - 1.0))
+        fin zThere = far.read(pixel, 0).r
+        fin theirs = length(motion.read(pixel).xy * p[0].x * shape) * v.full.y
+        fin away = abs(t) * pixels
+        // What is before this and moves over it, and what is behind and shows because this moves away.
+        fin before = saturate(1.0 + (z - zThere) / (0.02 * z + 0.02))
+        fin behind = saturate(1.0 + (zThere - z) / (0.02 * z + 0.02))
+        fin w = before * saturate(1.5 + theirs * 0.5 - away) + behind * saturate(1.5 + mine * 0.5 - away)
+        fin c = light.sampleLevel(postLinear, (there * v.full.xy + v.origin.zw) / v.targets.zw, 0.0)
+        sum += Float4(asLight(c.rgb), c.a) * w
+        weights += w
+    }
+    sum /= weights
+    into.write(Float4(asShown(sum.rgb), sum.a), at)
+}

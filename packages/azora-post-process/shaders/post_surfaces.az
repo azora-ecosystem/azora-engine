@@ -1,0 +1,90 @@
+/** What the passes over the lit scene stand on: how far each surface is, how it faces, and how it moved. */
+@Execution("GPU")
+module engine.post.shaders.surfaces
+
+import engine.post.shaders.common
+
+/** The place a pixel of the view shows, read from the scene's own depth. */
+func placeOf(v: @Uniform PostView, depth: DepthTexture2D, at: Int2): Float3 {
+    fin inside = clamp(at, Int2(0), Int2(v.size.xy) - 1)
+    fin far = metresAhead(v, depth.read(UInt2(inside + Int2(v.origin.xy)), 0))
+    return viewPlace(v, Float2(inside) + 0.5, far)
+}
+
+/**
+ * How far each pixel is and which way it faces. The scene keeps no normals: they are read off the depth, on each axis
+ * from the neighbour that lies better on the same surface, by whether the two beyond it are in line.
+ */
+@Compute(8, 8, 1)
+func postSurfaces(id: @GlobalInvocationId UInt3, v: @Uniform(0) PostView, depth: @Texture(0) DepthTexture2D,
+    far: @Texture(1, R32Float) WriteTexture2D, facing: @Texture(2, Rg16Float) WriteTexture2D) {
+    fin at = Int2(id.xy)
+    if any(at >= Int2(v.size.xy)) then return
+    fin here = placeOf(v, depth, at)
+    far.write(Float4(here.z, 0.0, 0.0, 0.0), id.xy)
+    if here.z >= postSky {
+        facing.write(Float4(0.0, 0.0, 0.0, 0.0), id.xy)
+        return
+    }
+    fin l = placeOf(v, depth, at - Int2(1, 0))
+    fin r = placeOf(v, depth, at + Int2(1, 0))
+    fin t = placeOf(v, depth, at - Int2(0, 1))
+    fin b = placeOf(v, depth, at + Int2(0, 1))
+    fin l2 = placeOf(v, depth, at - Int2(2, 0)).z
+    fin r2 = placeOf(v, depth, at + Int2(2, 0)).z
+    fin t2 = placeOf(v, depth, at - Int2(0, 2)).z
+    fin b2 = placeOf(v, depth, at + Int2(0, 2)).z
+    // Depth runs straight over a plane as one over the distance does.
+    fin offLeft = abs(1.0 / l.z * 2.0 - 1.0 / l2 - 1.0 / here.z)
+    fin offRight = abs(1.0 / r.z * 2.0 - 1.0 / r2 - 1.0 / here.z)
+    fin offTop = abs(1.0 / t.z * 2.0 - 1.0 / t2 - 1.0 / here.z)
+    fin offBottom = abs(1.0 / b.z * 2.0 - 1.0 / b2 - 1.0 / here.z)
+    // At the view's border there is only one side.
+    fin last = Int2(v.size.xy) - 1
+    fin across = if at.x >= last.x || (at.x > 0 && offLeft < offRight) then here - l else r - here
+    fin down = if at.y >= last.y || (at.y > 0 && offTop < offBottom) then here - t else b - here
+    var n = normalize(cross(across, down) + Float3(0.0, 0.0, -1.0e-12))
+    if dot(n, here) > 0.0 then n = -n
+    facing.write(Float4(packFacing(n), 0.0, 0.0), id.xy)
+}
+
+/** The mean distance of four pixels that leaves out what stands far before the rest: a thin thing shades little. */
+func distanceOf(four: Float4): Float {
+    fin most = max(max(four.x, four.y), max(four.z, four.w))
+    fin w = saturate((four - most) / max(most * 0.05, 0.02) + 1.0) + 1.0e-4
+    return dot(four, w) / dot(w, Float4(1.0))
+}
+
+/** The same distances at a half and a quarter and an eighth of the size, for what is looked for far from a pixel. */
+@Compute(8, 8, 1)
+func postDistances(id: @GlobalInvocationId UInt3, from: @Texture(0) Texture2D, into: @Texture(1, R32Float) WriteTexture2D,
+    size: @Constant(0) Float4) {
+    if any(Float2(id.xy) >= size[0].xy) then return
+    fin at = Int2(id.xy) * 2
+    fin most = Int2(size[0].zw) - 1
+    into.write(Float4(distanceOf(Float4(from.read(UInt2(min(at, most))).r, from.read(UInt2(min(at + Int2(1, 0), most))).r,
+        from.read(UInt2(min(at + Int2(0, 1), most))).r, from.read(UInt2(min(at + Int2(1, 1), most))).r)), 0.0, 0.0, 0.0), id.xy)
+}
+
+/**
+ * How far each pixel moved since the last frame, in parts of the view, x to the right and y down: a moving thing's own
+ * motion where one was drawn, else the camera's.
+ */
+@Compute(8, 8, 1)
+func postMotion(id: @GlobalInvocationId UInt3, v: @Uniform(0) PostView, moving: @Constant(1) Float4, far: @Texture(0) Texture2D,
+    moved: @Texture(1) Texture2D, into: @Texture(2, Rg16Float) WriteTexture2D) {
+    if any(Float2(id.xy) >= v.size.xy) then return
+    fin scale = v.targets.xy * v.size.zw
+    if moving[0].x > 0.5 {
+        fin own = moved.read(id.xy + UInt2(v.origin.xy))
+        if own.a > 0.5 {
+            into.write(Float4(own.xy * Float2(0.5, -0.5) * scale, 0.0, 0.0), id.xy)
+            return
+        }
+    }
+    fin at = Float2(id.xy) + 0.5
+    fin p = viewPlace(v, at, min(far.read(id.xy).r, v.lens.w))
+    fin before = v.previous * Float4(toWorld(v, p), 1.0)
+    fin was = (before.xy / max(before.w, 1.0e-4) * Float2(0.5, -0.5) + 0.5) * v.targets.xy - v.origin.xy
+    into.write(Float4((at - v.jitter.xy - was) * v.size.zw, 0.0, 0.0), id.xy)
+}

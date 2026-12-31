@@ -22,6 +22,7 @@ import engine.io
 import engine.math
 import engine.math.mat
 import engine.objc.device
+import engine.objc.scenepipeline
 import engine.objc.layers
 import engine.objc.shader
 import engine.platform
@@ -54,7 +55,7 @@ impl GrownMesh {
 /** What drawing trees takes, and how far the wind has moved them. */
 @Resource
 pack Nursery {
-    var scene: Long = 0
+    var scene: ScenePipeline = .()
     var shade: Long = 0
     /** Whether the programs were looked for: where there are none, no tree is drawn. */
     var tried: Bool = false
@@ -84,18 +85,23 @@ impl Nursery {
             while !job[0].ready { }
             purge job
         }
-        if self.scene != 0 then gfxRelease(self.scene)
+        self.scene.release()
         if self.shade != 0 then gfxRelease(self.shade)
         if self.pictures != 0 then gfxRelease(self.pictures)
         self.memory.release()
     }
 }
 
-/** A pipeline of `plants.az`; [color] where it draws more than depth. */
-func plantPipeline(device: Long, library: Long, fragment: String, color: Bool): Long {
+func plantColors(device: Long, format: Long): Long = plantPipeline(device, "plantFragment", format)
+
+/** A pipeline of `plants.az`, its colours in [format]; 0 for one that draws depth alone. */
+func plantPipeline(device: Long, fragment: String, format: Long): Long {
+    fin library = if gfxLayers then shaderLibrary(device, "plants") else 0
+    if library == 0 then return 0
     fin first = gfxFunction(library, "plantVertex")
     fin second = gfxFunction(library, fragment)
     defer {
+        gfxRelease(library)
         if first != 0 then gfxRelease(first)
         if second != 0 then gfxRelease(second)
     }
@@ -104,7 +110,7 @@ func plantPipeline(device: Long, library: Long, fragment: String, color: Bool): 
     defer { gfxRelease(descriptor) }
     gfxSetVertexFunction(descriptor, first)
     gfxSetFragmentFunction(descriptor, second)
-    if color then gfxSetPixelFormat(gfxColor(descriptor, 0), 80)
+    if format != 0 then gfxSetPixelFormat(gfxColor(descriptor, 0), format)
     gfxSetDepthAttachmentPixelFormat(descriptor, 252)
     return gfxRenderPipeline(device, descriptor, 0)
 }
@@ -125,17 +131,15 @@ impl Nursery {
     func !.canDraw(gpu: AzGpu&): Bool {
         if !self.tried {
             self.tried = true
-            fin library = if gfxLayers then shaderLibrary(gpu.device, "plants") else 0
-            if library != 0 {
-                self.scene = plantPipeline(gpu.device, library, "plantFragment", true)
-                self.shade = plantPipeline(gpu.device, library, "plantShade", false)
-                self.pictures = layerTexture(gpu.device, plantTexels, plantLayers)
-                gfxRelease(library)
-            }
+            self.shade = plantPipeline(gpu.device, "plantShade", 0)
+            if self.shade != 0 then self.pictures = layerTexture(gpu.device, plantTexels, plantLayers)
             for i: Int in 0..<(treeKinds * treeVariants * plantDetails) then self.meshes.add(.())
         }
-        return self.scene != 0 && self.shade != 0 && self.pictures != 0
+        return self.pipe(gpu) != 0 && self.shade != 0 && self.pictures != 0
     }
+
+    /** What draws plants into the scene at hand; 0 where there is nothing to. */
+    func !.pipe(gpu: AzGpu&): Long = self.scene.of(gpu.device, gpu.inBright) { device: Long, format: Long -> plantColors(device, format) }
 
     /** Whether trees of [kind] can be drawn; asks for what is missing. */
     func !.has(kind: TreeKind): Bool {
@@ -382,7 +386,7 @@ func drawTrees(app: App!, world: World!, nursery: Nursery!) {
         writeTree(table + ((filled[mesh] * treeFloats * 4) as Long), tree, picked.there[i], wind)
         filled[mesh] += 1
     }
-    gfxSetRenderPipelineState(app.gpu.enc, if casting then nursery.shade else nursery.scene)
+    gfxSetRenderPipelineState(app.gpu.enc, if casting then nursery.shade else nursery.pipe(app.gpu))
     gfxSetDepthStencilState(app.gpu.enc, app.gpu.depthOn)
     app.writeSceneUniforms(app.gpu.scratch, mat4Identity(), 1.0, 1.0, 1.0)
     gfxSetVertexBytes(app.gpu.enc, app.gpu.scratch, sceneUniformBytes, 1)
@@ -394,7 +398,7 @@ func drawTrees(app: App!, world: World!, nursery: Nursery!) {
     gfxSetVertexBytes(app.gpu.enc, breeze, 16, 3)
     // What is thinner than a pixel comes and goes from frame to frame, where frames are put together: in another
     // round than the eight places a pixel is looked at, or each of those would always see the same.
-    azPokeF32(breeze, 16, if app.gpu.upscale || app.gpu.nativeTemporal then (app.framesRun % 47) as Double else 0.0)
+    azPokeF32(breeze, 16, if app.gpu.temporal() then (app.framesRun % 47) as Double else 0.0)
     gfxSetFragmentBytes(app.gpu.enc, breeze + 16, 16, 7)
     if !casting {
         gfxSetFragmentBytes(app.gpu.enc, app.gpu.scratch, sceneUniformBytes, 1)

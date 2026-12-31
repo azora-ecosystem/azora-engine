@@ -7,6 +7,7 @@ import engine.ecs
 import engine.gpu
 import engine.io
 import engine.objc.device
+import engine.objc.scenepipeline
 import engine.objc.shader
 import engine.platform
 import engine.water.components
@@ -20,7 +21,7 @@ import engine.gpu.draw
 
 @Component
 pack UnderwaterGpu {
-    var pipeline: Long = 0
+    var pipeline: ScenePipeline = .()
     /** The scene as drawn before the water's volume, read back blurred and wavering. */
     var copy: Long = 0
     var copyWidth: Long = 0
@@ -29,7 +30,7 @@ pack UnderwaterGpu {
 
 impl UnderwaterGpu {
     dtor .() {
-        if self.pipeline != 0 then gfxRelease(self.pipeline)
+        self.pipeline.release()
         if self.copy != 0 then gfxRelease(self.copy)
     }
 }
@@ -39,6 +40,9 @@ impl UnderwaterGpu {
 func renderUnderwater(app: App!, world: World!, view: SceneView&) {
     drawUnderwater(app, world, view)
 }
+
+func underwaterPipeline(device: Long, format: Long): Long =
+    waterSurfacePipeline(device, "underwater", "underwaterVertex", "underwaterFragment", format, false)
 
 /**
  * Light travelling through water from the scene depth to a submerged eye,
@@ -56,21 +60,17 @@ func drawUnderwater(app: App!, world: World!, view: SceneView&) {
     if !surface.found || view.eyeY - surface.height > nearReach then return
     let cache = ensureStorage<UnderwaterGpu>(world)
     if storageLength<UnderwaterGpu>(cache) == 0 {
-        var programs: UnderwaterGpu = .()
-        fin library = shaderLibrary(view.device, "underwater")
-        if library != 0 {
-            programs.pipeline = waterSurfacePipeline(view.device, library, "underwaterVertex", "underwaterFragment", false)
-            gfxRelease(library)
-        }
-        storageInsert<UnderwaterGpu>(cache, world.spawnResource("Underwater GPU"), take programs)
+        storageInsert<UnderwaterGpu>(cache, world.spawnResource("Underwater GPU"), .())
     }
     let under: UnderwaterGpu! = cache.values[0]
-    if under.pipeline == 0 then return
+    fin pipeline = under.pipeline.of(view.device, view.bright) { device: Long, format: Long -> underwaterPipeline(device, format) }
+    if pipeline == 0 then return
     fin width = gfxWidth(view.color)
     fin height = gfxHeight(view.color)
-    if under.copy == 0 || under.copyWidth != width || under.copyHeight != height {
+    fin format = gfxPixelFormat(view.color)
+    if under.copy == 0 || under.copyWidth != width || under.copyHeight != height || gfxPixelFormat(under.copy) != format {
         if under.copy != 0 then gfxRelease(under.copy)
-        under.copy = sceneTexture(view.device, gfxPixelFormat(view.color), width, height)
+        under.copy = sceneTexture(view.device, format, width, height)
         under.copyWidth = width
         under.copyHeight = height
     }
@@ -101,7 +101,7 @@ func drawUnderwater(app: App!, world: World!, view: SceneView&) {
     gfxSetLoadAction(color, 1)
     gfxSetStoreAction(color, 1)
     fin encoder = gfxRenderEncoder(view.commands, pass)
-    gfxSetRenderPipelineState(encoder, under.pipeline)
+    gfxSetRenderPipelineState(encoder, pipeline)
     gfxSetFragmentBytes(encoder, block, 160, 0)
     gfxSetFragmentBytes(encoder, ocean, oceanUniformBytes, 1)
     gfxSetFragmentTexture(encoder, view.depth, 0)

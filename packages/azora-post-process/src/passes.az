@@ -1,0 +1,362 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/** The GPU's side of post-processing: its programs, the pictures they pass on, and how one is run over a view. */
+module engine.post.passes
+
+import std.math
+import engine.core
+import engine.gpu
+import engine.gpu.timers
+import engine.io
+import engine.objc.device
+import engine.objc.passes
+import engine.objc.shader
+import engine.post.film
+
+/** The formats of the pictures between passes (MTLPixelFormat). */
+enum PostFormat: Long { Share(30) Moved(65) Far(55) Light(115) Glow(92) }
+
+/** Every program, made once from the libraries in `shaders/`. */
+pack PostPrograms {
+    var surfaces: Long = 0
+    var distances: Long = 0
+    var motion: Long = 0
+    var occlusion: Long = 0
+    var occlusionBlur: Long = 0
+    var contact: Long = 0
+    var reflect: Long = 0
+    var reflectBlend: Long = 0
+    var light: Long = 0
+    var meter: Long = 0
+    var adapt: Long = 0
+    var grid: Long = 0
+    var gridBlur: Long = 0
+    var means: Long = 0
+    var grade: Long = 0
+    var tiles: Long = 0
+    var tilesAround: Long = 0
+    var motionBlur: Long = 0
+    var discs: Long = 0
+    var discsMet: Long = 0
+    var focus: Long = 0
+    var bloomFirst: Long = 0
+    var bloomDown: Long = 0
+    var bloomUp: Long = 0
+    var picture: Long = 0
+    var debug: Long = 0
+}
+
+impl PostPrograms {
+    /** Whether each of them could be made. */
+    func &.ready(): Bool {
+        inline for f in reflect<PostPrograms>.fields then if self.${f.name} == 0 then return false
+        return true
+    }
+
+    func !.release() {
+        inline for f in reflect<PostPrograms>.fields {
+            if self.${f.name} != 0 then gfxRelease(self.${f.name})
+            self.${f.name} = 0
+        }
+    }
+}
+
+func postKernel(device: Long, library: Long, name: String): Long {
+    fin function = if library == 0 then 0 else gfxFunction(library, name)
+    if function == 0 then return 0
+    defer { gfxRelease(function) }
+    return gfxComputePipeline(device, function, 0)
+}
+
+/** How a pass that draws lays its colours over what is there. */
+enum PostBlend { Replace Mix Over }
+
+func postDrawing(device: Long, library: Long, vertex: String, fragment: String, format: Long, blend: PostBlend): Long {
+    fin first = if library == 0 then 0 else gfxFunction(library, vertex)
+    fin second = if library == 0 then 0 else gfxFunction(library, fragment)
+    if first == 0 || second == 0 then return 0
+    fin form = gfxRenderPipelineDescriptor()
+    gfxSetVertexFunction(form, first)
+    gfxSetFragmentFunction(form, second)
+    fin color = gfxColor(form, 0)
+    gfxSetPixelFormat(color, format)
+    if blend != .Replace {
+        gfxSetBlendingEnabled(color, 1)
+        // MTLBlendFactor: 1 one, 4 the source's alpha, 5 what that leaves.
+        fin own: Long = if blend == .Mix then 4 else 1
+        gfxSetSourceRGBBlendFactor(color, own)
+        gfxSetSourceAlphaBlendFactor(color, own)
+        gfxSetDestinationRGBBlendFactor(color, 5)
+        gfxSetDestinationAlphaBlendFactor(color, 5)
+    }
+    fin made = gfxRenderPipeline(device, form, 0)
+    gfxRelease(form)
+    gfxRelease(first)
+    gfxRelease(second)
+    return made
+}
+
+func makePostPrograms(device: Long): PostPrograms {
+    var made: PostPrograms = .()
+    fin surfaces = shaderLibrary(device, "post_surfaces")
+    made.surfaces = postKernel(device, surfaces, "postSurfaces")
+    made.distances = postKernel(device, surfaces, "postDistances")
+    made.motion = postKernel(device, surfaces, "postMotion")
+    fin occlusion = shaderLibrary(device, "post_occlusion")
+    made.occlusion = postKernel(device, occlusion, "postOcclusion")
+    made.occlusionBlur = postKernel(device, occlusion, "postOcclusionBlur")
+    fin contact = shaderLibrary(device, "post_contact")
+    made.contact = postKernel(device, contact, "postContact")
+    fin reflections = shaderLibrary(device, "post_reflections")
+    made.reflect = postKernel(device, reflections, "postReflect")
+    made.reflectBlend = postKernel(device, reflections, "postReflectBlend")
+    fin light = shaderLibrary(device, "post_light")
+    made.light = postKernel(device, light, "postLight")
+    fin exposure = shaderLibrary(device, "post_exposure")
+    made.meter = postKernel(device, exposure, "postMeter")
+    made.adapt = postKernel(device, exposure, "postAdapt")
+    made.grid = postKernel(device, exposure, "postGrid")
+    made.gridBlur = postKernel(device, exposure, "postGridBlur")
+    made.means = postKernel(device, exposure, "postMeans")
+    fin grading = shaderLibrary(device, "post_grading")
+    made.grade = postKernel(device, grading, "postGrade")
+    fin blur = shaderLibrary(device, "post_motion_blur")
+    made.tiles = postKernel(device, blur, "postTiles")
+    made.tilesAround = postKernel(device, blur, "postTilesAround")
+    made.motionBlur = postKernel(device, blur, "postMotionBlur")
+    fin focus = shaderLibrary(device, "post_focus")
+    made.discs = postKernel(device, focus, "postDiscs")
+    made.discsMet = postKernel(device, focus, "postDiscsMet")
+    made.focus = postKernel(device, focus, "postFocus")
+    fin bloom = shaderLibrary(device, "post_bloom")
+    fin glow = PostFormat.Glow.value
+    made.bloomFirst = postDrawing(device, bloom, "postTriangle", "postBloomFirst", glow, .Replace)
+    made.bloomDown = postDrawing(device, bloom, "postTriangle", "postBloomDown", glow, .Replace)
+    made.bloomUp = postDrawing(device, bloom, "postTriangle", "postBloomUp", glow, .Mix)
+    fin picture = shaderLibrary(device, "post_picture")
+    made.picture = postDrawing(device, picture, "postPictureVertex", "postPicture", shownColors, .Over)
+    made.debug = postDrawing(device, picture, "postPictureVertex", "postDebug", shownColors, .Over)
+    for library in [surfaces, occlusion, contact, reflections, light, exposure, grading, blur, focus, bloom, picture] {
+        if library != 0 then gfxRelease(library)
+    }
+    return made
+}
+
+inline fin farLevels = 4
+inline fin mostGlows = 7
+
+/**
+ * What the passes write for one another. Each is made the first time a pass wants it, as large as the view is, and stays
+ * until the view is another size: no frame of a settled view makes or frees any.
+ */
+pack PostPictures {
+    /** The view, in the scene's pixels and in full ones, rounded up. */
+    var width: Long = 0
+    var height: Long = 0
+    var fullWidth: Long = 0
+    var fullHeight: Long = 0
+    var far: Long = 0
+    var farOf: Array<Long> = []
+    var facing: Long = 0
+    var motion: Long = 0
+    var occlusion: Long = 0
+    var occlusionSpare: Long = 0
+    var contact: Long = 0
+    var fresh: Long = 0
+    var mirrored: Long = 0
+    var mirroredSpare: Long = 0
+    var tiles: Long = 0
+    var tilesAround: Long = 0
+    /** As large as the scene's light, which passes that change it write to in turn. */
+    var spare: Long = 0
+    var discs: Long = 0
+    var behind: Long = 0
+    var before: Long = 0
+    var grid: Long = 0
+    var gridSpare: Long = 0
+    var means: Long = 0
+    var meansSpare: Long = 0
+    var glows: Array<Long> = []
+}
+
+impl PostPictures {
+    func &.release() {
+        for picture in self.farOf then gfxRelease(picture)
+        for picture in self.glows then gfxRelease(picture)
+        for picture in [self.far, self.facing, self.motion, self.occlusion, self.occlusionSpare, self.contact, self.fresh
+            self.mirrored, self.mirroredSpare, self.tiles, self.tilesAround, self.spare, self.discs, self.behind, self.before
+            self.grid, self.gridSpare, self.means, self.meansSpare] {
+            if picture != 0 then gfxRelease(picture)
+        }
+    }
+}
+
+/** A share of [length], one of [parts], none left over. */
+func shareOf(length: Long, parts: Long): Long = max(1, (length + parts - 1) / parts)
+
+/** The programs, pictures and numbers of the view that is post-processed, and what the frames before left. */
+@Component
+pack PostGpu {
+    var device: Long = 0
+    var programs: PostPrograms = .()
+    var pictures: PostPictures = .()
+    /** The histogram, and what the eye has got used to: its exposure, times and stops, and what it is in focus at. */
+    var bins: Long = 0
+    var eye: Long = 0
+    /** The film's table, and what it was made for. */
+    var film: Long = 0
+    var filmSide: Int = 0
+    var filmKey: String = ""
+    var cube: ColorTable = .()
+    /** A single black pixel, for what a pass is not given. */
+    var nothing: Long = 0
+    /** Room for the numbers of the view and of a pass, and the sizes of a dispatch. */
+    var view: Long = 0
+    var numbers: Long = 0
+    var sizes: Long = 0
+    /** Whether the reflections of the last frame may be used, and whether the eye knows the scene. */
+    var mirroredKnown: Bool = false
+    var adapted: Bool = false
+    /** Whether this frame's scene was read into [PostPictures.far] and [PostPictures.motion]. */
+    var surfaced: Bool = false
+    var followed: Bool = false
+    var encoder: Long = 0
+}
+
+inline fin postViewBytes: Long = 240
+
+impl PostGpu {
+    /** Has everything a view needs on [device], once; answers whether it could be made. */
+    func !.prepare(device: Long): Bool {
+        if self.device == device then return self.programs.ready()
+        self.release()
+        self.device = device
+        self.programs = makePostPrograms(device)
+        self.bins = gfxCreateBuffer(device, 1024, 0)
+        self.eye = gfxCreateBuffer(device, 32, 0)
+        for i: Long in 0..<128 then azPoke64(gfxContents(self.bins), i * 8, 0)
+        for i: Long in 0..<4 then azPoke64(gfxContents(self.eye), i * 8, 0)
+        self.nothing = gfxWrittenTexture(device, PostFormat.Light.value, 1, 1)
+        self.view = azAlloc(postViewBytes)
+        self.numbers = azAlloc(256)
+        self.sizes = azAlloc(48)
+        return self.programs.ready()
+    }
+
+    func !.release() {
+        if self.device == 0 then return
+        self.programs.release()
+        self.pictures.release()
+        self.pictures = .()
+        self.cube.release()
+        for held in [self.bins, self.eye, self.film, self.nothing] then if held != 0 then gfxRelease(held)
+        for block in [self.view, self.numbers, self.sizes] then azFree(block)
+        self.device = 0
+        self.film = 0
+        self.filmKey = ""
+        self.mirroredKnown = false
+        self.adapted = false
+    }
+
+    /** Has pictures for a view that large; another size begins afresh. */
+    func !.fit(width: Long, height: Long, fullWidth: Long, fullHeight: Long) {
+        if self.pictures.width == width && self.pictures.height == height && self.pictures.fullWidth == fullWidth &&
+            self.pictures.fullHeight == fullHeight then return
+        self.pictures.release()
+        self.pictures = .()
+        self.pictures.width = width
+        self.pictures.height = height
+        self.pictures.fullWidth = fullWidth
+        self.pictures.fullHeight = fullHeight
+        self.mirroredKnown = false
+    }
+
+    /** The distances of the scene's surfaces with their smaller levels, how they face and how they moved. */
+    func !.surfacePictures() {
+        if self.pictures.far != 0 then return
+        fin width = self.pictures.width
+        fin height = self.pictures.height
+        self.pictures.far = gfxWrittenTexture(self.device, PostFormat.Far.value, width, height, 1, farLevels)
+        for i in 0..<farLevels then self.pictures.farOf.add(gfxTextureLevel(self.pictures.far, PostFormat.Far.value, i as Long))
+        self.pictures.facing = gfxWrittenTexture(self.device, PostFormat.Moved.value, width, height)
+        self.pictures.motion = gfxWrittenTexture(self.device, PostFormat.Moved.value, width, height)
+    }
+
+    /** Four numbers for the pass, as its [row]. */
+    func !.give(row: Int, a: Double, b: Double = 0.0, c: Double = 0.0, d: Double = 0.0) {
+        fin at = (row * 16) as Long
+        azPokeF32(self.numbers, at, a)
+        azPokeF32(self.numbers, at + 4, b)
+        azPokeF32(self.numbers, at + 8, c)
+        azPokeF32(self.numbers, at + 12, d)
+    }
+
+    /** Begins a pass of kernels, timed as [name]. */
+    func !.begin(gpu: AzGpu!, name: String) {
+        self.encoder = gpu.timers.compute(self.device, gpu.cmd, name)
+    }
+
+    func !.end() {
+        gfxEndEncoding(self.encoder)
+        self.encoder = 0
+    }
+
+    /** Has the pass run [kernel] next, with [pictures] from 0 on. */
+    func !.use(kernel: Long, pictures: Array<Long>&) {
+        gfxSetComputePipelineState(self.encoder, kernel)
+        for i in 0..<pictures.size then gfxSetComputeTexture(self.encoder, pictures[i], i as Long)
+    }
+
+    /** Gives it the view as buffer 0, and [rows] of the numbers as buffer 1. */
+    func !.withView(rows: Int) {
+        gfxSetBytes(self.encoder, self.view, postViewBytes, 0)
+        gfxSetBytes(self.encoder, self.numbers, (rows * 16) as Long, 1)
+    }
+
+    /** Gives it [rows] of the numbers alone, as buffer 0. */
+    func !.withNumbers(rows: Int) { gfxSetBytes(self.encoder, self.numbers, (rows * 16) as Long, 0) }
+
+    /** Runs it once for each of [width] by [height] by [depth] places, in groups of [side] by [side] by [thick]. */
+    func !.over(width: Long, height: Long, depth: Long = 1, side: Long = 8, thick: Long = 1) {
+        azPoke64(self.sizes, 0, shareOf(width, side))
+        azPoke64(self.sizes, 8, shareOf(height, side))
+        azPoke64(self.sizes, 16, shareOf(depth, thick))
+        azPoke64(self.sizes, 24, side)
+        azPoke64(self.sizes, 32, side)
+        azPoke64(self.sizes, 40, thick)
+        gfxDispatch(self.encoder, self.sizes, self.sizes + 24)
+    }
+
+    /**
+     * Draws one triangle over [target], with [from] and [rows] of the numbers for its pixels. [load] is what becomes of
+     * what is there: 0 it does not matter, 1 it stays.
+     */
+    func !.draw(gpu: AzGpu!, name: String, program: Long, target: Long, from: Long, rows: Int, load: Long) {
+        fin pass = gfxRenderPassDescriptor()
+        fin color = gfxColor(pass, 0)
+        gfxSetTexture(color, target)
+        gfxSetLoadAction(color, load)
+        gfxSetStoreAction(color, 1)
+        gpu.timers.draw(self.device, gpu.cmd, pass, name)
+        fin encoder = gfxRenderEncoder(gpu.cmd, pass)
+        gfxSetRenderPipelineState(encoder, program)
+        gfxSetFragmentBytes(encoder, self.numbers, (rows * 16) as Long, 0)
+        gfxSetFragmentTexture(encoder, from, 0)
+        gfxDraw(encoder, 3, 0, 3)
+        gfxEndEncoding(encoder)
+    }
+}

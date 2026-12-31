@@ -23,6 +23,7 @@ import std.math::{ceil}
 import std.io
 exposed import engine.objc.device
 exposed import engine.objc.raster
+exposed import engine.objc.scenepipeline
 import engine.objc.shader
 import engine.math.mat
 import engine.shaders
@@ -32,6 +33,7 @@ import engine.scene.terrain::{readTerrainImage}
 import engine.lighting.photon
 import engine.gpu.batches
 import engine.gpu.framemem
+import engine.gpu.timers
 import engine.gpu.lampviews
 import engine.gpu.roofs
 import engine.io
@@ -160,6 +162,19 @@ pack AzGpu {
     var passScale: Double = 1.0
     var resolvePipeline: Long = 0
     /**
+     * Whether this frame is post-processed: its scene is kept in [brightColors], so light brighter than a display shows
+     * is not cut off, and [resolveScenePass] leaves the view in [ScenePass.light]. Set before the scene pass begins.
+     */
+    var bright: Bool = false
+    /** Whether the encoder at hand draws into such colours; a pipeline is picked by it (see [ScenePipeline]). */
+    var inBright: Bool = false
+    /** Whether a post-processed frame is put together from those before it even where it is not upscaled. */
+    var brightTemporal: Bool = false
+    /** How much of each pixel the temporal resolve takes from this frame, where the last ones hold. */
+    var freshShare: Double = 0.1
+    /** The engine's own pipelines for them, made with the first such frame. */
+    var brightPipes: BrightPipes = .()
+    /**
      * Per-object motion for the upscaler. Every mesh drawn into the scene pass
      * leaves a record - its vertex buffer, vertex count and model transform -
      * and the next frame's draw at the same position in the same order, of the
@@ -220,6 +235,19 @@ pack AzGpu {
     var timing: Bool = false
     var gpuSeconds: Double = 0.0
     var timedFrames: Int = 0
+    /** Times each pass by itself, and tells what they took when the window closes. */
+    var listPasses: Bool = false
+    var timers: GpuTimers = .()
+}
+
+/** The built-in pipelines that draw into a scene kept in [brightColors]. */
+pack BrightPipes {
+    var tried: Bool = false
+    var mesh: Long = 0
+    var instances: Long = 0
+    var flat: Long = 0
+    var sky: Long = 0
+    var resolve: Long = 0
 }
 
 /**
@@ -251,8 +279,21 @@ pack ScenePass {
     var previous: Mat4 = .(0.0)
     /** [viewProj] with this frame's jitter: what the scene was rasterized with. */
     var jittered: Mat4 = .(0.0)
-    /** Half resolution, RGBA16F: each moving object's screen motion, alpha 1 where one was drawn. */
+    /**
+     * Half resolution, RGBA16F: each moving object's screen motion, how far from the last frame's eye it was then, and
+     * alpha 1 where one was drawn.
+     */
     var velocity: Long = 0
+    /** Whether [velocity] is this pass's already, and whether anything moved: [drawMotion] is asked once. */
+    var motionDrawn: Bool = false
+    var moved: Bool = false
+    /** Whether the targets are those of a post-processed frame ([AzGpu.bright]); the next three are for one only. */
+    var bright: Bool = false
+    /** Full resolution, [brightColors]: the reconstructed view, which blended effects draw on and the picture is made of. */
+    var light: Long = 0
+    /** Full resolution, R16F: how far from the eye what [historyA] and [historyB] hold was. */
+    var farA: Long = 0
+    var farB: Long = 0
     var rectX: Double = 0.0
     var rectY: Double = 0.0
     var rectWidth: Double = 0.0
@@ -363,18 +404,7 @@ func gpuInit(scale: Double, mobilePerformance: Bool = false): AzGpu {
     defer { gfxRelease(lib) }
 
     // 3D pipeline: BGRA8 color + Depth32 depth.
-    fin d3 = gfxRenderPipelineDescriptor()
-    defer { gfxRelease(d3) }
-    fin v3 = gfxFunction(lib, "sceneVertex")
-    fin f3 = gfxFunction(lib, "sceneFragment")
-    defer { gfxRelease(v3) }
-    defer { gfxRelease(f3) }
-    gfxSetVertexFunction(d3, v3)
-    gfxSetFragmentFunction(d3, f3)
-    fin ca3 = gfxColor(d3, Long(0))
-    gfxSetPixelFormat(ca3, 80)
-    gfxSetDepthAttachmentPixelFormat(d3, 252)
-    fin pipe3d = gfxRenderPipeline(device, d3, Long(0))
+    fin pipe3d = makeScenePipeline(device, lib, "sceneVertex", "sceneFragment", shownColors)
     if pipe3d == 0 {
         println("azora-engine: 3D pipeline failed")
         gfxRelease(queue)
@@ -382,25 +412,7 @@ func gpuInit(scale: Double, mobilePerformance: Bool = false): AzGpu {
         return gpuFailed()
     }
 
-    // 2D pipeline: alpha blending for UI rects and text quads.
-    fin d2 = gfxRenderPipelineDescriptor()
-    defer { gfxRelease(d2) }
-    fin v2 = gfxFunction(lib, "flatVertex")
-    fin f2 = gfxFunction(lib, "flatFragment")
-    defer { gfxRelease(v2) }
-    defer { gfxRelease(f2) }
-    gfxSetVertexFunction(d2, v2)
-    gfxSetFragmentFunction(d2, f2)
-    fin ca2 = gfxColor(d2, Long(0))
-    gfxSetPixelFormat(ca2, 80)
-    gfxSetBlendingEnabled(ca2, 1)
-    gfxSetSourceRGBBlendFactor(ca2, 4)
-    gfxSetDestinationRGBBlendFactor(ca2, 5)
-    // The picture stays as solid as it was: an edge that covers half a pixel does not let through what is behind it.
-    gfxSetSourceAlphaBlendFactor(ca2, 1)
-    gfxSetDestinationAlphaBlendFactor(ca2, 5)
-    gfxSetDepthAttachmentPixelFormat(d2, 252)
-    fin pipe2d = gfxRenderPipeline(device, d2, Long(0))
+    fin pipe2d = makeFlatPipeline(device, lib, shownColors)
     if pipe2d == 0 {
         println("azora-engine: 2D pipeline failed")
         gfxRelease(pipe3d)
@@ -440,12 +452,12 @@ func gpuInit(scale: Double, mobilePerformance: Bool = false): AzGpu {
         scale
         0.5, 0.8, 0.3, 0.35
     )
-    gpu.skyPipeline = makeSkyPipeline(device, lib)
+    gpu.skyPipeline = makeScenePipeline(device, lib, "skyVertex", "skyFragment", shownColors)
     gpu.resolvePipeline = makeResolvePipeline(device, lib)
     gpu.detailPipeline = makeDepthPipeline(device, lib, "sceneVertex")
     if !mobilePerformance {
         gpu.detailInstances = makeDepthPipeline(device, lib, "sceneInstances")
-        gpu.meshInstances = makeInstancesPipeline(device, lib)
+        gpu.meshInstances = makeScenePipeline(device, lib, "sceneInstances", "sceneFragment", shownColors)
     }
     gpu.mobilePerformance = mobilePerformance
     fin shadowSide: Long = if mobilePerformance then 768 else detailResolution
@@ -506,6 +518,9 @@ func gpuShutdown(gpu: AzGpu!) {
     gpu.skyPipeline = 0
     if gpu.resolvePipeline != 0 then gfxRelease(gpu.resolvePipeline)
     gpu.resolvePipeline = 0
+    for pipe in [gpu.brightPipes.mesh, gpu.brightPipes.instances, gpu.brightPipes.flat, gpu.brightPipes.sky
+        gpu.brightPipes.resolve] then if pipe != 0 then gfxRelease(pipe)
+    gpu.brightPipes = .()
     if gpu.irradiancePipeline != 0 then gfxRelease(gpu.irradiancePipeline)
     gpu.irradiancePipeline = 0
     gpu.lamps.release()
@@ -554,6 +569,7 @@ func gpuShutdown(gpu: AzGpu!) {
     if gpu.pipe2d != 0 then gfxRelease(gpu.pipe2d)
     if gpu.pipe3d != 0 then gfxRelease(gpu.pipe3d)
     if gpu.whiteTexture != 0 then gfxRelease(gpu.whiteTexture)
+    gpu.timers.release()
     if gpu.queue != 0 then gfxRelease(gpu.queue)
     if gpu.device != 0 then gfxRelease(gpu.device)
     if gpu.viewProj != 0 then azFree(gpu.viewProj)
@@ -687,12 +703,31 @@ impl AzGpu {
     }
 }
 
-func makeSkyPipeline(device: Long, library: Long): Long {
-    fin vertex = gfxFunction(library, "skyVertex")
-    fin fragment = gfxFunction(library, "skyFragment")
+/** A pipeline of the scene's own shaders that covers what is there, with its colours in [format]; 0 where it cannot be made. */
+func makeScenePipeline(device: Long, library: Long, vertexStage: String, fragmentStage: String, format: Long): Long {
+    fin vertex = gfxFunction(library, vertexStage)
+    fin fragment = gfxFunction(library, fragmentStage)
     defer {
-        gfxRelease(vertex)
-        gfxRelease(fragment)
+        if vertex != 0 then gfxRelease(vertex)
+        if fragment != 0 then gfxRelease(fragment)
+    }
+    if vertex == 0 || fragment == 0 then return 0
+    fin descriptor = gfxRenderPipelineDescriptor()
+    defer { gfxRelease(descriptor) }
+    gfxSetVertexFunction(descriptor, vertex)
+    gfxSetFragmentFunction(descriptor, fragment)
+    gfxSetPixelFormat(gfxColor(descriptor, 0), format)
+    gfxSetDepthAttachmentPixelFormat(descriptor, 252)
+    return gfxRenderPipeline(device, descriptor, 0)
+}
+
+/** The 2D pipeline: alpha blending for UI rects and text quads. */
+func makeFlatPipeline(device: Long, library: Long, format: Long): Long {
+    fin vertex = gfxFunction(library, "flatVertex")
+    fin fragment = gfxFunction(library, "flatFragment")
+    defer {
+        if vertex != 0 then gfxRelease(vertex)
+        if fragment != 0 then gfxRelease(fragment)
     }
     if vertex == 0 || fragment == 0 then return 0
     fin descriptor = gfxRenderPipelineDescriptor()
@@ -700,10 +735,68 @@ func makeSkyPipeline(device: Long, library: Long): Long {
     gfxSetVertexFunction(descriptor, vertex)
     gfxSetFragmentFunction(descriptor, fragment)
     fin color = gfxColor(descriptor, 0)
-    gfxSetPixelFormat(color, 80)
+    gfxSetPixelFormat(color, format)
+    gfxSetBlendingEnabled(color, 1)
+    gfxSetSourceRGBBlendFactor(color, 4)
+    gfxSetDestinationRGBBlendFactor(color, 5)
+    // The picture stays as solid as it was: an edge that covers half a pixel does not let through what is behind it.
+    gfxSetSourceAlphaBlendFactor(color, 1)
+    gfxSetDestinationAlphaBlendFactor(color, 5)
+    // In half floats alpha tells of the surface (`engine.shaders.surfacecode`), which must not be blended: the higher stays.
+    if format == brightColors then gfxSetAlphaBlendOperation(color, 4)
     gfxSetDepthAttachmentPixelFormat(descriptor, 252)
     return gfxRenderPipeline(device, descriptor, 0)
 }
+
+/** The pass that turns the scene of a post-processed frame into [ScenePass.light], its history and how far that was. */
+func makeBrightResolve(device: Long, library: Long): Long {
+    fin vertex = gfxFunction(library, "resolveVertex")
+    fin fragment = gfxFunction(library, "resolveBright")
+    defer {
+        if vertex != 0 then gfxRelease(vertex)
+        if fragment != 0 then gfxRelease(fragment)
+    }
+    if vertex == 0 || fragment == 0 then return 0
+    fin descriptor = gfxRenderPipelineDescriptor()
+    defer { gfxRelease(descriptor) }
+    gfxSetVertexFunction(descriptor, vertex)
+    gfxSetFragmentFunction(descriptor, fragment)
+    gfxSetPixelFormat(gfxColor(descriptor, 0), brightColors)
+    gfxSetPixelFormat(gfxColor(descriptor, 1), brightColors)
+    // R16Float
+    gfxSetPixelFormat(gfxColor(descriptor, 2), 25)
+    return gfxRenderPipeline(device, descriptor, 0)
+}
+
+/**
+ * Whether a frame can be post-processed here: makes the pipelines that takes the first time, and answers for good. A
+ * phone keeps the picture it can afford.
+ */
+func AzGpu&.temporal(): Bool = self.upscale || self.nativeTemporal || (self.bright && self.brightTemporal)
+
+/** Whether frames may be kept in [brightColors] here; makes the engine's own pipelines for them the first time. */
+func AzGpu!.canBeBright(): Bool {
+    if !gfxPostProcess || self.mobilePerformance || !self.ok then return false
+    if !self.brightPipes.tried {
+        self.brightPipes.tried = true
+        fin library = shaderLibrary(self.device, "scene")
+        if library != 0 {
+            self.brightPipes.mesh = makeScenePipeline(self.device, library, "sceneVertex", "sceneFragment", brightColors)
+            self.brightPipes.instances = makeScenePipeline(self.device, library, "sceneInstances", "sceneFragment", brightColors)
+            self.brightPipes.flat = makeFlatPipeline(self.device, library, brightColors)
+            self.brightPipes.sky = makeScenePipeline(self.device, library, "skyVertex", "skyFragment", brightColors)
+            self.brightPipes.resolve = makeBrightResolve(self.device, library)
+            gfxRelease(library)
+        }
+    }
+    return self.brightPipes.mesh != 0 && self.brightPipes.instances != 0 && self.brightPipes.flat != 0 &&
+        self.brightPipes.sky != 0 && self.brightPipes.resolve != 0
+}
+
+/** The pipeline of the standard material, of its meshes drawn many at once, and of 2D drawing, for the encoder at hand. */
+func AzGpu&.meshPipe(): Long = if self.inBright then self.brightPipes.mesh else self.pipe3d
+func AzGpu&.instancesPipe(): Long = if self.inBright then self.brightPipes.instances else self.meshInstances
+func AzGpu&.flatPipe(): Long = if self.inBright then self.brightPipes.flat else self.pipe2d
 
 /**
  * The pass that turns the half-resolution scene into the drawable's pixels:
@@ -807,24 +900,6 @@ func makeDepthPipeline(device: Long, library: Long, stage: String): Long {
     return gfxRenderPipeline(device, descriptor, 0)
 }
 
-/** The standard material's pipeline for meshes drawn many at once; 0 where it cannot be made. */
-func makeInstancesPipeline(device: Long, library: Long): Long {
-    fin vertex = gfxFunction(library, "sceneInstances")
-    fin fragment = gfxFunction(library, "sceneFragment")
-    defer {
-        if vertex != 0 then gfxRelease(vertex)
-        if fragment != 0 then gfxRelease(fragment)
-    }
-    if vertex == 0 || fragment == 0 then return 0
-    fin descriptor = gfxRenderPipelineDescriptor()
-    defer { gfxRelease(descriptor) }
-    gfxSetVertexFunction(descriptor, vertex)
-    gfxSetFragmentFunction(descriptor, fragment)
-    gfxSetPixelFormat(gfxColor(descriptor, 0), 80)
-    gfxSetDepthAttachmentPixelFormat(descriptor, 252)
-    return gfxRenderPipeline(device, descriptor, 0)
-}
-
 /** One white R8 texel: what a shader samples where no map is bound (a cloud shadow that shades nothing). */
 func whiteTexel(device: Long): Long {
     // 10 = MTLPixelFormatR8Unorm.
@@ -838,10 +913,10 @@ func whiteTexel(device: Long): Long {
     return texture
 }
 
-/** A private texture the GPU both draws into and reads. */
-func sceneTexture(device: Long, format: Long, width: Long, height: Long): Long {
+/** A private texture the GPU both draws into and reads; its kernels may write to it too where it is [written]. */
+func sceneTexture(device: Long, format: Long, width: Long, height: Long, written: Bool = false): Long {
     fin descriptor = gfxTexture2D(format, width, height, 0)
-    gfxSetUsage(descriptor, 5)
+    gfxSetUsage(descriptor, if written then 7 else 5)
     gfxSetStorageMode(descriptor, 2)
     return gfxCreateTexture(device, descriptor)
 }
@@ -852,7 +927,13 @@ func releaseScenePass(pass: ScenePass!) {
     if pass.historyA != 0 then gfxRelease(pass.historyA)
     if pass.historyB != 0 then gfxRelease(pass.historyB)
     if pass.velocity != 0 then gfxRelease(pass.velocity)
+    if pass.light != 0 then gfxRelease(pass.light)
+    if pass.farA != 0 then gfxRelease(pass.farA)
+    if pass.farB != 0 then gfxRelease(pass.farB)
     pass.velocity = 0
+    pass.light = 0
+    pass.farA = 0
+    pass.farB = 0
     pass.color = 0
     pass.depth = 0
     pass.historyA = 0
@@ -872,9 +953,10 @@ func ensureScenePass(gpu: AzGpu!, width: Long, height: Long, half: Bool = true, 
     fin low = if half then ceil((width as Double)*scale) as Long else width
     fin lowHeight = if half then ceil((height as Double)*scale) as Long else height
     if gpu.scenePass.fullWidth == width && gpu.scenePass.fullHeight == height && gpu.scenePass.width == low &&
-        gpu.scenePass.color != 0 then return
+        gpu.scenePass.bright == gpu.bright && gpu.scenePass.color != 0 then return
     releaseScenePass(gpu.scenePass)
-    gpu.scenePass.color = sceneTexture(gpu.device, 80, low, lowHeight)
+    gpu.scenePass.bright = gpu.bright
+    gpu.scenePass.color = sceneTexture(gpu.device, if gpu.bright then brightColors else shownColors, low, lowHeight, gpu.bright)
     gpu.scenePass.depth = sceneTexture(gpu.device, 252, low, lowHeight)
     gpu.scenePass.historyA = sceneTexture(gpu.device, 115, width, height)
     gpu.scenePass.historyB = sceneTexture(gpu.device, 115, width, height)
@@ -883,6 +965,15 @@ func ensureScenePass(gpu: AzGpu!, width: Long, height: Long, half: Bool = true, 
         gpu.scenePass.velocity == 0 {
         releaseScenePass(gpu.scenePass)
         return
+    }
+    if gpu.bright {
+        gpu.scenePass.light = sceneTexture(gpu.device, brightColors, width, height, true)
+        gpu.scenePass.farA = sceneTexture(gpu.device, 25, width, height)
+        gpu.scenePass.farB = sceneTexture(gpu.device, 25, width, height)
+        if gpu.scenePass.light == 0 || gpu.scenePass.farA == 0 || gpu.scenePass.farB == 0 {
+            releaseScenePass(gpu.scenePass)
+            return
+        }
     }
     gpu.scenePass.width = low
     gpu.scenePass.height = lowHeight
@@ -917,8 +1008,9 @@ func halton(index: Int, base: Int): Double {
  * at a quarter of the pixels. Nothing happens when it is off or already begun.
  */
 func beginScenePass(gpu: AzGpu!) {
-    fin temporal = gpu.upscale || gpu.nativeTemporal
-    if !(temporal || gpu.offscreenScene) || !gpu.hasEncoder || gpu.scenePass.active || gpu.resolvePipeline == 0 then return
+    fin temporal = gpu.temporal()
+    if !(temporal || gpu.offscreenScene || gpu.bright) || !gpu.hasEncoder || gpu.scenePass.active || gpu.resolvePipeline == 0
+        then return
     ensureScenePass(gpu, gpu.depthW, gpu.depthH, gpu.upscale, gpu.upscaleFactor)
     if gpu.scenePass.color == 0 then return
     gfxEndEncoding(gpu.enc)
@@ -934,13 +1026,16 @@ func beginScenePass(gpu: AzGpu!) {
     gfxSetLoadAction(depth, 2)
     gfxSetStoreAction(depth, 1)
     gfxSetClearDepth(depth, farDepth)
+    gpu.timers.draw(gpu.device, gpu.cmd, pass, "Scene")
     gpu.enc = gfxRenderEncoder(gpu.cmd, pass)
     gpu.mode = -1
     gpu.meshPipeline = 0
     gpu.passScale = (gpu.scenePass.width as Double) / (gpu.scenePass.fullWidth as Double)
     gpu.scenePass.active = true
     gpu.scenePass.viewed = false
+    gpu.scenePass.motionDrawn = false
     gpu.sceneSuspended = false
+    gpu.inBright = gpu.bright
     // This frame's sub-pixel offset, in scene pixels; it cycles through eight.
     fin phase = gpu.scenePass.frame % 8 + 1
     gpu.scenePass.jitterX = if temporal then halton(phase, 2) - 0.5 else 0.0
@@ -979,16 +1074,22 @@ func resumeScenePass(gpu: AzGpu!) {
 }
 
 /**
- * Ends the scene pass: reconstructs the view at full resolution into the
- * drawable and the history, then reopens the drawable for what follows.
- */
-/**
  * Draws the screen motion of every mesh recorded in this scene pass into the
  * velocity target: where it is now under the unjittered view, less where its
  * last transform put it under last frame's. Answers whether it drew anything;
  * the terrain is not recorded, as the camera's motion is all it has.
+ *
+ * Once in a pass: whoever needs it before the resolve asks for it as soon as the opaque scene is drawn and suspended.
  */
 func drawMotion(gpu: AzGpu!): Bool {
+    if !gpu.scenePass.motionDrawn {
+        gpu.scenePass.motionDrawn = true
+        gpu.scenePass.moved = encodeMotion(gpu)
+    }
+    return gpu.scenePass.moved
+}
+
+func encodeMotion(gpu: AzGpu!): Bool {
     fin count = gpu.motionCount
     if count + gpu.motionKnownCount == 0 || gpu.velocityPipeline == 0 || gpu.scenePass.velocity == 0 ||
         !gpu.scenePass.viewed then return false
@@ -1033,13 +1134,19 @@ func drawMotion(gpu: AzGpu!): Bool {
     return true
 }
 
+/**
+ * Ends the scene pass: reconstructs the view at full resolution into the
+ * drawable and the history, then reopens the drawable for what follows. A
+ * post-processed frame's goes into [ScenePass.light] instead, which stays open
+ * for the blended effects until [closeLight].
+ */
 func resolveScenePass(gpu: AzGpu!) {
     if !gpu.scenePass.active then return
     if !gpu.sceneSuspended then gfxEndEncoding(gpu.enc)
     gpu.sceneSuspended = false
     gpu.scenePass.active = false
     gpu.passScale = 1.0
-    fin temporal = gpu.upscale || gpu.nativeTemporal
+    fin temporal = gpu.temporal()
     fin moved = temporal && drawMotion(gpu)
     // This frame's records are the next one's past.
     fin spare = gpu.motionPrevious
@@ -1050,17 +1157,27 @@ func resolveScenePass(gpu: AzGpu!) {
     gpu.motionKnownCount = 0
     fin read = if gpu.scenePass.readA then gpu.scenePass.historyA else gpu.scenePass.historyB
     fin write = if gpu.scenePass.readA then gpu.scenePass.historyB else gpu.scenePass.historyA
-    fin screen = gpu.target
+    fin bright = gpu.scenePass.bright
+    fin screen = if bright then gpu.scenePass.light else gpu.target
 
     fin pass = gfxRenderPassDescriptor()
     fin onScreen = gfxColor(pass, 0)
     gfxSetTexture(onScreen, screen)
-    gfxSetLoadAction(onScreen, 1)
+    // Beside the view there is nothing in a target of its own; over the window what is there stays.
+    gfxSetLoadAction(onScreen, if bright then 2 else 1)
+    gfxSetClearColor(onScreen, 0.0, 0.0, 0.0, 0.0)
     gfxSetStoreAction(onScreen, 1)
     fin kept = gfxColor(pass, 1)
     gfxSetTexture(kept, write)
     gfxSetLoadAction(kept, 0)
     gfxSetStoreAction(kept, 1)
+    if bright {
+        fin far = gfxColor(pass, 2)
+        gfxSetTexture(far, if gpu.scenePass.readA then gpu.scenePass.farB else gpu.scenePass.farA)
+        gfxSetLoadAction(far, 0)
+        gfxSetStoreAction(far, 1)
+    }
+    gpu.timers.draw(gpu.device, gpu.cmd, pass, "Temporal resolve")
     fin resolve = gfxRenderEncoder(gpu.cmd, pass)
 
     // Points, as the view's rectangle is given.
@@ -1085,45 +1202,67 @@ func resolveScenePass(gpu: AzGpu!) {
     azPokeF32(uniforms, 160, if gpu.scenePass.historyValid && viewed then 1.0 else 0.0)
     azPokeF32(uniforms, 164, gpu.scenePass.fullWidth as Double)
     azPokeF32(uniforms, 168, gpu.scenePass.fullHeight as Double)
-    azPokeF32(uniforms, 172, 0.1)
+    azPokeF32(uniforms, 172, if bright then gpu.freshShare else 0.1)
     azPokeF32(uniforms, 176, if moved then 1.0 else 0.0)
     azPokeF32(uniforms, 180, if temporal then 0.0 else 1.0)
     azPokeF32(uniforms, 184, gpu.resolveSharpness)
     azPokeF32(uniforms, 188, gpu.filmGrade)
     azPokeF32(uniforms, 192, gpu.sharpTo)
     azPokeF32(uniforms, 196, if viewed then gpu.farBlur * (gpu.scenePass.fullHeight as Double) * h / windowH else 0.0)
-    azPokeF32(uniforms, 200, 0.0)
+    // A bright frame's history is told apart from what it does not show by how far that was.
+    azPokeF32(uniforms, 200, if bright && temporal then 1.0 else 0.0)
     azPokeF32(uniforms, 204, 0.0)
-    gfxSetRenderPipelineState(resolve, gpu.resolvePipeline)
+    gfxSetRenderPipelineState(resolve, if bright then gpu.brightPipes.resolve else gpu.resolvePipeline)
     gfxSetVertexBytes(resolve, uniforms, 208, 0)
     gfxSetFragmentBytes(resolve, uniforms, 208, 0)
     gfxSetFragmentTexture(resolve, gpu.scenePass.color, 0)
     gfxSetFragmentTexture(resolve, gpu.scenePass.depth, 1)
     gfxSetFragmentTexture(resolve, read, 2)
     gfxSetFragmentTexture(resolve, gpu.scenePass.velocity, 3)
+    if bright then gfxSetFragmentTexture(resolve, if gpu.scenePass.readA then gpu.scenePass.farA else gpu.scenePass.farB, 4)
     gfxDraw(resolve, 4, 0, 4)
     gfxEndEncoding(resolve)
 
-    // The interface draws on at native resolution over the reconstructed view.
-    fin next = gfxRenderPassDescriptor()
-    fin color = gfxColor(next, 0)
-    gfxSetTexture(color, screen)
-    gfxSetLoadAction(color, 1)
-    gfxSetStoreAction(color, 1)
-    fin depth = gfxDepthAttachment(next)
-    gfxSetTexture(depth, gpu.depthTex)
-    gfxSetLoadAction(depth, 2)
-    gfxSetStoreAction(depth, 0)
-    gfxSetClearDepth(depth, farDepth)
-    gpu.enc = gfxRenderEncoder(gpu.cmd, next)
-    gpu.mode = -1
-    gpu.meshPipeline = 0
+    // The interface draws on at native resolution over the reconstructed view; a bright frame's blended effects first.
+    openFull(gpu, screen)
 
     gpu.scenePass.readA = !gpu.scenePass.readA
     if viewed then gpu.scenePass.previous = copyMat4(gpu.scenePass.viewProj)
     gpu.scenePass.historyValid = viewed && temporal
     gpu.scenePass.frame++
 }
+
+/** Opens [texture], as large as the window, for drawing over what it holds; nothing in it has a depth. */
+func openFull(gpu: AzGpu!, texture: Long) {
+    fin pass = gfxRenderPassDescriptor()
+    fin color = gfxColor(pass, 0)
+    gfxSetTexture(color, texture)
+    gfxSetLoadAction(color, 1)
+    gfxSetStoreAction(color, 1)
+    fin depth = gfxDepthAttachment(pass)
+    gfxSetTexture(depth, gpu.depthTex)
+    gfxSetLoadAction(depth, 2)
+    gfxSetStoreAction(depth, 0)
+    gfxSetClearDepth(depth, farDepth)
+    gpu.enc = gfxRenderEncoder(gpu.cmd, pass)
+    gpu.mode = -1
+    gpu.meshPipeline = 0
+}
+
+/**
+ * Ends drawing into [ScenePass.light] of a post-processed frame, for the passes that make the picture of it. Answers
+ * whether there is one to make; then [openWindow] follows.
+ */
+func closeLight(gpu: AzGpu!): Bool {
+    if !gpu.inBright || gpu.scenePass.active || !gpu.hasEncoder then return false
+    gfxEndEncoding(gpu.enc)
+    gpu.enc = 0
+    gpu.inBright = false
+    return true
+}
+
+/** Reopens the window for the interface, over the picture that was made of [ScenePass.light]. */
+func openWindow(gpu: AzGpu!) { openFull(gpu, gpu.target) }
 
 /**
  * Retires cached text nothing has drawn or measured for [age] frames.

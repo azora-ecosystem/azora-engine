@@ -1,0 +1,21 @@
+/** How the passes that count or look up light divide it: what one of them writes another reads. */
+@Execution("GPU")
+module engine.post.shaders.ranges
+
+/** What the histogram and the grid of local exposure hold, in stops about a light of 1. */
+fin darkestStop = -12.0
+fin brightestStop = 10.0
+fin meterBins = 256
+/** The steps of brightness in the grid. */
+fin gridBins = 32
+
+/** The film's table runs from this many stops below 1 to this many above it. */
+fin tableDarkest = -12.0
+fin tableBrightest = 7.0
+
+/** Where the table has [light]: 0 to 1 along each side. */
+func tablePlace(light: Float3): Float3 =
+    saturate((log2(max(light, 1.0e-9) + exp2(tableDarkest)) - tableDarkest) / (tableBrightest - tableDarkest))
+
+func tableLight(place: Float3): Float3 =
+    max(exp2(place * (tableBrightest - tableDarkest) + tableDarkest) - exp2(tableDarkest), 0.0)

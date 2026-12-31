@@ -10,6 +10,8 @@ import engine.lighting.photon
 import engine.atmosphere.fog
 import engine.atmosphere.simpleSky
 import engine.shaders.sceneUniforms
+import engine.shaders.surfaceCode
+import gpustdlib.color
 
 pack SceneVertex {
     @Position
@@ -59,13 +61,16 @@ func sceneFragment(input: SceneVertex, u: @Uniform(1) U3, photons: @ReadOnlyStor
     fin wet = sceneWetness(env, n)
     fin snow = sceneSnow(env, n, input.world)
     fin albedo = mix(u.color.rgb * (1.0 - 0.45 * wet), Float3(0.9, 0.92, 0.95), snow)
-    fin i = Float3(ambient) + (1.0 - ambient) * d * sun * p.sunColor + p.indirect + sceneFlash(env, n)
+    fin straight = (1.0 - ambient) * d * sun * p.sunColor
+    fin i = Float3(ambient) + straight + p.indirect + sceneFlash(env, n)
     fin haze = heightFog(u.eye.xyz, input.world, u.fog.w, u.fogShape)
     var lit = albedo * (i + u.extra.x) + localLights(spots, input.world, n, v, albedo, Float3(0.04 + 0.04 * wet))
     // A wet surface: a sharp sun highlight and the sky's colour at grazing angles.
     fin fres = 0.04 + 0.96 * pow(1.0 - saturate(dot(n, v)), 5.0)
     lit += wet * (1.0 - snow) * (p.sunColor * sun * d * pow(saturate(dot(n, normalize(l + v))), 90.0) * 1.6 + u.fog.xyz * fres * 0.3)
-    return Float4(mix(lit, u.fog.xyz, haze), u.color.a)
+    fin seen = mix(lit, u.fog.xyz, haze)
+    if u.color.a < 1.0 then return Float4(seen, u.color.a)
+    return Float4(seen, surfaceAlphaShown(seen, albedo * straight * (1.0 - haze), 0.15 + 0.75 * wet * (1.0 - snow), 0.04))
 }
 
 pack FlatVertex {
@@ -171,8 +176,10 @@ func velocityVertex(id: @VertexIndex UInt, verts: @ReadOnlyStorage(0) Float, u: 
     return VelocityPoint(position, u.current * world, u.previous * (u.previousModel * p))
 }
 
+/** How far it moved over the view, and how far ahead of the last frame's eye it was. */
 @Fragment
-func velocityFragment(input: VelocityPoint): Float4 = Float4(input.now.xy / input.now.w - input.before.xy / input.before.w, 0.0, 1.0)
+func velocityFragment(input: VelocityPoint): Float4 =
+    Float4(input.now.xy / input.now.w - input.before.xy / input.before.w, input.before.w, 1.0)
 
 // ── Temporal upscaling ──
 //
@@ -372,6 +379,144 @@ func resolveFragment(input: ResolvePoint, u: @Uniform(0) ResolveU, current: @Tex
     fin contrast = 0.07 * luma * (1.0 - luma) * (2.0 * luma - 0.82)
     screen += u.motion.w * (Float3(contrast) + Float3(-0.012, 0.005, 0.017) * shadows * luma + Float3(0.013, 0.003, -0.013) * highlights)
     return ResolveTargets(Float4(saturate(screen), color.a), color)
+}
+
+pack BrightTargets {
+    /** The view, and how much of the pixel it covers. */
+    @Location(0)
+    fin light: Float4
+    /** The same without the lens's blur, for the next frame. */
+    @Location(1)
+    fin history: Float4
+    /** How far from the eye that is, in metres, less than nothing where it is a thing that moves by itself; 0 for the sky. */
+    @Location(2)
+    fin far: Float
+}
+
+/** How far ahead of the eye what lies at [depth] of the view is, in metres; 0 for the sky. */
+func aheadOf(m: Float4x4, ndc: Float2, depth: Float): Float =
+    if depth <= 0.0 then 0.0 else 1.0 / max(m[0][3] * ndc.x + m[1][3] * ndc.y + m[2][3] * depth + m[3][3], 1.0e-6)
+
+/**
+ * Light as the eye weighs it, between 0 and 1: one glaring sample of many does not decide their mean, and a thin dark line
+ * stands out from what is about it as it does on a display. [roused] is the way back.
+ */
+func calmed(c: Float3): Float3 = sqrt(c / (1.0 + max(c.r, max(c.g, c.b))))
+func roused(c: Float3): Float3 {
+    fin light = c * c
+    return light / max(1.0 - max(light.r, max(light.g, light.b)), 1.0e-4)
+}
+
+/**
+ * The resolve of a frame that is post-processed: the same reconstruction as [resolveFragment], over colours that are not
+ * cut off at white. They are weighed calmed, or a glint would flicker and its edge would stay jagged. What the last frame
+ * did not see, because something stood before it, is known by its distance: its history is not used at all.
+ */
+@Fragment
+func resolveBright(input: ResolvePoint, u: @Uniform(0) ResolveU, current: @Texture(0) Texture2D, depth: @Texture(1) DepthTexture2D,
+                   history: @Texture(2) Texture2D, motion: @Texture(3) Texture2D, wasFar: @Texture(4) Texture2D): BrightTargets {
+    fin full = u.params.yz
+    fin low = u.jitter.zw
+    fin jitter = u.jitter.xy
+    fin pixel = input.position.xy
+    fin q = pixel * (low / full)
+    fin base = Int2(floor(q + jitter))
+    fin limit = Int2(low) - 1
+    fin ndc = Float2(pixel.x / full.x * 2.0 - 1.0, 1.0 - pixel.y / full.y * 2.0)
+    if u.motion.y > 0.5 {
+        fin here = UInt2(clamp(base, Int2(0), limit))
+        fin c = current.read(here)
+        fin plain = Float4(max(c.rgb, 0.0), saturate(c.a))
+        return BrightTargets(plain, plain, aheadOf(u.invViewProj, ndc, depth.read(here)))
+    }
+    var sum = Float4(0.0)
+    var crisp = Float4(0.0)
+    var m1 = Float4(0.0)
+    var m2 = Float4(0.0)
+    var weights = 0.0
+    var crispWeights = 0.0
+    var closest = 0.0
+    var nearest = 0.0
+    var front = base
+    fin outward = full / low
+    for j: Int in -1..1 {
+        for i in -1..1 {
+            fin at = clamp(base + Int2(i, j), Int2(0), limit)
+            fin c = current.read(UInt2(at))
+            fin v = Float4(toYCoCg(calmed(max(c.rgb, 0.0))), saturate(c.a))
+            fin d = Float2(at) + 0.5 - jitter - q
+            fin w = exp(-2.0 * dot(d, d))
+            fin e = d * outward
+            fin k = exp(-2.47 * dot(e, e))
+            sum += v * w
+            weights += w
+            crisp += v * k
+            crispWeights += k
+            closest = max(closest, k)
+            m1 += v
+            m2 += v * v
+            fin z = depth.read(UInt2(at))
+            if z > nearest {
+                nearest = z
+                front = at
+            }
+        }
+    }
+    fin now = sum / weights
+    fin mean = m1 / 9.0
+    fin spread = sqrt(max(m2 / 9.0 - mean * mean, 0.0))
+    fin own = if crispWeights > 1.0e-3 then crisp / crispWeights else now
+    fin far = aheadOf(u.invViewProj, ndc, nearest)
+    var result = now
+    var moves = false
+    if u.params.x > 0.5 {
+        var was = Float2(0.0)
+        var ahead = true
+        // How far from the last frame's eye this should have been.
+        var before = 0.0
+        fin moved = if u.motion.x > 0.5 then motion.read(UInt2(front)) else Float4(0.0)
+        if moved.a > 0.5 {
+            was = ndc - moved.xy
+            before = moved.z
+            moves = true
+        } else {
+            fin world = u.invViewProj * Float4(ndc, nearest, 1.0)
+            fin former = u.prevViewProj * Float4(world.xyz / world.w, 1.0)
+            was = former.xy / former.w
+            ahead = former.w > 0.0
+            before = former.w
+        }
+        fin seen = Float2((was.x + 1.0) * 0.5 * full.x, (1.0 - was.y) * 0.5 * full.y)
+        if ahead && all(seen >= 0.5) && all(seen <= full - 0.5) {
+            // What was about there, a scene pixel to each side: an edge that the jitter alone moved is still the same edge.
+            fin aside = outward / full
+            fin sky = Float4(1.0e6)
+            fin one = wasFar.gather(resolveLinear, seen / full - aside)
+            fin two = wasFar.gather(resolveLinear, seen / full + aside)
+            fin first = mix(abs(one), sky, Float4(one == Float4(0.0)))
+            fin second = mix(abs(two), sky, Float4(two == Float4(0.0)))
+            fin low4 = min(first, second)
+            fin high4 = max(first, second)
+            fin near = min(min(low4.x, low4.y), min(low4.z, low4.w))
+            fin most = max(max(high4.x, high4.y), max(high4.z, high4.w))
+            fin wanted = if nearest <= 0.0 then 1.0e6 else before
+            fin give = 0.04 * wanted + 0.1
+            // Uncovered: whatever the history shows there stood in front of it, or this now stands before what it shows. Only
+            // what moves uncovers anything: a thin thing that the jitter alone hides and shows does not.
+            fin least = min(one, two)
+            fin moving = moves || min(min(least.x, least.y), min(least.z, least.w)) < 0.0
+            fin travel = if moving then 1.0 else saturate(length(seen - pixel) - 0.5)
+            fin uncovered = travel * saturate(saturate((wanted - most - give) / give) + saturate((near - wanted - give) / give))
+            fin h = historyAt(history, resolveLinear, seen, full)
+            fin past = Float4(toYCoCg(calmed(max(h.rgb, 0.0))), saturate(h.a))
+            fin kept = clamp(past, mean - 1.25 * spread, mean + 1.25 * spread)
+            fin rejected = max(saturate(length(past.xyz - kept.xyz) / (length(spread.xyz) + 1.0e-3) - 0.5), uncovered)
+            fin refresh = mix(u.params.w * (0.25 + 1.75 * closest), if uncovered > 0.5 then 1.0 else 0.5, rejected)
+            result = mix(kept, mix(own, now, rejected), refresh)
+        }
+    }
+    fin color = Float4(max(roused(max(fromYCoCg(result.xyz), 0.0)), 0.0), saturate(result.a))
+    return BrightTargets(color, color, if moves then -far else far)
 }
 
 // ── Photon Field ──

@@ -32,6 +32,7 @@ import engine.gpu
 import engine.io
 import engine.math
 import engine.objc.device
+import engine.objc.scenepipeline
 import engine.objc.shader
 import engine.platform
 import engine.water.components
@@ -52,13 +53,14 @@ pack WaterGpu {
     var spectrum: Long = 0
     var fft: Long = 0
     var finalize: Long = 0
-    var ocean: Long = 0
+    var ocean: ScenePipeline = .()
     /** A 1×1 map of zeros: what a surface without a sea samples. */
     var still: Long = 0
     var reflectionColor: Long = 0
     var reflectionDepth: Long = 0
     var reflectionWidth: Long = 0
     var reflectionHeight: Long = 0
+    var reflectionBright: Bool = false
     var reflectionFrame: Int = -1
 }
 
@@ -67,7 +69,7 @@ impl WaterGpu {
         if self.spectrum != 0 then gfxRelease(self.spectrum)
         if self.fft != 0 then gfxRelease(self.fft)
         if self.finalize != 0 then gfxRelease(self.finalize)
-        if self.ocean != 0 then gfxRelease(self.ocean)
+        self.ocean.release()
         if self.still != 0 then gfxRelease(self.still)
         if self.reflectionColor != 0 then gfxRelease(self.reflectionColor)
         if self.reflectionDepth != 0 then gfxRelease(self.reflectionDepth)
@@ -87,8 +89,13 @@ func waterKernel(device: Long, library: Long, name: String): Long {
     return gfxComputePipeline(device, function, 0)
 }
 
-/** A render pipeline of [vertexName]/[fragmentName] from [library], drawing into the scene's colour and depth. */
-func waterSurfacePipeline(device: Long, library: Long, vertexName: String, fragmentName: String, depth: Bool = true): Long {
+func oceanPipeline(device: Long, format: Long): Long = waterSurfacePipeline(device, "ocean", "oceanVertex", "oceanFragment", format)
+
+/** A render pipeline of [vertexName]/[fragmentName] from library [name], drawing into the scene's colour, in [format], and depth. */
+func waterSurfacePipeline(device: Long, name: String, vertexName: String, fragmentName: String, format: Long, depth: Bool = true): Long {
+    fin library = shaderLibrary(device, name)
+    if library == 0 then return 0
+    defer { gfxRelease(library) }
     fin vertex = gfxFunction(library, vertexName)
     fin fragment = gfxFunction(library, fragmentName)
     fin descriptor = gfxRenderPipelineDescriptor()
@@ -100,7 +107,7 @@ func waterSurfacePipeline(device: Long, library: Long, vertexName: String, fragm
     if vertex == 0 || fragment == 0 then return 0
     gfxSetVertexFunction(descriptor, vertex)
     gfxSetFragmentFunction(descriptor, fragment)
-    gfxSetPixelFormat(gfxColor(descriptor, 0), 80)
+    gfxSetPixelFormat(gfxColor(descriptor, 0), format)
     if depth then gfxSetDepthAttachmentPixelFormat(descriptor, 252)
     fin failure = azAlloc(8)
     defer { azFree(failure) }
@@ -128,11 +135,6 @@ func waterGpuRow(world: World!, device: Long): Int {
         programs.fft = waterKernel(device, kernels, "waveFft")
         programs.finalize = waterKernel(device, kernels, "waveFinalize")
         gfxRelease(kernels)
-    }
-    fin surface = shaderLibrary(device, "ocean")
-    if surface != 0 {
-        programs.ocean = waterSurfacePipeline(device, surface, "oceanVertex", "oceanFragment")
-        gfxRelease(surface)
     }
     programs.still = waveTexture(device, waveHalf4, 1, false)
     fin zero = azAlloc(16)

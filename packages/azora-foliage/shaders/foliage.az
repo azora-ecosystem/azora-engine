@@ -2,6 +2,7 @@
 module engine.shaders.foliage.foliage
 
 import engine.shaders.foliage.planted
+import engine.shaders.surfaceCode
 
 pack FoliageVertex {
     @Position
@@ -95,5 +96,6 @@ func foliageFragment(input: FoliageVertex, u: @Uniform(1) FoliageU, env: @Consta
     if u.eye.w > 0.5 then lit = input.color
     fin dist: Float = distance(input.world, u.eye.xyz)
     fin haze: Float = 1.0 - exp(-max(0.0, dist - u.fogShape.z) * max(u.fog.w, 0.0))
-    return Float4(mix(lit, Float3(u.fog.xyz), Float(min(haze, u.fogShape.w))), 1.0)
+    fin straight: Float3 = color * ((1.0 - ambient) * diffuse * Float3(u.sun.xyz) * Float(u.sun.w))
+    return Float4(mix(lit, Float3(u.fog.xyz), Float(min(haze, u.fogShape.w))), surfaceAlphaShown(lit, straight, 0.1, 0.04))
 }

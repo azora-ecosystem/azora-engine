@@ -1,0 +1,71 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+// Pipelines that draw into the 3D scene, in either of the formats its colours are kept in.
+
+module engine.objc.scenepipeline
+
+import engine.objc.device
+
+/** The scene's colours as a display shows them, eight bits each: BGRA8Unorm. */
+inline fin shownColors: Long = 80
+
+/**
+ * The same colours in half floats: RGBA16Float. Nothing is cut off at white, and alpha has room for what
+ * `engine.shaders.surfacecode` tells of a surface. A frame that is post-processed starts from them.
+ */
+inline fin brightColors: Long = 115
+
+/**
+ * A pipeline that draws into the scene: one for each of its two formats, made when the first draw into that format asks
+ * for it. A program that post-processes nothing makes the one it always made, and no other.
+ */
+pack ScenePipeline {
+    var shown: Long = 0
+    var bright: Long = 0
+    var shownTried: Bool = false
+    var brightTried: Bool = false
+}
+
+impl ScenePipeline {
+    /**
+     * The pipeline for a scene in [brightColors], or in [shownColors]. [make] makes it the first time, on [device] and for
+     * the format it is given; 0 where that failed, which is not tried again.
+     */
+    func !.of(device: Long, bright: Bool, make: (Long, Long) -> Long): Long {
+        if bright {
+            if !self.brightTried {
+                self.brightTried = true
+                self.bright = make(device, brightColors)
+            }
+            return self.bright
+        }
+        if !self.shownTried {
+            self.shownTried = true
+            self.shown = make(device, shownColors)
+        }
+        return self.shown
+    }
+
+    func !.release() {
+        if self.shown != 0 then gfxRelease(self.shown)
+        if self.bright != 0 then gfxRelease(self.bright)
+        self.shown = 0
+        self.bright = 0
+        self.shownTried = false
+        self.brightTried = false
+    }
+}

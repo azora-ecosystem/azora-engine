@@ -1,0 +1,149 @@
+/** What smooth surfaces mirror of the view itself: a ray for each pixel, and the frames before to make many of it. */
+@Execution("GPU")
+module engine.post.shaders.reflections
+
+import engine.shaders.surfaceCode
+import engine.post.shaders.common
+
+/** A way to a micro-facet of a surface [rough] (its roughness squared) that faces [n], for two numbers from 0 to 1. */
+func facetOf(n: Float3, rough: Float, u: Float2): Float3 {
+    fin turn = 6.2831853 * u.x
+    // The widest facets are left out: a single ray that far off is noise, and little light.
+    fin y = u.y * 0.85
+    fin c = sqrt((1.0 - y) / (1.0 + (rough * rough - 1.0) * y))
+    fin s = sqrt(max(1.0 - c * c, 0.0))
+    fin aside = normalize(if abs(n.y) < 0.9 then cross(Float3(0.0, 1.0, 0.0), n) else cross(Float3(1.0, 0.0, 0.0), n))
+    fin other = cross(n, aside)
+    return normalize(aside * (s * cos(turn)) + other * (s * sin(turn)) + n * c)
+}
+
+/**
+ * [p]: steps, how many scene pixels one of these is wide, the least gloss, and how far a ray goes in metres. Writes the
+ * light it meets, calmed so that no single bright one tells, and how sure it is of it.
+ */
+@Compute(8, 8, 1)
+func postReflect(id: @GlobalInvocationId UInt3, v: @Uniform(0) PostView, p: @Constant(1) Float4, scene: @Texture(0) Texture2D,
+    far: @Texture(1) Texture2D, facing: @Texture(2) Texture2D, into: @Texture(3, Rgba16Float) WriteTexture2D) {
+    fin wide = p[0].y
+    if any(Float2(id.xy) >= ceil(v.size.xy / wide)) then return
+    into.write(Float4(0.0), id.xy)
+    // Of the pixels it stands for another each frame.
+    fin turn = UInt(v.jitter.z) % 4
+    fin inside = if wide > 1.5 then UInt2(turn & 1, (turn >> 1) ^ (turn & 1)) else UInt2(0)
+    fin pixel = min(id.xy * UInt(wide) + inside, UInt2(v.size.xy) - 1)
+    fin z = far.read(pixel, 0).r
+    if z >= postSky then return
+    fin surface = readSurface(scene.read(pixel + UInt2(v.origin.xy)).a)
+    if surface.y <= p[0].z then return
+    fin n = readFacing(facing.read(pixel).xy)
+    fin here = viewPlace(v, Float2(pixel) + 0.5, z)
+    fin toHere = normalize(here)
+    fin noise = steadyPair(Float2(id.xy), v.jitter.z)
+    fin rough = 1.0 - surface.y
+    var way = reflect(toHere, facetOf(n, rough * rough, noise))
+    if dot(way, n) <= 0.02 then way = reflect(toHere, n)
+    // Towards the eye there is only the back of what is seen.
+    fin turned = smoothstep(-0.35, 0.05, way.z)
+    if turned <= 0.0 then return
+
+    fin texel = 2.0 * v.lens.y * z * v.size.w
+    fin from = here + n * (texel * 0.8 + z * 0.0006)
+    var long = p[0].w
+    if way.z < 0.0 then long = min(long, (from.z - v.lens.z * 1.05) / -way.z)
+    // The ray in the view: straight there, and one over its distance runs evenly along it.
+    fin a = viewPixel(v, from)
+    fin end = from + way * long
+    var b = viewPixel(v, end)
+    fin ahead = b - a
+    // It ends where the view does.
+    fin room = Float2(if ahead.x > 0.0 then v.size.x - 1.0 - a.x else a.x, if ahead.y > 0.0 then v.size.y - 1.0 - a.y else a.y)
+    fin cut = min(1.0, min(room.x / max(abs(ahead.x), 1.0e-3), room.y / max(abs(ahead.y), 1.0e-3)))
+    fin over = Float2(1.0 / from.z, mix(1.0 / from.z, 1.0 / end.z, cut))
+    b = a + ahead * cut
+    fin span = length(b - a)
+    if span < 1.0 then return
+    fin steps = Int(min(p[0].x, span))
+    var before = 0.0
+    var beforeZ = from.z
+    var found = -1.0
+    for i in 0..<steps {
+        // Close to the surface the steps are short: what touches it is there.
+        fin raw = (Float(i) + 0.35 + 0.65 * noise.x) / Float(steps)
+        fin part = raw * mix(raw, 1.0, 0.25)
+        fin at = mix(a, b, part)
+        fin rayZ = 1.0 / mix(over.x, over.y, part)
+        fin there = far.read(UInt2(at), 0).r
+        fin behind = rayZ - there
+        fin thick = max(abs(rayZ - beforeZ) * 1.5, 0.12 + rayZ * 0.02)
+        if behind > 0.0 && behind < thick {
+            found = part
+            break
+        }
+        before = part
+        beforeZ = rayZ
+    }
+    if found < 0.0 then return
+    // Between the last step before it and this one, halved until it is a pixel.
+    var low = before
+    var high = found
+    for i in 0..<6 {
+        fin middle = (low + high) * 0.5
+        fin rayZ = 1.0 / mix(over.x, over.y, middle)
+        if rayZ > far.read(UInt2(mix(a, b, middle)), 0).r then high = middle else low = middle
+    }
+    fin hit = mix(a, b, high)
+    fin hitZ = far.read(UInt2(hit), 0).r
+    fin rayZ = 1.0 / mix(over.x, over.y, high)
+    if hitZ >= postSky || abs(rayZ - hitZ) > 0.12 + rayZ * 0.03 then return
+    if dot(readFacing(facing.read(UInt2(hit)).xy), way) > 0.15 then return
+    fin edge = min(min(hit.x, v.size.x - hit.x) * v.size.z, min(hit.y, v.size.y - hit.y) * v.size.w)
+    fin sure = turned * smoothstep(0.0, 0.08, edge) * (1.0 - smoothstep(0.75, 1.0, high * cut)) *
+        smoothstep(p[0].z, min(p[0].z + 0.15, 1.0), surface.y)
+    fin light = asLight(scene.read(UInt2(hit) + UInt2(v.origin.xy)).rgb)
+    into.write(Float4(light / (1.0 + max(light.r, max(light.g, light.b))), sure), id.xy)
+}
+
+/** Lays the new rays over what the frames before made of theirs. [p]: how much of those stays, how wide a pixel is, whether there are any. */
+@Compute(8, 8, 1)
+func postReflectBlend(id: @GlobalInvocationId UInt3, v: @Uniform(0) PostView, p: @Constant(1) Float4, fresh: @Texture(0) Texture2D,
+    past: @Texture(1) Texture2D, motion: @Texture(2) Texture2D, far: @Texture(3) Texture2D,
+    into: @Texture(4, Rgba16Float) WriteTexture2D) {
+    fin wide = p[0].y
+    fin size = ceil(v.size.xy / wide)
+    if any(Float2(id.xy) >= size) then return
+    fin at = Int2(id.xy)
+    fin last = Int2(size) - 1
+    fin whole = UInt2(v.size.xy) - 1
+    fin z = far.read(min(id.xy * UInt(wide), whole), 0).r
+    var sum = Float4(0.0)
+    var weights = 0.0
+    var least = Float4(1.0e4)
+    var most = Float4(0.0)
+    for y: Int in -1..1 {
+        for x in -1..1 {
+            fin there = clamp(at + Int2(x, y), Int2(0), last)
+            fin c = fresh.read(UInt2(there))
+            fin zThere = far.read(min(UInt2(there) * UInt(wide), whole), 0).r
+            fin w = (if x == 0 && y == 0 then 1.0 else 0.55) * saturate(1.0 - abs(zThere - z) / (z * 0.06 + 0.05))
+            // Light counts by how sure it is, or what met nothing would darken what did.
+            sum += Float4(c.rgb * c.a, c.a) * w
+            weights += w
+            least = min(least, c)
+            most = max(most, c)
+        }
+    }
+    fin sure = sum.a / max(weights, 1.0e-4)
+    fin now = Float4(sum.rgb / max(sum.a, 1.0e-4), sure)
+    var result = now
+    if p[0].z > 0.5 {
+        fin was = (Float2(id.xy) + 0.5) / size - motion.read(min(id.xy * UInt(wide), whole)).xy
+        if all(was > 0.0) && all(was < 1.0) {
+            fin h = past.sampleLevel(postLinear, was, 0.0)
+            fin slack = (most - least) * 0.25 + 0.02
+            fin kept = clamp(h, least - slack, most + slack)
+            fin moved = length((h - kept).rgb) + abs(h.a - kept.a)
+            result = mix(now, kept, p[0].x * saturate(1.0 - moved * 1.5))
+        }
+    }
+    into.write(max(result, 0.0), id.xy)
+}

@@ -12,6 +12,7 @@ module engine.shaders.foliage.grass
 import engine.lighting.photon
 import engine.shaders.foliage.grassLook
 import engine.shaders.foliage.planted
+import engine.shaders.surfaceCode
 
 /** How far from its middle a tuft's blades stand that has all the room it wants, in metres. */
 inline fin tuftRoom = 0.5
@@ -130,5 +131,8 @@ func grassFragment(input: GrassPoint, u: @Uniform(1) FoliageU, photons: @ReadOnl
 
     fin p = scenePhotonLight(photons, baked, detail, detailLight, input.world + l * 0.04, l, u.drift.w, u.sun.xyz)
     fin sun = p.visibility * cloudShade(env, clouds, input.world)
-    return Float4(grassLit(albedo, t, near, input.world, n, u.eye.xyz, .(u.light, p, sun, u.fog, u.fogShape), spots, env), 1.0)
+    fin ambient = clamp(u.light.w, 0.0, 1.0)
+    fin straight = (1.0 - ambient) * sun * saturate((dot(n, l) + 0.45) / 1.45) * p.sunColor
+    return Float4(grassLit(albedo, t, near, input.world, n, u.eye.xyz, .(u.light, p, sun, u.fog, u.fogShape), spots, env),
+        surfaceAlphaShown(Float3(ambient) + p.indirect + straight, straight, 0.2, 0.04))
 }

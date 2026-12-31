@@ -37,6 +37,7 @@ import engine.math
 import engine.ecs
 import engine.scene
 import engine.objc.device
+import engine.objc.scenepipeline
 import engine.objc.shader
 import engine.io
 
@@ -125,6 +126,9 @@ pack ParticlePipelines {
     var update: Long = 0
     var draw: Long = 0
     var additive: Long = 0
+    /** The same two for a view in `brightColors`. */
+    var brightDraw: Long = 0
+    var brightAdditive: Long = 0
     var block: Long = 0
     /** A zeroed block standing in for the lamps when there are none, and the grid sizes passed by address. */
     var dark: Long = 0
@@ -139,6 +143,8 @@ impl ParticlePipelines {
         if self.update != 0 then gfxRelease(self.update)
         if self.draw != 0 then gfxRelease(self.draw)
         if self.additive != 0 then gfxRelease(self.additive)
+        if self.brightDraw != 0 then gfxRelease(self.brightDraw)
+        if self.brightAdditive != 0 then gfxRelease(self.brightAdditive)
         if self.block != 0 then azFree(self.block)
         if self.dark != 0 then azFree(self.dark)
         if self.sizes != 0 then azFree(self.sizes)
@@ -160,8 +166,8 @@ func particleKernel(device: Long, library: Long, name: String): Long {
     return pipeline
 }
 
-/** The draw: colour premultiplied over what is there ([additive]: added to it), the drawable's depth attached, untested. */
-func particleDrawPipeline(device: Long, library: Long, additive: Bool): Long {
+/** The draw: colour premultiplied over what is there, in [format] ([additive]: added to it), the drawable's depth attached, untested. */
+func particleDrawPipeline(device: Long, library: Long, additive: Bool, format: Long): Long {
     fin vertexStage = gfxFunction(library, "particleVertex")
     fin fragmentStage = gfxFunction(library, "particleFragment")
     defer {
@@ -174,8 +180,7 @@ func particleDrawPipeline(device: Long, library: Long, additive: Bool): Long {
     gfxSetVertexFunction(descriptor, vertexStage)
     gfxSetFragmentFunction(descriptor, fragmentStage)
     fin color = gfxColor(descriptor, 0)
-    // 80 = BGRA8, 252 = Depth32Float: the Engine's drawable pass.
-    gfxSetPixelFormat(color, 80)
+    gfxSetPixelFormat(color, format)
     gfxSetBlendingEnabled(color, 1)
     gfxSetSourceRGBBlendFactor(color, 1)
     gfxSetDestinationRGBBlendFactor(color, if additive then 1 else 5)
@@ -203,8 +208,12 @@ func makeParticlePipelines(device: Long): ParticlePipelines {
     pipes.fill = particleKernel(device, library, "particleFill")
     pipes.spawnEvents = particleKernel(device, library, "particleSpawnEvents")
     pipes.update = particleKernel(device, library, "particleUpdate")
-    pipes.draw = particleDrawPipeline(device, library, false)
-    pipes.additive = particleDrawPipeline(device, library, true)
+    pipes.draw = particleDrawPipeline(device, library, false, shownColors)
+    pipes.additive = particleDrawPipeline(device, library, true, shownColors)
+    if gfxPostProcess {
+        pipes.brightDraw = particleDrawPipeline(device, library, false, brightColors)
+        pipes.brightAdditive = particleDrawPipeline(device, library, true, brightColors)
+    }
     gfxRelease(library)
     pipes.ready = pipes.spawn != 0 && pipes.fill != 0 && pipes.spawnEvents != 0 && pipes.update != 0 && pipes.draw != 0 && pipes.additive != 0
     return pipes
@@ -232,6 +241,8 @@ pack ParticleView derives Clone {
     var motionZ: Double = 0.0
     var fullWidth: Double = 1.0
     var fullHeight: Double = 1.0
+    /** Whether what is drawn into keeps light in half floats (`SceneView.bright`). */
+    var bright: Bool = false
     var depthWidth: Double = 1.0
     var depthHeight: Double = 1.0
     var near: Double = 0.1
@@ -479,13 +490,16 @@ func ParticleSystem!.spawnFromHits(pipes: ParticlePipelines&, emitter: ParticleE
     if step then particleDispatch(pipes, view.commands, pipes.update, self, self.capacity, view.depth, 0, self)
 }
 
-/** Draws the system's live particles into [encoder] (a pass over the drawable), soft against [depth]. */
+/** Draws the system's live particles into [encoder] (a pass over the drawable, or a view in `brightColors`), soft against [depth]. */
 func ParticleSystem&.draw(pipes: ParticlePipelines&, emitter: ParticleEmitter&, view: ParticleView&, encoder: Long, depth: Long,
                           depthState: Long, additive: Bool = false) {
     if !pipes.ready || encoder == 0 || self.particles == 0 || self.active <= 0 then return
+    fin pipeline = if view.bright then (if additive then pipes.brightAdditive else pipes.brightDraw)
+        else if additive then pipes.additive else pipes.draw
+    if pipeline == 0 then return
     fin origin: Vec3 = .(view.eyeX, view.eyeY, view.eyeZ)
     writeParticleBlock(pipes.block, emitter, view, origin, self.capacity, self.active, 0, self.frames, 0, 0, self.eventsCapacity)
-    gfxSetRenderPipelineState(encoder, if additive then pipes.additive else pipes.draw)
+    gfxSetRenderPipelineState(encoder, pipeline)
     gfxSetDepthStencilState(encoder, depthState)
     fin offset: Long = if self.onGpu then 0 else (self.region as Long) * (self.capacity as Long) * particleBytes
     gfxSetVertexBuffer(encoder, self.particles, offset, 0)

@@ -1,0 +1,196 @@
+/** The last pass: the light through the lens, exposed, on the film, over the window. And what each pass before it made. */
+@Execution("GPU")
+module engine.post.shaders.picture
+
+import gpustdlib.color
+import engine.shaders.surfaceCode
+import engine.post.shaders.common
+import engine.post.shaders.ranges
+
+inline fin tableSampler = Sampler(.Linear, .ClampToEdge, .Linear)
+
+pack PicturePoint {
+    @Position
+    var position: Float4
+    @Location(0)
+    var uv: Float2
+}
+
+/** One triangle over the view. */
+@Vertex
+func postPictureVertex(id: @VertexIndex UInt): PicturePoint {
+    fin corner = Float2(if id == 1 then 2.0 else 0.0, if id == 2 then 2.0 else 0.0)
+    return PicturePoint(Float4(corner.x * 2.0 - 1.0, 1.0 - corner.y * 2.0, 0.0, 1.0), corner)
+}
+
+/** Where the light that falls at [uv] of the film came from, through a lens that bends it. */
+func bent(uv: Float2, amount: Float, shape: Float2): Float2 {
+    if amount == 0.0 then return uv
+    fin d = uv - 0.5
+    fin far = dot(d * shape, d * shape) * 4.0 / dot(shape, shape)
+    // The corners stay in the picture whichever way it bends.
+    return 0.5 + d * (1.0 + amount * far) / (1.0 + max(amount, 0.0))
+}
+
+/** How much brighter or darker the part of the view about a pixel is to be, as a factor; [stops] is its own light. */
+func localOf(p: @Constant Float4, exposure: Float, uv: Float2, stops: Float, grid: Texture3D, means: Texture2D): Float {
+    fin z = (clamp(stops, darkestStop, brightestStop) - darkestStop) / (brightestStop - darkestStop) * Float(gridBins - 1) + 0.5
+    fin near = grid.sampleLevel(tableSampler, Float3(uv, z / Float(gridBins)), 0.0).rg
+    fin wide = means.sampleLevel(postLinear, uv, 0.0).rg
+    fin around = wide.r / max(wide.g, 1.0e-3)
+    // What is alike and near, and a little of all about it: the first alone would leave rings.
+    fin base = mix(around, if near.g > 1.0e-3 then near.r / near.g else stops, 0.65)
+    fin middle = -2.474 - exposure
+    fin apart = base - middle
+    // A film holds the first two stops up and down by itself: only what is beyond them is brought nearer.
+    fin beyond = max(abs(apart) - 1.0, 0.0) * max(abs(apart) - 1.0, 0.0) / (max(abs(apart) - 1.0, 0.0) + 1.0)
+    fin less = beyond * (1.0 - (if apart > 0.0 then p[2].x else p[2].y))
+    fin kept = if apart > 0.0 then apart - less else apart + less
+    return exp2(clamp(middle + kept + (stops - base) * p[2].z - stops, -2.5, 2.5))
+}
+
+func calm(c: Float3): Float3 = c / (1.0 + max(c.r, max(c.g, c.b)))
+func rouse(c: Float3): Float3 = c / max(1.0 - max(c.r, max(c.g, c.b)), 1.0e-4)
+
+/**
+ * The picture sharpened where it can take it: the less, the more contrast there is already, so that no edge gets a
+ * bright line along it (AMD's contrast adaptive sharpening).
+ */
+func sharpened(light: Texture2D, at: Int2, least: Int2, most: Int2, own: Float3, amount: Float): Float3 {
+    fin c = calm(own)
+    fin n = calm(max(light.read(UInt2(clamp(at - Int2(0, 1), least, most))).rgb, 0.0))
+    fin s = calm(max(light.read(UInt2(clamp(at + Int2(0, 1), least, most))).rgb, 0.0))
+    fin w = calm(max(light.read(UInt2(clamp(at - Int2(1, 0), least, most))).rgb, 0.0))
+    fin e = calm(max(light.read(UInt2(clamp(at + Int2(1, 0), least, most))).rgb, 0.0))
+    fin low = min(min(min(n, s), min(w, e)), c)
+    fin high = max(max(max(n, s), max(w, e)), c)
+    fin room = sqrt(saturate(min(low, 1.0 - high) / max(high, 1.0e-4)))
+    fin k = -room.g / mix(8.0, 5.0, saturate(amount)) * saturate(amount * 4.0)
+    return rouse(clamp((c + (n + s + w + e) * k) / (1.0 + 4.0 * k), 0.0, 0.9995))
+}
+
+func grainAt(at: UInt2, frame: UInt): Float {
+    var h = at.x * 1664525 + at.y * 22695477 + frame * 1103515245
+    h = (h ^ (h >> 15)) * 2246822519
+    h = (h ^ (h >> 13)) * 3266489917
+    return Float((h ^ (h >> 16)) & 65535) / 65535.0
+}
+
+/**
+ * [p]: 0 how much of the bloom, of the sharpening, of the vignette and of the grain; 1 how far colours part and how the
+ * lens bends, the exposure on top in stops, and whether exposure is local; 2 what stays of contrast in bright and dark
+ * parts, and of detail; 3 the table's side.
+ */
+@Fragment
+func postPicture(input: PicturePoint, v: @Uniform(0) PostView, p: @Constant(1) Float4, eye: @ReadOnlyStorage(2) Float,
+    light: @Texture(0) Texture2D, glow: @Texture(1) Texture2D, table: @Texture(2) Texture3D, grid: @Texture(3) Texture3D,
+    means: @Texture(4) Texture2D): Float4 {
+    fin shape = Float2(v.full.x * v.full.w, 1.0)
+    fin uv = bent(input.uv, p[1].y, shape)
+    fin least = Int2(v.origin.zw)
+    fin most = least + Int2(v.full.xy) - 1
+    fin at = clamp(least + Int2(floor(uv * v.full.xy)), least, most)
+    var own = Float4(0.0)
+    if p[1].y == 0.0 {
+        own = light.read(UInt2(at))
+    } else {
+        own = light.sampleLevel(postLinear, (uv * v.full.xy + v.origin.zw) / v.targets.zw, 0.0)
+    }
+    var seen = max(own.rgb, 0.0)
+    if p[0].y > 0.0 then seen = sharpened(light, at, least, most, seen, p[0].y)
+    if p[1].x > 0.0 {
+        // The lens bends red less than green, and blue more: nothing in the middle, most at the corners.
+        fin d = input.uv - 0.5
+        fin apart = d * (dot(d * shape, d * shape) / dot(shape, shape) * 8.0 * p[1].x / shape)
+        fin red = light.sampleLevel(postLinear, clamp((uv + apart) * v.full.xy + v.origin.zw, Float2(least) + 0.5, Float2(most) + 0.5) / v.targets.zw, 0.0).r
+        fin blue = light.sampleLevel(postLinear, clamp((uv - apart) * v.full.xy + v.origin.zw, Float2(least) + 0.5, Float2(most) + 0.5) / v.targets.zw, 0.0).b
+        fin plain = max(own.rgb, 1.0e-4)
+        seen.r *= clamp(red / plain.r, 0.0, 8.0)
+        seen.b *= clamp(blue / plain.b, 0.0, 8.0)
+    }
+    // Where the view covers a pixel in part, its light is that part of what it is.
+    fin cover = saturate(own.a)
+    var c = asLight(seen / max(cover, 1.0e-3))
+    if p[1].w > 0.5 then c *= localOf(p, eye[1] + p[1].z, uv, log2(max(luminance(c), 1.0e-6)), grid, means)
+    if p[0].x > 0.0 then c = mix(c, glow.sampleLevel(postLinear, uv, 0.0).rgb, p[0].x)
+    c *= eye[0] * exp2(p[1].z)
+    if p[0].z > 0.0 {
+        // Light falls off towards the corners with the cosine of its way, twice over.
+        fin d = (input.uv - 0.5) * shape
+        fin far = dot(d, d) * 4.0 / dot(shape, shape)
+        fin k = 1.0 / sqrt(max(1.0 - p[0].z, 0.01)) - 1.0
+        fin fall = 1.0 / (1.0 + k * far)
+        c *= fall * fall
+    }
+    fin side = p[3].x
+    var shown = table.sampleLevel(tableSampler, tablePlace(c) * ((side - 1.0) / side) + 0.5 / side, 0.0).rgb
+    fin frame = UInt(v.jitter.z)
+    fin one = grainAt(UInt2(input.position.xy), frame)
+    fin two = grainAt(UInt2(input.position.yx) + 91, frame + 7)
+    if p[0].w > 0.0 {
+        // Grains are seen where the film is half dark, hardly in white and in black.
+        fin l = luminance(shown)
+        shown += (one + two - 1.0) * p[0].w * 0.32 * sqrt(max(l * (1.0 - l), 0.0)) * (0.35 + 0.65 * (1.0 - l))
+    }
+    // Two steps of a display's colours are mixed by chance, or a sky would show its bands.
+    shown += (one - two) / 255.0
+    return Float4(saturate(shown) * cover, cover)
+}
+
+/** A colour for [x], from 0 to 1: blue, green, yellow, red. */
+func heat(x: Float): Float3 = saturate(Float3(x * 3.0 - 1.0, if x < 0.75 then x * 3.0 - 0.3 else 4.0 - x * 4.0, 1.4 - x * 3.0))
+
+/** What a pass made, in place of the picture: [p][4].x says of which (`PostDebug`). */
+@Fragment
+func postDebug(input: PicturePoint, v: @Uniform(0) PostView, p: @Constant(1) Float4, eye: @ReadOnlyStorage(2) Float,
+    light: @Texture(0) Texture2D, glow: @Texture(1) Texture2D, table: @Texture(2) Texture3D, grid: @Texture(3) Texture3D,
+    means: @Texture(4) Texture2D, far: @Texture(5) Texture2D, facing: @Texture(6) Texture2D, motion: @Texture(7) Texture2D,
+    occlusion: @Texture(8) Texture2D, contact: @Texture(9) Texture2D, mirrored: @Texture(10) Texture2D,
+    scene: @Texture(11) Texture2D, was: @Texture(12) Texture2D, wasFar: @Texture(13) Texture2D): Float4 {
+    fin which = Int(p[4].x)
+    fin low = UInt2(min(input.uv * v.size.xy, v.size.xy - 1.0))
+    fin z = far.read(low, 0).r
+    if which == 1 then return Float4(if z >= postSky then Float3(0.0) else readFacing(facing.read(low).xy) * Float3(0.5, 0.5, -0.5) + 0.5, 1.0)
+    if which == 2 then return Float4(Float3(1.0 - saturate(log2(max(z, 0.1) * 10.0) / 11.0)), 1.0)
+    if which == 3 then return Float4(saturate(Float3(motion.read(low).xy * Float2(12.0, -12.0) + 0.5, 0.5)), 1.0)
+    if which == 4 then return Float4(Float3(occlusion.sampleLevel(postLinear, input.uv, 0.0).r), 1.0)
+    if which == 5 then return Float4(Float3(contact.read(low).r), 1.0)
+    if which == 6 {
+        fin m = mirrored.sampleLevel(postLinear, input.uv, 0.0)
+        return Float4(asShown(m.rgb / max(1.0 - max(m.r, max(m.g, m.b)), 0.01)) * m.a, 1.0)
+    }
+    if which == 7 {
+        fin s = readSurface(scene.read(low + UInt2(v.origin.xy)).a)
+        return Float4(s.y, s.x, saturate(s.z), 1.0)
+    }
+    fin own = light.read(UInt2(input.uv * v.full.xy + v.origin.zw))
+    fin c = asLight(own.rgb)
+    fin stops = log2(max(luminance(c), 1.0e-6))
+    if which == 8 {
+        fin step = floor((stops + eye[1] + p[1].z + 2.474) + 0.5)
+        // Down the right side, how the light is spread: the mean in white, what it asks for in yellow.
+        return Float4(if abs(step) < 0.5 then Float3(0.2, 0.75, 0.25) else heat(saturate(step / 12.0 + 0.5)), 1.0)
+    }
+    if which == 9 {
+        fin l = log2(localOf(p, eye[1] + p[1].z, input.uv, stops, grid, means))
+        return Float4(saturate(Float3(0.5 + l * 0.5, 0.5 + abs(l) * 0.05, 0.5 - l * 0.5)), 1.0)
+    }
+    if which == 10 then return Float4(asShown(saturate(glow.sampleLevel(postLinear, input.uv, 0.0).rgb * eye[0])), 1.0)
+    if which == 11 {
+        fin f = eye[5]
+        fin apart = (z - f) / max(z, 0.01)
+        return Float4(saturate(apart) , 1.0 - saturate(abs(apart) * 4.0), saturate(-apart), 1.0)
+    }
+    // How unlike the last frame is, where it is looked for.
+    fin uv = input.uv - motion.read(low).xy
+    if any(uv < 0.0) || any(uv > 1.0) then return Float4(1.0, 0.2, 0.2, 1.0)
+    fin place = (uv * v.full.xy + v.origin.zw) / v.targets.zw
+    fin old = asLight(was.sampleLevel(postLinear, place, 0.0).rgb)
+    fin oldFar = abs(wasFar.sampleLevel(postNearest, place, 0.0).r)
+    // As far as it would have been from where the camera was.
+    fin before = (v.previous * Float4(toWorld(v, viewPlace(v, Float2(low) + 0.5, min(z, v.lens.w))), 1.0)).w
+    fin apart = abs(oldFar - before) / (before * 0.05 + 0.1)
+    fin gone = if z >= postSky then (if oldFar > 0.0 then 1.0 else 0.0) else if oldFar <= 0.0 then 1.0 else saturate(apart - 1.0)
+    fin changed = saturate(length(calm(old) - calm(c)) * 4.0)
+    return Float4(gone, changed, luminance(calm(c)) * 0.4, 1.0)
+}

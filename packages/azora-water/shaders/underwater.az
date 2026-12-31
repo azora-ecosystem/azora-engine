@@ -136,7 +136,7 @@ func underwaterFragment(pixel: WaterPixel, u: @Uniform(0) WaterVolume, o: @Unifo
     waterLight *= (0.18 + day * (0.70 + forward * (0.50 + shaft * 0.32))) * exp(-midDepth * 0.036)
     waterLight += Float3(0.001, 0.012, 0.023) * max(u.sun.w, 0.16)
     fin seen = light * transmit + waterLight * (1.0 - transmit)
-    fin under = pow(saturate(seen), 1.0 / 2.2)
+    fin under = pow(max(seen, 0.0), 1.0 / 2.2)
     // The meniscus: a few pixels where the surface touches the lens, darker and tinted by the water.
     fin meniscus = exp(-pixels * pixels / 4.0)
     var color = mix(scene.rgb, under, submerged)

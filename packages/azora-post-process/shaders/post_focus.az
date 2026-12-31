@@ -1,0 +1,101 @@
+/** A lens with an opening: what is not at the distance it is set to becomes a disc, as large as the lens makes it. */
+@Execution("GPU")
+module engine.post.shaders.focus
+
+import gpustdlib.color
+import engine.post.shaders.common
+
+/**
+ * How large the disc of a point [z] metres away is, its radius in parts of the view's height; below 0 before what is
+ * sharp. [p]: 0 the lens's length and opening in millimetres and the film's height, and the largest disc; 1 what is sharp
+ * up to and the disc at the horizon, for a lens that only blurs what is far.
+ */
+func discOf(p: @Constant Float4, focus: Float, z: Float): Float {
+    var disc = 0.0
+    if p[0].w > 0.0 {
+        fin f = max(focus * 1000.0, p[0].x * 1.05)
+        disc = clamp((z * 1000.0 - f) / (z * 1000.0) * (p[0].x * p[0].y / (f - p[0].x)) / p[0].z * 0.5, -p[0].w, p[0].w)
+    }
+    if p[1].y > 0.0 then disc = max(disc, p[1].y * saturate(1.0 - p[1].x / z))
+    return disc
+}
+
+/** Half the size: light, calmed, and the radius of its disc in pixels of this. */
+@Compute(8, 8, 1)
+func postDiscs(id: @GlobalInvocationId UInt3, v: @Uniform(0) PostView, p: @Constant(1) Float4, eye: @ReadOnlyStorage(2) Float,
+    light: @Texture(0) Texture2D, far: @Texture(1) Texture2D, into: @Texture(2, Rgba16Float) WriteTexture2D) {
+    fin size = floor(v.full.xy * 0.5)
+    if any(Float2(id.xy) >= size) then return
+    fin uv = (Float2(id.xy) + 0.5) / size
+    fin low = clamp(uv * v.size.xy + v.jitter.xy, Float2(0.0), v.size.xy - 1.0)
+    fin disc = discOf(p, eye[5], far.read(UInt2(low), 0).r) * size.y
+    fin c = asLight(light.sampleLevel(postLinear, (uv * v.full.xy + v.origin.zw) / v.targets.zw, 0.0).rgb)
+    into.write(Float4(c / (1.0 + luminance(c) * 0.25), disc), id.xy)
+}
+
+/**
+ * The discs that reach each pixel, those of what is behind and those of what is before apart: a near one lies over what
+ * is sharp, a far one does not. [p][2]: rings, and the largest disc in pixels of this.
+ */
+@Compute(8, 8, 1)
+func postDiscsMet(id: @GlobalInvocationId UInt3, v: @Uniform(0) PostView, p: @Constant(1) Float4, from: @Texture(0) Texture2D,
+    behind: @Texture(1, Rgba16Float) WriteTexture2D, before: @Texture(2, Rgba16Float) WriteTexture2D) {
+    fin size = floor(v.full.xy * 0.5)
+    if any(Float2(id.xy) >= size) then return
+    fin own = from.read(id.xy)
+    fin uv = (Float2(id.xy) + 0.5) / size
+    fin most = p[2].y
+    fin rings = Int(p[2].x)
+    fin mine = max(own.a, 0.0)
+    fin turn = steadyNoise(Float2(id.xy), v.jitter.z) * 6.2831853
+    var back = Float4(own.rgb, 1.0) * (1.0 / max(mine * mine * 3.14159265, 1.0)) * saturate(own.a + 1.0)
+    var front = Float4(own.rgb, 1.0) * (1.0 / max(own.a * own.a * 3.14159265, 1.0)) * saturate(-own.a)
+    var count = 1.0
+    for ring in 1..rings {
+        fin along = Float(ring) / Float(rings)
+        fin around = ring * 7
+        for i in 0..<around {
+            fin angle = turn + (Float(i) + Float(ring) * 0.5) / Float(around) * 6.2831853
+            fin away = along * most
+            fin c = from.sampleLevel(postLinear, uv + Float2(cos(angle), sin(angle)) * away / size, 0.0)
+            // Behind this it may not be larger than this one's: what is sharp keeps its edge.
+            fin far = max(min(c.a, if own.a > 0.0 then max(mine, c.a * 0.25) else c.a), 0.0)
+            back += Float4(c.rgb, 1.0) * (saturate(far - away + 1.0) / max(far * far * 3.14159265, 1.0))
+            fin near = -c.a
+            front += Float4(c.rgb, 1.0) * (saturate(near - away + 1.0) / max(near * near * 3.14159265, 1.0)) * saturate(near)
+            count += 1.0
+        }
+    }
+    behind.write(Float4(back.rgb / max(back.a, 1.0e-5), 1.0), id.xy)
+    fin cover = saturate(front.a * 3.14159265 * most * most / count * 1.4)
+    before.write(Float4(front.rgb / max(front.a, 1.0e-5), cover), id.xy)
+}
+
+func freed(c: Float3): Float3 = c / max(1.0 - luminance(c) * 0.25, 0.02)
+
+/** Lays them over the picture. */
+@Compute(8, 8, 1)
+func postFocus(id: @GlobalInvocationId UInt3, v: @Uniform(0) PostView, p: @Constant(1) Float4, eye: @ReadOnlyStorage(2) Float,
+    light: @Texture(0) Texture2D, far: @Texture(1) Texture2D, behind: @Texture(2) Texture2D, before: @Texture(3) Texture2D,
+    into: @Texture(4, Rgba16Float) WriteTexture2D) {
+    if any(Float2(id.xy) >= v.full.xy) then return
+    fin at = id.xy + UInt2(v.origin.zw)
+    fin own = light.read(at)
+    fin uv = (Float2(id.xy) + 0.5) * v.full.zw
+    fin low = clamp(uv * v.size.xy + v.jitter.xy, Float2(0.0), v.size.xy - 1.0)
+    fin disc = discOf(p, eye[5], far.read(UInt2(low), 0).r) * v.full.y
+    var c = asLight(own.rgb)
+    fin soft = smoothstep(0.6, 2.4, disc)
+    // Four about the place take out what noise the discs left.
+    fin d = v.full.zw * 1.5
+    if soft > 0.0 {
+        fin sum = behind.sampleLevel(postLinear, uv + d * Float2(-1.0, -0.33), 0.0).rgb + behind.sampleLevel(postLinear, uv + d * Float2(0.33, -1.0), 0.0).rgb +
+            behind.sampleLevel(postLinear, uv + d * Float2(1.0, 0.33), 0.0).rgb + behind.sampleLevel(postLinear, uv + d * Float2(-0.33, 1.0), 0.0).rgb
+        c = mix(c, freed(sum * 0.25), soft)
+    }
+    if p[0].w > 0.0 {
+        fin near = before.sampleLevel(postLinear, uv + d * Float2(-0.5, -0.5), 0.0) * 0.5 + before.sampleLevel(postLinear, uv + d * Float2(0.5, 0.5), 0.0) * 0.5
+        c = mix(c, freed(near.rgb), near.a)
+    }
+    into.write(Float4(asShown(c), own.a), at)
+}

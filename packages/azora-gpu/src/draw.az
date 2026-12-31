@@ -304,7 +304,8 @@ impl App {
             }
             return
         }
-        fin active = if pipeline == 0 then gpu.pipe3d else pipeline
+        fin own = if pipeline == 0 then 0 else gpu.fusion.drawn(gpu.device, pipeline, gpu.inBright)
+        fin active = if own == 0 then gpu.meshPipe() else own
         if gpu.mode != 0 || gpu.meshPipeline != active {
             gfxSetRenderPipelineState(gpu.enc, active)
             gfxSetDepthStencilState(gpu.enc, gpu.depthOn)
@@ -347,8 +348,8 @@ impl App {
     func !.drawMeshBatch(batch: MeshBatch&, at: Int) {
         let gpu: AzGpu! = self.gpu
         if !gpu.hasEncoder || batch.buffer == 0 || batch.count == 0 then return
-        fin stage = if gpu.casting then gpu.detailInstances else if batch.pipeline == 0 then gpu.meshInstances
-            else gpu.fusion.instancesOf(batch.pipeline)
+        fin stage = if gpu.casting then gpu.detailInstances else if batch.pipeline == 0 then gpu.instancesPipe()
+            else gpu.fusion.instancesOf(gpu.device, batch.pipeline, gpu.inBright)
         if stage == 0 {
             fin places = gpu.places.address(at)
             for i in batch.first..<batch.first + batch.count
@@ -744,7 +745,7 @@ impl App {
         let gpu: AzGpu! = self.gpu
         if !gpu.hasEncoder then return
         if gpu.mode != 1 {
-            gfxSetRenderPipelineState(gpu.enc, gpu.pipe2d)
+            gfxSetRenderPipelineState(gpu.enc, gpu.flatPipe())
             gfxSetDepthStencilState(gpu.enc, gpu.depthOff)
             gpu.mode = 1
         }
@@ -821,7 +822,7 @@ impl App {
         let gpu: AzGpu! = self.gpu
         if !gpu.hasEncoder then return
         if gpu.mode != 1 {
-            gfxSetRenderPipelineState(gpu.enc, gpu.pipe2d)
+            gfxSetRenderPipelineState(gpu.enc, gpu.flatPipe())
             gfxSetDepthStencilState(gpu.enc, gpu.depthOff)
             gpu.mode = 1
         }
@@ -1004,7 +1005,7 @@ impl App {
         skyUniformVec(gpu.scratch, 48, up, tangent, 0.0)
         skyUniformVec(gpu.scratch, 64, sky.sun, 1.0, sky.daylight)
         skyUniformVec(gpu.scratch, 80, sky.moon, 1.0, 0.0)
-        gfxSetRenderPipelineState(gpu.enc, gpu.skyPipeline)
+        gfxSetRenderPipelineState(gpu.enc, if gpu.inBright then gpu.brightPipes.sky else gpu.skyPipeline)
         gfxSetDepthStencilState(gpu.enc, gpu.depthOff)
         gfxSetVertexBytes(gpu.enc, gpu.scratch, 96, 0)
         gfxSetFragmentBytes(gpu.enc, gpu.scratch, 96, 0)
@@ -1028,7 +1029,7 @@ impl App {
 
     /**
      * Claims this frame's sky for a system that draws its own: answers the
-     * encoder of the 3D view to draw it into (its colour BGRA8, depth Depth32F),
+     * encoder of the 3D view to draw it into (its colour BGRA8, or RGBA16F where `AzGpu.inBright`; depth Depth32F),
      * and the built-in sky is not drawn. The pipeline it leaves bound is
      * forgotten, so the next mesh rebinds its own.
      */

@@ -1,6 +1,8 @@
 @Execution("GPU")
 module engine.material.surface
 
+import engine.shaders.surfaceCode
+import gpustdlib.color
 import engine.shaders.sceneUniforms
 import engine.lighting.photon
 import engine.atmosphere.fog
@@ -60,6 +62,8 @@ pack Sample {
     /** The way it faces with its own relief, which a lamp shows as the sun does; nothing for the mesh's own. */
     var faces: Float3
     var rough: Float
+    /** How much of [light] is the sun's, which the passes that light a post-processed frame further ask for. */
+    var sun: Float3
 }
 
 func fresnel(f0: Float3, cosAngle: Float): Float3 {
@@ -84,15 +88,17 @@ func slab(c: Context, colorValue: Float3, roughnessValue: Float, metalValue: Flo
     fin k: Float = (roughness + 1.0) * (roughness + 1.0) / 8.0
     fin vis: Float = 0.25 / max((c.nv * (1.0 - k) + k) * (c.nl * (1.0 - k) + k), 1e-5)
     fin diffuse: Float3 = color * (1.0 - metal) * (1.0 - f)
-    var lit: Float3 = (diffuse + f * d * vis) * c.nl * (1.0 - c.ambient) * c.lighting.visibility * c.lighting.sunColor + color * (c.ambient * (1.0 - 0.35 * metal) + emission + c.lighting.indirect * (1.0 - metal) + c.flash)
+    fin sun: Float3 = (diffuse + f * d * vis) * c.nl * (1.0 - c.ambient) * c.lighting.visibility * c.lighting.sunColor
+    var lit: Float3 = sun + color * (c.ambient * (1.0 - 0.35 * metal) + emission + c.lighting.indirect * (1.0 - metal) + c.flash)
     // A wet surface mirrors the sky's colour at grazing angles.
     lit += c.wet * (1.0 - c.snow) * fresnel(f0, c.nv) * (1.0 - roughness) * (1.0 - roughness) * c.sky * 0.6
-    return .(color, lit, f0, c.n, roughness)
+    return .(color, lit, f0, c.n, roughness, sun)
 }
 
 func mixSurfaces(a: Sample, b: Sample, mask: Float): Sample {
     fin t: Float = saturate(mask)
-    return .(mix(a.color, b.color, t), mix(a.light, b.light, t), mix(a.f0, b.f0, t), mix(a.faces, b.faces, t), mix(a.rough, b.rough, t))
+    return .(mix(a.color, b.color, t), mix(a.light, b.light, t), mix(a.f0, b.f0, t), mix(a.faces, b.faces, t), mix(a.rough, b.rough, t),
+        mix(a.sun, b.sun, t))
 }
 
 func stackLayers(c: Context, bottom: Sample, top: Sample, mask: Float, thickness: Float): Sample {
@@ -100,7 +106,8 @@ func stackLayers(c: Context, bottom: Sample, top: Sample, mask: Float, thickness
     fin f: Float3 = fresnel(top.f0, c.nv)
     fin transmission: Float3 = exp(-thickness * (1.05 - top.color) / max(c.nv, 0.15))
     fin through: Float3 = bottom.light * transmission * (1.0 - f)
-    fin coated: Sample = .(mix(bottom.color * transmission, top.color, f), mix(through, top.light, 1.0 - transmission * (1.0 - f)), top.f0, top.faces, top.rough)
+    fin coated: Sample = .(mix(bottom.color * transmission, top.color, f), mix(through, top.light, 1.0 - transmission * (1.0 - f)), top.f0, top.faces, top.rough,
+        mix(bottom.sun * transmission * (1.0 - f), top.sun, 1.0 - transmission * (1.0 - f)))
     return mixSurfaces(bottom, coated, t)
 }
 
@@ -423,5 +430,8 @@ func materialColor(
     fin local = lampsOn(spots, input.world, normalize(input.normal), normalize(surface.faces), context.v, surface.color,
         surface.f0, surface.rough)
     fin fog = heightFog(u.eye.xyz, input.world, u.fog.w, u.fogShape)
-    return Float4(pow(saturate(mix(surface.light + local, context.sky, fog)), Float3(0.454545)), 1.0)
+    // No light is cut off here: a scene that keeps more than a display shows has it all.
+    fin seen = max(mix(surface.light + local, context.sky, fog), 0.0)
+    return Float4(pow(seen, Float3(0.454545)),
+        surfaceAlpha(seen, surface.sun * (1.0 - fog), 1.0 - surface.rough, luminance(surface.f0)))
 }

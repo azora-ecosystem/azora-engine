@@ -1,0 +1,153 @@
+/**
+ * The eye that gets used to a view: how its light is spread, how much of it that asks for, and how far each part of the
+ * view is from the rest. All of it stays on the GPU: nothing waits for it.
+ */
+@Execution("GPU")
+module engine.post.shaders.exposure
+
+import gpustdlib.color
+import engine.post.shaders.common
+import engine.post.shaders.ranges
+
+/**
+ * Counts one of every sixteen pixels by its light, the middle of the view for more. [p]: where the view begins in the
+ * picture and one over that picture's size; how many are counted across and down, how far apart, and how much more the
+ * middle counts.
+ */
+@Compute(8, 8, 1)
+func postMeter(id: @GlobalInvocationId UInt3, p: @Constant(0) Float4, light: @Texture(0) Texture2D, bins: @Storage(1) AtomicUInt) {
+    if any(Float2(id.xy) >= p[1].xy) then return
+    fin at = (Float2(id.xy) + 0.5) * p[1].z
+    fin seen = light.sampleLevel(postLinear, (p[0].xy + at) * p[0].zw, 0.0)
+    if seen.a < 0.5 then return
+    fin stops = log2(max(luminance(asLight(seen.rgb)), 1.0e-6))
+    fin away = ((Float2(id.xy) + 0.5) / p[1].xy - 0.5) * 2.0
+    fin counts = mix(1.0, exp(-2.0 * dot(away, away)) * 1.8, p[1].w)
+    fin bin = UInt(saturate((stops - darkestStop) / (brightestStop - darkestStop)) * Float(meterBins - 1) + 0.5)
+    atomicAdd(bins[bin], UInt(counts * 16.0 + 0.5))
+}
+
+/**
+ * From the histogram to the exposure, a step nearer to it each frame, and an empty histogram for the next one.
+ *
+ * [eye]: the exposure, times what light is; the same in stops; the view's mean and what it asks for, in stops; whether
+ * any of it is known; and the distance in focus, in metres. [p]: how much of the way it goes, the least and the most, and
+ * the seconds since the last time; how fast to brighter and to darker, and the parts of the view left out; whether to
+ * start afresh, the sharpness's own distance, and whether it is looked for in the middle of the view.
+ */
+@Compute(1, 1, 1)
+func postAdapt(id: @GlobalInvocationId UInt3, p: @Constant(0) Float4, v: @Uniform(1) PostView, bins: @Storage(2) AtomicUInt,
+    eye: @Storage(3) Float, far: @Texture(0) Texture2D) {
+    var counts: Array<UInt, 256> = []
+    var all = 0.0
+    for i in 0..<meterBins {
+        counts[i] = atomicLoad(bins[i])
+        atomicStore(bins[i], 0)
+        all += Float(counts[i])
+    }
+    fin begin = all * p[1].z
+    fin end = all * (1.0 - p[1].w)
+    var passed = 0.0
+    var sum = 0.0
+    var weights = 0.0
+    for i in 0..<meterBins {
+        fin c = Float(counts[i])
+        fin used = max(min(passed + c, end) - max(passed, begin), 0.0)
+        passed += c
+        sum += used * (Float(i) / Float(meterBins - 1) * (brightestStop - darkestStop) + darkestStop)
+        weights += used
+    }
+    fin known = eye[4] > 0.5 && p[2].x < 0.5
+    fin mean = if weights > 0.0 then sum / weights else -2.474
+    // 0.18, the grey in the middle of what there is, lies -2.474 stops from 1.
+    fin wanted = clamp((-2.474 - mean) * p[0].x, p[0].y, p[0].z)
+    var now = if known then eye[1] else wanted
+    fin apart = wanted - now
+    fin speed = if apart < 0.0 then p[1].x else p[1].y
+    fin step = min(abs(apart) * (1.0 - exp(-speed * p[0].w)), speed * p[0].w)
+    now += if apart < 0.0 then -step else step
+    eye[0] = exp2(now)
+    eye[1] = now
+    eye[2] = mean
+    eye[3] = wanted
+    eye[4] = 1.0
+    var focus = p[2].y
+    if p[2].z > 0.5 {
+        // The nearest of what is about the middle, and the lens takes its time to get there.
+        var nearest = v.lens.w
+        for y: Int in -2..2 then for x in -2..2 {
+            nearest = min(nearest, far.read(UInt2(v.size.xy * (0.5 + Float2(Float(x), Float(y)) * 0.012)), 0).r)
+        }
+        fin last = if known && eye[5] > 0.0 then eye[5] else nearest
+        focus = 1.0 / mix(1.0 / last, 1.0 / nearest, 1.0 - exp(-6.0 * p[0].w))
+    }
+    eye[5] = focus
+}
+
+/**
+ * The light of the view in tiles of 64 pixels, and each tile's in 32 steps of brightness: what is as bright as a pixel and
+ * near it, without what is not. [p]: as for [postMeter], with the tiles across and down.
+ */
+@Compute(4, 4, 1)
+func postGrid(id: @GlobalInvocationId UInt3, p: @Constant(0) Float4, light: @Texture(0) Texture2D,
+    grid: @Texture(1, Rg16Float) WriteTexture3D, means: @Texture(2, Rg16Float) WriteTexture2D) {
+    if any(Float2(id.xy) >= p[1].xy) then return
+    var sums: Array<Float2, 32> = []
+    for i in 0..<gridBins then sums[i] = Float2(0.0)
+    var whole = Float2(0.0)
+    for y: Int in 0..<12 {
+        for x in 0..<12 {
+            fin at = (Float2(id.xy) + (Float2(Float(x), Float(y)) + 0.5) / 12.0) * p[1].z
+            if any(at >= p[2].xy) then continue
+            fin c = light.sampleLevel(postLinear, (p[0].xy + at) * p[0].zw, 0.0)
+            fin stops = clamp(log2(max(luminance(asLight(c.rgb)), 1.0e-6)), darkestStop, brightestStop)
+            fin place = (stops - darkestStop) / (brightestStop - darkestStop) * Float(gridBins - 1)
+            fin low = Int(floor(place))
+            fin part = place - Float(low)
+            sums[low] = sums[low] + Float2(stops, 1.0) * (1.0 - part)
+            fin next = min(low + 1, gridBins - 1)
+            sums[next] = sums[next] + Float2(stops, 1.0) * part
+            whole += Float2(stops, 1.0)
+        }
+    }
+    for i in 0..<gridBins then grid.write(Float4(sums[i] / 144.0, 0.0, 0.0), UInt3(id.x, id.y, UInt(i)))
+    means.write(Float4(whole / 144.0, 0.0, 0.0), id.xy)
+}
+
+/** Spreads each cell of the grid over its neighbours, further across the view than along its brightness. */
+@Compute(4, 4, 4)
+func postGridBlur(id: @GlobalInvocationId UInt3, p: @Constant(0) Float4, from: @Texture(0) Texture3D,
+    into: @Texture(1, Rg16Float) WriteTexture3D) {
+    if any(Float2(id.xy) >= p[1].xy) || Int(id.z) >= gridBins then return
+    fin last = Int3(Int2(p[1].xy), gridBins) - 1
+    var sum = Float2(0.0)
+    var weights = 0.0
+    for z: Int in -1..1 {
+        for y in -2..2 {
+            for x in -2..2 {
+                fin there = Int3(id) + Int3(x, y, z)
+                if any(there < Int3(0)) || any(there > last) then continue
+                fin w = exp(-0.35 * Float(x * x + y * y) - 0.6 * Float(z * z))
+                sum += from.read(UInt3(there)).rg * w
+                weights += w
+            }
+        }
+    }
+    into.write(Float4(sum / weights, 0.0, 0.0), id)
+}
+
+/** The mean brightness about each tile, far around it. */
+@Compute(8, 8, 1)
+func postMeans(id: @GlobalInvocationId UInt3, p: @Constant(0) Float4, from: @Texture(0) Texture2D,
+    into: @Texture(1, Rg16Float) WriteTexture2D) {
+    if any(Float2(id.xy) >= p[1].xy) then return
+    var sum = Float2(0.0)
+    for y: Int in -5..5 {
+        for x in -5..5 {
+            fin there = Int2(id.xy) + Int2(x, y)
+            if any(there < Int2(0)) || any(there >= Int2(p[1].xy)) then continue
+            sum += from.read(UInt2(there)).rg * exp(-0.09 * Float(x * x + y * y))
+        }
+    }
+    into.write(Float4(sum, 0.0, 0.0), id.xy)
+}

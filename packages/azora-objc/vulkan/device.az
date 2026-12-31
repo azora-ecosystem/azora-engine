@@ -7,6 +7,12 @@ import engine.objc.capabilities
 /** Whether a texture can have layers, which the decals' materials are kept in. */
 fin gfxLayers: Bool = supportsTextureArrays
 
+/** Whether frames can be post-processed (`engine.post`): its passes are written for Metal only so far. */
+fin gfxPostProcess: Bool = false
+
+/** Alpha is always blended by its factors here: only a post-processed frame asks for more. */
+func gfxSetAlphaBlendOperation(handle: Long, value: Long): Long = 0
+
 func gfxDiagnostic(issue: Long): String = azCstring(issue, 0)
 
 bridge .C {

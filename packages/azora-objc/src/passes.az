@@ -1,0 +1,94 @@
+/**
+ * What passes over a finished picture ask of the device beside the usual: textures with depth or levels of their own, and
+ * how long each pass took.
+ */
+module engine.objc.passes
+
+import engine.objc
+import engine.objc.device
+import engine.io
+
+/** The one [level] of [texture], to write it alone or to read it while another is written. */
+func gfxTextureLevel(texture: Long, format: Long, level: Long): Long =
+    objcMsgSend(texture, sel("newTextureViewWithPixelFormat:textureType:levels:slices:"), format, 2, level, 1, 0, 1, 0, 0)
+
+/** A private texture that kernels write and shaders read; [levels] halvings of it, or [depth] layers in space. */
+func gfxWrittenTexture(device: Long, format: Long, width: Long, height: Long, depth: Long = 1, levels: Long = 1): Long {
+    fin form = gfxTexture2D(format, width, height, 0)
+    if depth > 1 {
+        // MTLTextureType3D
+        gfxSetTextureType(form, 7)
+        send1(form, sel("setDepth:"), depth)
+    }
+    gfxSetMipmapLevelCount(form, levels)
+    // Read, written and drawn into.
+    gfxSetUsage(form, 7)
+    gfxSetStorageMode(form, 2)
+    return gfxCreateTexture(device, form)
+}
+
+/** Room for [count] times the GPU writes down as it begins and ends passes, 0 where it cannot. */
+func gfxTimeSamples(device: Long, count: Long): Long {
+    // MTLCounterSamplingPointAtStageBoundary
+    if send1(device, sel("supportsCounterSampling:"), 0) == 0 then return 0
+    fin sets = send0(device, sel("counterSets"))
+    fin many = if sets == 0 then 0 else send0(sets, sel("count"))
+    for i: Long in 0..<many {
+        fin found = send1(sets, sel("objectAtIndex:"), i)
+        if nsStringText(send0(found, sel("name"))) != "timestamp" then continue
+        fin form = newObject("MTLCounterSampleBufferDescriptor")
+        send1(form, sel("setCounterSet:"), found)
+        send1(form, sel("setStorageMode:"), 0)
+        send1(form, sel("setSampleCount:"), count)
+        fin samples = send2(device, sel("newCounterSampleBufferWithDescriptor:error:"), form, 0)
+        gfxRelease(form)
+        return samples
+    }
+    return 0
+}
+
+/** A compute encoder that writes down when it begins at [at] of [samples], and when it ends after that. */
+func gfxTimedCompute(commands: Long, samples: Long, at: Long): Long {
+    fin pass = send0(cls("MTLComputePassDescriptor"), sel("computePassDescriptor"))
+    fin timed = send1(send0(pass, sel("sampleBufferAttachments")), sel("objectAtIndexedSubscript:"), 0)
+    send1(timed, sel("setSampleBuffer:"), samples)
+    send1(timed, sel("setStartOfEncoderSampleIndex:"), at)
+    send1(timed, sel("setEndOfEncoderSampleIndex:"), at + 1)
+    return send1(commands, sel("computeCommandEncoderWithDescriptor:"), pass)
+}
+
+/**
+ * Has the render pass [pass] do the same for its pixels. Its vertices do not count: the GPU has them ready long before,
+ * beside whatever else it does.
+ */
+func gfxTimeRender(pass: Long, samples: Long, at: Long) {
+    fin timed = send1(send0(pass, sel("sampleBufferAttachments")), sel("objectAtIndexedSubscript:"), 0)
+    send1(timed, sel("setSampleBuffer:"), samples)
+    // MTLCounterDontSample
+    send1(timed, sel("setStartOfVertexSampleIndex:"), -1)
+    send1(timed, sel("setEndOfVertexSampleIndex:"), -1)
+    send1(timed, sel("setStartOfFragmentSampleIndex:"), at)
+    send1(timed, sel("setEndOfFragmentSampleIndex:"), at + 1)
+}
+
+/** Has [encoder] draw into that part of its picture, in pixels; [block] is 48 bytes to say it with. */
+func gfxSetViewport(encoder: Long, block: Long, x: Double, y: Double, width: Double, height: Double) {
+    azPokeF64(block, 0, x)
+    azPokeF64(block, 8, y)
+    azPokeF64(block, 16, width)
+    azPokeF64(block, 24, height)
+    azPokeF64(block, 32, 0.0)
+    azPokeF64(block, 40, 1.0)
+    send1(encoder, sel("setViewport:"), block)
+}
+
+/** Whether the GPU is through with [commands]. */
+func gfxCompleted(commands: Long): Bool = send0(commands, sel("status")) >= 4
+
+/** The first [count] times of [samples], in nanoseconds, copied to [into]; false where there are none to read. */
+func gfxReadTimes(samples: Long, count: Long, into: Long): Bool {
+    fin found = send2(samples, sel("resolveCounterRange:"), 0, count)
+    if found == 0 || send0(found, sel("length")) < count * 8 then return false
+    azCopy(into, send0(found, sel("bytes")), count * 8)
+    return true
+}

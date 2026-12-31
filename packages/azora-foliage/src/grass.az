@@ -15,6 +15,7 @@ import engine.io
 import engine.math
 import engine.math.mat
 import engine.objc.device
+import engine.objc.scenepipeline
 import engine.objc.shader
 
 /** A tile has so many patches along each side. */
@@ -55,7 +56,7 @@ func tuftStep(away: Double): Int {
 /** The corners of a tuft's blades: two triangles a step, and one for the tip. */
 func grassCorners(detail: GrassDetail): Int = detail.blades * (detail.steps * 6 - 3)
 
-func grassPipeline(device: Long): Long {
+func grassPipeline(device: Long, format: Long): Long {
     fin library = shaderLibrary(device, "grass")
     if library == 0 then return 0
     defer { gfxRelease(library) }
@@ -70,7 +71,7 @@ func grassPipeline(device: Long): Long {
     if vertex == 0 || fragment == 0 then return 0
     gfxSetVertexFunction(descriptor, vertex)
     gfxSetFragmentFunction(descriptor, fragment)
-    gfxSetPixelFormat(gfxColor(descriptor, 0), 80)
+    gfxSetPixelFormat(gfxColor(descriptor, 0), format)
     gfxSetDepthAttachmentPixelFormat(descriptor, 252)
     return gfxRenderPipeline(device, descriptor, 0)
 }

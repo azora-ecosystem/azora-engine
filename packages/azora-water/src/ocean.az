@@ -300,11 +300,12 @@ func captureOceanReflection(app: App!, programs: WaterGpu!): Bool {
     if programs.reflectionFrame == gpu.scenePass.frame then return true
     fin width = gpu.scenePass.width
     fin height = gpu.scenePass.height
-    if programs.reflectionWidth != width || programs.reflectionHeight != height ||
+    if programs.reflectionWidth != width || programs.reflectionHeight != height || programs.reflectionBright != gpu.bright ||
         programs.reflectionColor == 0 || programs.reflectionDepth == 0 {
         if programs.reflectionColor != 0 then gfxRelease(programs.reflectionColor)
         if programs.reflectionDepth != 0 then gfxRelease(programs.reflectionDepth)
-        programs.reflectionColor = sceneTexture(gpu.device, 80, width, height)
+        programs.reflectionColor = sceneTexture(gpu.device, gfxPixelFormat(gpu.scenePass.color), width, height)
+        programs.reflectionBright = gpu.bright
         programs.reflectionDepth = sceneTexture(gpu.device, 252, width, height)
         programs.reflectionWidth = width
         programs.reflectionHeight = height
@@ -331,7 +332,8 @@ func drawOcean(app: App!, world: World!, view: SceneView&, entity: Entity, ocean
     // The row first: making the programs adds to the storage the reference is taken from.
     fin programRow = waterGpuRow(world, gpu.device)
     let programs: WaterGpu! = ensureStorage<WaterGpu>(world).values[programRow]
-    if programs.ocean == 0 then return
+    fin pipeline = programs.ocean.of(gpu.device, gpu.inBright) { device: Long, format: Long -> oceanPipeline(device, format) }
+    if pipeline == 0 then return
     fin eye: Vec3 = .(view.eyeX, view.eyeY, view.eyeZ)
     fin optics = storageGetOrDefault<WaterOptics>(ensureStorage(world), entity, .())
     let shores = ensureStorage<OceanShore>(world)
@@ -342,7 +344,7 @@ func drawOcean(app: App!, world: World!, view: SceneView&, entity: Entity, ocean
     fin behind = eye.y > surface.height && captureOceanReflection(app, programs)
     fin reflecting = behind && gpu.reflectWater && optics.reflection > 0.0
 
-    gfxSetRenderPipelineState(gpu.enc, programs.ocean)
+    gfxSetRenderPipelineState(gpu.enc, pipeline)
     gfxSetDepthStencilState(gpu.enc, gpu.depthOn)
     app.writeSceneUniforms(gpu.scratch, mat4Identity(), optics.scatter.r, optics.scatter.g, optics.scatter.b)
     gfxSetVertexBytes(gpu.enc, gpu.scratch, sceneUniformBytes, 1)

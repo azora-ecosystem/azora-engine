@@ -1,0 +1,70 @@
+/** Puts what the passes over the lit scene found into its light: before the air comes over it, as it is of the surfaces. */
+@Execution("GPU")
+module engine.post.shaders.light
+
+import gpustdlib.color
+import engine.shaders.surfaceCode
+import engine.post.shaders.common
+
+/** One pixel's share of a picture [wide] times smaller: of the four about it, those as far away as it is. */
+func fineOf(picture: Texture2D, far: Texture2D, at: Float2, z: Float, wide: Float, size: Float2): Float4 {
+    if wide < 1.5 then return picture.read(UInt2(at))
+    fin coarse = at / wide - 0.5
+    fin base = floor(coarse)
+    fin part = coarse - base
+    var sum = Float4(0.0)
+    var weights = 1.0e-4
+    for i in 0..<4 {
+        fin aside = Float2(Float(i & 1), Float(i >> 1))
+        fin there = clamp(base + aside, Float2(0.0), size - 1.0)
+        fin zThere = far.read(UInt2(min(there * wide, Float2(Float(far.width()), Float(far.height())) - 1.0)), 0).r
+        fin across = mix(1.0 - part, part, aside)
+        fin w = (across.x * across.y + 0.02) * saturate(1.0 - abs(zThere - z) / (z * 0.03 + 0.02)) + 1.0e-4
+        sum += picture.read(UInt2(there)) * w
+        weights += w
+    }
+    return sum / weights
+}
+
+/**
+ * [p]: how strong occlusion, contact shadows and reflections are; then how many pixels wide one of the occlusion's and of
+ * the reflections' is.
+ */
+@Compute(8, 8, 1)
+func postLight(id: @GlobalInvocationId UInt3, v: @Uniform(0) PostView, p: @Constant(1) Float4,
+    scene: @Texture(0, Rgba16Float) ReadWriteTexture2D, far: @Texture(1) Texture2D, facing: @Texture(2) Texture2D,
+    occlusion: @Texture(3) Texture2D, contact: @Texture(4) Texture2D, mirrored: @Texture(5) Texture2D) {
+    if any(Float2(id.xy) >= v.size.xy) then return
+    fin z = far.read(id.xy, 0).r
+    if z >= postSky then return
+    fin at = id.xy + UInt2(v.origin.xy)
+    fin own = scene.read(at)
+    fin surface = readSurface(own.a)
+    fin pixel = Float2(id.xy)
+    var light = asLight(own.rgb)
+    var free = 1.0
+    if p[0].x > 0.0 {
+        fin ao = fineOf(occlusion, far, pixel, z, p[1].x, ceil(v.size.xy / p[1].x)).r
+        // What is kept off comes back in part from the surfaces that keep it off, here as bright as stone.
+        fin again = max(ao, ((ao * 0.2797 - 0.7969) * ao + 1.5169) * ao)
+        free = mix(1.0, again, p[0].x)
+    }
+    fin sun = surface.x
+    fin lit = if p[0].y > 0.0 then mix(1.0, contact.read(id.xy).r, p[0].y) else 1.0
+    light *= sun * lit + (1.0 - sun) * free
+    if p[0].z > 0.0 && surface.y > 0.0 {
+        fin seen = fineOf(mirrored, far, pixel, z, p[1].y, ceil(v.size.xy / p[1].y))
+        if seen.a > 0.003 {
+            fin met = seen.rgb / max(1.0 - max(seen.r, max(seen.g, seen.b)), 1.0e-3)
+            fin n = readFacing(facing.read(id.xy).xy)
+            fin nv = saturate(dot(n, -normalize(viewPlace(v, pixel + 0.5, z))))
+            fin share = surface.z + (max(surface.y, surface.z) - surface.z) * pow(1.0 - nv, 5.0)
+            // A metal colours what it mirrors, by its own colour.
+            fin metal = saturate((surface.z - 0.08) / 0.4)
+            fin tone = mix(Float3(1.0), light / max(luminance(light), 1.0e-4), metal * 0.8)
+            fin blocked = saturate(free * 1.4)
+            light = mix(light, met * min(tone, 2.0) * blocked, share * seen.a * p[0].z)
+        }
+    }
+    scene.write(Float4(asShown(light), own.a), at)
+}

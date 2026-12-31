@@ -1,0 +1,194 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/** What the film is made of on the way to the GPU: the balance of its white, and the tables a photographer brings. */
+module engine.post.film
+
+import std.math
+import std.string
+import engine.io
+import engine.math
+import engine.objc.device
+
+/** Where light of [kelvin] is among all colours (CIE 1931 x and y): a glowing body's below 4000, daylight's from 5000. */
+func whiteOf(kelvin: Double): Vec2 {
+    fin t = clamp(kelvin, 1667.0, 25000.0)
+    fin glowX = -0.2661239e9 / (t * t * t) - 0.2343589e6 / (t * t) + 0.8776956e3 / t + 0.179910
+    fin glowY = if t < 2222.0 then ((-1.1063814 * glowX - 1.34811020) * glowX + 2.18555832) * glowX - 0.20219683
+        else ((-0.9549476 * glowX - 1.37418593) * glowX + 2.09137015) * glowX - 0.16748867
+    if t <= 4000.0 then return .(glowX, glowY)
+    fin dayX = if t <= 7000.0 then -4.6070e9 / (t * t * t) + 2.9678e6 / (t * t) + 0.09911e3 / t + 0.244063
+        else -2.0064e9 / (t * t * t) + 1.9018e6 / (t * t) + 0.24748e3 / t + 0.237040
+    fin dayY = (-3.0 * dayX + 2.870) * dayX - 0.275
+    fin day = min((t - 4000.0) / 1000.0, 1.0)
+    return .(glowX + (dayX - glowX) * day, glowY + (dayY - glowY) * day)
+}
+
+/** [white] moved off the line of glowing bodies: to green above 0, to magenta below, 1 as far as lamps ever are. */
+func tinted(white: Vec2&, amount: Double): Vec2 {
+    if amount == 0.0 then return .(white.x, white.y)
+    fin below = -2.0 * white.x + 12.0 * white.y + 3.0
+    fin u = 4.0 * white.x / below
+    fin v = 6.0 * white.y / below + amount * 0.02
+    fin back = 2.0 * u - 8.0 * v + 4.0
+    return .(3.0 * u / back, 2.0 * v / back)
+}
+
+/** Three rows of three numbers, in the corner of a 4 by 4 matrix. */
+func threeByThree(a: Double, b: Double, c: Double, d: Double, e: Double, f: Double, g: Double, h: Double, i: Double): Mat4 =
+    .(a, b, c, 0.0, d, e, f, 0.0, g, h, i, 0.0, 0.0, 0.0, 0.0, 1.0)
+
+/** What the three kinds of cones in an eye make of white at [place] (Bradford). */
+func conesOf(cones: Mat4&, place: Vec2&): Vec3 = cones.transformDirection(.(place.x / place.y, 1.0, (1.0 - place.x - place.y) / place.y))
+
+/** Turns the light of a scene so that light of [kelvin], and that much [tint] to green, is white. */
+func whiteBalance(kelvin: Double, tint: Double): Mat4 {
+    fin toXyz = threeByThree(0.4123908, 0.3575843, 0.1804808, 0.2126390, 0.7151687, 0.0721923, 0.0193308, 0.1191948, 0.9505322)
+    fin cones = threeByThree(0.8951, 0.2664, -0.1614, -0.7502, 1.7135, 0.0367, 0.0389, -0.0685, 1.0296)
+    fin seen = cones * toXyz
+    fin from = conesOf(cones, tinted(whiteOf(kelvin), tint))
+    // Against the same light at 6500 K, so that this leaves everything as it is.
+    fin to = conesOf(cones, whiteOf(6500.0))
+    fin scale = threeByThree(to.x / from.x, 0.0, 0.0, 0.0, to.y / from.y, 0.0, 0.0, 0.0, to.z / from.z)
+    return mat4Inverse(seen) * (scale * seen)
+}
+
+/** A table of colours from a `.cube` file, on the GPU: red runs fastest. */
+pack ColorTable {
+    var path: String = ""
+    var buffer: Long = 0
+    var side: Int = 0
+}
+
+impl ColorTable {
+    func !.release() {
+        if self.buffer != 0 then gfxRelease(self.buffer)
+        self.buffer = 0
+        self.side = 0
+    }
+
+    /** Reads the file [path] below [root] once; a missing or broken one is told and leaves colours as they are. */
+    func !.load(device: Long, root: String, path: String) {
+        if self.path == path then return
+        self.release()
+        self.path = path
+        if path == "" then return
+        var file = readFile(if root == "" then path else "${root}/${path}")
+        defer { file.release() }
+        if !file.ok() {
+            println("azora-engine: no colour table at ${path}")
+            return
+        }
+        var words: CubeWords = .(file.data, file.size)
+        fin side = words.side()
+        if side < 2 || side > 128 {
+            println("azora-engine: ${path} is no 3D colour table of 2 to 128 colours a side")
+            return
+        }
+        fin count = side * side * side * 3
+        fin numbers = azAlloc((count * 4) as Long)
+        defer { azFree(numbers) }
+        for i in 0..<count {
+            if !words.number() {
+                println("azora-engine: ${path} ends after ${i / 3} of its ${count / 3} colours")
+                return
+            }
+            azPokeF32(numbers, (i * 4) as Long, words.value)
+        }
+        self.buffer = gfxUploadBuffer(device, numbers, (count * 4) as Long, 0)
+        self.side = side
+    }
+}
+
+/** Reads a `.cube` file: lines of names with numbers after them, then three numbers a line. */
+pack CubeWords {
+    var data: Long
+    var size: Int
+    var at: Int = 0
+    var value: Double = 0.0
+}
+
+impl CubeWords {
+    func &.byte(): Int = if self.at < self.size then azPeek8(self.data, self.at as Long) & 255 else 0
+
+    /** Whether [name] stands here. */
+    func &.says(name: String): Bool {
+        for i in 0..<name.length {
+            if asciiChar(azPeek8(self.data, (self.at + i) as Long) & 255) != strSlice(name, i, i + 1) then return false
+        }
+        return true
+    }
+
+    func !.skipLine() {
+        while self.at < self.size && self.byte() != 10 then self.at++
+        self.at++
+    }
+
+    /** The table's side, from the line that says it, and on to its first colour; 0 where there is none. */
+    func !.side(): Int {
+        fin name = "LUT_3D_SIZE"
+        var side = 0
+        while self.at < self.size {
+            fin c = self.byte()
+            // A colour begins with a digit, a sign or a point; before that all is said.
+            if side > 0 && (c >= 48 && c <= 57 || c == 45 || c == 46) then return side
+            if self.at + name.length < self.size && self.says(name) {
+                self.at += name.length
+                if self.number() then side = self.value as Int
+            }
+            self.skipLine()
+        }
+        return 0
+    }
+
+    /** Reads the next number to [value]; false at the end. */
+    func !.number(): Bool {
+        while self.at < self.size && (self.byte() <= 32 || self.byte() == 44) then self.at++
+        fin begin = self.at
+        fin minus = self.byte() == 45
+        if minus || self.byte() == 43 then self.at++
+        var whole: Double = 0.0
+        var part: Double = 1.0
+        var pointed = false
+        while self.at < self.size {
+            fin c = self.byte()
+            if c == 46 {
+                pointed = true
+            } else if c >= 48 && c <= 57 {
+                if pointed {
+                    part *= 0.1
+                    whole += ((c - 48) as Double) * part
+                } else {
+                    whole = whole * 10.0 + ((c - 48) as Double)
+                }
+            } else break
+            self.at++
+        }
+        if self.byte() == 101 || self.byte() == 69 {
+            self.at++
+            fin less = self.byte() == 45
+            if less || self.byte() == 43 then self.at++
+            var power = 0
+            while self.byte() >= 48 && self.byte() <= 57 {
+                power = power * 10 + self.byte() - 48
+                self.at++
+            }
+            whole *= pow(10.0, if less then -power else power)
+        }
+        self.value = if minus then -whole else whole
+        return self.at > begin
+    }
+}

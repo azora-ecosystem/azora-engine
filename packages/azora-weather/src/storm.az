@@ -8,6 +8,7 @@ import engine.gpu
 import engine.io
 import engine.math
 import engine.objc.device
+import engine.objc.scenepipeline
 import engine.objc.shader
 import engine.audio.dsp
 import engine.render.scene
@@ -54,7 +55,7 @@ pack AetherStorm {
     var strikes: Long = 0
     /** The bolts' segments, shared with the GPU, and their pipeline. */
     var segments: Long = 0
-    var boltPipeline: Long = 0
+    var boltPipeline: ScenePipeline = .()
     var block: Long = 0
     /** Per slot, the thunder's loudness over time, [thunderBins] doubles. */
     var envelopes: Long = 0
@@ -77,12 +78,12 @@ impl AetherStorm {
         if self.bus != 0 then azFree(self.bus)
         if self.block != 0 then azFree(self.block)
         if self.segments != 0 then gfxRelease(self.segments)
-        if self.boltPipeline != 0 then gfxRelease(self.boltPipeline)
+        self.boltPipeline.release()
         self.echo.release()
     }
 }
 
-func stormPipeline(device: Long): Long {
+func stormPipeline(device: Long, format: Long): Long {
     fin library = shaderLibrary(device, "storm")
     if library == 0 then return 0
     defer { gfxRelease(library) }
@@ -98,7 +99,7 @@ func stormPipeline(device: Long): Long {
     gfxSetVertexFunction(descriptor, vertexStage)
     gfxSetFragmentFunction(descriptor, fragmentStage)
     fin color = gfxColor(descriptor, 0)
-    gfxSetPixelFormat(color, 80)
+    gfxSetPixelFormat(color, format)
     gfxSetBlendingEnabled(color, 1)
     // Light added to what is there.
     gfxSetSourceRGBBlendFactor(color, 1)
@@ -117,9 +118,8 @@ func aetherStorm(device: Long, rate: Double): AetherStorm {
     storm.bus = sampleBuffer(24000 * 2)
     storm.block = azAlloc(128)
     storm.segments = gfxCreateBuffer(device, (strikeSlots as Long) * (boltSegments as Long) * segmentBytes, 0)
-    storm.boltPipeline = stormPipeline(device)
     storm.echo = reverb(rate)
-    storm.ready = storm.segments != 0 && storm.boltPipeline != 0
+    storm.ready = storm.segments != 0 && storm.boltPipeline.of(device, false) { device: Long, format: Long -> stormPipeline(device, format) } != 0
     return take storm
 }
 
@@ -400,12 +400,14 @@ func lightningNow(world: World!, now: Double, eye: Vec3&, forward: Vec3&) {
 
 /** Draws the bolts of ground strikes while they flash, over the finished view; mountains in front hide them. */
 @System(phase: .RenderTransparent)
-func drawAetherBolts(app: App!, view: SceneView&, skies: @query [AetherSky&, AetherStorm&]) {
+func drawAetherBolts(app: App!, view: SceneView&, skies: @query [AetherSky&, AetherStorm!]) {
     while skies.hasNext() {
         let row = skies.next()
         let sky: AetherSky& = row.1
-        let storm: AetherStorm& = row.2
+        let storm: AetherStorm! = row.2
         if !sky.enabled || !storm.ready || view.encoder == 0 || view.depth == 0 || view.matrices == 0 then continue
+        fin pipeline = storm.boltPipeline.of(app.gpu.device, app.gpu.inBright) { device: Long, format: Long -> stormPipeline(device, format) }
+        if pipeline == 0 then continue
         fin encoder = view.encoder
         azCopy(storm.block, view.matrices, 64)
         fin focal = (view.fullHeight as Double) * 0.5 / view.tangent
@@ -416,7 +418,7 @@ func drawAetherBolts(app: App!, view: SceneView&, skies: @query [AetherSky&, Aet
                     pokeVector(storm.block, 64, view.fullWidth as Double, view.fullHeight as Double, view.width as Double,
                         view.height as Double)
                     pokeVector(storm.block, 80, focal, glow, view.near, view.far)
-                    gfxSetRenderPipelineState(encoder, storm.boltPipeline)
+                    gfxSetRenderPipelineState(encoder, pipeline)
                     gfxSetDepthStencilState(encoder, app.gpu.depthOff)
                     gfxSetVertexBuffer(encoder, storm.segments, ((s * boltSegments) as Long) * segmentBytes, 0)
                     gfxSetVertexBytes(encoder, storm.block, 96, 1)

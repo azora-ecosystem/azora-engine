@@ -1,0 +1,137 @@
+/**
+ * Ground truth ambient occlusion: how much of the sky above each point the things around it leave free, by the horizons
+ * they raise along a few slices through it (Jimenez et al. 2016; the sampling follows Intel's XeGTAO).
+ */
+@Execution("GPU")
+module engine.post.shaders.occlusion
+
+import gpustdlib.math
+import engine.post.shaders.common
+
+/**
+ * [p]: slices, steps to each side, radius in metres, how many of the scene's pixels one of these is wide. What it writes
+ * is what is left of the light, and how freely that may be shared with the four neighbours.
+ */
+@Compute(8, 8, 1)
+func postOcclusion(id: @GlobalInvocationId UInt3, v: @Uniform(0) PostView, p: @Constant(1) Float4, far: @Texture(0) Texture2D,
+    facing: @Texture(1) Texture2D, into: @Texture(2, Rg8Unorm) WriteTexture2D) {
+    fin wide = p[0].w
+    fin size = ceil(v.size.xy / wide)
+    if any(Float2(id.xy) >= size) then return
+    fin pixel = min(id.xy * UInt(wide), UInt2(v.size.xy) - 1)
+    fin at = Float2(pixel) + 0.5
+    fin z = far.read(pixel, 0).r
+    if z >= postSky {
+        into.write(Float4(1.0, 0.0, 0.0, 0.0), id.xy)
+        return
+    }
+    // What the filter may mix: neighbours on the same surface, a slope counted in.
+    fin step = Int2(Int(wide), Int(wide))
+    fin last = Int2(v.size.xy) - 1
+    fin l = far.read(UInt2(clamp(Int2(pixel) - Int2(step.x, 0), Int2(0), last)), 0).r
+    fin r = far.read(UInt2(clamp(Int2(pixel) + Int2(step.x, 0), Int2(0), last)), 0).r
+    fin t = far.read(UInt2(clamp(Int2(pixel) - Int2(0, step.y), Int2(0), last)), 0).r
+    fin b = far.read(UInt2(clamp(Int2(pixel) + Int2(0, step.y), Int2(0), last)), 0).r
+    var edges = Float4(l, r, t, b) - z
+    fin slope = Float2((edges.y - edges.x) * 0.5, (edges.w - edges.z) * 0.5)
+    edges = min(abs(edges), abs(edges + Float4(slope.x, -slope.x, slope.y, -slope.y)))
+    edges = saturate(1.25 - edges / (z * 0.011))
+    fin packed = dot(round(edges * 3.0), Float4(64.0, 16.0, 4.0, 1.0)) / 255.0
+
+    // A hair nearer than it is, or a flat surface would shade itself.
+    fin here = viewPlace(v, at, z * 0.9992)
+    fin n = readFacing(facing.read(pixel).xy)
+    fin eye = normalize(-here)
+    fin radius = p[0].z * 1.457
+    fin fade = 0.615 * radius
+    fin fadeFrom = radius - fade
+    // The radius in the scene's pixels.
+    fin reach = radius * v.size.y * 0.5 / (v.lens.y * z)
+    var free = saturate((10.0 - reach) / 100.0) * 0.5
+    if reach < 1.3 {
+        into.write(Float4(1.0, packed, 0.0, 0.0), id.xy)
+        return
+    }
+    fin slices = Int(p[0].x)
+    fin steps = Int(p[0].y)
+    fin noise = steadyPair(Float2(id.xy), v.jitter.z)
+    fin least = 1.3 / reach
+    for slice in 0..<slices {
+        fin turn = (Float(slice) + noise.x) / Float(slices) * 3.14159265
+        fin c = cos(turn)
+        fin s = sin(turn)
+        fin way = Float2(c, -s) * reach
+        fin along = Float3(c, s, 0.0)
+        fin level = along - eye * dot(along, eye)
+        fin axis = normalize(cross(level, eye))
+        fin flat = n - axis * dot(n, axis)
+        fin side = if dot(level, flat) < 0.0 then -1.0 else 1.0
+        fin long = length(flat)
+        fin cosine = saturate(dot(flat, eye) / max(long, 1.0e-5))
+        fin tilt = side * acos(cosine)
+        fin low0 = cos(tilt + 1.57079633)
+        fin low1 = cos(tilt - 1.57079633)
+        var high0 = low0
+        var high1 = low1
+        for i in 0..<steps {
+            fin jump = fract(noise.y + Float(slice + i * slices) * 0.6180339887)
+            fin part = (Float(i) + jump) / Float(steps)
+            fin offset = way * (part * part + least)
+            fin mip = UInt(clamp(log2(length(offset)) - 3.3, 0.0, 3.0))
+            fin aside = round(offset)
+            fin one = clamp(at + aside, Float2(0.5), v.size.xy - 0.5)
+            fin two = clamp(at - aside, Float2(0.5), v.size.xy - 0.5)
+            fin toOne = viewPlace(v, one, far.read(UInt2(one) >> mip, mip).r) - here
+            fin toTwo = viewPlace(v, two, far.read(UInt2(two) >> mip, mip).r) - here
+            fin farOne = length(toOne)
+            fin farTwo = length(toTwo)
+            fin weightOne = saturate((fadeFrom - farOne) / fade + 1.0)
+            fin weightTwo = saturate((fadeFrom - farTwo) / fade + 1.0)
+            high0 = max(high0, mix(low0, dot(toOne, eye) / max(farOne, 1.0e-5), weightOne))
+            high1 = max(high1, mix(low1, dot(toTwo, eye) / max(farTwo, 1.0e-5), weightTwo))
+        }
+        fin h0 = -acos(clamp(high1, -1.0, 1.0))
+        fin h1 = acos(clamp(high0, -1.0, 1.0))
+        fin arc0 = (cosine + 2.0 * h0 * sin(tilt) - cos(2.0 * h0 - tilt)) * 0.25
+        fin arc1 = (cosine + 2.0 * h1 * sin(tilt) - cos(2.0 * h1 - tilt)) * 0.25
+        free += mix(long, 1.0, 0.05) * (arc0 + arc1)
+    }
+    // As the horizons come out they are a little too dark for what a surface sends on to the next one.
+    into.write(Float4(saturate(pow(max(free / Float(slices), 0.0), 1.35)), packed, 0.0, 0.0), id.xy)
+}
+
+func readEdges(packed: Float): Float4 {
+    fin bits = UInt(packed * 255.0 + 0.5)
+    return Float4(Float((bits >> 6) & 3), Float((bits >> 4) & 3), Float((bits >> 2) & 3), Float(bits & 3)) / 3.0
+}
+
+/** Shares each pixel's occlusion with its neighbours on the same surface; [size] is what there is of them. */
+@Compute(8, 8, 1)
+func postOcclusionBlur(id: @GlobalInvocationId UInt3, size: @Constant(0) Float4, from: @Texture(0) Texture2D,
+    into: @Texture(1, Rg8Unorm) WriteTexture2D) {
+    if any(Float2(id.xy) >= size[0].xy) then return
+    fin at = Int2(id.xy)
+    fin last = Int2(size[0].xy) - 1
+    fin own = from.read(id.xy).rg
+    fin e = readEdges(own.g)
+    fin l = from.read(UInt2(clamp(at - Int2(1, 0), Int2(0), last))).rg
+    fin r = from.read(UInt2(clamp(at + Int2(1, 0), Int2(0), last))).rg
+    fin t = from.read(UInt2(clamp(at - Int2(0, 1), Int2(0), last))).rg
+    fin b = from.read(UInt2(clamp(at + Int2(0, 1), Int2(0), last))).rg
+    fin el = readEdges(l.g)
+    fin er = readEdges(r.g)
+    fin et = readEdges(t.g)
+    fin eb = readEdges(b.g)
+    // An edge is one from both of its sides.
+    fin w = Float4(e.x * el.y, e.y * er.x, e.z * et.w, e.w * eb.z)
+    fin corner = 0.425 * Float4(w.x * el.z + w.z * et.x, w.y * er.z + w.z * et.y, w.x * el.w + w.w * eb.x, w.y * er.w + w.w * eb.y)
+    fin tl = from.read(UInt2(clamp(at + Int2(-1, -1), Int2(0), last))).r
+    fin tr = from.read(UInt2(clamp(at + Int2(1, -1), Int2(0), last))).r
+    fin bl = from.read(UInt2(clamp(at + Int2(-1, 1), Int2(0), last))).r
+    fin br = from.read(UInt2(clamp(at + Int2(1, 1), Int2(0), last))).r
+    // Alone between edges a pixel takes a little of them all, or its noise would stay.
+    fin lone = 0.15 * saturate(2.5 - dot(e, Float4(1.0)))
+    fin near = saturate(w + lone)
+    fin sum = own.r * 1.2 + dot(near, Float4(l.r, r.r, t.r, b.r)) + dot(corner, Float4(tl, tr, bl, br))
+    into.write(Float4(sum / (1.2 + dot(near, Float4(1.0)) + dot(corner, Float4(1.0))), own.g, 0.0, 0.0), id.xy)
+}

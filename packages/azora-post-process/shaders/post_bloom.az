@@ -1,0 +1,82 @@
+/**
+ * The light a lens spreads: the picture made smaller step by step, and put together again from the smallest on, each step
+ * a wider glow (Jimenez 2014). None of it is new light: what goes far is taken from where it was.
+ */
+@Execution("GPU")
+module engine.post.shaders.bloom
+
+import gpustdlib.color
+import engine.post.shaders.common
+
+pack PostPoint {
+    @Position
+    var position: Float4
+    @Location(0)
+    var uv: Float2
+}
+
+@Vertex
+func postTriangle(id: @VertexIndex UInt): PostPoint {
+    fin corner = Float2(if id == 1 then 2.0 else 0.0, if id == 2 then 2.0 else 0.0)
+    return PostPoint(Float4(corner.x * 2.0 - 1.0, 1.0 - corner.y * 2.0, 0.0, 1.0), corner)
+}
+
+/** Four squares of four samples, and one over their middle: thirteen places that shimmer with nothing that moves. */
+func thirteen(from: Texture2D, uv: Float2, d: Float2, least: Float2, most: Float2, i: Int): Float3 {
+    fin x = Float(i % 3 - 1)
+    fin y = Float(i / 3 - 1)
+    return from.sampleLevel(postLinear, clamp(uv + d * Float2(x, y), least, most), 0.0).rgb
+}
+
+/** [p]: where the view begins in the picture and how large it is, in parts of it; and a pixel of it. */
+@Fragment
+func postBloomFirst(input: PostPoint, p: @Constant(0) Float4, light: @Texture(0) Texture2D): Float4 {
+    fin uv = p[0].xy + input.uv * p[0].zw
+    fin least = p[0].xy + p[1].xy * 0.5
+    fin most = p[0].xy + p[0].zw - p[1].xy * 0.5
+    fin d = p[1].xy
+    fin a = light.sampleLevel(postLinear, clamp(uv + d * Float2(-1.0, -1.0), least, most), 0.0).rgb
+    fin b = light.sampleLevel(postLinear, clamp(uv + d * Float2(1.0, -1.0), least, most), 0.0).rgb
+    fin c = light.sampleLevel(postLinear, clamp(uv + d * Float2(-1.0, 1.0), least, most), 0.0).rgb
+    fin e = light.sampleLevel(postLinear, clamp(uv + d * Float2(1.0, 1.0), least, most), 0.0).rgb
+    fin m = light.sampleLevel(postLinear, uv, 0.0).rgb
+    // A single glaring pixel counts for less than a lit surface: it would flash as it comes and goes.
+    var sum = Float3(0.0)
+    var weights = 0.0
+    fin four: Array<Float3, 5> = [a, b, c, e, m]
+    for i in 0..<5 {
+        fin l = asLight(four[i])
+        fin w = (if i == 4 then 4.0 else 1.0) / (1.0 + luminance(l))
+        sum += l * w
+        weights += w
+    }
+    return Float4(min(sum / weights, 6.0e4), 1.0)
+}
+
+/** [p]: one pixel of the picture it is made of. */
+@Fragment
+func postBloomDown(input: PostPoint, p: @Constant(0) Float4, from: @Texture(0) Texture2D): Float4 {
+    fin d = p[0].xy
+    var outer = Float3(0.0)
+    var middle = Float3(0.0)
+    for i in 0..<9 {
+        fin w = if i == 4 then 4.0 else if i % 2 == 0 then 1.0 else 2.0
+        outer += thirteen(from, input.uv, d * 2.0, Float2(0.0), Float2(1.0), i) * w
+    }
+    for i in 0..<4 {
+        fin aside = Float2(Float(i % 2) * 2.0 - 1.0, Float(i / 2) * 2.0 - 1.0)
+        middle += from.sampleLevel(postLinear, input.uv + d * aside, 0.0).rgb
+    }
+    return Float4(outer / 16.0 * 0.5 + middle * 0.125, 1.0)
+}
+
+/** The next smaller picture over this one: alpha is how much of it. [p]: a pixel of that picture, and that much. */
+@Fragment
+func postBloomUp(input: PostPoint, p: @Constant(0) Float4, from: @Texture(0) Texture2D): Float4 {
+    var sum = Float3(0.0)
+    for i in 0..<9 {
+        fin w = if i == 4 then 4.0 else if i % 2 == 0 then 1.0 else 2.0
+        sum += thirteen(from, input.uv, p[0].xy, Float2(0.0), Float2(1.0), i) * w
+    }
+    return Float4(sum / 16.0, p[0].z)
+}

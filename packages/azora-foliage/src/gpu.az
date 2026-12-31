@@ -14,6 +14,7 @@ import engine.io
 import engine.math
 import engine.math.mat
 import engine.objc.device
+import engine.objc.scenepipeline
 import engine.objc.shader
 import engine.scene.ground
 import engine.scene.terrain
@@ -59,8 +60,8 @@ inline fin foliageKeepBeyond: Double = 1.3
 /** A landscape's foliage on the GPU: the tiles of every shape, found by cell, and what they were made from. */
 @Component
 pack FoliageGpu {
-    var pipeline: Long = 0
-    var grassPipeline: Long = 0
+    var pipeline: ScenePipeline = .()
+    var grassPipeline: ScenePipeline = .()
     /** Which land that is, and where: once either is another, every tile goes. */
     var source: Long = 0
     var plan: Mat4 = mat4Identity()
@@ -93,12 +94,17 @@ pack FoliageGpu {
 
 impl FoliageGpu {
     dtor .() {
-        if self.pipeline != 0 then gfxRelease(self.pipeline)
-        if self.grassPipeline != 0 then gfxRelease(self.grassPipeline)
+        self.pipeline.release()
+        self.grassPipeline.release()
     }
 }
 
-func foliagePipeline(device: Long): Long {
+/** What draws [species] into the scene at hand; 0 where there is nothing to. */
+func foliagePipe(gpu: AzGpu&, cache: FoliageGpu!, species: Int): Long =
+    if species == grassFoliage then cache.grassPipeline.of(gpu.device, gpu.inBright) { device: Long, format: Long -> grassPipeline(device, format) }
+    else cache.pipeline.of(gpu.device, gpu.inBright) { device: Long, format: Long -> foliagePipeline(device, format) }
+
+func foliagePipeline(device: Long, format: Long): Long {
     fin diagnostic = azAlloc(8)
     if diagnostic == 0 then return 0
     defer { azFree(diagnostic) }
@@ -118,7 +124,7 @@ func foliagePipeline(device: Long): Long {
     gfxSetVertexFunction(descriptor, vertex)
     gfxSetFragmentFunction(descriptor, fragment)
     fin color = gfxColor(descriptor, 0)
-    gfxSetPixelFormat(color, 80)
+    gfxSetPixelFormat(color, format)
     gfxSetDepthAttachmentPixelFormat(descriptor, 252)
     return gfxRenderPipeline(device, descriptor,diagnostic)
 }
@@ -593,6 +599,7 @@ func<L: FoliageLand> drawFoliageTile(gpu: AzGpu!, cache: FoliageGpu!, ground: Gr
     fin height = foliageMaximum(cache.tiles[at].rise*absValue(model.m11),1.0)
     if !foliageVisible(gpu.view,center,horizontal*0.55+height+(if species == firFoliage then 42.0 else 2.0)) then return 0
     makeFoliage(cache,gpu,ground,land,model,grid,cell,at,kind)
+    fin pipeline = foliagePipe(gpu, cache, species)
     fin tile = cache.tiles[at].&
     if tile.count == 0 then return 0
 
@@ -603,7 +610,7 @@ func<L: FoliageLand> drawFoliageTile(gpu: AzGpu!, cache: FoliageGpu!, ground: Gr
     fin mode = -4-species
     if gpu.mode != mode {
         foliageUniforms(gpu,model,kind.viewDistance)
-        gfxSetRenderPipelineState(gpu.enc, if species == grassFoliage then cache.grassPipeline else cache.pipeline)
+        gfxSetRenderPipelineState(gpu.enc, pipeline)
         gfxSetDepthStencilState(gpu.enc, gpu.depthOn)
         if gpu.environment != 0 then gfxSetFragmentBytes(gpu.enc, gpu.environment,64,6)
         gpu.mode = mode
@@ -740,11 +747,10 @@ func<L: FoliageLand> drawFoliage(gpu: AzGpu!, world: World!, landscape: Entity, 
 
     let stores = ensureStorage<FoliageGpu>(world)
     if !storageHas<FoliageGpu>(stores,landscape) {
-        storageInsert<FoliageGpu>(stores,landscape,.(pipeline: foliagePipeline(gpu.device),
-            grassPipeline: grassPipeline(gpu.device)))
+        storageInsert<FoliageGpu>(stores,landscape,.())
     }
     let cache: FoliageGpu! = stores.values[storageIndexOf<FoliageGpu>(stores,landscape)]
-    if cache.pipeline == 0 || cache.grassPipeline == 0 then return
+    if foliagePipe(gpu, cache, firFoliage) == 0 || foliagePipe(gpu, cache, grassFoliage) == 0 then return
     cache.frame++
     cache.made = 0
     fin firs = land.foliageGrid(model,foliageClamp(types[firFoliage].tileSize,4.0,400.0))
