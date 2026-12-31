@@ -18,7 +18,7 @@
 
 module engine.gpu
 
-import std.math::{ceil}
+import std.math::{ceil, sqrt}
 
 import std.io
 exposed import engine.objc.device
@@ -118,6 +118,9 @@ pack AzGpu {
     var upscale: Bool = false
     /** Scene size used when temporal upscaling is on. */
     var upscaleFactor: Double = 0.5
+    /** Optional pixel budget for temporal history and HDR effects on large
+     * displays. The scene raster and final UI keep their original sizes. */
+    var postPixelLimit: Long = 0
     /** Temporal antialiasing with native-size scene targets. */
     var nativeTemporal: Bool = false
     /** Optional contrast-limited sharpening and film grade in the final scene resolve. */
@@ -266,6 +269,10 @@ pack ScenePass {
     var readA: Bool = true
     var width: Long = 0
     var height: Long = 0
+    // Drawable dimensions, and the intermediate HDR picture sent to the final pass.
+    var resolveWidth: Long = 0
+    var resolveHeight: Long = 0
+    var lightDepth: Long = 0
     var fullWidth: Long = 0
     var fullHeight: Long = 0
     var active: Bool = false
@@ -927,6 +934,10 @@ func releaseScenePass(pass: ScenePass!) {
     if pass.historyA != 0 then gfxRelease(pass.historyA)
     if pass.historyB != 0 then gfxRelease(pass.historyB)
     if pass.velocity != 0 then gfxRelease(pass.velocity)
+    if pass.lightDepth != 0 then gfxRelease(pass.lightDepth)
+    pass.lightDepth = 0
+    pass.resolveWidth = 0
+    pass.resolveHeight = 0
     if pass.light != 0 then gfxRelease(pass.light)
     if pass.farA != 0 then gfxRelease(pass.farA)
     if pass.farB != 0 then gfxRelease(pass.farB)
@@ -947,19 +958,32 @@ func releaseScenePass(pass: ScenePass!) {
 
 /**
  * Sizes the scene targets for a [width] x [height] drawable. Temporal
- * upscaling uses [scale]; the history stays at drawable size.
+ * upscaling uses [scale]. Only the HDR path has a separate final picture pass.
  */
 func ensureScenePass(gpu: AzGpu!, width: Long, height: Long, half: Bool = true, scale: Double = 0.5) {
     fin low = if half then ceil((width as Double)*scale) as Long else width
     fin lowHeight = if half then ceil((height as Double)*scale) as Long else height
-    if gpu.scenePass.fullWidth == width && gpu.scenePass.fullHeight == height && gpu.scenePass.width == low &&
+    var rw = width
+    var rh = height
+    if half && gpu.bright && gpu.postPixelLimit > 0 && width * height > gpu.postPixelLimit {
+        fin ratio = sqrt((gpu.postPixelLimit as Double) / ((width * height) as Double))
+        if ratio > scale {
+            rw = ceil((width as Double) * ratio) as Long
+            rh = ceil((height as Double) * ratio) as Long
+        } else {
+            rw = low
+            rh = lowHeight
+        }
+    }
+    if gpu.scenePass.resolveWidth == rw && gpu.scenePass.resolveHeight == rh &&
+        gpu.scenePass.fullWidth == width && gpu.scenePass.fullHeight == height && gpu.scenePass.width == low &&
         gpu.scenePass.bright == gpu.bright && gpu.scenePass.color != 0 then return
     releaseScenePass(gpu.scenePass)
     gpu.scenePass.bright = gpu.bright
     gpu.scenePass.color = sceneTexture(gpu.device, if gpu.bright then brightColors else shownColors, low, lowHeight, gpu.bright)
     gpu.scenePass.depth = sceneTexture(gpu.device, 252, low, lowHeight)
-    gpu.scenePass.historyA = sceneTexture(gpu.device, 115, width, height)
-    gpu.scenePass.historyB = sceneTexture(gpu.device, 115, width, height)
+    gpu.scenePass.historyA = sceneTexture(gpu.device, 115, rw, rh)
+    gpu.scenePass.historyB = sceneTexture(gpu.device, 115, rw, rh)
     gpu.scenePass.velocity = sceneTexture(gpu.device, 115, low, lowHeight)
     if gpu.scenePass.color == 0 || gpu.scenePass.depth == 0 || gpu.scenePass.historyA == 0 || gpu.scenePass.historyB == 0 ||
         gpu.scenePass.velocity == 0 {
@@ -967,9 +991,16 @@ func ensureScenePass(gpu: AzGpu!, width: Long, height: Long, half: Bool = true, 
         return
     }
     if gpu.bright {
-        gpu.scenePass.light = sceneTexture(gpu.device, brightColors, width, height, true)
-        gpu.scenePass.farA = sceneTexture(gpu.device, 25, width, height)
-        gpu.scenePass.farB = sceneTexture(gpu.device, 25, width, height)
+        if rw != width || rh != height {
+            gpu.scenePass.lightDepth = sceneTexture(gpu.device, 252, rw, rh)
+            if gpu.scenePass.lightDepth == 0 {
+                releaseScenePass(gpu.scenePass)
+                return
+            }
+        }
+        gpu.scenePass.light = sceneTexture(gpu.device, brightColors, rw, rh, true)
+        gpu.scenePass.farA = sceneTexture(gpu.device, 25, rw, rh)
+        gpu.scenePass.farB = sceneTexture(gpu.device, 25, rw, rh)
         if gpu.scenePass.light == 0 || gpu.scenePass.farA == 0 || gpu.scenePass.farB == 0 {
             releaseScenePass(gpu.scenePass)
             return
@@ -977,6 +1008,8 @@ func ensureScenePass(gpu: AzGpu!, width: Long, height: Long, half: Bool = true, 
     }
     gpu.scenePass.width = low
     gpu.scenePass.height = lowHeight
+    gpu.scenePass.resolveWidth = rw
+    gpu.scenePass.resolveHeight = rh
     gpu.scenePass.fullWidth = width
     gpu.scenePass.fullHeight = height
 }
@@ -1215,15 +1248,15 @@ func resolveScenePass(gpu: AzGpu!) {
     azPokeF32(uniforms, 152, gpu.scenePass.width as Double)
     azPokeF32(uniforms, 156, gpu.scenePass.height as Double)
     azPokeF32(uniforms, 160, if gpu.scenePass.historyValid && viewed then 1.0 else 0.0)
-    azPokeF32(uniforms, 164, gpu.scenePass.fullWidth as Double)
-    azPokeF32(uniforms, 168, gpu.scenePass.fullHeight as Double)
+    azPokeF32(uniforms, 164, gpu.scenePass.resolveWidth as Double)
+    azPokeF32(uniforms, 168, gpu.scenePass.resolveHeight as Double)
     azPokeF32(uniforms, 172, if bright then gpu.freshShare else 0.1)
     azPokeF32(uniforms, 176, if moved then 1.0 else 0.0)
     azPokeF32(uniforms, 180, if temporal then 0.0 else 1.0)
     azPokeF32(uniforms, 184, gpu.resolveSharpness)
     azPokeF32(uniforms, 188, gpu.filmGrade)
     azPokeF32(uniforms, 192, gpu.sharpTo)
-    azPokeF32(uniforms, 196, if viewed then gpu.farBlur * (gpu.scenePass.fullHeight as Double) * h / windowH else 0.0)
+    azPokeF32(uniforms, 196, if viewed then gpu.farBlur * (gpu.scenePass.resolveHeight as Double) * h / windowH else 0.0)
     // A bright frame's history is told apart from what it does not show by how far that was.
     azPokeF32(uniforms, 200, if bright && temporal then 1.0 else 0.0)
     azPokeF32(uniforms, 204, 0.0)
@@ -1255,7 +1288,8 @@ func openFull(gpu: AzGpu!, texture: Long) {
     gfxSetLoadAction(color, 1)
     gfxSetStoreAction(color, 1)
     fin depth = gfxDepthAttachment(pass)
-    gfxSetTexture(depth, gpu.depthTex)
+    fin hdr = texture == gpu.scenePass.light && gpu.scenePass.lightDepth != 0
+    gfxSetTexture(depth, if hdr then gpu.scenePass.lightDepth else gpu.depthTex)
     gfxSetLoadAction(depth, 2)
     gfxSetStoreAction(depth, 0)
     gfxSetClearDepth(depth, farDepth)

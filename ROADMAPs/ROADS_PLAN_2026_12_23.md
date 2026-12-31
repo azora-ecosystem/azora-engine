@@ -9,7 +9,12 @@ only land new work is built on, in place of the heightfield this plan first prop
 [road roadmap](0.1/roads/README.md). Steps of the stages done:
 [stage 0](ROADS_STAGE_0_GROUND_2026_12_24.md), [stage 1](ROADS_STAGE_1_LANDSCAPE_2026_12_24.md),
 [stage 2](ROADS_STAGE_2_DECALS_LIGHTS_2026_12_26.md), [stage 3](ROADS_STAGE_3_NETWORK_2026_12_28.md),
-[stage 4](ROADS_STAGE_4_INTERSECTIONS_2026_12_29.md).
+[stage 4](ROADS_STAGE_4_INTERSECTIONS_2026_12_29.md),
+[stage 5 work and measurements](ROADS_STAGE_5_FOLLOWING_THE_LAND_2026_12_30.md).
+
+**31 December update.** [Procedural roads, Studio and TestRoads](ROADS_PROCEDURAL_2026_12_31.md)
+records the implementation across stages 6–9 and 12. The tables below describe the goal. The dated update
+distinguishes shipped controls, experimental layouts and work still needed.
 
 ## Goal
 
@@ -22,7 +27,7 @@ only land new work is built on, in place of the heightfield this plan first prop
 
 **Not in this plan:** the economy of a city builder, buildings and zoning, pipes and power lines, parking lots and
 garages, people walking about (they get sidewalks, crossings and a walking graph; the crowd is a plan of its own),
-countries other than the United States (the place for them is made).
+legal certification of road designs. Regional markings cover Romania, Europe, the US and the UK.
 
 **Would make it a failure:** work done by hand that a rebuild throws away; a second road system beside the first; a
 rebuild of the whole network for one moved point; games and scenes of today that look or drive differently; a road
@@ -82,9 +87,9 @@ Read in the sources on 2026-12-23.
 | | `engine.roads.markings` | Lines, crossings, arrows, words, as decals |
 | | `engine.roads.signs`, `.signals`, `.transit`, `.furniture` | One each |
 | | `engine.roads.weather` | Water, snow and ice by lane, grip |
-| `azora-roads-us` (new) | `engine.roads.us` | The United States: road types, dimensions, colours, sign faces, lettering, signal layouts, the rules that place them |
+| `azora-roads` | `engine.roads.streetpaint` | Scene-wide Custom, RO, EU, US and UK marking profiles. Sign faces, lettering and signal rules remain future work. |
 
-`azora-roads` holds no number that belongs to a country. Another country is one more package beside `azora-roads-us`.
+The cross-section and height solvers are independent of the marking profile. Regional paint values are in `regionalLine`.
 Land, plants and renderer read `engine.scene.ground` and no longer import roads. In the same way `azora-world-partition`
 reads `engine.scene.cells`: it does not know roads, and roads do not know it.
 
@@ -359,19 +364,23 @@ the same. From stage 3 on, so is a world loaded cell by cell, in several orders,
   edge of a cell; the lanes of the whole world; generated worlds make the network. The main thread does more in a frame
   after an edit than before: 4.6 ms in the middle, 9.8 at most, where 2 are wanted. *Usable: a street network that is
   driven by the traffic of today.*
-- [ ] **5. Following the land.** Heights, cut, fill, walls, pins, the profile editor. *Usable: sculpt under a road and
-  watch it follow.*
-- [ ] **6. Bridges and tunnels.** Structures, portals, openings, headroom. *Usable: over a valley and through a mountain.*
-- [ ] **7. The United States.** `azora-roads-us`: types, markings as decals, signs, lettering, placing rules. *Usable: a
-  street that reads as American.*
+- [ ] **5. Following the land.** Solver and editor implemented. Close the remaining measurements and acceptance
+  checklist in the [stage record](ROADS_STAGE_5_FOLLOWING_THE_LAND_2026_12_30.md).
+- [ ] **6. Bridges and tunnels.** Decks and tunnels are in use. Verify portals, openings and headroom on complex layouts. *Usable: over a valley and through a mountain.*
+- [ ] **7. Regional standards.** Visual profiles and repainting implemented. Verify jurisdiction-specific rules
+  for markings, signs, lettering, placement and handedness.
 - [ ] **8. Signals.** Control, phases, poles, drivers of `azora-driving` that stop, yield and wait; the signal editor.
   *Usable: a crossing that works.*
-- [ ] **9. Transit, bicycles, walking.** Stops, rails, switches, wire, lines, bike facilities, the walking graph.
+- [ ] **9. Transit, bicycles, walking.** Platforms, shelters, track, wire and cycle crossings implemented.
+  TestRoads runs tram, bus, trolleybus and regional rail circuits with timed stops, a station, automatic
+  barriers and AI driver braking. See [running services](ROADS_PROCEDURAL_2026_12_31.md#testroads).
+  Life Forge pedestrians walk on sidewalks, use marked crossings, queue, board and leave at stops.
+  Next come switches, a dispatch editor and connected pedestrian journeys across multiple blocks.
   *Usable: a tram through the town.*
 - [ ] **10. Weather and wear.** Lane states, the look of rain, snow and ice, reflections, grip, spray, tyre marks, wear.
   *Usable: drive home in the rain.*
 - [ ] **11. Street life.** Lamps, benches, bins, hydrants, bollards, trees, barriers, fences, by rule and by hand.
-- [ ] **12. Large.** Interchanges, baked cells, the overview far away, distance levels, the targets above measured, a
+- [ ] **12. Large.** Four interchange sketches implemented. Verify movements and clearance, then baked cells, the overview far away, distance levels, the targets above measured, a
   sample town over many cells, the guide.
 
 The landscape comes first because everything stands on it. Decals come before roads because everything painted is made
@@ -414,9 +423,8 @@ on a slope.
   read whole. It describes grid and parallel drawing, slopes in the guides, cuts that become tunnels, two-way, one-way
   and unequal variants, tram tracks and bus lanes, upgrades by replacing, and roundabouts placed on intersections. It
   was written before the release.
-- **The American standard:** the MUTCD, 11th edition. Its site and a state's copy did not answer on 2026-12-23. Search
-  extracts of older editions give lines of 4 to 6 inches and dashes of 10 feet with gaps of 30. **No dimension enters the
-  code before it is read in the current text,** with its section noted beside it.
+- [Design references and limitations](ROADS_PROCEDURAL_2026_12_31.md#references) cover ASAM OpenDRIVE, NACTO,
+  Streetmix, MUTCD and UK examples.
 - **Rights to sign faces and lettering:** not confirmed yet. A [private site](https://trafficsign.us/copyright.html) calls the
   basic designs public domain. The official wording, and exceptions such as route shields, are read before stage 7.
 - **Textures:** [ambientCG](https://ambientcg.com) and [Poly Haven](https://polyhaven.com/license) say CC0. Only search

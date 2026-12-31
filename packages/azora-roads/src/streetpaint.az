@@ -34,6 +34,7 @@ import engine.roads.corners::eased01
 import engine.roads.curve
 import engine.roads.laneways::TurnArrow
 import engine.roads.nodelines
+import engine.roads.parts
 import engine.roads.pieces
 import engine.roads.section
 import engine.roads.types
@@ -80,8 +81,12 @@ func coatLook(coat: RoadCoat): MarkLook =
 func paintOf(strips: Array<RoadStrip>&): Array<String> {
     var pictures: Array<String> = []
     for strip in strips {
-        if strip.line != .None then addPicture(pictures, lineLook(strip).material)
-        if strip.coat != .None then addPicture(pictures, wearingPaint)
+        if strip.line != .None {
+            addPicture(pictures, lineLook(strip).material)
+            addPicture(pictures, whitePaint)
+            addPicture(pictures, yellowPaint)
+        }
+        if strip.coat != .None || strip.use == .Bike then addPicture(pictures, wearingPaint)
         for part in signParts(strip.sign, strip.width) then addPicture(pictures, part.picture)
         if strip.use != .Lane then continue
         // The crossings, and the arrows: a node can give a street of any width lanes to turn from.
@@ -217,7 +222,7 @@ func laySigns(tile: BuiltTile!, piece: PavedPiece&, k: Int, first: Int) {
         for i in max(floor((start - reach) / each) as Int, 0)..min(floor((end + reach) / each) as Int, signs - 1) {
             fin middle = ((i as Double) + 0.5) * each
             // Where one may go either way the signs take turns.
-            fin turned = strip.way == .Backward || (strip.way == .Both && i % 2 == 1)
+            fin turned = against(strip.way) || (strip.way == .Both && i % 2 == 1)
             fin way: Double = if turned then -1.0 else 1.0
             for part in parts {
                 fin at = middle + part.ahead * way
@@ -278,7 +283,8 @@ func layArrows(tile: BuiltTile!, piece: PavedPiece&, k: Int, first: Int) {
 // ── Lines ───────────────────────────────────────────────────────────────
 
 /** Lays the lines of stretch [k], whose triangles are in [tile] from [first] on. */
-func layLines(tile: BuiltTile!, piece: PavedPiece&, k: Int, first: Int) {
+func layLines(tile: BuiltTile!, piece: PavedPiece&, k: Int, first: Int, region: RoadRegion = .Custom) {
+    for access in piece.access then layIslandBars(tile, piece, k, first, access)
     if piece.section.lines.size == 0 then return
     fin from = max(k - 2, 0)
     fin to = min(k + 1, piece.stations.size - 1)
@@ -295,7 +301,10 @@ func layLines(tile: BuiltTile!, piece: PavedPiece&, k: Int, first: Int) {
         fin a = border.lengths[k - 1 - from]
         fin b = border.lengths[k - from]
         if b - a < 0.001 then continue
-        fin look = if piece.stations[k - 1].part + piece.stations[k].part < 1.0 then line.first.& else line.last.&
+        fin near = piece.stations[k - 1].part + piece.stations[k].part < 1.0
+        fin look = regionalLine(if near then line.first.& else line.last.&, region,
+            if near then line.oppositeFirst else line.oppositeLast)
+        if look.line == .None then continue
         fin mark = lineLook(look)
         var triangles: Array<Int> = []
         for t: Int in first..<end {
@@ -455,4 +464,56 @@ func touches(t: PavedTriangle&, line: MarkLine&, reach: Double): Bool {
     fin b = line.placeOf(t.x1, t.z1).aside
     fin c = line.placeOf(t.x2, t.z2).aside
     return min(min(a, b), c) < reach && max(max(a, b), c) > -reach
+}
+
+/** Visual presets for longitudinal markings only. The original boundary and its passing rule stay authored.
+ * US rhythm follows MUTCD 11th ed. Part 3, UK urban centre lines follow TSM ch. 5 diagram 1008.
+ * EU and RO are illustrative game styles. See the regional notes in the roads roadmap.
+ */
+func regionalLine(source: RoadStrip&, region: RoadRegion, opposite: Bool): RoadStrip {
+    var look = source.clone()
+    if region == .Custom || source.line == .None then return take look
+    look.paint = if region == .US && opposite then .Yellow else .White
+    when region {
+        .US { look.lineWidth = 0.102
+            look.dash = 3.048
+            look.gap = 9.144 }
+        .UK {
+            look.lineWidth = 0.10
+            look.dash = if opposite then 2.0 else 1.0
+            look.gap = if opposite then 4.0 else 5.0
+        }
+        .RO { look.lineWidth = 0.15
+            look.dash = 3.0
+            look.gap = 6.0 }
+        .EU { look.lineWidth = 0.12
+            look.dash = 3.0
+            look.gap = 6.0 }
+        else { }
+    }
+    return take look
+}
+
+
+func barPoint(piece: PavedPiece&, k: Int, along: Double, aside: Double): PlanPoint {
+    fin a = piece.stations[k - 1]
+    fin b = piece.stations[k]
+    fin t = (along - a.along) / max(0.00001, b.along - a.along)
+    return .(partly(a.x + aside * a.rightX, b.x + aside * b.rightX, t),
+        partly(a.z + aside * a.rightZ, b.z + aside * b.rightZ, t))
+}
+
+func layIslandBars(tile: BuiltTile!, piece: PavedPiece&, k: Int, first: Int, access: IslandAccess&) {
+    fin a = max(piece.stations[k - 1].along, access.along - 1.25)
+    fin b = min(piece.stations[k].along, access.along + 1.25)
+    if b - a < 0.001 then return
+    var triangles: Array<Int> = []
+    for i in first..<tile.sheet.triangles.size then if pavedNormal(tile.sheet.triangles[i]).y > 0.9 then triangles.add(i)
+    fin width = absValue(access.curb - access.island)
+    fin bars = max(2, round(width / 0.88) as Int)
+    fin mark: RoadStrip = .(.Lane, 0.0, line: .Solid, lineWidth: width * 0.5 / (bars as Double))
+    for j in 0..<bars {
+        fin offset = partly(access.island, access.curb, ((j as Double) + 0.5) / (bars as Double))
+        layAcross(tile, .([barPoint(piece, k, a, offset), barPoint(piece, k, b, offset)], mark.clone()), triangles)
+    }
 }

@@ -38,7 +38,7 @@ import engine.roads.types
 /** All ways across [node], whose streets are [arms], with what somebody chose by hand. */
 func waysAcross(node: NetNode&, arms: Array<MovementArm>&, choices: Array<LaneChoice>&): Array<Movement> {
     if node.turns.ahead.size != arms.size then return []
-    return if node.shape.round.radius > 0.0 then roundMovements(arms, node.turns, node.shape.around, choices)
+    return if node.shape.round.radius > 0.0 then roundMovements(arms, node.turns, node.shape.around, choices, node.shape.round.turbo)
         else movementsOf(arms, node.turns, node.shape.corners, choices, node.shape.through)
 }
 
@@ -62,7 +62,7 @@ func laneMiddles(strips: Array<RoadStrip>&, left: Double, way: StripWay): Array<
     var middles: Array<Double> = []
     var aside = -left
     for strip in strips {
-        if strip.use == .Lane && strip.way == way then middles.add(aside + strip.width * 0.5)
+        if roadTraffic(strip, way) then middles.add(aside + strip.width * 0.5)
         aside += strip.width
     }
     return take middles

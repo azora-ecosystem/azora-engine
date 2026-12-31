@@ -55,6 +55,9 @@ pack TileRow {
     var sheet: Array<SyncShared<GroundSheet>> = []
     /** What is drawn of it, until somebody took it: see [RoadTiles.revision]. */
     var built: BuiltTile = .()
+    /** The pieces matching sheet, even while a later edit is in flight. */
+    var published: Array<SyncShared<PavedPiece>> = []
+    var runs: Array<PaintRun> = []
     /** The [RoadTiles.revision] it was built at. */
     var revision: Int = 0
     var dirty: Bool = false
@@ -86,6 +89,7 @@ pack RoadTiles {
     /** Rows whose pieces changed since they were built. */
     var dirty: Array<Int> = []
     var tasks: Array<TileTask> = []
+    var region: RoadRegion = .Custom
 }
 
 impl RoadTiles {
@@ -187,7 +191,7 @@ impl RoadTiles {
             let row: TileRow! = self.rows[self.dirty[i]]
             row.dirty = false
             let task: TileTask! = self.tasks[first + i % workers]
-            task.job[0].orders.add(TileOrder(self.dirty[i], row.key, row.pieces.clone()))
+            task.job[0].orders.add(TileOrder(self.dirty[i], row.key, row.pieces.clone(), self.region))
         }
         self.dirty.clear()
     }
@@ -203,7 +207,9 @@ impl RoadTiles {
             let job: TileJob! = tasks[i].job[0]
             while job.made.size > 0 {
                 fin at = job.made.size - 1
-                self.keep(job.orders[at].row, job.made.removeAt(at), job.orders[at].pieces.size > 0)
+                fin row = job.orders[at].row
+                self.rows[row].published = job.orders[at].pieces.clone()
+                self.keep(row, job.made.removeAt(at), self.rows[row].published.size > 0)
             }
         }
         return true
@@ -213,6 +219,8 @@ impl RoadTiles {
         let row: TileRow! = self.rows[at]
         row.revision = self.revision
         row.sheet.clear()
+        row.runs = take built.runs
+        built.runs = []
         if pieces {
             row.sheet.add(syncSharedOf(take built.sheet))
             row.built = take built
@@ -245,6 +253,8 @@ impl RoadTiles {
 func buildRoads(world: World!, now: Bool = false) {
     if !hasResource<RoadNet>(world) || !hasResource<RoadTypes>(world) then return
     var tiles: RoadTiles = if hasResource<RoadTiles>(world) then takeResource<RoadTiles>(world) else .()
+    let groups = ensureStorage<RoadGroup>(world)
+    tiles.region = if storageLength<RoadGroup>(groups) == 0 then .Custom else groups.values[0].markings
     tiles.follow(borrowResource<RoadNet>(world), borrowResource<RoadTypes>(world))
     if now || tiles.revision == 0 || !buildsBeside then tiles.settle()
     else {

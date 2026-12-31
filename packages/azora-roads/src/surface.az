@@ -52,12 +52,14 @@ import engine.roads.limits
 import engine.roads.movements::{firstArms, roadWeight}
 import engine.roads.network
 import engine.roads.nodemarks
+import engine.roads.nodelines::NodeLine
 exposed import engine.roads.pieces
 import engine.roads.section
 import engine.roads.settings::settingsFrom
 import engine.roads.sidewalls
 import engine.roads.solve
 import engine.roads.streetpaint
+import engine.roads.transit
 import engine.roads.types
 
 /** How wide the squares are that pavement is built in, in metres. */
@@ -75,7 +77,7 @@ inline fin skirtDepth: Double = 0.6
 /** Concrete of bridges and their parapets, after the surfaces of [RoadSurface]. */
 inline fin deckSurface: Int = 7
 inline fin parapetSurface: Int = 8
-inline fin surfaceCount: Int = 9
+inline fin surfaceCount: Int = 16
 
 /** So far to either side squares have numbers. */
 inline fin tilesAside: Long = 1048576
@@ -302,6 +304,35 @@ func stretchesOf(segment: NetSegment&, type: RoadType&): Array<StreetStretch> {
     return take stretches
 }
 
+/** Protect the short walk from a median tram island to its own sidewalk.
+ * Never draw across the tracks, dividers or the opposite carriageway. */
+func islandAccess(piece: PavedPiece!, type: RoadType&) {
+    for i in 0..<type.strips.size {
+        fin strip = type.strips[i].&
+        if strip.use != .Platform || strip.width < 2.2 then continue
+        fin direction = if against(strip.way) then -1 else 1
+        fin track = i - direction
+        if track < 0 || track >= type.strips.size || type.strips[track].use != .Tram then continue
+        fin sign = direction as Double
+        fin span = stripSpan(piece.section, i)
+        fin edge = if direction == 1 then span.z else span.x
+        var lane = false
+        var next = i + direction
+        while next >= 0 && next < type.strips.size {
+            fin use = type.strips[next].use
+            if use == .Sidewalk || use == .Curb {
+                fin rim = stripSpan(piece.section, next)
+                if lane then piece.access.add(.(piece.stopAt - sign * behindShelter, edge,
+                    if direction == 1 then rim.x else rim.z))
+                break
+            }
+            if use != .Lane && use != .Gutter && use != .Shoulder && use != .Bike then break
+            if use == .Lane then lane = true
+            next += direction
+        }
+    }
+}
+
 /** The street in [segment], of [type], between its nodes, in as many pieces as it has parts. */
 func streetPieces(net: RoadNet&, segment: NetSegment&, types: RoadTypes&): Array<PavedPiece> {
     fin type = types.known[segment.typeRow].type.&
@@ -314,6 +345,10 @@ func streetPieces(net: RoadNet&, segment: NetSegment&, types: RoadTypes&): Array
         fin line = streetLine(segment, type, stretch)
         var piece: PavedPiece = .(partId(segment.id, stretch.part), .Street, stretch.section.clone())
         piece.begins = stretch.from
+        if stretch.part == .Whole && stretch.to - stretch.from >= 12.0 then for strip in type.strips {
+            if strip.use == .Platform then piece.stopAt = (stretch.to - stretch.from) * 0.5
+        }
+        if piece.stopAt >= behindShelter + 2.0 then islandAccess(piece, type)
         piece.banks = banksOf(type, segment.asSaved)
         for wall in segment.walls then if wall.span.from < stretch.to && wall.span.to > stretch.from
             then piece.walls.add(wall.clone())
@@ -660,6 +695,12 @@ func closePiece(piece: PavedPiece!) {
     print.addBool(piece.deckCloses)
     for wall in [piece.before.clone(), piece.after.clone()]
         then for value in [wall.x, wall.z, wall.dx, wall.dz, wall.spill] then print.addReal(value)
+    if piece.stopAt >= 0.0 then print.addReal(piece.stopAt)
+    for access in piece.access {
+        print.addReal(access.along)
+        print.addReal(access.island)
+        print.addReal(access.curb)
+    }
     print.add(sectionPrint(piece.section))
     print.addInt(piece.surface.value)
     for value in [piece.banks.cut, piece.banks.fill, piece.banks.reach] then print.addReal(value)
@@ -735,6 +776,7 @@ func junctionPrint(plan: JunctionPlan&): Long {
     for value in [plan.round.radius, plan.round.width, plan.round.apron] then print.addReal(value)
     print.addInt(plan.round.lanes)
     print.addBool(plan.round.green)
+    if plan.round.turbo then print.addInt(654)
     for corner in plan.corners {
         print.addInt(corner.from)
         print.addInt(corner.to)
@@ -768,6 +810,8 @@ func sectionPrint(section: CrossSection&): Long {
     }
     for line in section.lines {
         print.addInt(line.at)
+        if line.oppositeFirst then print.addInt(701)
+        if line.oppositeLast then print.addInt(702)
         addStrip(print, line.first)
         addStrip(print, line.last)
     }
@@ -797,14 +841,14 @@ func boxTile(tile: BuiltTile!) {
 }
 
 /** Builds square [key] of [pieces]; it comes out the same whatever order they are in. */
-func buildTile(key: Long, pieces: Array<SyncShared<PavedPiece>>&): BuiltTile {
-    var tile: BuiltTile = .(key)
+func buildTile(key: Long, pieces: Array<SyncShared<PavedPiece>>&, region: RoadRegion = .Custom): BuiltTile {
+    var tile: BuiltTile = .(key, region: region)
     for surface: Int in 0..<surfaceCount then tile.meshes.add(PavedMesh(surface))
     for i in byId(pieces) {
         fin piece = pieces[i].get
-        if piece.kind == .Patch then buildPatch(tile, piece)
+        if piece.kind == .Patch then buildPatch(tile, piece, i)
         else for k: Int in 1..<piece.stations.size
-            then if stretchTile(piece.stations[k - 1], piece.stations[k]) == key then buildStretch(tile, piece, k)
+            then if stretchTile(piece.stations[k - 1], piece.stations[k]) == key then buildStretch(tile, piece, k, i)
     }
     closeSheet(tile.sheet)
     boxTile(tile)
@@ -816,6 +860,7 @@ pack TileOrder {
     var row: Int = 0
     var key: Long = 0
     var pieces: Array<SyncShared<PavedPiece>> = []
+    var region: RoadRegion = .Custom
 }
 
 /** Squares to build, those that are built, and whether all are. */
@@ -829,7 +874,7 @@ pack TileJob {
 impl TileJob {
     /** Builds what is asked for. */
     func !.run() {
-        for order in self.orders then self.made.add(buildTile(order.key, order.pieces))
+        for order in self.orders then self.made.add(buildTile(order.key, order.pieces, order.region))
         atomicAddWord(self.done, 1)
     }
 
@@ -846,7 +891,7 @@ func byId(pieces: Array<SyncShared<PavedPiece>>&): Array<Int> {
     return take order
 }
 
-func buildStretch(tile: BuiltTile!, piece: PavedPiece&, k: Int) {
+func buildStretch(tile: BuiltTile!, piece: PavedPiece&, k: Int, index: Int = -1) {
     fin section = piece.section.&
     fin first = tile.sheet.triangles.size
     for i in 0..<section.points - 1 {
@@ -870,10 +915,13 @@ func buildStretch(tile: BuiltTile!, piece: PavedPiece&, k: Int) {
     }
     if k == 1 && piece.opens then closeEnd(tile, piece, 0, false)
     if k == piece.stations.size - 1 && piece.closes then closeEnd(tile, piece, k, true)
+    if index >= 0 && (section.lines.size > 0 || section.coats.size > 0 || piece.arrows.size > 0)
+        then tile.runs.add(.(index, k, first, tile.sheet.triangles.size))
     layCoats(tile, piece, k)
-    layLines(tile, piece, k, first)
+    layLines(tile, piece, k, first, tile.region)
     laySigns(tile, piece, k, first)
     layArrows(tile, piece, k, first)
+    buildTransit(tile, piece, k)
     layBed(tile, piece, k)
     for wall in piece.walls then buildWall(tile, piece, k, wall)
 }
@@ -1104,9 +1152,9 @@ func mouthNear(piece: PavedPiece&, from: Int, ahead: Bool): GroundWall {
 }
 
 /** Whole and in one square: the patch where streets meet. */
-func buildPatch(tile: BuiltTile!, piece: PavedPiece&) {
+func buildPatch(tile: BuiltTile!, piece: PavedPiece&, index: Int = -1) {
     if piece.junction.arms.size > 0 {
-        layJunction(tile, piece.junction)
+        layJunction(tile, piece.junction, index)
         return
     }
     fin middle: SkinPoint = .(piece.middle.clone(), .(0.0, 1.0, 0.0))
@@ -1121,7 +1169,7 @@ func buildPatch(tile: BuiltTile!, piece: PavedPiece&) {
 }
 
 /** Lays the pavement of a junction with corners. */
-func layJunction(tile: BuiltTile!, plan: JunctionPlan&) {
+func layJunction(tile: BuiltTile!, plan: JunctionPlan&, index: Int = -1) {
     fin skin = buildJunction(plan)
     // What is painted lies on the carriageway, and on nothing that rises from it.
     var carriage: Array<Int> = []
@@ -1130,7 +1178,9 @@ func layJunction(tile: BuiltTile!, plan: JunctionPlan&) {
         pave(tile, skin.surfaces[t], skin.points[t * 3], skin.points[t * 3 + 1], skin.points[t * 3 + 2])
         if skin.surfaces[t] == plan.surface && tile.sheet.triangles.size > next then carriage.add(next)
     }
-    for line in marksAt(plan) then layAcross(tile, line, carriage)
+    if index >= 0 then tile.runs.add(.(index, 0, 0, 0, carriage.clone()))
+    for line in regionalMarks(plan, tile.region) then layAcross(tile, line, carriage)
+    transitJunction(tile, plan, carriage)
     if plan.held then holdJunction(tile, plan, skin)
     else for i in 0..<skin.edges.size / 2
         then skirt(tile, skin.edges[i * 2 + 1].clone(), skin.edges[i * 2].clone(), skin.edgeSurfaces[i].value)
@@ -1725,4 +1775,43 @@ test "nobody drives off a bridge, along its streets and at its crossing" {
             }
         }
     }
+}
+
+/** Regionalise the lane boundaries before continuing them through a junction. The geometry is shared. */
+func regionalMarks(plan: JunctionPlan&, region: RoadRegion): Array<NodeLine> {
+    if region == .Custom then return marksAt(plan)
+    var copy = plan.clone()
+    for i in 0..<plan.arms.size {
+        fin strips = plan.arms[i].strips.&
+        for k in 0..<strips.size then if strips[k].line != .None {
+            fin opposite = k + 1 < strips.size && opposing(strips[k], strips[k + 1])
+            copy.arms[i].strips[k] = regionalLine(strips[k], region, opposite)
+        }
+    }
+    return marksAt(copy)
+}
+
+/** Replay only decals on existing contact triangles. Nothing touches the solver, terrain, or solid meshes. */
+func repaintTile(pieces: Array<SyncShared<PavedPiece>>&, runs: Array<PaintRun>&, sheet: GroundSheet&,
+    region: RoadRegion): BuiltTile {
+    var tile: BuiltTile = .()
+    for run in runs {
+        fin piece = pieces[run.piece].get
+        tile.sheet.triangles.clear()
+        if run.station == 0 {
+            var carriage: Array<Int> = []
+            for t in run.carriage {
+                carriage.add(tile.sheet.triangles.size)
+                tile.sheet.triangles.add(sheet.triangles[t].clone())
+            }
+            for line in regionalMarks(piece.junction, region) then layAcross(tile, line, carriage)
+        } else {
+            for t in run.first..<run.end then tile.sheet.triangles.add(sheet.triangles[t].clone())
+            layCoats(tile, piece, run.station)
+            layLines(tile, piece, run.station, 0, region)
+            laySigns(tile, piece, run.station, 0)
+            layArrows(tile, piece, run.station, 0)
+        }
+    }
+    return take tile
 }

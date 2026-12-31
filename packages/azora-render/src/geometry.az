@@ -1,6 +1,7 @@
 module engine.render.geometry
 
 import std.math
+import std.container.map
 import std.traits
 import engine.core
 import engine.ecs
@@ -33,11 +34,25 @@ impl GeometryAsset {
     dtor .() { if self.buffer != 0 then gfxRelease(self.buffer) }
 }
 
+// Shared meshes are looked up for each instance in both shadow cascades
+// and again in the camera pass. Storage rows can move after a removal.
+@Resource
+pack GeometryRows {
+    var byName: HashMap<String, Int> = .()
+}
+
 func geometryIndex(world: World!, name: String): Int {
+    if !hasResource<GeometryRows>(world) then insertResource(world, GeometryRows())
+    fin saved = borrowResource<GeometryRows>(world).byName.getOrDefault(name, -1)
     let assets = ensureStorage<GeometryAsset>(world)
+    if saved >= 0 && saved < storageLength<GeometryAsset>(assets) && assets.values[saved].name == name &&
+        world.isResource(storageEntityAt<GeometryAsset>(assets, saved)) then return saved
     var i = 0
     while i < storageLength<GeometryAsset>(assets) {
-        if assets.values[i].name == name && world.isResource(storageEntityAt<GeometryAsset>(assets, i)) then return i
+        if assets.values[i].name == name && world.isResource(storageEntityAt<GeometryAsset>(assets, i)) {
+            editResource<GeometryRows>(world).byName.put(name, i)
+            return i
+        }
         i++
     }
     return -1

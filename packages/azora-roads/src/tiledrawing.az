@@ -36,7 +36,8 @@ import engine.render.clip
 import engine.scene.ground
 import engine.scene.landnews
 import engine.roads.journal
-import engine.roads.streetpaint::lineSight
+import engine.roads.streetpaint
+import engine.roads.nodemarks::marksAt
 import engine.roads.surface
 import engine.roads.tiles
 import engine.roads.types
@@ -67,6 +68,7 @@ impl DrawnTile {
 @Resource
 pack DrawnRoads {
     var tiles: Array<DrawnTile> = []
+    var region: RoadRegion = .Custom
     var revision: Int = 0
 }
 
@@ -91,6 +93,13 @@ func surfaceColor(surface: Int): Vec3 = when surface {
     4 then .(0.31, 0.29, 0.26)
     5 then .(0.2, 0.15, 0.1)
     6 then .(0.12, 0.2, 0.06)
+    9 then .(0.52, 0.55, 0.58)
+    10 then .(0.054, 0.064, 0.073)
+    11 then .(0.78, 0.025, 0.015)
+    12 then .(0.94, 0.94, 0.92)
+    13 then .(0.17, 0.105, 0.064)
+    14 then .(0.013, 0.17, 0.58)
+    15 then .(1.0, 0.56, 0.035)
     7 then .(0.37, 0.39, 0.4)
     else .(0.53, 0.56, 0.57)
 }
@@ -99,14 +108,23 @@ func surfaceColor(surface: Int): Vec3 = when surface {
 func prepareTiles(app: App!, world: World!): Bool {
     if !hasResource<RoadTiles>(world) then return false
     var drawn: DrawnRoads = if hasResource<DrawnRoads>(world) then takeResource<DrawnRoads>(world) else .()
+    let groups = ensureStorage<RoadGroup>(world)
+    fin region: RoadRegion = if storageLength<RoadGroup>(groups) == 0 then .Custom else groups.values[0].markings
     let tiles = editResource<RoadTiles>(world)
-    if drawn.revision != tiles.revision && !(drawn.revision > 0 && waitsForLand(world)) {
+    if (drawn.revision != tiles.revision || drawn.region != region) && !(drawn.revision > 0 && waitsForLand(world)) {
         while drawn.tiles.size < tiles.rows.size then drawn.tiles.add(DrawnTile())
         for i in 0..<tiles.rows.size {
             let row: TileRow! = tiles.rows[i]
-            if row.revision == drawn.tiles[i].revision then continue
-            drawn.tiles[i] = drawnTile(app.gpu.device, row)
+            fin fresh = row.revision != drawn.tiles[i].revision
+            if !fresh && drawn.region == region then continue
+            fin ready = fresh && row.built.region == region
+            if fresh then drawn.tiles[i] = drawnTile(app.gpu.device, row, ready)
+            if row.sheet.size > 0 && !ready {
+                fin paint = repaintTile(row.published, row.runs, row.sheet[0].get, region)
+                drawn.tiles[i].marks = uploadMarks(app.gpu.device, paint.marks)
+            }
         }
+        drawn.region = region
         drawn.revision = tiles.revision
     }
     insertResource(world, take drawn)
@@ -120,14 +138,14 @@ func prepareTiles(app: App!, world: World!): Bool {
 func waitsForLand(world: World!): Bool = isShaping(world) && landNews(world).cutting
 
 /** Sends the square of [row] to the GPU, and lets go of what was built for that. */
-func drawnTile(device: Long, row: TileRow!): DrawnTile {
+func drawnTile(device: Long, row: TileRow!, painted: Bool = true): DrawnTile {
     var tile: DrawnTile = .(row.revision)
     if row.sheet.size == 0 then return take tile
     fin built = take row.built
     row.built = .()
     for mesh in built.meshes then tile.surfaces.add(if mesh.count == 0 then DrawnSurface()
         else DrawnSurface(gfxUploadBuffer(device, mesh.data, (mesh.count as Long) * 24, 0), mesh.count))
-    tile.marks = uploadMarks(device, built.marks)
+    if painted then tile.marks = uploadMarks(device, built.marks)
     tile.low = built.low.clone()
     tile.high = built.high.clone()
     return take tile
@@ -162,12 +180,23 @@ func drawStreets(app: App!, world: World!) {
     for surface: Int in 0..<surfaceCount {
         fin asset = surfaceMaterial(surface)
         fin color = surfaceColor(surface)
+        var bound = false
         for i in seen {
             fin one = drawn.tiles[i].surfaces[surface].&
             if one.buffer == 0 then continue
-            fin pipeline = if asset == "" then 0 else app.gpu.fusion.resolve(app.gpu.device, asset)
-            app.drawMeshPipeline(.(one.buffer, one.count), place, color.x, color.y, color.z, pipeline)
+            if bound {
+                gfxSetVertexBuffer(app.gpu.enc, one.buffer, 0, 0)
+                gfxDraw(app.gpu.enc, 3, 0, one.count as Long)
+            } else {
+                fin pipeline = if asset == "" then 0 else app.gpu.fusion.resolve(app.gpu.device, asset)
+                // World-space tiles are static. Only the buffer changes within one surface.
+                bound = app.gpu.hasEncoder && !app.gpu.mobilePerformance
+                if bound then beginMeshCulling(app.gpu.enc, place)
+                app.drawMeshPipeline(.(one.buffer, one.count), place, color.x, color.y, color.z, pipeline,
+                    cullBack: !bound, records: false)
+            }
         }
+        if bound then endMeshCulling(app.gpu.enc)
     }
 }
 

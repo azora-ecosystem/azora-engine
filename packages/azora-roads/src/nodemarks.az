@@ -174,7 +174,7 @@ func markedArms(plan: JunctionPlan&): Array<MarkedArm> {
 
 /** Whether anybody drives toward the node on [strips]. */
 func arrives(strips: Array<RoadStrip>&): Bool {
-    for strip in strips then if strip.use == .Lane && strip.way != .Forward then return true
+    for strip in strips then if roadTraffic(strip, .Backward) then return true
     return false
 }
 
@@ -247,7 +247,7 @@ func arriving(strips: Array<RoadStrip>&, cut: ArmCut&): PlanPoint {
     var from: Double = 1.0e9
     var to: Double = -1.0e9
     for i in 0..<strips.size {
-        if (strips[i].use != .Lane && strips[i].use != .Bike) || strips[i].way == .Forward then continue
+        if !roadTraffic(strips[i], .Backward) && (strips[i].use != .Bike || strips[i].way == .Forward) then continue
         fin span = stripSpan(cut.section, i)
         from = min(from, span.x)
         to = max(to, span.z)
@@ -332,6 +332,47 @@ func crossed(look: RoadStrip&): RoadStrip {
     return take open
 }
 
+/** Where a busway turns, keep the cycle bypass on its own side of the platforms around the corner. */
+func corridor(arm: JunctionArm&): Bool {
+    for strip in arm.strips then if strip.use == .Bus || strip.use == .Trolleybus then return true
+    return false
+}
+
+func servicePair(plan: JunctionPlan&, use: StripUse): Array<Int> {
+    var pair: Array<Int> = []
+    for i in 0..<plan.arms.size {
+        if use == .Bike && !corridor(plan.arms[i]) then continue
+        for strip in plan.arms[i].strips then if strip.use == use {
+            pair.add(i)
+            break
+        }
+    }
+    if pair.size != 2 || plan.round.radius > 0.0 then return []
+    return take pair
+}
+
+func connectedCoats(lines: Array<NodeLine>!, plan: JunctionPlan&, arms: Array<MarkedArm>&) {
+    for use in [StripUse.Bus, StripUse.Trolleybus, StripUse.Bike] {
+        fin pair = servicePair(plan, use)
+        if pair.size != 2 then continue
+        fin a = plan.arms[pair[0]].&
+        fin b = plan.arms[pair[1]].&
+        for i in 0..<a.strips.size then if a.strips[i].use == use && a.strips[i].coat != .None {
+            for j in 0..<b.strips.size then if b.strips[j].use == use &&
+                turnedWay(a.strips[i].way) == b.strips[j].way && a.strips[i].coat == b.strips[j].coat {
+                fin left = stripSpan(arms[pair[0]].cut.section, i)
+                fin right = stripSpan(arms[pair[1]].cut.section, j)
+                fin curve = joiningCurve(a.place.plus(a.way.right, (left.x + left.z) * 0.5), a.way.scaled(-1.0),
+                    b.place.plus(b.way.right, (right.x + right.z) * 0.5), b.way)
+                var path: Array<PlanPoint> = []
+                for k in 0..32 then path.add(curve.pointAt((k as Double) / 32.0))
+                lines.add(coatLine(take path, a.strips[i]))
+                break
+            }
+        }
+    }
+}
+
 /** Goes on with the lines and the coats of the street of arm [i] as far as nothing is painted across it. */
 func goOnInto(lines: Array<NodeLine>!, plan: JunctionPlan&, arm: MarkedArm&, i: Int) {
     var end = arm.linesEnd
@@ -339,6 +380,8 @@ func goOnInto(lines: Array<NodeLine>!, plan: JunctionPlan&, arm: MarkedArm&, i: 
     if arm.ends - end < 0.05 then return
     fin strips = plan.arms[i].strips.&
     for k: Int in 0..<strips.size then if strips[k].coat != .None && isDriven(strips[k]) {
+        if (strips[k].use == .Bike || wired(strips[k].use) || strips[k].use == .Bus) &&
+            servicePair(plan, strips[k].use).contains(i) then continue
         fin span = stripSpan(arm.cut.section, k)
         fin aside = (span.x + span.z) * 0.5
         lines.add(coatLine([arm.cut.track.at(arm.ends, aside), arm.cut.track.at(end, aside)], strips[k]))
@@ -366,6 +409,8 @@ func goThrough(lines: Array<NodeLine>!, plan: JunctionPlan&, arms: Array<MarkedA
     fin strips = plan.arms[a].strips.&
     fin beyond = plan.arms[b].strips.&
     for i in 0..<strips.size then if strips[i].coat != .None && isDriven(strips[i]) {
+        if (strips[i].use == .Bike || wired(strips[i].use) || strips[i].use == .Bus) &&
+            servicePair(plan, strips[i].use).contains(a) then continue
         fin span = stripSpan(one.cut.section, i)
         for k: Int in 0..<beyond.size then if beyond[k].coat == strips[i].coat && beyond[k].use == strips[i].use {
             fin there = stripSpan(other.cut.section, k)
@@ -416,6 +461,44 @@ func acrossMouths(lines: Array<NodeLine>!, plan: JunctionPlan&, arms: Array<Mark
         crossed(look)))
 }
 
+/** A side cycle track can carry on across the priority street. Pair comparable opposing strips only. */
+func cycleCrossings(lines: Array<NodeLine>!, plan: JunctionPlan&, arms: Array<MarkedArm>&) {
+    fin paired = servicePair(plan, .Bike)
+    for a in 0..<arms.size {
+        if paired.contains(a) then continue
+        fin one = arms[a].&
+        fin strips = plan.arms[a].strips.&
+        for i in 0..<strips.size then if strips[i].use == .Bike {
+            fin span = stripSpan(one.cut.section, i)
+            var best = -1
+            var dot: Double = -0.85
+            var centre: Double = 0.0
+            for b in a + 1..<arms.size {
+                if paired.contains(b) then continue
+                fin angle = plan.arms[a].way.dot(plan.arms[b].way)
+                if angle >= dot then continue
+                fin beyond = plan.arms[b].strips.&
+                for k in 0..<beyond.size then if beyond[k].use == .Bike &&
+                    beyond[k].way == turnedWay(strips[i].way) {
+                    fin there = stripSpan(arms[b].cut.section, k)
+                    if absValue(span.x + there.z) > goesOnWithin || absValue(span.z + there.x) > goesOnWithin then continue
+                    best = b
+                    dot = angle
+                    centre = (there.x + there.z) * 0.5
+                    break
+                }
+            }
+            if best < 0 then continue
+            if plan.first.contains(a) && plan.first.contains(best) && strips[i].coat != .None then continue
+            var look = strips[i].clone()
+            if look.coat == .None then look.coat = .Green
+            fin other = arms[best].&
+            lines.add(coatLine(laneThrough(one.cut.track, one.linesEnd, (span.x + span.z) * 0.5,
+                other.cut.track, other.linesEnd, centre, 1.0), look))
+        }
+    }
+}
+
 /** What is painted at the node of [plan], in the order in which it lies on top of each other. */
 func marksAt(plan: JunctionPlan&): Array<NodeLine> {
     var lines = linesThrough(plan)
@@ -426,6 +509,8 @@ func marksAt(plan: JunctionPlan&): Array<NodeLine> {
     if lines.size > 0 && !ring then return take lines
     fin arms = markedArms(plan)
     fin edges = edgesOf(plan, arms)
+    if !ring then connectedCoats(lines, plan, arms)
+    if !ring then cycleCrossings(lines, plan, arms)
     for i in 0..<arms.size then goOnInto(lines, plan, arms[i], i)
     if plan.first.size == 2 {
         goThrough(lines, plan, arms, plan.first[0], plan.first[1])

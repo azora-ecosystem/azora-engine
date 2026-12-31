@@ -49,7 +49,7 @@ func passedArms(around: Array<Int>&, from: Int): Array<Int> {
 
 /** The ways through a roundabout whose arms come [around] with the clock, with what somebody chose by hand. */
 func roundMovements(arms: Array<MovementArm>&, turns: NodeTurns&, around: Array<Int>&,
-    choices: Array<LaneChoice>&): Array<Movement> {
+    choices: Array<LaneChoice>&, turbo: Bool = false): Array<Movement> {
     var made: Array<Movement> = []
     for from: Int in 0..<arms.size {
         fin count = arms[from].arriving.size
@@ -76,7 +76,11 @@ func roundMovements(arms: Array<MovementArm>&, turns: NodeTurns&, around: Array<
                     else if lane == 0 then goes = exit > ahead || (exit == ahead && (into > 1 || others <= ahead + 1))
                     else goes = exit == ahead
                 }
-                if goes then made.add(Movement(from, lane, to, max(into - 1 - inward, 0),
+                if turbo && count > 1 {
+                    // Choose before entering. The outer lane exits first, the inner lanes spiral outward.
+                    goes = if inward == 0 then exit == 0 else exit > 0
+                }
+                if goes then made.add(Movement(from, lane, to, if turbo then into - 1 else max(into - 1 - inward, 0),
                     if to == from then turnedBack() else turns.turn(from, to)))
             }
         }
@@ -160,7 +164,8 @@ func lineRound(shape: NodeShape&, arms: Array<MovementArm>&, tracks: Array<ArmTr
     if points.size == 0 then points.add(a.at(onto.along, comes))
     addBend(points, onto.middle, a.wayAt(onto.along).right.scaled(side), middle.minus(onto.middle), onto.radius)
     fin start = onto.middle.minus(middle).unit
-    fin ring = ringLaneAway(shape.round, ringLaneOf(shape.round, one, arms))
+    fin inward = if shape.round.turbo && turn > 2.0 then 1 else ringLaneOf(shape.round, one, arms)
+    fin ring = ringLaneAway(shape.round, inward)
     fin long = turn * ring
     fin moves = moveLength(max(absValue(ring - comesAt), absValue(ring - leavesAt)))
     // Where it is too short to get there, it goes as far as it can at the same ease.
@@ -170,7 +175,9 @@ func lineRound(shape: NodeShape&, arms: Array<MovementArm>&, tracks: Array<ArmTr
         fin part: Double = (i as Double) / (steps as Double)
         fin straight = comesAt + (leavesAt - comesAt) * eased01(part)
         fin over = eased01(long * part / (moves * room)) * eased01(long * (1.0 - part) / (moves * room)) * room * room
-        points.add(middle.plus(turnedBy(start, -side * turn * part), straight + (ring - straight) * over))
+        fin shift = if shape.round.turbo && inward > 0 then eased01((part - 0.28) / 0.52) else 0.0
+        fin radius = ring + (ringLaneAway(shape.round, 0) - ring) * shift
+        points.add(middle.plus(turnedBy(start, -side * turn * part), straight + (radius - straight) * over))
     }
     addBend(points, off.middle, middle.minus(off.middle), b.wayAt(off.along).right.scaled(-side), off.radius)
     var rest: Array<PlanPoint> = []

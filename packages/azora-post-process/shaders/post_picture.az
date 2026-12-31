@@ -91,7 +91,7 @@ func postPicture(input: PicturePoint, v: @Uniform(0) PostView, p: @Constant(1) F
     fin most = least + Int2(v.full.xy) - 1
     fin at = clamp(least + Int2(floor(uv * v.full.xy)), least, most)
     var own = Float4(0.0)
-    if p[1].y == 0.0 {
+    if p[1].y == 0.0 && p[4].y == 0.0 {
         own = light.read(UInt2(at))
     } else {
         own = light.sampleLevel(postLinear, (uv * v.full.xy + v.origin.zw) / v.targets.zw, 0.0)

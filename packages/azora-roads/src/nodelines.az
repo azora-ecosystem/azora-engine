@@ -57,7 +57,8 @@ func oneWay(arm: JunctionArm&, cut: ArmCut&): OneWay {
         if first < 0 then first = i
         last = i
         way.lanes++
-        if arm.strips[i].way == .Forward then leaving++
+        if arm.strips[i].way == .Both then return .()
+        if roadTraffic(arm.strips[i], .Forward) then leaving++
     }
     // Between the lanes there is nothing else, and all of them go one way.
     if way.lanes == 0 || (leaving != 0 && leaving != way.lanes) || last - first + 1 != way.lanes || first == 0
@@ -82,6 +83,21 @@ func linesAround(plan: JunctionPlan&): Array<NodeLine> {
     }
     fin middle: PlanPoint = .(plan.middle.x, plan.middle.z)
     var lines: Array<NodeLine> = []
+    if plan.round.turbo && plan.around.size > 1 {
+        look.line = .Solid
+        // Spiral out over each half turn. Gaps at the ends admit the next pair of lanes.
+        fin origin = plan.arms[plan.around[0]].way
+        for sign in [-1.0, 1.0] {
+            var path: Array<PlanPoint> = []
+            for i in 0..96 {
+                fin t = (i as Double) / 96.0
+                fin radius = plan.round.inner + plan.round.width * (0.08 + t * 0.84)
+                path.add(middle.plus(turnedBy(origin.scaled(sign as Double), -0.10 - 2.94 * t), radius))
+            }
+            lines.add(NodeLine(take path, look.clone()))
+        }
+        return take lines
+    }
     for lane: Int in 1..<plan.round.lanes {
         fin away = plan.round.radius - plan.round.width * (lane as Double) / (plan.round.lanes as Double)
         fin steps = max(ceil(6.283185307179586 * away) as Int, 12)

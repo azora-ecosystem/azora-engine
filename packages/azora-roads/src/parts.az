@@ -121,6 +121,7 @@ pack Roundabout derives Clone {
     var apron: Double = -1.0
     /** Whether grass grows on its island, or it is paved. */
     var green: Bool = true
+    var turbo: Bool = false
 }
 
 /**
@@ -226,10 +227,22 @@ pack RoadLevel derives Clone {
     var print: String = ""
 }
 
+/** Scene-wide visual convention. Changing this never changes traffic handedness or solved geometry. */
+@SceneEnum
+enum RoadRegion: Int { Custom(0) RO(1) EU(2) US(3) UK(4) }
+
 /** The entity that the nodes and the streets of a scene stand under, so that they are together in its list. */
 @Component
 @Inspectable(title: "Roads", serializedName: "RoadGroup", icon: "waypoints", category: "Roads", order: 32)
-pack RoadGroup derives Clone
+pack RoadGroup derives Clone {
+    var markings: RoadRegion = .Custom
+}
+
+func markingRegion(world: World&): RoadRegion {
+    fin groups = storageOf<RoadGroup>(world)
+    if storageLength<RoadGroup>(groups) == 0 then return .Custom
+    return storageGetOrDefault<RoadGroup>(groups, storageEntityAt<RoadGroup>(groups, 0), .()).markings
+}
 
 /** From the entity of a street to that of the node it starts at, and of the one it ends at; [planRoads] sets them. */
 @Relation(exclusive: true)

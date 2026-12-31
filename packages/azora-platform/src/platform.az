@@ -95,6 +95,9 @@ pack App {
     var nativeInputWindow: Long = 0
     /** Benchmark: frame() ends the loop after this many frames (AZORA_FRAME_LIMIT); 0 never. */
     var frameLimit: Int = 0
+    /** Optional frame pacing in seconds. Embedded windows follow the editor. */
+    var framePeriod: Double = 0.0
+    var nextFrameAt: Double = 0.0
     var framesRun: Int = 0
     /** When the measured frames began: after a warm-up, so loading is not counted. */
     var measuredSince: Double = 0.0
@@ -261,6 +264,8 @@ func appInit(title: String, width: Int, height: Int): App {
     app.traceEvents = azAlloc(8 + 64 * 32)
     app.tracePath = ".azora-build/input-trace-${azSendD0(send0(cls("NSDate"), sel("date")), sel("timeIntervalSince1970")) as Long}.log"
     app.frameLimit = leadingNumber(envVar("AZORA_FRAME_LIMIT"))
+    fin rate = leadingNumber(envVar("AZORA_FRAME_RATE"))
+    if rate >= 15 && rate <= 240 then app.framePeriod = 1.0 / (rate as Double)
     fin capture = envVar("AZORA_CAPTURE")
     fin colon = indexOf(capture, ":")
     if colon > 0 {
@@ -335,6 +340,8 @@ func appInitEmbedded(path: String): App {
     azPoke32(link.region, embedAtAlive, 1)
     app.embed.link = take link
     app.frameLimit = leadingNumber(envVar("AZORA_FRAME_LIMIT"))
+    fin rate = leadingNumber(envVar("AZORA_FRAME_RATE"))
+    if rate >= 15 && rate <= 240 then app.framePeriod = 1.0 / (rate as Double)
     return take app
 }
 
@@ -366,6 +373,15 @@ impl App {
         objcAutoreleasePoolPop(self.pool)
         self.pool = objcAutoreleasePoolPush()
 
+        // Yield spare time before polling input. Keep deadlines on the same
+        // clock, but don't rush through a burst of frames after a stall.
+        if self.framePeriod > 0.0 && self.embed.link.region == 0 {
+            fin now = CACurrentMediaTime()
+            if self.nextFrameAt > now then
+                azSendF1(cls("NSThread"), sel("sleepForTimeInterval:"), self.nextFrameAt - now)
+            if now - self.nextFrameAt > self.framePeriod * 0.5 then self.nextFrameAt = now
+            self.nextFrameAt += self.framePeriod
+        }
         self.pumpEvents()
         if self.embed.link.region != 0 then self.readEmbeddedInput()
         self.traceInput()

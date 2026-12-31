@@ -235,9 +235,9 @@ func updateSceneView(frame: Game!, viewProj: Mat4&, rect: ViewRect&) {
     frame.view.commands = gpu.cmd
     frame.view.device = gpu.device
     frame.view.encoder = gpu.enc
-    frame.view.fullWidth = gpu.depthW as Int
-    frame.view.fullHeight = gpu.depthH as Int
     fin pass = gpu.scenePass.active
+    frame.view.fullWidth = if pass then gpu.scenePass.resolveWidth as Int else gpu.depthW as Int
+    frame.view.fullHeight = if pass then gpu.scenePass.resolveHeight as Int else gpu.depthH as Int
     frame.view.upscaled = pass && gpu.upscale
     frame.view.color = if pass then gpu.scenePass.color else 0
     frame.view.depth = if pass then gpu.scenePass.depth else 0
@@ -353,7 +353,7 @@ react func drawGameScene(frame: Game!, plan: SystemPlan&, meshes: PrimitiveMeshe
     if !gpu.skyClaimed && physicalSky && frame.atmosphere.ready {
         fin sky = storageGet<AetherSky>(ensureStorage(frame.world), skyOwner)
         writeAetherView(frame.atmosphere.uniforms, frame.view, sky)
-        ensureCloudTargets(gpu.device, frame.atmosphere, frame.view.fullWidth, frame.view.fullHeight, gpu.cloudDivisor)
+        ensureCloudTargets(gpu.device, frame.atmosphere, gpu.depthW as Int, gpu.depthH as Int, gpu.cloudDivisor)
         fin commands = updateAetherTables(gpu.queue, frame.atmosphere, sky)
         if gpu.timing {
             gfxWaitUntilCompleted(commands)

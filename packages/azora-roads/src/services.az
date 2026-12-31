@@ -1,0 +1,185 @@
+/* Copyright 2026 AzoraLabs. Licensed under the Apache License, Version 2.0. */
+/** Routes follow the solved strips used by the pavement worker, including changes of width and height. */
+module engine.roads.services
+
+import std.math
+import std.traits::Clone
+import engine.core
+import engine.math
+import engine.roads.curve
+import engine.roads.network
+import engine.roads.section
+import engine.roads.surface
+import engine.roads.trackline
+import engine.roads.transit
+import engine.roads.types
+
+/** Physical waiting area and the adjacent sidewalk in the direction of travel. */
+pack BoardingPlace {
+    var island: Vec3
+    var sidewalk: Vec3
+    var crossing: Bool
+}
+
+pack ServiceLine {
+    var path: TrackLine = .()
+    var stops: Array<Double> = []
+    var boarding: Array<BoardingPlace> = []
+}
+
+pack LineBuilder {
+    var points: Array<Vec3> = []
+    var platforms: Array<Vec3> = []
+    var boarding: Array<BoardingPlace> = []
+    var first: PlanPoint = .()
+    var way: PlanPoint = .()
+}
+
+/** At a junction use the very same tangents as the rails and contact wires. */
+func LineBuilder!.connect(end: Vec3&, after: PlanPoint) {
+    if self.points.size == 0 {
+        self.first = after
+        return
+    }
+    fin start = self.points[self.points.size - 1].clone()
+    fin curve = serviceCurve(start, self.way, end, after)
+    fin steps = max(ceil(start.distanceTo(end) * 2.0) as Int, 1)
+    for k in 1..<steps {
+        fin t = (k as Double) / (steps as Double)
+        fin p = curve.pointAt(t)
+        self.points.add(.(p.x, partly(start.y, end.y, t), p.z))
+    }
+}
+
+/** [nodes] describes a circuit in travel order without a repeated starting node.
+ * A missing or wrongly directed strip fails the line instead of jumping to the next street.
+ */
+func serviceLine(net: RoadNet&, types: RoadTypes&, nodes: Array<String>&, use: StripUse): ServiceLine {
+    if nodes.size < 3 then return .()
+    var builder: LineBuilder = .()
+    for i in 0..<nodes.size {
+        fin a = nodes[i]
+        fin b = nodes[(i + 1) % nodes.size]
+        fin forwardIndex = net.segmentAt.getOrDefault("${a}-${b}", -1)
+        fin back = forwardIndex < 0
+        fin index = if back then net.segmentAt.getOrDefault("${b}-${a}", -1) else forwardIndex
+        if index < 0 then return .()
+        fin segment = net.segments[index].&
+        if !segment.solved || segment.start != (if back then b else a) || segment.end != (if back then a else b) then return .()
+        fin pieces = streetPieces(net, segment, types)
+        if pieces.size == 0 then return .()
+        for j in 0..<pieces.size {
+            fin piece = pieces[if back then pieces.size - j - 1 else j].&
+            var found = false
+            for coat in piece.section.coats {
+                if coat.first.use != use || (coat.first.way != .Both &&
+                    coat.first.way != (if back then StripWay.Backward else StripWay.Forward)) then continue
+                found = true
+                for m in 0..<piece.stations.size {
+                    fin k = if back then piece.stations.size - m - 1 else m
+                    fin at = coatMiddle(piece, k, coat)
+                    if m == 0 && j == 0 then builder.connect(at, if back then segment.last.way else segment.first.way)
+                    builder.points.add(at.clone())
+                    if k == 0 || piece.stopAt < piece.stations[k - 1].along || piece.stopAt >= piece.stations[k].along then continue
+                    fin from = piece.stations[k - 1]
+                    fin to = piece.stations[k]
+                    if from.hold == .Tunnel || to.hold == .Tunnel then continue
+                    for island in piece.section.coats then if island.first.use == .Platform &&
+                        island.first.way == coat.first.way && island.first.width >= 2.2 {
+                        fin offset = if back then coat.from - island.to else island.from - coat.to
+                        if offset < 0 || offset > 4 then continue
+                        fin t = (piece.stopAt - from.along) / max(to.along - from.along, 0.0001)
+                        builder.platforms.add(blendPoint(coatMiddle(piece, k - 1, coat), at, t))
+                        fin stand = blendPoint(coatMiddle(piece, k - 1, island), coatMiddle(piece, k, island), t)
+                        fin edge = if back then 0 else piece.section.points - 1
+                        fin inside = if back then 1 else edge - 1
+                        fin curb = blendPoint(skinAt(piece,k-1,inside),skinAt(piece,k,inside),t)
+                        fin outer = blendPoint(skinAt(piece,k-1,edge),skinAt(piece,k,edge),t)
+                        var zebra = false
+                        for access in piece.access then if (access.island > access.curb) == back then zebra = true
+                        builder.boarding.add(.(stand,curb.add(outer).scale(0.5),zebra))
+                        break
+                    }
+                }
+                break
+            }
+            if !found then return .()
+        }
+        builder.way = (if back then segment.first.way else segment.last.way).scaled(-1.0)
+    }
+    if builder.points.size < 3 then return .()
+    fin first = builder.points[0].clone()
+    builder.connect(first, builder.first)
+    var line: ServiceLine = .(trackLine(builder.points, true, 0.55))
+    line.boarding = take builder.boarding
+    for place in builder.platforms then line.stops.add(line.path.nearest(place).along)
+    return take line
+}
+
+pack ServiceRun {
+    var along: Double = 0.0
+    var speed: Double = 0.0
+    var dwell: Double = 0.0
+    var last: Int = -1
+    var calls: Int = 0
+    var laps: Int = 0
+}
+
+/** Fixed-step service, with a braking envelope for the next platform, red signal and sharp bends. */
+func advanceService(run: ServiceRun!, line: ServiceLine&, step: Double, train: Bool, limit: Double = 1.0e8) {
+    if line.path.empty then return
+    if run.dwell > 0.0 {
+        run.dwell = max(0.0, run.dwell - step)
+        return
+    }
+    var stop = -1
+    var gap = 1.0e8 as Double
+    for i in 0..<line.stops.size {
+        fin ahead = line.path.wrapped(line.stops[i] - run.along)
+        if run.last == i {
+            if line.path.wrapped(run.along - line.stops[i]) < 1.0 then continue
+            run.last = -1
+        }
+        if ahead < gap {
+            gap = ahead
+            stop = i
+        }
+    }
+    fin brake: Double = if train then 1.45 else 2.1
+    fin acceleration: Double = if train then 1.05 else 1.6
+    var target: Double = if train then 23.0 else 10.5
+    for i in 0..15 {
+        fin distance = (i as Double) * (if train then 10.0 else 2.5)
+        fin bend = absValue(line.path.bendAt(run.along + distance))
+        target = min(target, sqrt(1.7 / max(bend, 0.0001) + 2.0 * brake * distance))
+    }
+    fin room = min(limit, gap)
+    target = min(target, sqrt(max(0.0, 2.0 * brake * room)))
+    run.speed = clamp(target, max(run.speed - brake * step, 0.0), run.speed + acceleration * step)
+    fin travel = min(max(room, 0.0), run.speed * step)
+    if run.along + travel >= line.path.length then run.laps++
+    run.along = line.path.wrapped(run.along + travel)
+    if room <= travel + 0.001 {
+        run.speed = 0.0
+        if stop >= 0 && gap <= limit {
+            run.along = line.stops[stop]
+            run.dwell = if train then 12.0 else 6.0
+            run.last = stop
+            run.calls++
+        }
+    }
+}
+
+/** Demand is combined across all trains before the gate changes. Occupancy includes the last vehicle. */
+pack CrossingState {
+    var warning: Double = 0.0
+    var closed: Double = 0.0
+    var active: Bool = false
+}
+
+func updateCrossing(gate: CrossingState!, demand: Bool, step: Double) {
+    gate.active = demand
+    gate.warning = if demand then min(gate.warning + step, 2.0) else 0.0
+    if !demand then gate.closed = max(0.0, gate.closed - step / 3.0)
+    else if gate.warning >= 2.0 then gate.closed = min(1.0, gate.closed + step / 3.0)
+}

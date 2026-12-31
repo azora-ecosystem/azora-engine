@@ -74,21 +74,36 @@ impl StandingWall {
         fin alongBy = direction.x * wayX + direction.z * wayZ
         fin asideBy = direction.z * wayX - direction.x * wayZ
         // Six planes, each by how far outside of it the ray begins, and how much farther out it is after each metre.
-        fin outside = [-along, along - long, -self.half - aside, aside - self.half,
-            origin.y - self.top0 - rise * along, self.foot - origin.y]
-        fin grows = [-alongBy, alongBy, -asideBy, asideBy, direction.y - rise * alongBy, -direction.y]
+        // Clip the ray directly, without allocating two arrays per tyre sample.
         var first: Double = -1.0
         var last = length
         var plane = -1
         for i in 0..<6 {
-            if outside[i] > 0.0 && grows[i] >= 0.0 then return .()
-            if grows[i] == 0.0 then continue
-            fin at = -outside[i] / grows[i]
-            if grows[i] < 0.0 && at > first {
+            fin outside = when i {
+                0 then -along
+                1 then along - long
+                2 then -self.half - aside
+                3 then aside - self.half
+                4 then origin.y - self.top0 - rise * along
+                else self.foot - origin.y
+            }
+            fin grows = when i {
+                0 then -alongBy
+                1 then alongBy
+                2 then -asideBy
+                3 then asideBy
+                4 then direction.y - rise * alongBy
+                else -direction.y
+            }
+            if outside > 0.0 && grows >= 0.0 then return .()
+            if grows == 0.0 then continue
+            fin at = -outside / grows
+            if grows < 0.0 && at > first {
                 first = at
                 plane = i
             }
-            if grows[i] > 0.0 then last = min(last, at)
+            if grows > 0.0 then last = min(last, at)
+            if first > last then return .()
         }
         if plane < 0 || first < 0.0 || first > last then return .()
         fin normal: Vec3 = when plane {

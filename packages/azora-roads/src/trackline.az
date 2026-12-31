@@ -187,7 +187,9 @@ impl TrackLine {
         fin last = if whole then spans - 1 else middle + reach
         for step: Int in first..last {
             if !self.closed && (step < 0 || step >= spans) then continue
-            self.consider((step + spans) % spans, point, best)
+            // The search extends at most half a lap in either direction.
+            fin one = if step < 0 then step + spans else if step >= spans then step - spans else step
+            self.consider(one, point, best)
         }
         return best
     }
@@ -206,7 +208,9 @@ impl TrackLine {
         fin offX = fromX - wayX * part
         fin offY = fromY - wayY * part
         fin offZ = fromZ - wayZ * part
-        fin distance = sqrt(offX * offX + offY * offY + offZ * offZ)
+        fin squared = offX * offX + offY * offY + offZ * offZ
+        if squared > best.distance * best.distance then return
+        fin distance = sqrt(squared)
         if distance >= best.distance then return
         fin flat = sqrt(wayX * wayX + wayZ * wayZ)
         best.along = ((one as Double) + part) * self.spacing

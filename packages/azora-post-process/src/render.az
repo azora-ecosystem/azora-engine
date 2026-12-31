@@ -149,6 +149,10 @@ func preparePostProcess(app: App!, world: World!, eye: Vec3&, forward: Vec3&, se
 /** Metres between two frames that only a cut goes. */
 inline fin cutDistance = 25.0
 
+/** Pixels per point in the HDR picture, before compositing to the drawable. */
+func postScaleX(gpu: AzGpu&): Double = gpu.scale * (gpu.scenePass.resolveWidth as Double) / (gpu.scenePass.fullWidth as Double)
+func postScaleY(gpu: AzGpu&): Double = gpu.scale * (gpu.scenePass.resolveHeight as Double) / (gpu.scenePass.fullHeight as Double)
+
 /** What every pass knows of the view (`PostView` of `post_common.az`), into [made]. */
 func writePostView(made: PostGpu!, gpu: AzGpu&, view: SceneView&, frame: PostFrame&) {
     fin low = gpu.scale * (gpu.scenePass.width as Double) / (gpu.scenePass.fullWidth as Double)
@@ -157,18 +161,18 @@ func writePostView(made: PostGpu!, gpu: AzGpu&, view: SceneView&, frame: PostFra
     // A view may begin within a pixel: that part of one is as if the scene had been moved by it.
     fin left = floor(gpu.scenePass.rectX * low) as Double
     fin top = floor(gpu.scenePass.rectY * low) as Double
-    fin fullLeft = floor(gpu.scenePass.rectX * gpu.scale + 0.5) as Double
-    fin fullTop = floor(gpu.scenePass.rectY * gpu.scale + 0.5) as Double
+    fin fullLeft = floor(gpu.scenePass.rectX * postScaleX(gpu) + 0.5) as Double
+    fin fullTop = floor(gpu.scenePass.rectY * postScaleY(gpu) + 0.5) as Double
     fin width = across * low
     fin height = down * low
-    fin fullWidth = min(ceil(across * gpu.scale) as Double, (gpu.scenePass.fullWidth as Double) - fullLeft)
-    fin fullHeight = min(ceil(down * gpu.scale) as Double, (gpu.scenePass.fullHeight as Double) - fullTop)
+    fin fullWidth = min(ceil(across * postScaleX(gpu)) as Double, (gpu.scenePass.resolveWidth as Double) - fullLeft)
+    fin fullHeight = min(ceil(down * postScaleY(gpu)) as Double, (gpu.scenePass.resolveHeight as Double) - fullTop)
     made.fit(ceil(width) as Long, ceil(height) as Long, fullWidth as Long, fullHeight as Long)
     fin block = made.view
     pokeRow(block, 0, width, height, 1.0 / width, 1.0 / height)
     pokeRow(block, 1, left, top, fullLeft, fullTop)
-    pokeRow(block, 2, gpu.scenePass.width as Double, gpu.scenePass.height as Double, gpu.scenePass.fullWidth as Double,
-        gpu.scenePass.fullHeight as Double)
+    pokeRow(block, 2, gpu.scenePass.width as Double, gpu.scenePass.height as Double, gpu.scenePass.resolveWidth as Double,
+        gpu.scenePass.resolveHeight as Double)
     pokeRow(block, 3, fullWidth, fullHeight, 1.0 / fullWidth, 1.0 / fullHeight)
     pokeRow(block, 4, view.tangent * view.aspect, view.tangent, view.near, view.far)
     pokeRow(block, 5, view.jitterX + gpu.scenePass.rectX * low - left, view.jitterY + gpu.scenePass.rectY * low - top,
@@ -250,7 +254,7 @@ func lightPostProcess(app: App!, world: World!, view: SceneView&) {
     fin width = made.pictures.width
     fin height = made.pictures.height
     // At the scene's own size only where that is not the view's: at a view's whole size half of it is as good.
-    fin wide = if gpu.scenePass.width == gpu.scenePass.fullWidth then max(effort.occlusionWide, 2) else effort.occlusionWide
+    fin wide = if gpu.scenePass.width == gpu.scenePass.resolveWidth then max(effort.occlusionWide, 2) else effort.occlusionWide
     if occluded {
         fin across = shareOf(width, wide as Long)
         fin down = shareOf(height, wide as Long)
@@ -356,7 +360,7 @@ func finishPostProcess(app: App!, world: World!, view: SceneView&) {
     fin soft = (look.largestBlur > 0.0 || gpu.farBlur > 0.0) && frame.lens && made.surfaced
     fin shown = look.debugView
     if (streaks || soft) && made.pictures.spare == 0 {
-        made.pictures.spare = gfxWrittenTexture(made.device, brightColors, gpu.scenePass.fullWidth, gpu.scenePass.fullHeight)
+        made.pictures.spare = gfxWrittenTexture(made.device, brightColors, gpu.scenePass.resolveWidth, gpu.scenePass.resolveHeight)
     }
     if streaks {
         blurMotion(made, gpu, light, look, effort, open)
@@ -372,11 +376,16 @@ func finishPostProcess(app: App!, world: World!, view: SceneView&) {
     bakeFilm(made, gpu, frame.settings, effort.filmSide)
 
     // The picture, over the window: what the view does not cover stays as it is.
-    made.give(0, look.bloomIntensity, look.sharpness, look.vignetteIntensity, look.grainIntensity)
+    // Compensate for the final bilinear reconstruction using the existing
+    // contrast-adaptive filter. A disabled sharpening pass stays disabled.
+    fin reconstruction = (gpu.scenePass.fullWidth as Double) / (gpu.scenePass.resolveWidth as Double)
+    fin clarity = min(1.0, look.sharpness * reconstruction * reconstruction)
+    made.give(0, look.bloomIntensity, clarity, look.vignetteIntensity, look.grainIntensity)
     made.give(1, look.aberration * 0.001, look.distortion, look.exposureCompensation, if local then 1.0 else 0.0)
     made.give(2, look.highlightContrast, look.shadowContrast, look.detail)
     made.give(3, made.filmSide as Double)
-    made.give(4, shown.value as Double)
+    fin scaled = gpu.scenePass.resolveWidth != gpu.depthW || gpu.scenePass.resolveHeight != gpu.depthH
+    made.give(4, shown.value as Double, if scaled then 1.0 else 0.0)
     fin pass = gfxRenderPassDescriptor()
     fin color = gfxColor(pass, 0)
     gfxSetTexture(color, gpu.target)
@@ -425,10 +434,10 @@ func measureLight(made: PostGpu!, gpu: AzGpu!, light: Long, look: PostProcessVol
     }
     // An eye that gets used to nothing still says so once, and where a lens is in focus every frame.
     made.begin(gpu, "Exposure")
-    fin left = floor(gpu.scenePass.rectX * gpu.scale + 0.5) as Double
-    fin top = floor(gpu.scenePass.rectY * gpu.scale + 0.5) as Double
-    fin overWidth = 1.0 / (gpu.scenePass.fullWidth as Double)
-    fin overHeight = 1.0 / (gpu.scenePass.fullHeight as Double)
+    fin left = floor(gpu.scenePass.rectX * postScaleX(gpu) + 0.5) as Double
+    fin top = floor(gpu.scenePass.rectY * postScaleY(gpu) + 0.5) as Double
+    fin overWidth = 1.0 / (gpu.scenePass.resolveWidth as Double)
+    fin overHeight = 1.0 / (gpu.scenePass.resolveHeight as Double)
     if look.adaptation > 0.0 {
         made.use(made.programs.meter, [light])
         made.give(0, left, top, overWidth, overHeight)
@@ -539,9 +548,9 @@ func spreadLight(made: PostGpu!, gpu: AzGpu!, light: Long, look: PostProcessVolu
                 max(1, made.pictures.fullHeight / parts)))
         }
     }
-    fin width = gpu.scenePass.fullWidth as Double
-    fin height = gpu.scenePass.fullHeight as Double
-    made.give(0, (floor(gpu.scenePass.rectX * gpu.scale + 0.5) as Double) / width, (floor(gpu.scenePass.rectY * gpu.scale + 0.5) as Double) / height,
+    fin width = gpu.scenePass.resolveWidth as Double
+    fin height = gpu.scenePass.resolveHeight as Double
+    made.give(0, (floor(gpu.scenePass.rectX * postScaleX(gpu) + 0.5) as Double) / width, (floor(gpu.scenePass.rectY * postScaleY(gpu) + 0.5) as Double) / height,
         (made.pictures.fullWidth as Double) / width, (made.pictures.fullHeight as Double) / height)
     made.give(1, 1.0 / width, 1.0 / height)
     made.draw(gpu, "Bloom", made.programs.bloomFirst, made.pictures.glows[0], light, 2, 0)

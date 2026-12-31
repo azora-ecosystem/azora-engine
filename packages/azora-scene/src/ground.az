@@ -551,7 +551,8 @@ func areasMeet(a: GroundArea&, b: GroundArea&): Bool = a.x0 <= b.x1 && a.x1 >= b
 // ── Sheets ──────────────────────────────────────────────────────────────
 
 /** How wide the squares are that the triangles of a sheet are filed under, in metres. */
-inline fin sheetSquare: Double = 8.0
+// A tyre ray should only visit the nearby lane, including on densely tiled junctions.
+inline fin sheetSquare: Double = 3.0
 
 func triangleArea(t: PavedTriangle&): GroundArea =
     .(least(t.x0, t.x1, t.x2), least(t.z0, t.z1, t.z2), most(t.x0, t.x1, t.x2), most(t.z0, t.z1, t.z2))
@@ -983,7 +984,11 @@ func plantRoom(ground: Ground&, x: Double, y: Double, z: Double, room: PlantRoom
         if layer.sheetGrid.starts.size > 0 {
             for k: Int in layer.sheetGrid.starts[bucket]..<layer.sheetGrid.starts[bucket + 1] {
                 fin sheet = layer.sheets[layer.sheetGrid.items[k]].get
-                if !within(sheet.reach, x, z) then continue
+                // A strip can only change the result via plantOnSheet, which
+                // has no candidates beyond the paved bounds plus the plant.
+                fin margin = if room.tall > 2.0 then max(room.margin, room.wide) else room.margin
+                if x < sheet.paved.x0 - margin || x > sheet.paved.x1 + margin ||
+                    z < sheet.paved.z0 - margin || z > sheet.paved.z1 + margin || !within(sheet.reach, x, z) then continue
                 var covers = false
                 for strip in sheet.strips then if stripCovers(strip, x, y, z, room) {
                     covers = true

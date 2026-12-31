@@ -47,6 +47,8 @@ pack SectionLine derives Clone {
     var at: Int
     var first: RoadStrip
     var last: RoadStrip
+    var oppositeFirst: Bool = false
+    var oppositeLast: Bool = false
 }
 
 /** A strip with paint on it, as [first] where the section begins and as [last] where it ends. */
@@ -223,9 +225,12 @@ func sectionOf(pairs: Array<StripPair>&, fallFirst: Double, fallLast: Double, le
         fin next = pairs[i + 1].&
         fin border = section.step(x, y, pair, next)
         section.ends.add(section.points - 1)
+        // An older section or a duplicated strip can carry the road centreline into a track bed.
+        if tracked(pair.first.use) && tracked(next.first.use) then continue
         if pair.first.line != .None || pair.last.line != .None {
             section.lines.add(SectionLine(border, linedAs(pair.first, pair.begins, next.first.wear),
-                linedAs(pair.last, pair.ends, next.last.wear)))
+                linedAs(pair.last, pair.ends, next.last.wear), opposing(pair.first, next.first),
+                opposing(pair.last, next.last)))
         }
     }
     return take section
@@ -241,7 +246,12 @@ func linedAs(strip: RoadStrip&, there: Bool, worn: Double): RoadStrip {
 }
 
 /** Whether something is painted on [strip] itself. */
-func isPainted(strip: RoadStrip&): Bool = strip.coat != .None || strip.sign != .None
+func isPainted(strip: RoadStrip&): Bool = strip.coat != .None || strip.sign != .None ||
+    tracked(strip.use) || wired(strip.use) || strip.use == .Guardrail || strip.use == .Platform
+
+func opposing(left: RoadStrip&, right: RoadStrip&): Bool =
+    left.way != .None && right.way != .None && left.way != .Both && right.way != .Both &&
+    against(left.way) != against(right.way)
 
 /** [strip] with its paint. Where the strip is not there it has no sign: its coat comes to a point, as it does itself. */
 func coatedAs(strip: RoadStrip&, there: Bool): RoadStrip {
@@ -288,7 +298,8 @@ impl CrossSection {
 // ── The carriageway and what is beside it ───────────────────────────────
 
 /** Whether a strip is a part of the carriageway: one that wheels go on. What is outside of all those is a border. */
-func isDriven(strip: RoadStrip&): Bool = strip.use == .Lane || strip.use == .Parking || strip.use == .Bike
+func isDriven(strip: RoadStrip&): Bool = strip.use == .Lane || strip.use == .Parking ||
+    strip.use == .Bike || reserved(strip.use)
 
 /** The first and the last strip of the carriageway in [strips]; all of them where nobody drives. */
 func carriageOf(strips: Array<RoadStrip>&): (Int, Int) {
@@ -399,7 +410,8 @@ impl CrossSection {
         self.keepFirst(self.points - count)
         var kept: Array<SectionLine> = []
         for line in self.lines then if line.at >= count
-            then kept.add(SectionLine(line.at - count, line.first.clone(), line.last.clone()))
+            then kept.add(SectionLine(line.at - count, line.first.clone(), line.last.clone(),
+                line.oppositeFirst, line.oppositeLast))
         self.lines = take kept
         // What a node is filled with has no paint of its own: see `engine.roads.nodemarks`.
         self.coats = []

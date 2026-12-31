@@ -52,10 +52,29 @@ import engine.scene
 import engine.scene.io
 
 /** What a strip of a road is for. */
-enum StripUse: Int { Lane(0) Parking(1) Bike(2) Shoulder(3) Gutter(4) Curb(5) Sidewalk(6) Median(7) Verge(8) }
+enum StripUse: Int { Lane(0) Parking(1) Bike(2) Shoulder(3) Gutter(4) Curb(5) Sidewalk(6) Median(7) Verge(8)
+    Bus(9) Tram(10) Trolleybus(11) Emergency(12) Railway(13) Guardrail(14) Platform(15) }
 
-/** Which way a strip is used, seen along the road; `.Both` and `.None` are not lanes to drive along. */
-enum StripWay: Int { Forward(0) Backward(1) Both(2) None(3) }
+/** The two reversible states name the currently open direction. Both admits traffic in either direction. */
+enum StripWay: Int { Forward(0) Backward(1) Both(2) None(3) Reversible(4) Reversed(5) }
+
+/** Reserved lanes have pavement and paint but are never ordinary car routes. */
+func roadTraffic(strip: RoadStrip&, way: StripWay): Bool =
+    strip.use == .Lane && (strip.way == way || (way == .Forward && (strip.way == .Both || strip.way == .Reversible)) ||
+        (way == .Backward && (strip.way == .Both || strip.way == .Reversed)))
+
+func against(way: StripWay): Bool = way == .Backward || way == .Reversed
+
+func wired(use: StripUse): Bool = use == .Tram || use == .Trolleybus
+func tracked(use: StripUse): Bool = use == .Tram || use == .Railway
+func reserved(use: StripUse): Bool = wired(use) || use == .Railway || use == .Bus || use == .Emergency
+
+/** How tram contact wires are held up across a street. */
+enum TramPoles: Int { CentreT(0) Trackside(1) Roadside(2) Suspended(3) }
+
+enum CrossingGates: Int { Open(0) Automatic(1) }
+
+enum TrolleyArms: Int { Split(0) Joined(1) }
 
 /** What a strip is covered with. */
 enum RoadSurface: Int { Asphalt(0) Concrete(1) Paving(2) Curbstone(3) Gravel(4) Dirt(5) Grass(6) }
@@ -97,6 +116,9 @@ pack RoadStrip derives Clone {
      * line between two strips is as worn as the more worn of them. Below 0 for paint that is a little used.
      */
     var wear: Double = -1.0
+    var poles: TramPoles = .Roadside
+    var arms: TrolleyArms = .Split
+    var gates: CrossingGates = .Open
 }
 
 /** How a road lies on the land. What is below 0 goes by how fast it is driven: see `engine.roads.limits`. */
@@ -153,7 +175,7 @@ impl RoadType {
     /** How many lanes go [way]. */
     func &.lanes(way: StripWay): Int {
         var count = 0
-        for strip in self.strips then if strip.use == .Lane && strip.way == way then count++
+        for strip in self.strips then if roadTraffic(strip, way) then count++
         return count
     }
 
@@ -205,6 +227,9 @@ func gradingRange(i: Int): (Double, Double) = when i {
 
 func addStrip(print: Fingerprint!, strip: RoadStrip&) {
     print.addInt(strip.use.value)
+    if strip.use == .Tram then print.addInt(400 + strip.poles.value)
+    if strip.use == .Trolleybus then print.addInt(500 + strip.arms.value)
+    if strip.use == .Railway && strip.gates == .Automatic then print.addInt(601)
     print.addInt(strip.way.value)
     print.addInt(strip.surface.value)
     print.addInt(strip.line.value)
@@ -241,6 +266,8 @@ func sameStrips(a: Array<RoadStrip>&, b: Array<RoadStrip>&): Bool {
 func turnedWay(way: StripWay): StripWay = when way {
     .Forward then .Backward
     .Backward then .Forward
+    .Reversible then .Reversed
+    .Reversed then .Reversible
     else way
 }
 
@@ -295,7 +322,7 @@ inline fin roadFormat: String = "azora-road"
 inline fin roadVersion: Int = 1
 
 /** More than any of the enums of a strip has cases. */
-inline fin mostCases: Int = 16
+inline fin mostCases: Int = 17
 
 /** [value] for the standard serializer. It says only what is not as a [RoadStrip] is without it. */
 func stripToSerial(value: RoadStrip&): SerialValue ?! SerializationError {
@@ -303,6 +330,9 @@ func stripToSerial(value: RoadStrip&): SerialValue ?! SerializationError {
     var fields: ArrayList<SerialField> = .()
     fields.add(textField("use", sceneCaseName("${value.use}")))
     fields.add(try realField("width", value.width))
+    if value.use == .Tram then fields.add(textField("poles", sceneCaseName("${value.poles}")))
+    if value.use == .Trolleybus then fields.add(textField("arms", sceneCaseName("${value.arms}")))
+    if value.use == .Railway && value.gates == .Automatic then fields.add(textField("gates", "Automatic"))
     if value.way != plain.way then fields.add(textField("way", sceneCaseName("${value.way}")))
     if value.height != plain.height then fields.add(try realField("height", value.height))
     if value.surface != plain.surface then fields.add(textField("surface", sceneCaseName("${value.surface}")))
@@ -328,6 +358,17 @@ func stripToSerial(value: RoadStrip&): SerialValue ?! SerializationError {
 func stripFromSerial(value: SerialValue&): RoadStrip ?! SerializationError {
     var strip: RoadStrip = .()
     strip.use = try useNamed(try serialAsText(try serialField(value, "use")))
+    if strip.use == .Tram then strip.poles = try polesNamed(try textIn(value, "poles", "Roadside"))
+    if strip.use == .Trolleybus {
+        fin arms = try textIn(value, "arms", "Split")
+        if arms == "Joined" then strip.arms = .Joined
+        else if arms != "Split" then return .UnexpectedType
+    }
+    if strip.use == .Railway {
+        fin gates = try textIn(value, "gates", "Open")
+        if gates == "Automatic" then strip.gates = .Automatic
+        else if gates != "Open" then return .UnexpectedType
+    }
     strip.way = try wayNamed(try textIn(value, "way", "None"))
     strip.surface = try surfaceNamed(try textIn(value, "surface", "Asphalt"))
     strip.line = try lineNamed(try textIn(value, "line", "None"))
@@ -430,6 +471,12 @@ func realIn(value: SerialValue&, name: String, fallback: Double): Double ?! Seri
 func hasField(value: SerialValue&, name: String): Bool = when value {
     .Object(fields) then memberIndex(fields, name) >= 0
     else false
+}
+
+func polesNamed(text: String): TramPoles ?! SerializationError {
+    for mode in [TramPoles.CentreT, TramPoles.Trackside, TramPoles.Roadside, TramPoles.Suspended]
+        then if sceneCaseName("${mode}") == text then return mode
+    return .UnexpectedType
 }
 
 func useNamed(text: String): StripUse ?! SerializationError {

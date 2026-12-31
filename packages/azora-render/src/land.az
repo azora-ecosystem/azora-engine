@@ -517,14 +517,25 @@ impl LandMeshes {
         // In the land's own metres.
         fin near = beyond * length(inverse.m00, inverse.m10, inverse.m20)
         fin casting = app.gpu.casting
+        if !app.gpu.hasEncoder then return 0
         if !casting then beginMeshCulling(app.gpu.enc, model)
+        // Every node in this draw has the same material, model and lighting.
+        // On Metal keep those bindings until the last node of this land.
+        var bound = false
         for at in self.chosen then for node in self.columns[at].nodes {
             if node.count == 0 ||
                 !boxInClip(clip, node.low.x, node.low.y, node.low.z, node.high.x, node.high.y, node.high.z)
                 then continue
             if near > 0.0 && farthestIn(node.low, node.high, from) < near then continue
-            app.drawMeshPipeline(.(node.vertices, 0), model, color.r, color.g, color.b, pipeline,
-                indices: node.indices, indexCount: node.count, cullBack: false)
+            if node.vertices == 0 || node.indices == 0 then continue
+            if bound {
+                gfxSetVertexBuffer(app.gpu.enc, node.vertices, 0, 0)
+                gfxDrawIndexed(app.gpu.enc, 3, node.count as Long, 1, node.indices, 0)
+            } else {
+                app.drawMeshPipeline(.(node.vertices, 0), model, color.r, color.g, color.b, pipeline,
+                    indices: node.indices, indexCount: node.count, cullBack: false)
+                bound = !app.gpu.mobilePerformance
+            }
             drawn += node.count / 3
         }
         if !casting then endMeshCulling(app.gpu.enc)

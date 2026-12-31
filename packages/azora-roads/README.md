@@ -37,6 +37,50 @@ Keys are text and are what is saved. `StartsAt` and `EndsAt` are the relations b
 
 Change any of them at any time: only the squares of 64 m that it touches are built again, beside the game. `RoadProfile` alone is not to be written.
 
+## Design a street
+
+Open **World → Roads → Design a street**. Choose lanes per direction, transit and side strips.
+For a stop, enable **Platforms and shelters** before creating the type. The island takes 2.5 m per side.
+Use **Edit section** to duplicate, move, turn or resize a strip. Editing a shared type changes all streets
+using it. Save a copy first to change a single corridor. On a tram or trolley strip choose the support style
+for both directions. Under **Markings** switch the scene profile. Custom uses the authored line settings.
+
+```az
+import engine.roads.boulevard
+import engine.roads.types
+
+fin tram = cityStreet("West", .(transit: .Tram, poles: .CentreT, stops: true))
+fin bus = cityStreet("Station", .(transit: .Bus, cycle: true, stops: true))
+fin trolley = cityStreet("Central", .(transit: .Trolleybus, arms: .Split))
+```
+
+Only `Lane` feeds the general car graph. See the [procedural guide](../../ROADMAPs/ROADS_PROCEDURAL_2026_12_31.md)
+for layout sizes, crossings, station placement, references and known limits.
+
+## Running a service
+
+After the network settles, call `serviceLine(net, types, keys, use)` from `engine.roads.services`.
+Pass at least three node names in travel order, omitting the repeated first node. Segments must be named
+`start-end` in their authored direction. Each piece must have a matching strip in the requested direction.
+An empty path means the circuit could not be built. Platforms beside the chosen strip supply stop distances.
+Rebuild lines after road edits. Use `advanceService(run, line, step, train, limit)` in a fixed update.
+The optional limit is free distance in metres. Read `line.path.pointAt(run.along)` for the vehicle centre.
+
+The default railway gate stays raised. Selecting game control leaves the bases and signal heads in the mesh.
+Use `gateSite(arm)` from `engine.roads.transit` for the hinge location and span. The game must supply the
+arms and lamps, combine approaching and occupying trains, call `updateCrossing` once per crossing per tick
+and apply the resulting state to approaching traffic. The TestRoads example uses east–west road approaches.
+
+## Pedestrian access
+
+Call `walksAt(net, types, node)` in `engine.roads.footways` after roads settle. Each returned open track
+follows one sidewalk to the painted zebra and returns on the opposite sidewalk. The `enter` and `leave`
+distances delimit that crossing. Recompute the tracks after editing their roads. For urban platforms,
+`ServiceLine.boarding` stores the island and sidewalk centres beside each stop. A median tram platform
+with suitable access and enough length also has a marked crossing behind the shelter. `PavedPiece.access`
+sets the two edges and chainage for this paint. The TestRoads crowd uses these distances and the service
+dwell timer to animate Life Forge actors, with traffic controls in the example project.
+
 ## Road types
 
 A type is a file, an ordered list of strips from left to right:
@@ -54,8 +98,11 @@ A type is a file, an ordered list of strips from left to right:
 
 | Field | Values |
 | --- | --- |
-| `use` | `Lane`, `Parking`, `Bike`, `Shoulder`, `Gutter`, `Curb`, `Sidewalk`, `Median`, `Verge` |
-| `way` | `Forward`, `Backward`, `Both`, `None` |
+| `use` | `Lane`, `Parking`, `Bike`, `Shoulder`, `Gutter`, `Curb`, `Sidewalk`, `Median`, `Verge`, `Bus`, `Tram`, `Trolleybus`, `Emergency`, `Railway`, `Guardrail`, `Platform` |
+| `way` | `Forward`, `Backward`, `Both`, `None`, `Reversible` (currently forward), `Reversed` (currently backward) |
+| `poles` on Tram | `CentreT`, `Trackside`, `Roadside`, `Suspended` |
+| `arms` on Trolleybus | `Split` (default), `Joined` |
+| `gates` on Railway | `Open` (default), `Automatic` (game control) |
 | `surface` | `Asphalt`, `Concrete`, `Paving`, `Curbstone`, `Gravel`, `Dirt`, `Grass` |
 | `line`, on its right border | `None`, `Solid`, `Dashed`, `Double`, `SolidDashed`, `DashedSolid`, with `lineWidth`, `paint` (`White`, `Yellow`), `dash`, `gap` |
 | `coat` | The colour it is painted in all over: `None`, `Red`, `Green` |

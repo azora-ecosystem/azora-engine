@@ -1,0 +1,85 @@
+/* Copyright 2026 AzoraLabs. Licensed under the Apache License, Version 2.0. */
+/** A starting cross-section. Its result is a regular editable road type with no generator dependency.
+ * NACTO Urban Street Design Guide, Lane Width, and Urban Bikeway Design Guide, Design Controls:
+ * 3.05 m ordinary city lanes, wider for transit, 2.2 m cycling space plus a buffer. All widths in m.
+ */
+module engine.roads.boulevard
+
+import std.math
+import std.traits::Clone
+import engine.roads.types
+
+enum Divider: Int { Open(0) Median(1) Grass(2) Concrete(3) Guardrail(4) }
+
+pack StreetDesign {
+    var lanes: Int = 1
+    var transit: StripUse = .Lane
+    var cycle: Bool = false
+    var parking: Bool = false
+    var divider: Divider = .Open
+    var sidewalks: Bool = true
+    var drainage: Bool = false
+    var shoulder: Double = 0.0
+    var laneWidth: Double = 3.05
+    var line: RoadLine = .Dashed
+    var oneWay: Bool = false
+    var poles: TramPoles = .CentreT
+    var arms: TrolleyArms = .Split
+    var stops: Bool = false
+}
+
+/** From the centre outward. A tram runs in the centre and buses run on the outside of general traffic. */
+func rightHalf(design: StreetDesign&): Array<RoadStrip> {
+    var row: Array<RoadStrip> = []
+    if design.transit == .Tram then row.add(.(.Tram, 3.4, .Forward, surface: .Concrete, line: .Solid, poles: design.poles))
+    if design.stops && design.transit == .Tram then row.add(boardingIsland())
+    fin lanes = clamp(design.lanes, 1, 6)
+    for i in 0..<lanes then row.add(.(.Lane, clamp(design.laneWidth, 2.5, 5.0), .Forward,
+        line: if i + 1 == lanes then .Solid else .Dashed))
+    if design.transit == .Bus || design.transit == .Trolleybus || design.transit == .Emergency {
+        row.add(.(design.transit, 3.35, .Forward, coat: .Red, sign: .Arrow, line: .Solid, arms: design.arms))
+    }
+    if design.stops && (design.transit == .Bus || design.transit == .Trolleybus) then row.add(boardingIsland())
+    if design.parking then row.add(.(.Parking, 2.2, line: .Solid))
+    if design.cycle {
+        row.add(.(.Shoulder, if design.parking then 0.9 else 0.6, line: .Solid))
+        row.add(.(.Bike, 2.2, .Forward, coat: .Green, sign: .BicycleArrow, signEvery: 28.0))
+    }
+    if design.shoulder > 0.0 then row.add(.(.Shoulder, clamp(design.shoulder, 0.3, 5.0)))
+    if design.drainage then row.add(.(.Gutter, 0.3, surface: .Concrete))
+    if design.sidewalks {
+        row.add(.(.Curb, 0.16, height: 0.12, surface: .Curbstone))
+        row.add(.(.Sidewalk, 2.4, height: 0.12, surface: .Paving))
+    }
+    row[row.size - 1].line = .None
+    return take row
+}
+
+func boardingIsland(): RoadStrip = .(.Platform, 2.5, .Forward, height: 0.18, surface: .Paving)
+
+func cityStreet(name: String, design: StreetDesign&): RoadType {
+    var type: RoadType = .(name, "Urban", 11.111, 0.02, notes: "Editable city section. Widths inspired by NACTO.")
+    fin right = rightHalf(design)
+    if design.oneWay {
+        if design.sidewalks {
+            type.strips.add(.(.Sidewalk, 2.4, height: 0.12, surface: .Paving))
+            type.strips.add(.(.Curb, 0.16, height: 0.12, surface: .Curbstone))
+        }
+    } else {
+        type.strips = turnedStrips(right)
+        type.strips[type.strips.size - 1].line = if design.divider == .Open && design.transit != .Tram then design.line else .None
+        when design.divider {
+            .Median { type.strips.add(.(.Median, 1.8, height: 0.12, surface: .Paving)) }
+            .Grass { type.strips.add(.(.Median, 2.5, height: 0.12, surface: .Grass)) }
+            .Concrete { type.strips.add(.(.Median, 0.65, height: 0.65, surface: .Concrete)) }
+            .Guardrail { type.strips.add(.(.Guardrail, 0.8, height: 0.08, surface: .Concrete)) }
+            else { }
+        }
+    }
+    for strip in right then type.strips.add(strip.clone())
+    return take type
+}
+
+func railwayType(): RoadType = .("Railway", "Transit", 13.889, 0.0, [
+    RoadStrip(.Railway, 4.0, .Both, surface: .Gravel)
+], notes: "Draw across a street at grade to add open crossing gates.")

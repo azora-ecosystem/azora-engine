@@ -1,0 +1,234 @@
+/* Copyright 2026 AzoraLabs. Licensed under the Apache License, Version 2.0. */
+/** Parametric junction sketches. All output uses the ordinary editable nodes, handles and height rules. */
+module engine.roads.layouts
+
+import std.math
+import std.traits::Clone
+import engine.ecs
+import engine.math
+import engine.roads.curve
+import engine.roads.network
+import engine.roads.sketch
+import engine.roads.settings
+
+/** Integral of heading with linear curvature, in the local x,z plane. Positive curvature turns right here.
+ * ASAM OpenDRIVE 9.4 uses positive left, so its curvature must be negated when imported.
+ */
+func spiralEnd(length: Double, initial: Double, final: Double): PlanPoint {
+    if length <= 0.0 then return .()
+    fin steps = clamp(ceil(length * max(absValue(initial), absValue(final)) * 64.0) as Int, 32, 4096)
+    fin step = length / (steps as Double)
+    var end: PlanPoint = .()
+    for i in 0..<steps {
+        fin s = ((i as Double) + 0.5) * step
+        fin angle = s * (initial + (final - initial) * s / (2.0 * length))
+        end = end.plus(.(cos(angle), sin(angle)), step)
+    }
+    return end
+}
+
+/** A zero-curvature start and a linear increase to the requested turn. Fit the chord by similarity.
+ * Hermite cubics preserve both end tangents of each short spiral interval. */
+func spiralCurves(start: PlanPoint, end: PlanPoint, turn: Double): Array<RoadCurve> {
+    fin chord = end.minus(start)
+    if chord.length < 0.1 then return []
+    fin angle = clamp(turn, -2.6, 2.6)
+    fin unit = spiralEnd(1.0, 0.0, angle * 2.0)
+    fin length = chord.length / unit.length
+    fin base = atan2(chord.z, chord.x) - atan2(unit.z, unit.x)
+    fin pieces = max(1, ceil(absValue(angle) / 0.35) as Int)
+    fin handle = length / (3.0 * (pieces as Double))
+    var curves: Array<RoadCurve> = []
+    var point = start
+    var way: PlanPoint = .(cos(base), sin(base))
+    for i in 1..pieces {
+        fin t = (i as Double) / (pieces as Double)
+        fin offset = spiralEnd(length * t, 0.0, angle * 2.0 * t / length)
+        fin next = if i == pieces then end else start.plus(.(cos(base), sin(base)), offset.x)
+            .plus(.(-sin(base), cos(base)), offset.z)
+        fin heading = base + angle * t * t
+        fin after: PlanPoint = .(cos(heading), sin(heading))
+        curves.add(.(point, point.plus(way, handle), next.plus(after, -handle), next))
+        point = next
+        way = after
+    }
+    return take curves
+}
+
+func RoadSketch!.drawSpiral(world: World!, from: SketchEnd&, to: SketchEnd&, turn: Double, type: String): Array<Int> {
+    fin curves = spiralCurves(.(from.place.x, from.place.z), .(to.place.x, to.place.z), turn)
+    var made: Array<Int> = []
+    if curves.size == 0 then return take made
+    var start = self.nodeFor(world, from)
+    for i in 0..<curves.size {
+        fin c = curves[i]
+        fin y = from.place.y + (to.place.y - from.place.y) * ((i + 1) as Double) / (curves.size as Double)
+        fin end = if i + 1 == curves.size then self.nodeFor(world, to)
+            else self.addNode(.(c.end.x, y, c.end.z), from.held && to.held)
+        if start != end {
+            fin street = self.addStreet(world, start, end, c.first.minus(c.start), c.second.minus(c.end), type, .Automatic)
+            for piece in self.meet(world, street) then made.add(piece)
+        }
+        start = end
+    }
+    return take made
+}
+
+func interchange(kind: String): Bool =
+    kind == "Diamond" || kind == "Cloverleaf" || kind == "Trumpet" || kind == "Stack"
+
+func RoadSketch!.layout(world: World!, from: SketchEnd&, end: PlanPoint, kind: String, type: String): Array<Int> {
+    fin centre: PlanPoint = .(from.place.x, from.place.z)
+    fin axis = end.minus(centre)
+    if axis.length < 1.0 then return []
+    if interchange(kind) then return self.motorway(world, centre, from.place.y, axis, kind)
+    var made: Array<Int> = []
+    fin half = halfWidth(world, type)
+    fin along = axis.unit
+    fin across = along.right
+    fin radius = max(axis.length, half * 6.0)
+    if kind == "Staggered" {
+        var row: Array<Int> = []
+        for d in [-1.0, -0.32, 0.32, 1.0] {
+            fin p = centre.plus(along, radius * d)
+            row.add(self.nodeFor(world, self.endAt(world, p, half, from.place.y)))
+        }
+        for i in 0..2 then self.drawBetween(world, row[i], row[i + 1], type, made)
+        for i in 1..2 {
+            fin sign: Double = if i == 1 then -1.0 else 1.0
+            fin p = centre.plus(along, sign * radius * 0.32).plus(across, sign * radius)
+            fin other = self.nodeFor(world, self.endAt(world, p, half, from.place.y))
+            self.drawBetween(world, row[i], other, type, made)
+        }
+        return take made
+    }
+    fin node = self.nodeFor(world, from)
+    fin count = if kind == "Y" || kind == "T" then 3 else if kind == "Multi" then 5 else 4
+    for i in 0..<count {
+        fin angle = 6.283185307179586 * (i as Double) / (if kind == "T" then 4.0 else count as Double)
+        fin p = centre.plus(along, radius * cos(angle)).plus(across, radius * sin(angle))
+        fin other = self.nodeFor(world, self.endAt(world, p, half, from.place.y))
+        self.drawBetween(world, node, other, type, made)
+    }
+    if kind == "Mini" || kind == "Standard" || kind == "Multi-lane" || kind == "Turbo" {
+        let junction: SketchNode! = self.node(node)
+        junction.wants.isRound = true
+        junction.wants.round = when kind {
+            "Mini" then .(8.5, 1, 8.5, false)
+            "Standard" then .(16.0, 1)
+            "Turbo" then .(27.0, 2, turbo: true)
+            else .(24.0, 2)
+        }
+    }
+    return take made
+}
+
+/** A separate node for every level. Ramps join only at their declared ends, even in a four-level stack.
+ * In a carriageway's frame the origin is the centre, x follows traffic and z points right. */
+pack MotorwayPlan {
+    var centre: PlanPoint
+    var base: Double
+    var scale: Double
+    var axis: PlanPoint
+    var made: Array<Int> = []
+}
+
+impl MotorwayPlan {
+    func &.way(i: Int): PlanPoint = when i % 4 {
+        0 then self.axis
+        1 then self.axis.right
+        2 then self.axis.scaled(-1.0)
+        else self.axis.right.scaled(-1.0)
+    }
+
+    func &.point(sketch: RoadSketch!, i: Int, x: Double, z: Double, level: Double): Int {
+        fin way = self.way(i)
+        fin p = self.centre.plus(way, x * self.scale).plus(way.right, z * self.scale)
+        return sketch.addNode(.(p.x, self.base + level, p.z), true)
+    }
+
+    func !.link(world: World!, sketch: RoadSketch!, a: Int, b: Int, type: String, high: Bool,
+        first: PlanPoint = .(), last: PlanPoint = .()) {
+        self.made.add(sketch.addStreet(world, a, b, first.scaled(self.scale), last.scaled(self.scale),
+            "Roads/${type}.azon", if high then .Bridge else .Automatic))
+    }
+}
+
+func RoadSketch!.motorway(world: World!, centre: PlanPoint, height: Double, axis: PlanPoint, kind: String): Array<Int> {
+    var plan: MotorwayPlan = .(centre, height, max(axis.length / 560.0, if kind == "Stack" || kind == "Trumpet" then 2.2 else 1.0), axis.unit)
+    var rows: Array<Int> = []
+    fin diamond = kind == "Diamond"
+    fin trumpet = kind == "Trumpet"
+    for i in 0..3 {
+        if diamond && i % 2 == 1 then continue
+        fin high = i % 2 == 1
+        fin level: Double = if high then 8.0 else 0.0
+        fin stations: Array<Double> = [-560.0, -405.0, -235.0, -92.0, 92.0, 235.0, 405.0, 560.0]
+        for j in 0..<stations.size {
+            if trumpet && ((i == 1 && j > 2) || (i == 3 && j < 3)) {
+                rows.add(-1)
+                continue
+            }
+            fin next = plan.point(self, i, stations[j], 12.0, level)
+            if j > 0 && rows[rows.size - 1] >= 0
+                then plan.link(world, self, rows[rows.size - 1], next, "highway", high)
+            rows.add(next)
+        }
+    }
+    if diamond {
+        var cross: Array<Int> = []
+        for d in [-460.0, -150.0, 150.0, 460.0] then cross.add(plan.point(self, 0, 0.0, d as Double, 8.0))
+        for i in 0..2 then plan.link(world, self, cross[i], cross[i + 1], "main", true)
+        for i in 0..1 {
+            fin direction = plan.way(i * 2)
+            fin node = cross[2 - i]
+            plan.link(world, self, rows[8 * i + 2], node, "ramp", false,
+                direction.scaled(90.0).plus(direction.right, 20.0), direction.scaled(-70.0))
+            plan.link(world, self, node, rows[8 * i + 5], "ramp", false,
+                direction.scaled(70.0), direction.scaled(-90.0).plus(direction.right, 20.0))
+        }
+        return take plan.made
+    }
+    for i in 0..3 {
+        fin way = plan.way(i)
+        fin here = i * 8
+        fin right = ((i + 1) % 4) * 8
+        fin left = ((i + 3) % 4) * 8
+        if !trumpet || i == 1 || i == 2 {
+            plan.link(world, self, rows[here + 1], rows[right + 6], "ramp", false,
+                way.scaled(155.0).plus(way.right, 48.0), way.scaled(-48.0).plus(way.right, -155.0))
+        }
+        if kind == "Cloverleaf" || (trumpet && i == 0) {
+            // Three quarters of a circle, outside the two crossing decks.
+            fin y: Double = if i % 2 == 0 then 0.0 else 8.0
+            fin a = plan.point(self, i, 172.0, 92.0, y + (8.0 - 2.0 * y) / 3.0)
+            fin b = plan.point(self, i, 92.0, 172.0, 8.0 - (8.0 - 2.0 * y) / 3.0)
+            plan.link(world, self, rows[here + 4], a, "ramp", false,
+                way.scaled(44.0).plus(way.right, 14.0), way.right.scaled(-44.0))
+            plan.link(world, self, a, b, "ramp", false, way.right.scaled(44.0), way.scaled(44.0))
+            plan.link(world, self, b, rows[left + 3], "ramp", false, way.scaled(-44.0),
+                way.right.scaled(44.0).plus(way, 14.0))
+        } else if kind == "Stack" || (trumpet && i == 1) {
+            fin level: Double = if i % 2 == 0 then 18.0 else 30.0
+            fin top = plan.point(self, i, -20.0, -20.0, level)
+            fin tangent = way.minus(way.right).scaled(48.0)
+            plan.link(world, self, rows[here + 2], top, "ramp", true,
+                way.scaled(80.0).plus(way.right, -17.0), tangent.scaled(-1.0))
+            plan.link(world, self, top, rows[left + 5], "ramp", true, tangent,
+                way.right.scaled(80.0).plus(way, -17.0))
+        }
+    }
+    return take plan.made
+}
+
+/** Invert the angle between a spiral's chord and its starting tangent. */
+func spiralTurn(angle: Double): Double {
+    var low: Double = -2.6
+    var high: Double = 2.6
+    for i in 0..<24 {
+        fin middle = (low + high) * 0.5
+        fin point = spiralEnd(1.0, 0.0, middle * 2.0)
+        if atan2(point.z, point.x) < angle then low = middle else high = middle
+    }
+    return (low + high) * 0.5
+}

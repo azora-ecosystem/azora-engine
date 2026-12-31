@@ -106,7 +106,7 @@ func laneStrips(stretch: StreetStretch&, way: StripWay): Array<LaneStrip> {
         fin wideLast: Double = if pair.ends then pair.last.width else 0.0
         fin strip = if pair.ends then pair.last.& else pair.first.&
         fin counts = if atEnd then pair.ends else pair.begins
-        if strip.use == .Lane && strip.way == way && counts then found.add(LaneStrip(strip.clone(), place,
+        if roadTraffic(strip, way) && counts then found.add(LaneStrip(strip.clone(), place,
             first + wideFirst * 0.5, last + wideLast * 0.5, pair.begins, pair.ends, roomBeside(there, place, -1),
             roomBeside(there, place, 1)))
         if counts then place++

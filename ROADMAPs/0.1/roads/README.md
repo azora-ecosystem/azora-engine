@@ -4,7 +4,9 @@
 
 **Experimental** · [Geometry and queries](../../../packages/azora-roads/src/roads.az) · [Lanes](../../../packages/azora-roads/src/lanes.az) · [Lines along a road](../../../packages/azora-roads/src/trackline.az) · [Grading](../../../packages/azora-scene/src/ground.az) · [Current vegetation test](../../../packages/azora-foliage/src/gpu.az) · [Road design](../../../proposals/ROADS.MD)
 
-**Baseline.** `SplineRoad` and ordered `RoadPoint` children define the road. `RoadJunction` covers T, crossroads and roundabout presets. The engine already builds bridge geometry, grades heightfields, shares paved triangles with vehicle contact and buckets road spans. `groundCovered` tests lateral span distance and junction rings with a vertical tolerance. The next step is a connected, editable network with exact coverage and local rebuilds.
+**31 December 2026** · [Procedural design and validation](../../ROADS_PROCEDURAL_2026_12_31.md) · [Master plan](../../ROADS_PLAN_2026_12_23.md)
+
+**Original baseline.** `SplineRoad` and ordered `RoadPoint` children define the road. `RoadJunction` covers T, crossroads and roundabout presets. The engine already builds bridge geometry, grades heightfields, shares paved triangles with vehicle contact and buckets road spans. `groundCovered` tests lateral span distance and junction rings with a vertical tolerance. The next step is a connected, editable network with exact coverage and local rebuilds.
 
 **Related work** · [Non-Heightfield Terrain](../terrain/README.md) · [Vehicle System](../vehicles/README.md) · [Foliage and Vegetation Builder](../vegetation/README.md) · [Procedural Generation](../procedural-generation/README.md) · [World Partition](../world-partition/README.md)
 

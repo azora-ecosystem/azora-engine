@@ -1,0 +1,76 @@
+/* Copyright 2026 AzoraLabs. Licensed under the Apache License, Version 2.0. */
+/** Walking distances along the two sidewalks of an approach and the zebra that joins them. */
+module engine.roads.footways
+
+import std.math
+import std.traits::Clone
+import engine.core
+import engine.math
+import engine.roads.curve
+import engine.roads.network
+import engine.roads.nodelines
+import engine.roads.nodemarks
+import engine.roads.section::partly
+import engine.roads.surface
+import engine.roads.trackline
+import engine.roads.types
+
+pack Footway {
+    var path: TrackLine
+    var enter: Double
+    var leave: Double
+}
+
+/** Use the exact same marked arm and cut as layCrossing. No implicit shortcuts across missing zebras. */
+func walksAt(net: RoadNet&, types: RoadTypes&, node: NetNode&): Array<Footway> {
+    var result: Array<Footway> = []
+    if node.arms.size < 3 then return take result
+    fin patch = nodePiece(net, node, types)
+    fin plan = patch.junction.&
+    if !plan.marked || plan.arms.size != node.arms.size || plan.around.size != plan.arms.size ||
+        plan.corners.size != plan.arms.size || (plan.round.radius <= 0.0 && linesThrough(plan).size > 0) then return take result
+    fin marks = markedArms(plan)
+    for i in 0..<marks.size {
+        fin mark = marks[i].&
+        if !mark.crosses then continue
+        fin arm = plan.arms[i].&
+        fin end = node.arms[i]
+        fin segment = net.segments[end.segment].&
+        fin strips = types.known[segment.typeRow].type.strips.&
+        if strips.size < 2 || strips[0].use != .Sidewalk || strips[strips.size - 1].use != .Sidewalk then continue
+        if arm.strips[0].use != .Sidewalk || arm.strips[arm.strips.size - 1].use != .Sidewalk then continue
+        fin pieces = streetPieces(net, segment, types)
+        var west: Array<Vec3> = []
+        var east: Array<Vec3> = []
+        for j in 0..<pieces.size {
+            fin piece = pieces[if end.last then pieces.size - j - 1 else j].&
+            fin outside = piece.section.points - 1
+            if outside < 3 then continue
+            for m in 0..<piece.stations.size {
+                fin k = if end.last then piece.stations.size - m - 1 else m
+                fin left = skinAt(piece,k,0).add(skinAt(piece,k,1)).scale(0.5)
+                fin right = skinAt(piece,k,outside).add(skinAt(piece,k,outside-1)).scale(0.5)
+                west.add(if end.last then right.clone() else left.clone())
+                east.add(if end.last then left.clone() else right.clone())
+            }
+        }
+        if west.size < 2 then continue
+        fin along = (mark.crossFrom + mark.crossTo) * 0.5
+        var points: Array<Vec3> = []
+        for j in 0..<west.size then points.add(west[west.size - 1 - j].clone())
+        var x = -arm.left
+        for strip in arm.strips {
+            fin aside = x + strip.width * 0.5
+            fin p = mark.cut.track.at(along, aside)
+            fin height = partly(arm.height,plan.middle.y,clamp((arm.cut - along) / max(arm.cut,0.01),0.0,1.0))
+            points.add(.(p.x,height + strip.height - arm.fall * absValue(aside),p.z))
+            x += strip.width
+        }
+        for p in east then points.add(p.clone())
+        var path = trackLine(points, false, 0.4)
+        fin near = path.nearest(points[west.size]).along
+        fin far = path.nearest(points[west.size + arm.strips.size - 1]).along
+        if near > 3.0 && far > near && path.length - far > 3.0 then result.add(.(take path,near,far))
+    }
+    return take result
+}

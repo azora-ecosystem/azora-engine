@@ -1,0 +1,241 @@
+/** Run from tests/road-combinations. Generated examples go under .azora-build. */
+import std.io
+import std.traits::Clone
+import std.math
+import engine.core
+import engine.ecs
+import engine.io
+import engine.math
+import engine.scene.ground
+import engine.roads.boulevard
+import engine.roads.checks
+import engine.roads.curve
+import engine.roads.edit
+import engine.roads.footways
+import engine.roads.layouts
+import engine.roads.lanebuild
+import engine.roads.section
+import engine.roads.services
+import engine.roads.network
+import engine.roads.sketch
+import engine.roads.streetpaint
+import engine.roads.surface
+import engine.roads.tiles
+import engine.roads.trackline
+import engine.roads.transit
+import engine.roads.types
+
+func sample(file: String, type: RoadType&) {
+    fin text = writeRoadType(type)
+    assert typePrint(readRoadType(text)) == typePrint(type) panic file
+    assert writeTextFile(".azora-build/${file}.azon", text) panic file
+}
+
+func examples() {
+    sample("street-tram", cityStreet("Tram boulevard", .(transit: .Tram, drainage: true)))
+    sample("stop-tram", cityStreet("Tram platforms", .(transit: .Tram, drainage: true, stops: true)))
+    sample("stop-bus", cityStreet("Bus stops with cycle bypass", .(transit: .Bus, cycle: true, stops: true)))
+    sample("street-trolley", cityStreet("Trolleybus street", .(transit: .Trolleybus)))
+    sample("street-bus-cycle", cityStreet("Bus and buffered cycle", .(transit: .Bus, cycle: true)))
+    sample("street-emergency", cityStreet("Emergency lane", .(transit: .Emergency, divider: .Grass)))
+    sample("street-guardrail", cityStreet("Divided road", .(2, divider: .Guardrail, sidewalks: false, shoulder: 1.5)))
+    sample("railway", railwayType())
+    for style in [TramPoles.CentreT, TramPoles.Trackside, TramPoles.Roadside, TramPoles.Suspended] {
+        var type = cityStreet("Tram", .(transit: .Tram, poles: style))
+        assert type.strips[3].line == .None && type.strips[4].poles == style panic "track bed"
+        assert typePrint(readRoadType(writeRoadType(type))) == typePrint(type) panic "support round trip"
+        type.strips[3].line = .Dashed
+        fin section = crossSection(type.strips, type.fall)
+        for line in section.lines then assert absValue(section.asideFirst[line.at]) > 3.0 panic "paint between tracks"
+    }
+    fin lane: RoadStrip = .(line: .Dashed)
+    assert regionalLine(lane, .US, true).paint == .Yellow && regionalLine(lane, .US, false).paint == .White panic "US"
+    assert regionalLine(lane, .UK, true).gap == 4.0 && regionalLine(lane, .UK, false).gap == 5.0 panic "UK"
+    assert regionalLine(lane, .RO, false).lineWidth > regionalLine(lane, .EU, false).lineWidth panic "RO"
+    var tidal = cityStreet("Reversible centre", .())
+    tidal.strips.insert(3, RoadStrip(.Lane, 3.05, .Reversible, line: .DashedSolid, sign: .Arrow))
+    tidal.strips[2].line = .SolidDashed
+    sample("street-reversible", tidal)
+    assert tidal.lanes(.Forward) == 2 && tidal.lanes(.Backward) == 1 panic "active direction"
+    tidal.strips = turnedStrips(tidal.strips)
+    assert tidal.lanes(.Backward) == 2 && tidal.lanes(.Forward) == 1 panic "reversed"
+    tidal.strips[3].way = .Both
+    assert tidal.lanes(.Forward) == 2 && tidal.lanes(.Backward) == 2 panic "bidirectional"
+    for lanes in 1..3 then for use in [StripUse.Lane, StripUse.Bus, StripUse.Tram, StripUse.Trolleybus, StripUse.Emergency]
+        then for divider in [Divider.Open, Divider.Median, Divider.Grass, Divider.Concrete, Divider.Guardrail]
+        then for cycle in [false, true] then for one in [false, true] {
+        fin type = cityStreet("Test", .(lanes, use, cycle, true, divider, drainage: true, oneWay: one))
+        assert type.lanes(.Forward) == lanes && type.lanes(.Backward) == (if one then 0 else lanes) panic "reserved"
+        assert typePrint(readRoadType(writeRoadType(type))) == typePrint(type) panic "round trip"
+    }
+}
+
+func stops() {
+    for mode in [StripUse.Tram, StripUse.Bus, StripUse.Trolleybus] {
+        var world: World = .()
+        openRoadTypes(world, "../../materials/roads")
+        keepRoadType(world, "stop", cityStreet("Stop", .(transit: mode, cycle: true, stops: true)))
+        var sketch = sketchOf(world)
+        sketch.draw(world, .(.(-64.0, 0.0, 0.0)), .(.(64.0, 0.0, 0.0)), straightCurve(.(-64.0, 0.0), .(64.0, 0.0)), "stop")
+        var draft: RoadDraft = .()
+        draft.show(world, sketch)
+        draft.finish(world)
+        settleRoads(world)
+        fin tiles = borrowResource<RoadTiles>(world)
+        fin net = borrowResource<RoadNet>(world)
+        var zebra = 0
+        for segment in net.segments then if segment.solved {
+            for piece in streetPieces(net,segment,borrowResource<RoadTypes>(world)) then for access in piece.access {
+                assert absValue(access.along - piece.stopAt) == behindShelter panic "island access"
+                assert access.island*access.curb > 0.0 && absValue(access.island) < absValue(access.curb) panic "bar over tracks"
+                zebra++
+            }
+        }
+        assert zebra == (if mode == .Tram then 2 else 0) panic "access count ${zebra}"
+        var signs = 0
+        for row in tiles.rows then if row.sheet.size > 0 then signs += row.built.meshes[amber].count
+        assert signs == 72 panic "one platform each way ${mode}: ${signs}"
+    }
+}
+
+func crossings() {
+    var world: World = .()
+    openRoadTypes(world, "../../materials/roads")
+    keepRoadType(world, "tram", cityStreet("Tram", .(transit: .Tram)))
+    keepRoadType(world, "rail", railwayType())
+    var sketch = sketchOf(world)
+    sketch.draw(world, .(.(-120.0, 0.0, 0.0)), .(.(120.0, 0.0, 0.0)), straightCurve(.(-120.0, 0.0), .(120.0, 0.0)), "tram")
+    sketch.draw(world, .(.(0.0, 0.0, -120.0)), .(.(0.0, 0.0, 120.0)), straightCurve(.(0.0, -120.0), .(0.0, 120.0)), "rail")
+    var draft: RoadDraft = .()
+    draft.show(world, sketch)
+    draft.finish(world)
+    settleRoads(world)
+    fin tiles = borrowResource<RoadTiles>(world)
+    var layer: GroundLayer = .()
+    var posts = 0
+    var bases = 0
+    var gates = 0
+    var rails = 0
+    var wires = 0
+    for row in tiles.rows then if row.sheet.size > 0 {
+        layer.sheets.add(row.sheet[0].clone())
+        for wall in row.sheet[0].get.walls {
+            if wall.top0 - wall.foot > 5.0 {
+                posts++
+                assert absValue(wall.z0) < 0.001 && absValue(wall.x0) > 2.0 panic "pole outside median"
+                assert wall.wayOut(.((wall.x0 + wall.x1) * 0.5, wall.foot + 0.8, wall.z0)).found panic "pole contact"
+            }
+            if absValue(wall.half - 0.19) < 0.001 then bases++
+        }
+        gates += row.built.meshes[gateRed].count
+        rails += row.built.meshes[railSteel].count
+        wires += row.built.meshes[poleSteel].count
+        fin print = row.sheet[0].get.print
+        for region in [RoadRegion.RO, RoadRegion.EU, RoadRegion.US, RoadRegion.UK, RoadRegion.Custom] {
+            fin paint = repaintTile(row.published, row.runs, row.sheet[0].get, region)
+            assert paint.meshes.size == 0 && print == row.sheet[0].get.print panic "only paint"
+            if region == .Custom then assert paint.marks.count == row.built.marks.count panic "custom"
+        }
+    }
+    fileSheets(layer)
+    fin paving = layer.paving.&
+    assert posts > 0 && bases == 2 panic "posts ${posts}, gate bases ${bases}"
+    for x in [-railOffset, railOffset] then for z in [0.0, 3.0, 84.0] then checkRail(paving, x, z as Double)
+    for z in [-1.7 - railOffset, -1.7 + railOffset, 1.7 - railOffset, 1.7 + railOffset] {
+        checkRail(paving, 0.0, z)
+        checkRail(paving, 73.0, z)
+    }
+    assert pavedHeight(paving, 0.0, 0.0).friction != 0.72 panic "track gap"
+    for side in [-3.1, 3.1] {
+        fin clear = castPaving(paving, .(-15.0, 0.9, side as Double), .(1.0, 0.0, 0.0), 30.0)
+        assert clear.distance < 0.0 panic "gate blocks road"
+    }
+    assert gates > 0 && rails > 0 && wires > 0 panic "crossing ${gates} ${rails} ${wires}"
+}
+
+func checkRail(paving: PavedGround&, x: Double, z: Double) {
+    fin hit = castPaving(paving, .(x, 2.0, z), .(0.0, -1.0, 0.0), 4.0)
+    fin at = pavedHeight(paving, x, z)
+    assert at.found && absValue(at.friction - 0.72) < 0.001 && at.normal.y > 0.98 &&
+        absValue(2.0 - hit.distance - at.height) < 0.001 panic "rail at ${x} ${z} grip ${at.friction} height ${at.height} ray ${hit.distance}"
+}
+
+func sidewalks() {
+    var world: World = .()
+    openRoadTypes(world, "../../materials/roads")
+    keepRoadType(world,"local",cityStreet("Street",.()))
+    var sketch = sketchOf(world)
+    sketch.draw(world, .(.(-80.0,0.0,0.0)), .(.(80.0,0.0,0.0)), straightCurve(.(-80.0,0.0),.(80.0,0.0)), "local")
+    sketch.draw(world, .(.(0.0,0.0,-80.0)), .(.(0.0,0.0,80.0)), straightCurve(.(0.0,-80.0),.(0.0,80.0)), "local")
+    var draft: RoadDraft = .()
+    draft.show(world,sketch)
+    draft.finish(world)
+    settleRoads(world)
+    fin net = borrowResource<RoadNet>(world)
+    var count = 0
+    for node in net.nodes then for way in walksAt(net,borrowResource<RoadTypes>(world),node) {
+        assert way.enter > 0.0 && way.leave < way.path.length && way.leave-way.enter > 5.0 panic "missing sidewalks"
+        count++
+    }
+    assert count == 4 panic "expected four marked crossings, got ${count}"
+}
+
+func operations() {
+    sidewalks()
+    var gate: CrossingState = .()
+    for i in 0..<20 then updateCrossing(gate, true, 0.05)
+    assert gate.active && gate.closed == 0.0 panic "warn first"
+    for i in 0..<82 then updateCrossing(gate, true, 0.05)
+    assert gate.closed == 1.0 panic "barrier did not close"
+    for i in 0..<30 then updateCrossing(gate, false, 0.05)
+    assert !gate.active && absValue(gate.closed - 0.5) < 0.001 panic "opening"
+    for i in 0..<100 then updateCrossing(gate, true, 0.05)
+    assert gate.closed == 1.0 panic "second train"
+    for i in 0..<65 then updateCrossing(gate, false, 0.05)
+    assert gate.closed == 0.0 panic "reopen"
+
+    fin points: Array<Vec3> = [.(0.0,0.0,0.0), .(80.0,0.0,0.0), .(80.0,0.0,80.0), .(0.0,0.0,80.0)]
+    var line: ServiceLine = .(trackLine(points, true, 0.5))
+    line.stops.add(40.0)
+    var run: ServiceRun = .()
+    for i in 0..<200 then advanceService(run, line, 0.05, false, 20.0 - run.along)
+    assert run.along <= 20.0 && run.speed == 0.0 && run.calls == 0 panic "red signal"
+    for i in 0..<200 {
+        advanceService(run, line, 0.05, false)
+        if run.dwell > 0.0 then break
+    }
+    assert run.dwell == 6.0 && run.along == 40.0 panic "platform"
+    for i in 0..<100 then advanceService(run, line, 0.05, false)
+    assert run.speed == 0.0 && run.along == 40.0 panic "moved during boarding"
+    for i in 0..<3000 then advanceService(run, line, 0.05, false)
+    assert run.laps >= 2 && run.calls >= 3 && run.calls <= run.laps + 1 panic "repeat service"
+}
+
+func main() {
+    operations()
+    examples()
+    fin path = spiralCurves(.(0.0, 0.0), .(150.0, 90.0), spiralTurn(0.4))
+    assert path[0].wayAt(0.0).distanceTo(.(cos(atan2(90.0, 150.0) - 0.4), sin(atan2(90.0, 150.0) - 0.4))) < 0.0001 panic "heading"
+    fin counts = [3, 3, 4, 5, 5, 4, 4, 4, 4, 21, 44, 27, 40]
+    var index = 0
+    for kind in ["T", "Y", "X", "Multi", "Staggered", "Mini", "Standard", "Multi-lane", "Turbo",
+        "Diamond", "Cloverleaf", "Trumpet", "Stack"] {
+        var world: World = .()
+        openRoadTypes(world, "../../materials/roads")
+        var sketch = sketchOf(world)
+        fin made = sketch.layout(world, .(.(0.0, 0.0, 0.0)), .(125.0, 0.0), kind, "Roads/street.azon")
+        fin faults = checkStreets(world, sketch)
+        println("${kind} ${made.size} streets ${faults.size} faults")
+        assert made.size == counts[index] && faults.size == 0 panic kind
+        index++
+        var draft: RoadDraft = .()
+        draft.show(world, sketch)
+        draft.finish(world)
+        settleRoads(world)
+        fin routes = buildLaneGraph(world)
+        assert routes.lanes.size >= made.size panic "missing routes ${kind}"
+    }
+    crossings()
+    stops()
+    println("crossing and paint passed")
+}

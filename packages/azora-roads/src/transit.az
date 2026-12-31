@@ -1,0 +1,411 @@
+/* Copyright 2026 AzoraLabs. Licensed under the Apache License, Version 2.0. */
+/** Track, contact wires and grade crossings built in the same worker and tile as their pavement. */
+module engine.roads.transit
+
+import std.math
+import std.traits::Clone
+import engine.math
+import engine.scene.ground
+import engine.scene.standing
+import engine.roads.curve
+import engine.roads.deck
+import engine.roads.junction
+import engine.roads.pieces
+import engine.roads.section
+import engine.roads.types
+
+inline fin railSteel: Int = 9
+inline fin poleSteel: Int = 10
+inline fin gateRed: Int = 11
+inline fin gateWhite: Int = 12
+inline fin sleeper: Int = 13
+inline fin stopBlue: Int = 14
+inline fin amber: Int = 15
+inline fin railOffset: Double = 0.7175
+inline fin contactHeight: Double = 5.6
+
+/** Closed rectangular beam with the long axis from a to b. Dimensions are full widths in metres. */
+func beam(tile: BuiltTile!, surface: Int, a: Vec3&, b: Vec3&, width: Double, depth: Double, rolling: Bool = false) {
+    fin axis = b.subtract(a)
+    if axis.length < 0.0001 then return
+    fin side = if absValue(axis.x) + absValue(axis.z) < 0.00001 then Vec3(1.0, 0.0, 0.0)
+        else pavedUnit(-axis.z, 0.0, axis.x)
+    fin across = axis.cross(side)
+    fin x = side.scale(width * 0.5)
+    // Rail end faces stay vertical. Tilting them with each stretch opens gaps at a crest.
+    fin y = if rolling then Vec3(0.0, -depth * 0.5, 0.0)
+        else pavedUnit(across.x, across.y, across.z).scale(depth * 0.5)
+    fin corners = [x.add(y), y.subtract(x), x.add(y).scale(-1.0), x.subtract(y)]
+    // Match the exact two upper triangles of the rendered beam. A wheel can roll over the
+    // head and between rails. Using a full-height wall here would snag cross traffic.
+    if rolling {
+        fin p = a.add(corners[2])
+        fin q = a.add(corners[3])
+        fin r = b.add(corners[3])
+        fin s = b.add(corners[2])
+        fin grip: Double = if surface == railSteel then 0.72 else 0.9
+        tile.sheet.triangles.add(.(p.x, p.y, p.z, q.x, q.y, q.z, r.x, r.y, r.z, friction: grip))
+        tile.sheet.triangles.add(.(p.x, p.y, p.z, r.x, r.y, r.z, s.x, s.y, s.z, friction: grip))
+    }
+    for i in 0..3 {
+        fin j = (i + 1) % 4
+        panel(tile, surface, a.add(corners[i]), a.add(corners[j]), b.add(corners[j]), b.add(corners[i]))
+    }
+    panel(tile, surface, a.add(corners[3]), a.add(corners[2]), a.add(corners[1]), a.add(corners[0]))
+    panel(tile, surface, b.add(corners[0]), b.add(corners[1]), b.add(corners[2]), b.add(corners[3]))
+}
+
+func panel(tile: BuiltTile!, surface: Int, a: Vec3&, b: Vec3&, c: Vec3&, d: Vec3&) {
+    fin cross = b.subtract(a).cross(c.subtract(a))
+    fin n = pavedUnit(cross.x, cross.y, cross.z)
+    let mesh: PavedMesh! = tile.meshes[surface]
+    mesh.add(a, n)
+    mesh.add(b, n)
+    mesh.add(c, n)
+    mesh.add(a, n)
+    mesh.add(c, n)
+    mesh.add(d, n)
+}
+
+/** A point on the strip itself, including the actual crossfall, even across the crown. */
+func onStrip(piece: PavedPiece&, k: Int, coat: SectionCoat&, offset: Double): Vec3 {
+    fin a = skinAt(piece, k, coat.from)
+    fin b = skinAt(piece, k, coat.to)
+    fin across = b.subtract(a)
+    fin width = sqrt(across.x * across.x + across.z * across.z)
+    return a.add(across.scale(clamp(0.5 + offset / max(width, 0.001), 0.0, 1.0)))
+}
+
+func blendPoint(a: Vec3&, b: Vec3&, t: Double): Vec3 = a.add(b.subtract(a).scale(t))
+
+/** An upright square post. Ground queries and sweep rays use the same footprint and height. */
+func post(tile: BuiltTile!, foot: Vec3&, top: Vec3&, size: Double) {
+    beam(tile, poleSteel, foot, top, size, size)
+    fin half = size * 0.5
+    tile.sheet.walls.add(StandingWall(foot.x - half, top.y, foot.z, foot.x + half, top.y, foot.z,
+        foot.y, half, sendsBack: true))
+}
+
+/** One support for the pair, independent of the order in which the street was drawn. */
+func tramSupport(tile: BuiltTile!, piece: PavedPiece&, k: Int, t: Double, style: TramPoles) {
+    if style == .Suspended then return
+    var first = -1
+    var last = -1
+    for i in 0..<piece.section.coats.size then if piece.section.coats[i].first.use == .Tram {
+        if first < 0 then first = i
+        last = i
+    }
+    if first < 0 then return
+    fin a = piece.section.coats[first].&
+    fin b = piece.section.coats[last].&
+    fin left = blendPoint(skinAt(piece, k - 1, a.from), skinAt(piece, k, a.from), t)
+    fin right = blendPoint(skinAt(piece, k - 1, b.to), skinAt(piece, k, b.to), t)
+    fin one = blendPoint(coatMiddle(piece, k - 1, a), coatMiddle(piece, k, a), t)
+    fin two = blendPoint(coatMiddle(piece, k - 1, b), coatMiddle(piece, k, b), t)
+    fin high = max(one.y, two.y) + contactHeight + 0.32
+    // A single track needs a cantilever. Keep posts off narrow tapers and off unrelated traffic lanes.
+    if one.subtract(left).length < 1.3 || two.subtract(right).length < 1.3 then return
+    fin central = style == .CentreT && first != last && two.subtract(one).length <= 6.1
+    fin l = if central then blendPoint(one, left, 0.28) else blendPoint(left, one, 0.12)
+    fin r = if central || (first == last && style == .CentreT) then blendPoint(two, right, 0.28)
+        else blendPoint(right, two, 0.12)
+    fin topL = raisedBy(l, high - l.y)
+    fin topR = raisedBy(r, high - r.y)
+    beam(tile, poleSteel, topL, topR, 0.11, 0.13)
+    if central {
+        fin foot = blendPoint(one, two, 0.5)
+        fin top = raisedBy(foot, high - foot.y)
+        post(tile, foot, raisedBy(top, 0.14), 0.18)
+        post(tile, foot, raisedBy(foot, 0.52), 0.29)
+        for end in [topL, topR] then beam(tile, poleSteel, raisedBy(top, -0.75),
+            blendPoint(top, end, 0.62), 0.062, 0.062)
+    } else {
+        post(tile, l, raisedBy(topL, 0.14), 0.16)
+        if style != .CentreT || first != last then post(tile, r, raisedBy(topR, 0.14), 0.16)
+    }
+    for coat in piece.section.coats then if coat.first.use == .Tram {
+        fin wire = blendPoint(coatMiddle(piece, k - 1, coat), coatMiddle(piece, k, coat), t)
+        beam(tile, poleSteel, raisedBy(wire, contactHeight), raisedBy(wire, high - wire.y), 0.05, 0.05)
+    }
+}
+
+/** Independent cantilevers, each from its nearest roadside to just beyond the inner wire. */
+func trolleyArm(tile: BuiltTile!, piece: PavedPiece&, k: Int, coat: SectionCoat&, t: Double) {
+    fin left = blendPoint(skinAt(piece, k - 1, 0), skinAt(piece, k, 0), t)
+    fin end = piece.section.points - 1
+    fin right = blendPoint(skinAt(piece, k - 1, end), skinAt(piece, k, end), t)
+    fin wire = blendPoint(coatMiddle(piece, k - 1, coat), coatMiddle(piece, k, coat), t)
+    fin nearLeft = wire.subtract(left).length < wire.subtract(right).length
+    fin foot = if nearLeft then left.clone() else right.clone()
+    fin offset: Double = if nearLeft then 0.63 else -0.63
+    fin tip = blendPoint(onStrip(piece, k - 1, coat, offset), onStrip(piece, k, coat, offset), t)
+    fin height = wire.y + contactHeight + 0.28
+    fin top = raisedBy(foot, height - foot.y)
+    fin arm = raisedBy(tip, height - tip.y)
+    post(tile, foot, raisedBy(top, 0.12), 0.16)
+    beam(tile, poleSteel, top, arm, 0.10, 0.10)
+    beam(tile, poleSteel, raisedBy(top, -0.64), blendPoint(top, arm, 0.34), 0.056, 0.056)
+    fin offsets: Array<Double> = [-0.32, 0.32]
+    for off in offsets {
+        fin drop = blendPoint(onStrip(piece, k - 1, coat, off), onStrip(piece, k, coat, off), t)
+        beam(tile, poleSteel, raisedBy(drop, contactHeight), raisedBy(drop, height - drop.y), 0.04, 0.04)
+    }
+}
+
+/** Repetition follows station across tile boundaries. */
+func buildTransit(tile: BuiltTile!, piece: PavedPiece&, k: Int) {
+    fin from = piece.stations[k - 1]
+    fin to = piece.stations[k]
+    var mast = false
+    var tram = false
+    for coat in piece.section.coats {
+        fin use = coat.first.use
+        if use == .Platform {
+            if piece.stopAt >= from.along && piece.stopAt < to.along && coat.first.width >= 2.2 &&
+                from.hold != .Tunnel && to.hold != .Tunnel then shelter(tile, piece, k, coat)
+            continue
+        }
+        if !wired(use) && !tracked(use) && use != .Guardrail then continue
+        fin a = coatMiddle(piece, k - 1, coat)
+        fin b = coatMiddle(piece, k, coat)
+        fin narrow = min(skinAt(piece, k - 1, coat.to).subtract(skinAt(piece, k - 1, coat.from)).length,
+            skinAt(piece, k, coat.to).subtract(skinAt(piece, k, coat.from)).length)
+        if use != .Guardrail && narrow < 1.6 then continue
+        if tracked(use) {
+            for side in [-railOffset, railOffset] then beam(tile, railSteel,
+                raisedBy(onStrip(piece, k - 1, coat, side), 0.018), raisedBy(onStrip(piece, k, coat, side), 0.018),
+                0.075, 0.042, rolling: true)
+        }
+        if wired(use) {
+            fin contacts: Array<Double> = if use == .Tram then [0.0] else [-0.32, 0.32]
+            for offset in contacts
+                then beam(tile, poleSteel, raisedBy(onStrip(piece, k - 1, coat, offset), contactHeight),
+                    raisedBy(onStrip(piece, k, coat, offset), contactHeight), 0.036, 0.036)
+            if from.hold == .Tunnel || to.hold == .Tunnel then continue
+            if use == .Tram && coat.first.poles != .Roadside {
+                if tram then continue
+                tram = true
+            } else if use != .Trolleybus || coat.first.arms == .Joined {
+                if mast then continue
+                mast = true
+            }
+        }
+        if use == .Guardrail {
+            beam(tile, railSteel, raisedBy(a, 0.66), raisedBy(b, 0.66), 0.14, 0.31)
+            tile.sheet.walls.add(StandingWall(a.x, a.y + 0.82, a.z, b.x, b.y + 0.82, b.z,
+                min(a.y, b.y), 0.09, sendsBack: true))
+        }
+        fin step: Double = if wired(use) then 24.0 else if use == .Railway then 0.72 else 3.0
+        fin start = piece.begins + from.along
+        var at = (ceil(start / step - 0.5) as Double + 0.5) * step
+        while at < piece.begins + to.along {
+            fin t = (at - start) / max(to.along - from.along, 0.0001)
+            if use == .Tram && coat.first.poles != .Roadside {
+                tramSupport(tile, piece, k, t, coat.first.poles)
+            } else if use == .Trolleybus && coat.first.arms == .Split {
+                trolleyArm(tile, piece, k, coat, t)
+            } else if wired(use) {
+                fin left = blendPoint(skinAt(piece, k - 1, 0), skinAt(piece, k, 0), t)
+                fin end = piece.section.points - 1
+                fin right = blendPoint(skinAt(piece, k - 1, end), skinAt(piece, k, end), t)
+                fin high = partly(from.y, to.y, t) + contactHeight + 0.12
+                fin l = raisedBy(left, high - left.y)
+                fin r = raisedBy(right, high - right.y)
+                post(tile, left, raisedBy(l, 0.35), 0.16)
+                post(tile, right, raisedBy(r, 0.35), 0.16)
+                beam(tile, poleSteel, l, r, 0.05, 0.05)
+                for other in piece.section.coats then if (other.first.use == .Trolleybus && other.first.arms == .Joined) ||
+                    (other.first.use == .Tram && other.first.poles == .Roadside) {
+                    fin drop = blendPoint(coatMiddle(piece, k - 1, other), coatMiddle(piece, k, other), t)
+                    beam(tile, poleSteel, raisedBy(drop, contactHeight), raisedBy(drop, high - drop.y), 0.04, 0.04)
+                    if other.first.use == .Trolleybus then beam(tile, poleSteel,
+                        raisedBy(blendPoint(onStrip(piece, k - 1, other, -0.36), onStrip(piece, k, other, -0.36), t), contactHeight),
+                        raisedBy(blendPoint(onStrip(piece, k - 1, other, 0.36), onStrip(piece, k, other, 0.36), t), contactHeight), 0.04, 0.04)
+                }
+            } else if use == .Railway {
+                fin l = blendPoint(onStrip(piece, k - 1, coat, -1.15), onStrip(piece, k, coat, -1.15), t)
+                fin r = blendPoint(onStrip(piece, k - 1, coat, 1.15), onStrip(piece, k, coat, 1.15), t)
+                beam(tile, sleeper, l, r, 0.22, 0.035, rolling: true)
+            } else {
+                fin foot = blendPoint(a, b, t)
+                post(tile, foot, raisedBy(foot, 0.78), 0.10)
+            }
+            at += step
+        }
+    }
+}
+
+/** Middle positions seen from the node, so opposite mouths are paired in reverse order. */
+func transitOffsets(arm: JunctionArm&, use: StripUse): Array<Double> {
+    var offsets: Array<Double> = []
+    var x = -arm.left
+    for strip in arm.strips {
+        if strip.use == use && strip.width >= 1.6 then offsets.add(x + strip.width * 0.5)
+        x += strip.width
+    }
+    return take offsets
+}
+
+func mouthPoint(arm: JunctionArm&, offset: Double): Vec3 {
+    fin p = arm.place.plus(arm.way.right, offset)
+    return .(p.x, arm.height + arm.tilt * offset - absValue(offset) * arm.fall, p.z)
+}
+
+/** Shared by the static foundation and the runtime boom. */
+pack GateSite derives Clone {
+    var incoming: Bool
+    var foot: Vec3
+    var span: Double
+}
+
+func gateSite(arm: JunctionArm&): GateSite {
+    fin (first, last) = carriageOf(arm.strips)
+    var offset = -arm.left
+    var incoming = false
+    for i in 0..last {
+        if roadTraffic(arm.strips[i], .Backward) then incoming = true
+        if i < first then offset += arm.strips[i].width
+    }
+    var span: Double = 0.48
+    for i in first..last {
+        if roadTraffic(arm.strips[i], .Forward) then break
+        span += arm.strips[i].width
+    }
+    return .(incoming, mouthPoint(arm, offset - 0.48), max(span, 2.4))
+}
+
+func openGate(tile: BuiltTile!, arm: JunctionArm&, automatic: Bool) {
+    fin site = gateSite(arm)
+    if !site.incoming then return
+    fin foot = site.foot.clone()
+    fin hinge = raisedBy(foot, 1.18)
+    post(tile, foot, hinge, 0.38)
+    fin tilt: Vec3 = .(arm.way.right.x * 0.065, 0.42, arm.way.right.z * 0.065)
+    if !automatic then for i in 0..8 then beam(tile, if i % 2 == 0 then gateRed else gateWhite,
+        hinge.add(tilt.scale(i as Double)), hinge.add(tilt.scale((i + 1) as Double)), 0.115, 0.15)
+    fin mast = foot.add(.(arm.way.x * 0.48, 0.0, arm.way.z * 0.48))
+    post(tile, mast, raisedBy(mast, 2.7), 0.10)
+    for side in [-0.26, 0.26] {
+        fin lamp = raisedBy(mast, 2.25).add(.(arm.way.right.x * side, 0.0, arm.way.right.z * side))
+        beam(tile, poleSteel, lamp, lamp.add(.(arm.way.x * 0.16, 0.0, arm.way.z * 0.16)), 0.46, 0.46)
+        if !automatic then beam(tile, gateRed, lamp.add(.(arm.way.x * 0.16, 0.0, arm.way.z * 0.16)),
+            lamp.add(.(arm.way.x * 0.19, 0.0, arm.way.z * 0.19)), 0.23, 0.23)
+    }
+}
+
+/** Straight through a crossing, or round the corner if only two arms have this service. */
+func serviceCurve(start: Vec3&, comes: PlanPoint, end: Vec3&, goes: PlanPoint): RoadCurve =
+    joiningCurve(.(start.x, start.z), comes, .(end.x, end.z), goes)
+
+func autoCrossing(plan: JunctionPlan&): Bool {
+    for arm in plan.arms then for strip in arm.strips then if strip.use == .Railway && strip.gates == .Automatic then return true
+    return false
+}
+
+func transitJunction(tile: BuiltTile!, plan: JunctionPlan&, carriage: Array<Int>&) {
+    if plan.round.radius > 0.0 then return
+    var crossing = false
+    for use in [StripUse.Railway, StripUse.Tram, StripUse.Trolleybus] {
+        var arms = 0
+        for arm in plan.arms then if transitOffsets(arm, use).size > 0 then arms++
+        var paired: Array<Int> = []
+        for i in 0..<plan.arms.size {
+            if paired.contains(i) then continue
+            fin a = plan.arms[i].&
+            fin left = transitOffsets(a, use)
+            if left.size == 0 then continue
+            var best = -1
+            var dot: Double = if arms == 2 && use != .Railway then 0.45 else -0.85
+            for j in i + 1..<plan.arms.size {
+                fin other = plan.arms[j].&
+                if !paired.contains(j) && a.way.dot(other.way) < dot && transitOffsets(other, use).size == left.size {
+                    dot = a.way.dot(other.way)
+                    best = j
+                }
+            }
+            if best < 0 then continue
+            paired.add(best)
+            if use == .Railway then crossing = true
+            fin b = plan.arms[best].&
+            fin right = transitOffsets(b, use)
+            for lane in 0..<left.size {
+                var offsets: Array<Double> = if use == .Trolleybus then [-0.32, 0.32] else [-railOffset, railOffset]
+                if use == .Tram then offsets.add(0.0)
+                for off in offsets {
+                    fin start = mouthPoint(a, left[lane] + off)
+                    fin end = mouthPoint(b, right[left.size - lane - 1] - off)
+                    fin wire = use == .Trolleybus || off == 0.0
+                    fin curve = serviceCurve(start, a.way.scaled(-1.0), end, b.way)
+                    fin steps = max(ceil(end.subtract(start).length * (if dot > -0.98 then 2.0 else 1.0)) as Int, 1)
+                    fin rise: Double = if wire then contactHeight else 0.018
+                    var before = raisedBy(start, rise)
+                    for k in 1..steps {
+                        fin t = (k as Double) / (steps as Double)
+                        fin at = curve.pointAt(t)
+                        var ground: GroundHeight = .()
+                        if !wire then for j in carriage then considerPaved(tile.sheet.triangles[j], at.x, at.z, ground)
+                        fin y = if ground.found then ground.height else partly(start.y, end.y, t)
+                        fin after: Vec3 = .(at.x, y + rise, at.z)
+                        if wire then beam(tile, poleSteel, before, after, 0.036, 0.036)
+                        else beam(tile, railSteel, before, after, 0.075, 0.042, rolling: true)
+                        before = after.clone()
+                    }
+                }
+            }
+        }
+    }
+    if crossing then for arm in plan.arms then if transitOffsets(arm, .Railway).size == 0 then openGate(tile, arm, autoCrossing(plan))
+}
+
+/** One island per direction, on its own raised strip. The inner edge stays free for boarding. */
+func shelter(tile: BuiltTile!, piece: PavedPiece&, k: Int, coat: SectionCoat&) {
+    fin start = piece.stations[k - 1]
+    fin end = piece.stations[k]
+    fin t = (piece.stopAt - start.along) / max(end.along - start.along, 0.0001)
+    fin a = coatMiddle(piece, k - 1, coat)
+    fin b = coatMiddle(piece, k, coat)
+    fin centre = blendPoint(a, b, t)
+    fin way: Double = if against(coat.first.way) then -1.0 else 1.0
+    fin delta = b.subtract(a)
+    fin along = pavedUnit(delta.x, delta.y, delta.z).scale(way)
+    fin outward = pavedUnit(-along.z, 0.0, along.x)
+    var tram = false
+    for other in piece.section.coats then if other.first.use == .Tram then tram = true
+    fin accent = if tram then gateRed else stopBlue
+    fin rear = centre.add(outward.scale(0.78))
+    for sign in [-1, 1] {
+        fin foot = rear.add(along.scale((sign as Double) * 2.4))
+        post(tile, raisedBy(foot, -0.08), raisedBy(foot, 2.64), 0.105)
+        beam(tile, poleSteel, raisedBy(foot, 2.05), raisedBy(foot.subtract(outward.scale(1.05)), 2.61), 0.065, 0.065)
+    }
+    fin roof = raisedBy(centre, 2.68)
+    beam(tile, poleSteel, roof.subtract(along.scale(2.85)), roof.add(along.scale(2.85)), 1.98, 0.14)
+    beam(tile, accent, raisedBy(roof.subtract(along.scale(2.86)), 0.12),
+        raisedBy(roof.add(along.scale(2.86)), 0.12), 2.0, 0.105)
+    fin seat = raisedBy(centre.add(outward.scale(0.47)), 0.47)
+    beam(tile, sleeper, seat.subtract(along.scale(1.63)), seat.add(along.scale(1.63)), 0.47, 0.10)
+    fin back = raisedBy(rear, 0.8)
+    beam(tile, sleeper, back.subtract(along.scale(1.63)), back.add(along.scale(1.63)), 0.08, 0.37)
+    for sign in [-1, 1] {
+        fin leg = seat.add(along.scale(sign as Double))
+        post(tile, raisedBy(leg, -0.52), leg, 0.1)
+    }
+    fin edge = raisedBy(centre.subtract(outward.scale(0.92)), 0.036)
+    beam(tile, amber, edge.subtract(along.scale(4.4)), edge.add(along.scale(4.4)), 0.15, 0.018)
+    fin foot = centre.add(along.scale(3.64))
+    post(tile, raisedBy(foot, -0.06), raisedBy(foot, 2.65), 0.085)
+    fin board = raisedBy(foot, 2.48)
+    beam(tile, accent, board.subtract(outward.scale(0.39)), board.add(outward.scale(0.39)), 0.11, 0.81)
+    // Double-sided stop pictogram, seen from either approach.
+    for sign in [-1, 1] {
+        fin face = board.add(along.scale((sign as Double) * 0.066))
+        beam(tile, gateWhite, face.subtract(outward.scale(0.235)), face.add(outward.scale(0.235)), 0.023, 0.39)
+        fin window = raisedBy(face.add(along.scale((sign as Double) * 0.019)), 0.055)
+        beam(tile, accent, window.subtract(outward.scale(0.183)), window.add(outward.scale(0.183)), 0.02, 0.17)
+        if tram then beam(tile, gateWhite, raisedBy(face, 0.19), raisedBy(face, 0.31), 0.04, 0.04)
+        for side in [-1, 1] {
+            fin wheel = raisedBy(face.add(outward.scale((side as Double) * 0.15)), -0.23)
+            beam(tile, gateWhite, wheel.subtract(outward.scale(0.047)), wheel.add(outward.scale(0.047)), 0.023, 0.085)
+        }
+    }
+}

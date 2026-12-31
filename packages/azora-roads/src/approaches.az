@@ -140,7 +140,7 @@ func turnedAbout(pairs: Array<StripPair>&): Array<StripPair> {
 /** The last strip of [pairs] that [way] is driven on; -1 for none. With [first] the first one. */
 func drivenStrip(pairs: Array<StripPair>&, way: StripWay, first: Bool): Int {
     var found = -1
-    for i in 0..<pairs.size then if pairs[i].last.use == .Lane && pairs[i].last.way == way {
+    for i in 0..<pairs.size then if roadTraffic(pairs[i].last, way) {
         if first then return i
         found = i
     }
@@ -256,7 +256,8 @@ impl ApproachStrips {
             fin step = if side == 0 then 1 else -1
             var walk = -1
             var i = if side == 0 then 0 else self.pairs.size - 1
-            while i >= 0 && i < self.pairs.size && self.pairs[i].last.use != .Lane && self.pairs[i].last.use != .Bike {
+            while i >= 0 && i < self.pairs.size && self.pairs[i].last.use != .Lane && self.pairs[i].last.use != .Bike &&
+                !reserved(self.pairs[i].last.use) {
                 if self.pairs[i].last.use == .Sidewalk || self.pairs[i].last.use == .Verge then walk = i
                 if self.pairs[i].last.use == .Parking && walk >= 0 && self.pairs[i].ends {
                     self.pairs[walk].last.width += self.pairs[i].last.width

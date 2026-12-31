@@ -69,14 +69,14 @@ impl RoadArm {
     /** How many lanes come to the node ([StripWay.Backward]) or leave it. */
     func &.lanes(way: StripWay): Int {
         var count = 0
-        for strip in self.strips then if strip.use == .Lane && strip.way == way then count++
+        for strip in self.strips then if roadTraffic(strip, way) then count++
         return count
     }
 
     /** How wide the lanes are, by the one nearest to the middle that goes [way]; 0 for none. */
     func &.laneWidth(way: StripWay): Double {
         var width: Double = 0.0
-        for strip in self.strips then if strip.use == .Lane && strip.way == way {
+        for strip in self.strips then if roadTraffic(strip, way) {
             if width == 0.0 || way == .Backward then width = strip.width
         }
         return width
@@ -160,6 +160,7 @@ pack RoundShape derives (Copy, Clone) {
     var apron: Double = 0.0
     /** Whether grass grows within it. */
     var green: Bool = true
+    var turbo: Bool = false
 }
 
 impl RoundShape {
@@ -657,9 +658,14 @@ func plainPatch(shape: NodeShape!, arms: Array<RoadArm>&) {
         cuts[here] = max(cuts[here], meet.x)
         cuts[next] = max(cuts[next], meet.z)
     }
+    // Nearly coincident arms may meet again far down the street or beyond a hairpin. A fan
+    // triangulated from this node can cover only the local mouths, never that distant meeting.
+    var width = leastCut
+    for arm in arms then width = max(width, arm.half * 2.0)
     for i in 0..<arms.size {
         shape.arms[i].approach = .()
-        shape.arms[i].cut = min(max(cuts[i] + patchMargin, leastCut), longestCut(arms[i]))
+        fin limit = if shape.fault == .Together then min(longestCut(arms[i]), width) else longestCut(arms[i])
+        shape.arms[i].cut = min(max(cuts[i] + patchMargin, leastCut), limit)
         shape.arms[i].sunk = true
         shape.arms[i].flat = shape.arms[i].cut + sinkLength
     }

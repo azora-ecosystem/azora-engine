@@ -29,6 +29,7 @@ import engine.math
 import engine.scene.ground
 import engine.roads.junction
 import engine.roads.limits
+import engine.roads.parts::RoadRegion
 import engine.roads.section
 import engine.roads.sidewalls
 import engine.roads.solve
@@ -87,6 +88,8 @@ pack PavedPiece derives Clone {
     /** The walls beside it, and how far along what they are measured by it begins. */
     var walls: Array<SideWall> = []
     var begins: Double = 0.0
+    var stopAt: Double = -1.0
+    var access: Array<IslandAccess> = []
     /** The arrows on its lanes. */
     var arrows: Array<PieceArrow> = []
     /** The squares it is in, by [tileKey], each once. */
@@ -152,12 +155,23 @@ impl PavedMesh {
     }
 }
 
+/** Where to find the original triangles for a change of paint. Indices address the published tile snapshot. */
+pack PaintRun {
+    var piece: Int
+    var station: Int
+    var first: Int
+    var end: Int
+    var carriage: Array<Int> = []
+}
+
 /** All there is in one square. */
 pack BuiltTile {
     var key: Long = 0
     var sheet: GroundSheet = .()
     var meshes: Array<PavedMesh> = []
     var marks: MarkMesh = .()
+    var runs: Array<PaintRun> = []
+    var region: RoadRegion = .Custom
     /** The box around what is drawn. */
     var low: Vec3 = .(0.0, 0.0, 0.0)
     var high: Vec3 = .(-1.0, 0.0, 0.0)
@@ -198,3 +212,13 @@ func skinNormal(piece: PavedPiece&, k: Int, i: Int): Vec3 {
 /** The middle of the strip of [coat] at station [k]. */
 func coatMiddle(piece: PavedPiece&, k: Int, coat: SectionCoat&): Vec3 =
     skinAt(piece, k, coat.from).add(skinAt(piece, k, coat.to)).scale(0.5)
+
+
+/** Side clearance and chainage shared by the crosswalk decal and the walking path. */
+pack IslandAccess {
+    var along: Double
+    var island: Double
+    var curb: Double
+}
+
+inline fin behindShelter: Double = 7.5
