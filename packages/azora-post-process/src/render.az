@@ -82,9 +82,9 @@ pack PostEffort {
 
 func effortOf(quality: PostQuality): PostEffort
 scope return when quality {
-    .Low then .(1, 2, 2, 1, 6, 16, 2, 5, 6, 3, 32)
-    .Medium then .(2, 2, 2, 1, 8, 28, 2, 6, 8, 3, 48)
-    .High then .(2, 3, 1, 1, 12, 44, 2, 6, 12, 4, 48)
+    .Low then .(1, 2, 2, 1, 4, 16, 2, 5, 6, 3, 32)
+    .Medium then .(2, 2, 2, 1, 6, 28, 2, 6, 8, 3, 48)
+    .High then .(3, 3, 2, 1, 8, 40, 2, 6, 10, 4, 48)
     .Ultra then .(3, 4, 1, 2, 20, 80, 1, 7, 20, 5, 64)
 }
 
@@ -143,6 +143,7 @@ func preparePostProcess(app: App!, world: World!, eye: Vec3&, forward: Vec3&, se
     frame.settings = settings
     made.surfaced = false
     made.followed = false
+    made.moving = false
 }
 
 /** Metres between two frames that only a cut goes. */
@@ -216,6 +217,7 @@ func readSurfaces(made: PostGpu!, gpu: AzGpu!, moving: Bool) {
     if moving && !made.followed {
         made.followed = true
         fin moved = drawMotion(gpu)
+        made.moving = moved || gpu.scenePass.previous != gpu.scenePass.viewProj
         made.begin(gpu, "Motion")
         made.use(made.programs.motion, [made.pictures.far, if moved then gpu.scenePass.velocity else made.nothing
             made.pictures.motion])
@@ -350,7 +352,7 @@ func finishPostProcess(app: App!, world: World!, view: SceneView&) {
 
     // Streaks and discs go by how far each pixel is and how it moved, in the scene's own pixels.
     fin open = if frame.seconds > 0.0 then look.shutter * 0.001 / max(frame.seconds, 0.002) else 0.0
-    fin streaks = open > 0.0 && look.longestBlur > 0.0 && frame.lens && frame.known && made.followed
+    fin streaks = open > 0.0 && look.longestBlur > 0.0 && frame.lens && frame.known && made.moving
     fin soft = (look.largestBlur > 0.0 || gpu.farBlur > 0.0) && frame.lens && made.surfaced
     fin shown = look.debugView
     if (streaks || soft) && made.pictures.spare == 0 {
@@ -405,6 +407,9 @@ func finishPostProcess(app: App!, world: World!, view: SceneView&) {
     gfxEndEncoding(encoder)
 }
 
+/** One of how many pixels the eye counts, across and down: a view has more than enough of them. */
+inline fin meterEvery: Long = 8
+
 /** The histogram and the exposure it asks for, and for local exposure how bright each part of the view is. */
 func measureLight(made: PostGpu!, gpu: AzGpu!, light: Long, look: PostProcessVolume&, seconds: Double, local: Bool, view: SceneView&) {
     fin width = made.pictures.fullWidth
@@ -427,10 +432,10 @@ func measureLight(made: PostGpu!, gpu: AzGpu!, light: Long, look: PostProcessVol
     if look.adaptation > 0.0 {
         made.use(made.programs.meter, [light])
         made.give(0, left, top, overWidth, overHeight)
-        made.give(1, shareOf(width, 4) as Double, shareOf(height, 4) as Double, 4.0, look.centerWeight)
+        made.give(1, shareOf(width, meterEvery) as Double, shareOf(height, meterEvery) as Double, meterEvery as Double, look.centerWeight)
         made.withNumbers(2)
         gfxSetBuffer(made.encoder, made.bins, 0, 1)
-        made.over(shareOf(width, 4), shareOf(height, 4))
+        made.over(shareOf(width, meterEvery), shareOf(height, meterEvery))
     }
     fin focusing = look.autoFocus && look.largestBlur > 0.0
     if focusing then made.surfacePictures()
@@ -502,9 +507,12 @@ func blurFocus(made: PostGpu!, gpu: AzGpu!, light: Long, into: Long, look: PostP
     // How long a lens is that sees this much on a film this high, and how wide it is open.
     fin long = look.filmHeight * 0.5 / max(view.tangent, 0.01)
     fin largest = look.largestBlur * 0.01
+    // The widest disc, in pixels of half the size: a small one, as at the horizon, needs few rings to be round.
+    fin widest = max(largest, gpu.farBlur) * (down as Double)
+    fin rings = clamp(ceil(widest / 1.5) as Double, 1.0, effort.rings as Double)
     made.give(0, long, long / max(look.aperture, 0.5), look.filmHeight, largest)
     made.give(1, gpu.sharpTo, gpu.farBlur)
-    made.give(2, effort.rings as Double, max(largest, gpu.farBlur) * (down as Double))
+    made.give(2, rings, widest)
     made.begin(gpu, "Depth of field")
     made.use(made.programs.discs, [light, made.pictures.far, made.pictures.discs])
     made.withView(3)

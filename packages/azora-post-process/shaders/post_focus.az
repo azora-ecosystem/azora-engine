@@ -43,6 +43,12 @@ func postDiscsMet(id: @GlobalInvocationId UInt3, v: @Uniform(0) PostView, p: @Co
     fin size = floor(v.full.xy * 0.5)
     if any(Float2(id.xy) >= size) then return
     fin own = from.read(id.xy)
+    if p[0].w <= 0.0 && own.a < 0.25 {
+        // Sharp, and a lens that only blurs what is far lays nothing over it.
+        behind.write(Float4(own.rgb, 1.0), id.xy)
+        before.write(Float4(0.0), id.xy)
+        return
+    }
     fin uv = (Float2(id.xy) + 0.5) / size
     fin most = p[2].y
     fin rings = Int(p[2].x)

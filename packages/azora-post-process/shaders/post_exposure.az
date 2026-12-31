@@ -10,7 +10,7 @@ import engine.post.shaders.common
 import engine.post.shaders.ranges
 
 /**
- * Counts one of every sixteen pixels by its light, the middle of the view for more. [p]: where the view begins in the
+ * Counts one of so many pixels by its light, the middle of the view for more. [p]: where the view begins in the
  * picture and one over that picture's size; how many are counted across and down, how far apart, and how much more the
  * middle counts.
  */
@@ -123,11 +123,11 @@ func postGridBlur(id: @GlobalInvocationId UInt3, p: @Constant(0) Float4, from: @
     var sum = Float2(0.0)
     var weights = 0.0
     for z: Int in -1..1 {
-        for y in -2..2 {
-            for x in -2..2 {
+        for y in -1..1 {
+            for x in -1..1 {
                 fin there = Int3(id) + Int3(x, y, z)
                 if any(there < Int3(0)) || any(there > last) then continue
-                fin w = exp(-0.35 * Float(x * x + y * y) - 0.6 * Float(z * z))
+                fin w = exp(-0.5 * Float(x * x + y * y) - 0.6 * Float(z * z))
                 sum += from.read(UInt3(there)).rg * w
                 weights += w
             }

@@ -1074,10 +1074,11 @@ func resumeScenePass(gpu: AzGpu!) {
 }
 
 /**
- * Draws the screen motion of every mesh recorded in this scene pass into the
- * velocity target: where it is now under the unjittered view, less where its
- * last transform put it under last frame's. Answers whether it drew anything;
- * the terrain is not recorded, as the camera's motion is all it has.
+ * Draws the screen motion of every mesh of this scene pass that went somewhere
+ * into the velocity target: where it is now under the unjittered view, less
+ * where its last transform put it under last frame's. Answers whether it drew
+ * anything: what stands still, like the terrain, has the camera's motion only,
+ * and nothing is uncovered by it.
  *
  * Once in a pass: whoever needs it before the resolve asks for it as soon as the opaque scene is drawn and suspended.
  */
@@ -1089,10 +1090,28 @@ func drawMotion(gpu: AzGpu!): Bool {
     return gpu.scenePass.moved
 }
 
+/** Whether the 4x4 matrices of 32-bit numbers at [a] and [b] are one and the same. */
+func sameMatrix(a: Long, b: Long): Bool {
+    for i: Int in 0..<8 then if azPeek64(a, (i * 8) as Long) != azPeek64(b, (i * 8) as Long) then return false
+    return true
+}
+
+/** Where the transform of mesh [i] of this frame was in the last one; its own where it was not drawn then. */
+func motionBefore(gpu: AzGpu&, i: Int): Long {
+    fin record = gpu.motionCurrent + (i as Long) * motionRecord
+    fin before = gpu.motionPrevious + (i as Long) * motionRecord
+    // The same mesh at the same place in the draw order was this object last frame.
+    fin same = i < gpu.motionPreviousCount && azPeek64(before, 0) == azPeek64(record, 0) &&
+        azPeek64(before, 8) == azPeek64(record, 8)
+    return (if same then before else record) + 16
+}
+
 func encodeMotion(gpu: AzGpu!): Bool {
     fin count = gpu.motionCount
-    if count + gpu.motionKnownCount == 0 || gpu.velocityPipeline == 0 || gpu.scenePass.velocity == 0 ||
-        !gpu.scenePass.viewed then return false
+    if gpu.velocityPipeline == 0 || gpu.scenePass.velocity == 0 || !gpu.scenePass.viewed then return false
+    var moving: Array<Int> = []
+    for i in 0..<count then if !sameMatrix(gpu.motionCurrent + (i as Long) * motionRecord + 16, motionBefore(gpu, i)) then moving.add(i)
+    if moving.size + gpu.motionKnownCount == 0 then return false
     fin pass = gfxRenderPassDescriptor()
     fin color = gfxColor(pass, 0)
     gfxSetTexture(color, gpu.scenePass.velocity)
@@ -1111,14 +1130,10 @@ func encodeMotion(gpu: AzGpu!): Bool {
     pokeMat4(uniforms, 0, gpu.scenePass.jittered)
     pokeMat4(uniforms, 64, gpu.scenePass.viewProj)
     pokeMat4(uniforms, 128, gpu.scenePass.previous)
-    for i in 0..<count {
+    for i in moving {
         fin record = gpu.motionCurrent + (i as Long) * motionRecord
-        fin before = gpu.motionPrevious + (i as Long) * motionRecord
-        // The same mesh at the same place in the draw order was this object last frame.
-        fin same = i < gpu.motionPreviousCount && azPeek64(before, 0) == azPeek64(record, 0) &&
-            azPeek64(before, 8) == azPeek64(record, 8)
         azCopy(uniforms + 192, record + 16, 64)
-        azCopy(uniforms + 256, (if same then before else record) + 16, 64)
+        azCopy(uniforms + 256, motionBefore(gpu, i), 64)
         gfxSetVertexBuffer(encoder, azPeek64(record, 0), 0, 0)
         gfxSetVertexBytes(encoder, uniforms, 320, 1)
         gfxDraw(encoder, 3, 0, azPeek64(record, 8))

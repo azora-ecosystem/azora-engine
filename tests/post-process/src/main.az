@@ -1,0 +1,77 @@
+import std.io
+import std.math
+import engine.core
+import engine.ecs
+import engine.math
+import engine.math.mat
+import engine.objc.device
+import engine.post
+import engine.post.film
+import engine.scene
+
+// What a view is drawn with, of the volumes of a world, and what a film does to white. No window: the passes themselves
+// are seen in a game.
+
+func report(name: String, passed: Bool, value: Double) {
+    println(if passed then "${name} ok" else "${name} FAIL ${value}")
+}
+
+func near(a: Double, b: Double): Bool = abs(a - b) < 0.0005
+
+func addVolume(world: World!, at: Vec3&, scale: Double, volume: PostProcessVolume&): Entity {
+    fin entity = world.spawn()
+    storageInsert<Transform>(ensureStorage(world), entity, .(translation: at.clone(), scale: .(scale, scale, scale)))
+    storageInsert<PostProcessVolume>(ensureStorage(world), entity, volume.clone())
+    return entity
+}
+
+func main() {
+    var empty: World = .()
+    fin origin: Vec3 = .(0.0, 0.0, 0.0)
+    report("nothingWithoutVolumes", !postSettingsAt(empty, origin).active, 0.0)
+
+    // A box of 10 m, twice its size, about 100 m along x: from 90 to 110 m, and felt 4 m before it.
+    var world: World = .()
+    fin box: PostProcessVolume = .(everywhere: false, size: .(10.0, 10.0, 10.0), blendDistance: 4.0, bloomIntensity: 0.4)
+    addVolume(world, .(100.0, 0.0, 0.0), 2.0, box)
+    fin inside: Vec3 = .(91.0, 0.0, 0.0)
+    fin half: Vec3 = .(88.0, 0.0, 0.0)
+    fin outside: Vec3 = .(85.9, 0.0, 0.0)
+    report("wholeInside", near(postSettingsAt(world, inside).look.bloomIntensity, 0.4), postSettingsAt(world, inside).look.bloomIntensity)
+    report("halfBetween", near(postSettingsAt(world, half).look.bloomIntensity, 0.2), postSettingsAt(world, half).look.bloomIntensity)
+    report("nothingOutside", !postSettingsAt(world, outside).active, 0.0)
+
+    // One for all of the world under it, whatever the order they were made in.
+    fin all = addVolume(world, origin, 1.0, .(priority: -1, bloomIntensity: 0.1))
+    report("higherPriorityOnTop", near(postSettingsAt(world, inside).look.bloomIntensity, 0.4),
+        postSettingsAt(world, inside).look.bloomIntensity)
+    report("blendsWithWhatIsUnder", near(postSettingsAt(world, half).look.bloomIntensity, 0.25),
+        postSettingsAt(world, half).look.bloomIntensity)
+    report("everywhereElse", near(postSettingsAt(world, outside).look.bloomIntensity, 0.1),
+        postSettingsAt(world, outside).look.bloomIntensity)
+
+    // An effect that is off has no strength, however high it is set.
+    let volumes = ensureStorage<PostProcessVolume>(world)
+    volumes.values[storageIndexOf<PostProcessVolume>(volumes, all)].bloom = false
+    report("offHasNoStrength", near(postSettingsAt(world, outside).look.bloomIntensity, 0.0),
+        postSettingsAt(world, outside).look.bloomIntensity)
+    volumes.values[storageIndexOf<PostProcessVolume>(volumes, all)].enabled = false
+    report("disabledIsNotThere", !postSettingsAt(world, outside).active, 0.0)
+
+    // White under the light it is balanced for stays white; under another it is warmer or colder.
+    fin plain: PostProcessVolume = .()
+    fin white: Vec3 = .(1.0, 1.0, 1.0)
+    fin same = whiteBalance(plain.temperature, 0.0).transformDirection(white)
+    report("whiteStaysWhite", abs(same.x - 1.0) < 0.01 && abs(same.y - 1.0) < 0.01 && abs(same.z - 1.0) < 0.01, same.x)
+    fin low = whiteBalance(3500.0, 0.0).transformDirection(white)
+    fin high = whiteBalance(9500.0, 0.0).transformDirection(white)
+    report("temperatureTurnsIt", (low.x - low.z) * (high.x - high.z) < 0.0, low.x - low.z)
+
+    // A colour table as other programs write it.
+    var table: ColorTable = .()
+    table.load(gfxDevice(), ".", "look.cube")
+    report("readsColorTables", table.side == 2 && table.buffer != 0, table.side as Double)
+    table.load(gfxDevice(), ".", "missing.cube")
+    report("missingTableIsNone", table.buffer == 0, table.side as Double)
+    table.release()
+}
