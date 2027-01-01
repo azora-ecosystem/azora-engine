@@ -1,0 +1,119 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * Lifecycle observers: told after the world is consistent, not in the middle
+ * of a storage mutation.
+ *
+ * Buffered events stay on their own channels. An observer sees add, change,
+ * remove, relate, unrelate, spawn and despawn once the write that caused it
+ * has finished. A write made from an observer waits for the next barrier.
+ * A loop that never settles sets [World.observers.looped] and stops.
+ */
+module engine.ecs.observer
+
+import engine.core::{Component, Relation}
+import engine.ecs.component
+import engine.ecs.entity
+import engine.ecs.link
+import engine.ecs.observestate
+import engine.ecs.world
+
+/** Registers [body] for [kind]. An empty [typeName] matches every type. */
+func observe(world: World!, kind: ObserveKind, typeName: String, body: (Observation!) -> Unit) {
+    world.observers.slots.add(.(kind, typeName, body))
+}
+
+test scope {
+    @Component
+    pack TestMark { var n: Int = 0 }
+
+    @Relation
+    pack TestBond
+}
+
+test "observers see a spawn after it is committed" {
+    var world: World = .()
+    var seen = 0
+    fin watch: (Observation!) -> Unit = [seen.!] { note: Observation! -> seen++ }
+    observe(world, .Spawn, "", watch)
+    world.spawn()
+    assert seen == 1 panic "spawn is observed: ${seen}"
+}
+
+test "a nested write waits for the next barrier" {
+    var world: World = .()
+    var order = ""
+    var spawned = 0
+    fin onSpawn: (Observation!) -> Unit = [order.!, spawned.!, world.!] { note: Observation! ->
+        order += "s"
+        spawned++
+        if spawned == 1 then world.spawn()
+    }
+    observe(world, .Spawn, "", onSpawn)
+    world.spawn()
+    assert order == "ss" panic "the nested spawn is observed after the first: ${order}"
+}
+
+test "despawn during observe is itself observed" {
+    var world: World = .()
+    var gone = 0
+    fin watch: (Observation!) -> Unit = [gone.!, world.!] { note: Observation! ->
+        gone++
+        if world.isAlive(note.entity) then world.despawn(note.entity)
+    }
+    observe(world, .Spawn, "", watch)
+    observe(world, .Despawn, "", [gone.!] { note: Observation! -> gone++ })
+    fin entity = world.spawn()
+    assert !world.isAlive(entity) && gone == 2 panic "spawn then despawn: ${gone}"
+}
+
+test "a skipped system still leaves observers to run" {
+    var world: World = .()
+    var added = 0
+    observe(world, .Add, "TestMark", [added.!] { note: Observation! -> added++ })
+    fin entity = world.spawn()
+    world.insert(entity, TestMark(1))
+    assert added == 1 panic "add is observed without a system: ${added}"
+    fin outer = world.beginSystem(0)
+    world.endSystem(outer)
+    assert added == 1 panic "a system that writes nothing does not repeat the add"
+}
+
+test "add, change, remove, relate and unrelate are observed" {
+    var world: World = .()
+    var seen = ""
+    observe(world, .Add, "TestMark", [seen.!] { note: Observation! -> seen += "a" })
+    observe(world, .Change, "TestMark", [seen.!] { note: Observation! -> seen += "c" })
+    observe(world, .Remove, "TestMark", [seen.!] { note: Observation! -> seen += "r" })
+    observe(world, .Relate, "TestBond", [seen.!] { note: Observation! -> seen += "l" })
+    observe(world, .Unrelate, "TestBond", [seen.!] { note: Observation! -> seen += "u" })
+    fin a = world.spawn()
+    fin b = world.spawn()
+    world.insert(a, TestMark(1))
+    world.edit<TestMark>(a).n = 2
+    world.remove<TestMark>(a)
+    world.relate<TestBond>(a, b)
+    world.unrelate<TestBond>(a, b)
+    assert seen == "acrlu" panic "lifecycle order: ${seen}"
+}
+
+test "a feedback loop is reported" {
+    var world: World = .()
+    observe(world, .Spawn, "", [world.!] { note: Observation! -> world.spawn() })
+    world.spawn()
+    assert world.observers.looped panic "the loop is diagnosed"
+}

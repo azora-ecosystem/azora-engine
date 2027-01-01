@@ -94,12 +94,21 @@ impl World {
      * forbid it. Where they were linked already, [value] takes the old one's place.
      */
     inline func<R> !.relate(source: Entity, target: Entity, value: R = .()): Bool
-    scope return self.isAlive(source) && self.isAlive(target) &&
-        linkWith<R>(linksOf<R>(self), source.id, target.id, take value)
+    scope {
+        if !self.isAlive(source) || !self.isAlive(target) then return false
+        if !linkWith<R>(linksOf<R>(self), source.id, target.id, take value) then return false
+        self.note(.Relate, source, target, R.typeName)
+        return true
+    }
 
     /** Breaks the link from [source] to [target], answering whether there was one. */
     inline func<R> !.unrelate(source: Entity, target: Entity): Bool
-    scope return self.isAlive(source) && self.isAlive(target) && breakLink(linksOf<R>(self).index, source.id, target.id)
+    scope {
+        if !self.isAlive(source) || !self.isAlive(target) then return false
+        if !breakLink(linksOf<R>(self).index, source.id, target.id) then return false
+        self.note(.Unrelate, source, target, R.typeName)
+        return true
+    }
 
     inline func<R> &.isRelated(source: Entity, target: Entity): Bool
     scope return self.isAlive(source) && self.isAlive(target) &&

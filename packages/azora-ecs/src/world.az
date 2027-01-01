@@ -39,6 +39,7 @@ import engine.ecs.entity
 import engine.ecs.events
 import engine.ecs.key
 import engine.ecs.log
+import engine.ecs.observestate
 import engine.ecs.presence
 import engine.ecs.relation
 import engine.ecs.storage
@@ -105,6 +106,8 @@ pack World {
     var pending: CommandLog = .()
     /** Who is to go in the despawn at hand; kept for the room it has. */
     var sweep: Presence = .()
+    /** Lifecycle observers and the writes waiting to be told. */
+    var observers: ObserverState = .()
 
     // Time.
     var tick: Int = 0
@@ -140,7 +143,9 @@ impl World {
             self.generations[id]++
             self.alive[id] = true
             self.scene.add(id)
-            return .(id, self.generations[id])
+            fin born: Entity = .(id, self.generations[id])
+            self.note(.Spawn, born, ::invalid, "")
+            return born
         }
         fin id = self.entityCount
         self.entityCount++
@@ -150,7 +155,9 @@ impl World {
         self.prefabs.add(false)
         self.resourceMarks.add(false)
         self.scene.add(id)
-        return .(id, 0)
+        fin born: Entity = .(id, 0)
+        self.note(.Spawn, born, ::invalid, "")
+        return born
     }
 
     func !.spawnNamed(name: String): Entity {
@@ -180,6 +187,7 @@ impl World {
         self.strip(entity.id)
         self.bury(entity.id)
         self.revision++
+        self.note(.Despawn, entity, ::invalid, "")
     }
 
     /** Ends [entity], its children, theirs, and so on. */
@@ -207,7 +215,11 @@ impl World {
         }
         var id = leaving.next(0)
         while id >= 0 {
-            if id < self.entityCount && self.alive[id] then self.bury(id)
+            if id < self.entityCount && self.alive[id] {
+                fin gone: Entity = .(id, self.generations[id])
+                self.bury(id)
+                self.note(.Despawn, gone, ::invalid, "")
+            }
             id = leaving.next(id + 1)
         }
         leaving.clear()
@@ -419,9 +431,52 @@ impl World {
     func !.restartSystems() scope self.runs.clear()
 
     /** Ends what [beginSystem] started. */
+    func !.note(kind: ObserveKind, entity: Entity, other: Entity, typeName: String) {
+        fin seen: Observation = .(kind, entity, other, typeName)
+        if self.observers.dispatching {
+            self.observers.deferred.add(seen)
+        } else {
+            self.observers.pending.add(seen)
+            if self.running == 0 then self.flushObservers()
+        }
+    }
+
+    func !.flushObservers() {
+        if self.observers.dispatching then return
+        if self.observers.pending.size == 0 && self.observers.deferred.size == 0 then return
+        self.observers.dispatching = true
+        self.observers.depth++
+        if self.observers.depth > 8 {
+            self.observers.looped = true
+            self.observers.dispatching = false
+            self.observers.pending = []
+            self.observers.deferred = []
+            self.observers.depth = 0
+            return
+        }
+        var batch = take self.observers.pending
+        self.observers.pending = []
+        for seen in batch {
+            for slot in self.observers.slots {
+                if slot.kind == seen.kind && (slot.typeName == "" || slot.typeName == seen.typeName) {
+                    var shown = seen
+                    slot.body(shown)
+                }
+            }
+        }
+        self.observers.dispatching = false
+        if self.observers.deferred.size > 0 {
+            for seen in self.observers.deferred then self.observers.pending.add(seen)
+            self.observers.deferred = []
+            self.flushObservers()
+        }
+        if self.observers.depth > 0 then self.observers.depth--
+    }
+
     func !.endSystem(outer: Long) {
         self.clock++
         self.commit()
+        self.flushObservers()
         self.since = outer
         self.running--
         if self.running > 0 then return

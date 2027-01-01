@@ -38,6 +38,7 @@ import std.traits::Clone
 import engine.ecs.entity
 import engine.ecs.key
 import engine.ecs.storage
+import engine.ecs.observestate
 import engine.ecs.world
 
 /**
@@ -126,7 +127,7 @@ impl World {
     scope return insertComponent<T>(self, keyOf(T.typeName), T.typeName, entity, take value)
 
     /** Takes component `T` from [entity], answering whether it had one. */
-    inline func<T> !.remove(entity: Entity): Bool = removeComponent<T>(self, keyOf(T.typeName), entity)
+    inline func<T> !.remove(entity: Entity): Bool = removeComponent<T>(self, keyOf(T.typeName), T.typeName, entity)
 
     inline func<T> &.has(entity: Entity): Bool = storageHas<T>(storageKeyed<T>(self, keyOf(T.typeName)), entity)
 
@@ -142,16 +143,20 @@ impl World {
 
 func<T> insertComponent(world: World!, key: Long, name: String, entity: Entity, value: T): Bool {
     if !world.isAlive(entity) then return false
+    fin had = storageHas<T>(storageKeyed<T>(world, key), entity)
     storageInsert<T>(ensureStorageKeyed<T>(world, key, name), entity, take value)
+    world.note(if had then .Change else .Add, entity, ::invalid, name)
     return true
 }
 
-func<T> removeComponent(world: World!, key: Long, entity: Entity): Bool {
+func<T> removeComponent(world: World!, key: Long, name: String, entity: Entity): Bool {
     fin place = world.components.find(key)
     if place < 0 then return false
     let store: Storage<T>! = world.storages[place] as Storage<T>!
     store.now = world.clock
-    return storageRemove<T>(store, entity)
+    fin gone = storageRemove<T>(store, entity)
+    if gone then world.note(.Remove, entity, ::invalid, name)
+    return gone
 }
 
 func<T> componentOf(world: World&, key: Long, name: String, entity: Entity): T& {
@@ -167,6 +172,7 @@ func<T> componentToEdit(world: World!, key: Long, name: String, entity: Entity):
     if cell < 0 then panic "entity ${entity.id} has no '${name}'"
     store.changedAt[cell] = store.now
     store.revision++
+    world.note(.Change, entity, ::invalid, name)
     return store.values.at(cell)
 }
 

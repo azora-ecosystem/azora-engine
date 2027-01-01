@@ -35,7 +35,7 @@ Studio reads the world's own child lists for its hierarchy, duplicate, delete an
 
 ## Engine and Studio boundary
 
-- [ ] **Partial** — **Engine owns** entity identity, component storage, relation indices, query plans, observers and scheduling. **Left:** observers.
+- [ ] **Partial** — **Engine owns** entity identity, component storage, relation indices, query plans, observers and scheduling. **Left:** workers.
 - [ ] **Partial** — **Studio owns** graph inspector, selection, relation picker and schedule visualization.
 - [ ] **Partial** — Keep all Studio logic out of Engine. Keep reusable Engine behavior out of Studio. Test the public operation without Studio, then compare the result with the editor workflow.
 
@@ -51,7 +51,7 @@ Studio reads the world's own child lists for its hierarchy, duplicate, delete an
 - [ ] **Partial** — Register component and relation schemas with stable symbols, size, alignment, move, drop, clone policy, reflection and version. Keep compact numeric IDs in hot loops. Support zero-sized tags, unique resources, dense table columns for frequently iterated sets and sparse stores for high-churn or rare components. **Left:** versions, and dense table columns.
 - [ ] Group dense columns into aligned chunks. Cache archetype transitions and per-query matching layouts. Migrate a row once per structural batch, update swapped row locations and drop each removed value exactly once. Allow sparse membership changes without relocating unrelated dense columns. Separate transient frame storage from long-lived pools.
 - [ ] **Partial** — Compile typed `@query` terms into a plan. Cover required, optional, excluded, any-of, singleton, resource, added, changed and removed data. Select the smallest useful candidate set. Cache layout matches independently of row revisions. Make unchanged hot iterations allocation-free after warm-up. Optional terms are `Maybe<C>` to read and `MaybeMut<C>` to write: the entity is kept whether or not it has `C`, and the value is null where it does not. **Left:** queries that stay made between runs.
-- [ ] **Partial** — Define last-seen ticks per reader, including skipped systems, wraparound and removal records. Separate buffered events with independent cursors from lifecycle observers. Dispatch observers after consistent commit, queue nested writes for the next barrier and diagnose feedback loops. **Left:** observers.
+- [x] Define last-seen ticks per reader, including skipped systems, wraparound and removal records. Separate buffered events with independent cursors from lifecycle observers. Dispatch observers after consistent commit, queue nested writes for the next barrier and diagnose feedback loops. `observe` registers the seven lifecycle kinds. Nested writes wait for the next flush. A loop sets `observers.looped`.
 
 ## Relation semantics
 

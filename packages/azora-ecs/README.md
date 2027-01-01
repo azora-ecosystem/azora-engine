@@ -137,6 +137,18 @@ A clone takes its links with it. One to an entity inside the tree that was clone
 
 `Related<R>` keeps sources that have any outgoing link. `RelatedTo<R, T>` keeps sources whose target has `T`. `linksOf<R>(world).eachEdge` walks one result per link. `joinRelated<R>` returns source and target for every edge between two row sets. `joinOnTarget<R, S>` returns left source, right source and shared target. `descendantsOf<R>` and `ancestorsOf<R>` walk a bounded depth and visit a cycle once. `sharedTargets<R>` returns source, source, target for every pair that meets.
 
+## Observers
+
+An observer is told after a write has finished. Buffered events stay on their own channels.
+
+```azora
+observe(world, .Spawn, "", [seen.!] { note: Observation! -> seen++ })
+observe(world, .Add, "Health", onHealth)
+world.spawn()
+```
+
+`observe` registers add, change, remove, relate, unrelate, spawn and despawn. An empty type name matches every type. A write made from an observer waits for the next barrier. A loop that never settles sets `world.observers.looped` and stops.
+
 ## Events and resources
 
 ```azora
