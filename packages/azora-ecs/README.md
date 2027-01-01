@@ -135,6 +135,8 @@ linksOf<Chases>(world).eachTarget(police) { id, chase -> … }
 
 A clone takes its links with it. One to an entity inside the tree that was cloned leads to that entity's copy; one that leaves the tree still leads where it did, or is dropped with `outside: .Drop`.
 
+`Related<R>` keeps sources that have any outgoing link. `linksOf<R>(world).eachEdge` walks one result per link. `descendantsOf<R>` and `ancestorsOf<R>` walk a bounded depth and visit a cycle once. `sharedTargets<R>` returns source, source, target for every pair that meets.
+
 ## Events and resources
 
 ```azora

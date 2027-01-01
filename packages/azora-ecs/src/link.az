@@ -177,6 +177,78 @@ impl Links<R> {
             link = next
         }
     }
+
+    /** Runs [body] once for each live link, source id first, with what the link carries. */
+    func !.eachEdge(body: inline (Int, Int, R!) -> Unit) {
+        for link in 0..<self.index.sources.size {
+            if self.index.sources[link] >= 0 {
+                body(self.index.sources[link], self.index.targets[link], self.values[link])
+            }
+        }
+    }
+}
+
+/**
+ * Entities reached from [root] by following `R`, nearest first, stopping at
+ * [depth] steps. [root] itself is not included. A cycle is walked once.
+ */
+inline func<R> descendantsOf(world: World&, root: Entity, depth: Int): Array<Entity> =
+    walkRelated<R>(world, root, depth, true)
+
+/**
+ * Entities that reach [root] by following `R`, nearest first, stopping at
+ * [depth] steps. [root] itself is not included. A cycle is walked once.
+ */
+inline func<R> ancestorsOf(world: World&, root: Entity, depth: Int): Array<Entity> =
+    walkRelated<R>(world, root, depth, false)
+
+inline func<R> walkRelated(world: World&, root: Entity, depth: Int, forward: Bool): Array<Entity> {
+    var found: Array<Entity> = []
+    if depth <= 0 || !world.isAlive(root) then return found
+    var seen: Array<Int> = [root.id]
+    var frontier: Array<Int> = [root.id]
+    for step: Int in 0..<depth {
+        var next: Array<Int> = []
+        for id in frontier {
+            fin entity = world.entityAt(id)
+            fin neighbours = if forward then world.targetsOf<R>(entity) else world.sourcesOf<R>(entity)
+            for other in neighbours {
+                var known = false
+                for already in seen then if already == other.id then known = true
+                if !known && other.isValid {
+                    seen.add(other.id)
+                    next.add(other.id)
+                    found.add(other)
+                }
+            }
+        }
+        if next.size == 0 then break
+        frontier = take next
+    }
+    return found
+}
+
+/**
+ * Pairs of sources of `R` that share a target. Each pair is one result;
+ * a source is not paired with itself.
+ */
+inline func<R> sharedTargets(world: World&): Array<Entity> {
+    var found: Array<Entity> = []
+    fin links = linksIn<R>(world)
+    for link in 0..<links.index.sources.size {
+        if links.index.sources[link] < 0 then continue
+        fin target = links.index.targets[link]
+        var other = links.index.firstLinkTo(target)
+        while other >= 0 {
+            if links.index.sources[other] > links.index.sources[link] {
+                found.add(world.entityAt(links.index.sources[link]))
+                found.add(world.entityAt(links.index.sources[other]))
+                found.add(world.entityAt(target))
+            }
+            other = links.index.targetNext[other]
+        }
+    }
+    return found
 }
 
 test scope {
@@ -202,6 +274,34 @@ test "a relation links two entities, both ways" {
     assert total == 6 panic "found ${total}"
     assert world.unrelate<TestRoad>(a, b) && !world.isRelated<TestRoad>(a, b) panic "a link is broken"
     assert world.isRelated<TestRoad>(a, c) panic "and the others hold"
+}
+
+test "wildcard edges, shared targets and bounded walks" {
+    var world: World = .()
+    fin a = world.spawn()
+    fin b = world.spawn()
+    fin c = world.spawn()
+    fin d = world.spawn()
+    world.relate(a, b, TestRoad(1))
+    world.relate(a, c, TestRoad(2))
+    world.relate(d, c, TestRoad(3))
+    world.relate(c, a, TestRoad(4))
+    var edges = 0
+    var cost: Double = 0
+    linksOf<TestRoad>(world).eachEdge { _, _, road ->
+        edges++
+        cost += road.cost
+    }
+    assert edges == 4 && cost == 10 panic "one result per edge: ${edges} ${cost}"
+    assert world.targetsOf<TestRoad>(a).size == 2 panic "one result per source still walks that source"
+    fin down = descendantsOf<TestRoad>(world, a, 1)
+    assert down.size == 2 panic "one step from a: ${down.size}"
+    fin far = descendantsOf<TestRoad>(world, a, 3)
+    assert far.size == 2 panic "the cycle is walked once: ${far.size}"
+    fin up = ancestorsOf<TestRoad>(world, c, 2)
+    assert up.size == 2 panic "a and d reach c: ${up.size}"
+    fin shared = sharedTargets<TestRoad>(world)
+    assert shared.size == 3 && shared[2] == c panic "a and d share c"
 }
 
 test "what a target takes with it is the relation's to say" {
