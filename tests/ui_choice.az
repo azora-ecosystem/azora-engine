@@ -1,0 +1,47 @@
+import std.io
+import engine.core
+import engine.ecs
+import engine.ui.node
+import engine.ui.compose
+import engine.ui.choice
+
+func main() {
+    var world: World = .()
+    var pass = Composition::of(world, "choice")
+    pass.begin()
+    fin root = pass.claim(::invalid, "root")
+    fin box = pass.claim(root, "box")
+    storageInsert<Clickable>(store<Clickable>(pass), box, .(true))
+    storageInsert<Checkbox>(store<Checkbox>(pass), box, .(2))
+    fin off = pass.claim(root, "off")
+    storageInsert<Clickable>(store<Clickable>(pass), off, .(false))
+    storageInsert<Checkbox>(store<Checkbox>(pass), off, .(0))
+    fin a = pass.claim(root, "a")
+    storageInsert<Clickable>(store<Clickable>(pass), a, .(true))
+    storageInsert<Radio>(store<Radio>(pass), a, .("pick", true))
+    fin b = pass.claim(root, "b")
+    storageInsert<Clickable>(store<Clickable>(pass), b, .(true))
+    storageInsert<Radio>(store<Radio>(pass), b, .("pick", false))
+    fin sw = pass.claim(root, "sw")
+    storageInsert<Clickable>(store<Clickable>(pass), sw, .(true))
+    storageInsert<Switch>(store<Switch>(pass), sw, .(false))
+    pass.commit()
+
+    activateCheckbox(pass, box)
+    println("mixed ${storageGet<Checkbox>(store<Checkbox>(pass), box).state}")
+    activateCheckbox(pass, box)
+    println("unchecked ${storageGet<Checkbox>(store<Checkbox>(pass), box).state}")
+    println("disabled ${activateCheckbox(pass, off)} ${storageGet<Checkbox>(store<Checkbox>(pass), off).state}")
+    activateRadio(pass, b)
+    println("radio ${storageGet<Radio>(store<Radio>(pass), a).selected} ${storageGet<Radio>(store<Radio>(pass), b).selected}")
+    activateRadio(pass, b, true)
+    println("empty ${storageGet<Radio>(store<Radio>(pass), b).selected}")
+    activateSwitch(pass, sw)
+    println("switch ${storageGet<Switch>(store<Switch>(pass), sw).on}")
+
+    pass.begin()
+    fin root2 = pass.claim(::invalid, "root")
+    fin box2 = pass.claim(root2, "box")
+    pass.commit()
+    println("kept ${box.id == box2.id} ${storageGet<Checkbox>(store<Checkbox>(pass), box2).state}")
+}

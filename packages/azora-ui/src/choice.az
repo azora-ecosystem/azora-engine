@@ -1,0 +1,73 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/** Checkbox, radio and switch: boolean and exclusive choices. */
+module engine.ui.choice
+
+import std.container.array
+import engine.core
+import engine.ecs
+import engine.ui.node
+import engine.ui.compose
+
+func choiceEnabled(pass: Composition!, node: Entity): Bool {
+    if !storageHas<Clickable>(store<Clickable>(pass), node) then return false
+    return storageGetOrDefault<Clickable>(store<Clickable>(pass), node, .()).enabled
+}
+
+/** Cycles a checkbox. Mixed becomes checked. Disabled controls do not change. */
+func activateCheckbox(pass: Composition!, node: Entity): Bool {
+    if !choiceEnabled(pass, node) || !storageHas<Checkbox>(store<Checkbox>(pass), node) then return false
+    var box = storageGet<Checkbox>(store<Checkbox>(pass), node).clone()
+    box.state = if box.state == 1 then 0 else 1
+    storageInsert<Checkbox>(store<Checkbox>(pass), node, take box)
+    return true
+}
+
+/**
+ * Selects [node] and clears the other radios in its group.
+ * When [allowEmpty] is true, activating the selected radio clears the group.
+ */
+func activateRadio(pass: Composition!, node: Entity, allowEmpty: Bool = false): Bool {
+    if !choiceEnabled(pass, node) || !storageHas<Radio>(store<Radio>(pass), node) then return false
+    fin group = storageGet<Radio>(store<Radio>(pass), node).group
+    fin already = storageGet<Radio>(store<Radio>(pass), node).selected
+    for i in 0..<storageLength<Radio>(store<Radio>(pass)) {
+        fin other = storageEntityAt<Radio>(store<Radio>(pass), i)
+        if !other.isValid then continue
+        var radio = storageGet<Radio>(store<Radio>(pass), other).clone()
+        if radio.group != group then continue
+        radio.selected = other == node && !(allowEmpty && already)
+        storageInsert<Radio>(store<Radio>(pass), other, take radio)
+    }
+    return true
+}
+
+func activateSwitch(pass: Composition!, node: Entity): Bool {
+    if !choiceEnabled(pass, node) || !storageHas<Switch>(store<Switch>(pass), node) then return false
+    var toggle = storageGet<Switch>(store<Switch>(pass), node).clone()
+    toggle.on = !toggle.on
+    storageInsert<Switch>(store<Switch>(pass), node, take toggle)
+    return true
+}
+
+/** Activates whichever choice control [node] is. */
+func activateChoice(pass: Composition!, node: Entity): Bool {
+    if storageHas<Checkbox>(store<Checkbox>(pass), node) then return activateCheckbox(pass, node)
+    if storageHas<Radio>(store<Radio>(pass), node) then return activateRadio(pass, node)
+    if storageHas<Switch>(store<Switch>(pass), node) then return activateSwitch(pass, node)
+    return false
+}

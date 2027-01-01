@@ -49,6 +49,7 @@ import engine.ui.node
 import engine.ui.compose
 import engine.ui.systems
 import engine.ui.focus
+import engine.ui.choice
 import engine.ui.paint
 import engine.gpu.draw
 
@@ -344,12 +345,19 @@ react func runUiColored(
         }
         if ui.keyPressed(.Right) || ui.keyPressed(.Down) then moveFocus(pass, 1)
         if ui.keyPressed(.Left) || ui.keyPressed(.Up) then moveFocus(pass, -1)
-        if ui.keyPressed(.Enter) || ui.keyPressed(.Space) then ui.action = activateFocused(pass)
+        if ui.keyPressed(.Enter) || ui.keyPressed(.Space) {
+            ui.action = activateFocused(pass)
+            activateChoice(pass, focusedNode(pass))
+        }
         if controllerButtonPressed(0, .RightBumper) || controllerButtonPressed(0, .DpadRight) ||
             controllerButtonPressed(0, .DpadDown) then moveFocus(pass, 1)
         if controllerButtonPressed(0, .LeftBumper) || controllerButtonPressed(0, .DpadLeft) ||
             controllerButtonPressed(0, .DpadUp) then moveFocus(pass, -1)
-        if controllerButtonPressed(0, .South) then ui.action = activateFocused(pass)
+        if controllerButtonPressed(0, .South) {
+            ui.action = activateFocused(pass)
+            activateChoice(pass, focusedNode(pass))
+        }
+        if ui.app.mouseClicked(.Left) then activateChoice(pass, focusedNode(pass))
 
         // Scrolling is the engine's, and it runs *before* the description: a
         // scrollable is scrollable because it carries the component, so this
