@@ -44,6 +44,9 @@ import engine.ecs.presence
 import engine.ecs.relation
 import engine.ecs.storage
 
+/** The next world number on this thread. Each world claims one the first time it spawns. */
+threadlocal var nextWorldId: Int = 0
+
 /**
  * One resource a world owns.
  *
@@ -82,6 +85,8 @@ pack World {
     /** How many ids were ever given out; every id is below it. */
     var entityCount: Int = 0
     var aliveCount: Int = 0
+    /** Which world this is, so a handle from another world is refused. */
+    var worldId: Int = 0
     /** Who is alive and in the scene: what queries may answer. */
     var scene: Presence = .()
     /** Whose child each entity is. */
@@ -141,7 +146,17 @@ pack World {
 
 impl World {
     /** An entity with nothing yet. */
+    func !.claimWorld() {
+        if self.worldId == 0 {
+            nextWorldId++
+            self.worldId = nextWorldId
+        }
+    }
+
+    func &.handle(id: Int, generation: Int): Entity = .(id, generation, self.worldId)
+
     func !.spawn(): Entity {
+        self.claimWorld()
         self.aliveCount++
         self.revision++
         if self.freeIds.size > 0 {
@@ -151,7 +166,7 @@ impl World {
             self.generations[id]++
             self.alive[id] = true
             self.scene.add(id)
-            fin born: Entity = .(id, self.generations[id])
+            fin born: Entity = self.handle(id, self.generations[id])
             self.note(.Spawn, born, ::invalid, "")
             return born
         }
@@ -163,7 +178,7 @@ impl World {
         self.prefabs.add(false)
         self.resourceMarks.add(false)
         self.scene.add(id)
-        fin born: Entity = .(id, 0)
+        fin born: Entity = self.handle(id, 0)
         self.note(.Spawn, born, ::invalid, "")
         return born
     }
@@ -224,7 +239,7 @@ impl World {
         var id = leaving.next(0)
         while id >= 0 {
             if id < self.entityCount && self.alive[id] {
-                fin gone: Entity = .(id, self.generations[id])
+                fin gone: Entity = self.handle(id, self.generations[id])
                 self.bury(id)
                 self.note(.Despawn, gone, ::invalid, "")
             }
@@ -283,16 +298,17 @@ impl World {
 
     func &.isAlive(entity: Entity): Bool
     scope return entity.id >= 0 && entity.id < self.entityCount &&
-        self.alive[entity.id] && self.generations[entity.id] == entity.generation
+        self.alive[entity.id] && self.generations[entity.id] == entity.generation &&
+        (entity.world == 0 || entity.world == self.worldId)
 
     prop &.count: Int = self.aliveCount
 
     /** The entity that has [id], which some storage has a component of: it is there, so nothing asks. */
-    func &.holder(id: Int): Entity = .(id, self.generations[id])
+    func &.holder(id: Int): Entity = self.handle(id, self.generations[id])
 
     /** The entity that has [id] now, or had it last. */
     func &.entityAt(id: Int): Entity
-    scope return if id < 0 || id >= self.entityCount then ::invalid else .(id, self.generations[id])
+    scope return if id < 0 || id >= self.entityCount then ::invalid else self.handle(id, self.generations[id])
 
     func !.setName(entity: Entity, name: String)
     scope if self.isAlive(entity) then self.names[entity.id] = name
@@ -303,7 +319,7 @@ impl World {
     /** The first entity called [name], or none. */
     func &.lookup(name: String): Entity
     scope return for id: Int in 0..<self.entityCount {
-        if self.alive[id] && self.names[id] == name then break .(id, self.generations[id])
+        if self.alive[id] && self.names[id] == name then break self.handle(id, self.generations[id])
     } else ::invalid
 
     /**
@@ -656,4 +672,17 @@ test "a system sees what was written since it last started" {
     world.endSystem(inner)
     assert world.since == 0 panic "and the one it interrupted goes on as before"
     world.endSystem(outer)
+}
+
+test "a handle from another world is not alive here" {
+    var one: World = .()
+    var two: World = .()
+    fin a = one.spawn()
+    fin b = two.spawn()
+    assert a.id == b.id && a.generation == b.generation panic "the ids overlap"
+    assert one.isAlive(a) && two.isAlive(b) panic "each is alive in its own world"
+    assert !one.isAlive(b) && !two.isAlive(a) panic "and not in the other"
+    one.despawn(a)
+    fin again = one.spawn()
+    assert !one.isAlive(a) && one.isAlive(again) panic "a stale generation still names nothing"
 }

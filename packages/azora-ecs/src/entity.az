@@ -36,6 +36,8 @@ import std.traits::{Copy, Clone, Equal, Hash, Index}
 pack Entity derives (Copy, Clone, Equal, Hash) {
     var id: Int
     var generation: Int
+    /** The world that gave this handle out. 0 means the handle was built without one. */
+    var world: Int = 0
 }
 
 impl Entity {
@@ -56,6 +58,7 @@ impl Display for Entity {
 pack EntityRow {
     var id: Int
     var generation: Int
+    var world: Int = 0
 }
 
 /**
@@ -70,14 +73,14 @@ impl EntityList {
     /** The id of the entity at [index]. */
     func &.idAt(index: Int): Int = self.rows[index].id
 
-    func !.add(entity: Entity) scope self.rows.add(.(entity.id, entity.generation))
+    func !.add(entity: Entity) scope self.rows.add(.(entity.id, entity.generation, entity.world))
 
     /** Takes out the entity at [index]; those after it move down one place. */
     func !.remove(index: Int) scope self.rows.remove(index)
 
     /** Puts the entity at [from] at [to] too. */
     func !.copyRow(from: Int, to: Int)
-    scope self.rows[to] = .(self.rows[from].id, self.rows[from].generation)
+    scope self.rows[to] = .(self.rows[from].id, self.rows[from].generation, self.rows[from].world)
 
     func !.clear() scope self.rows.clear()
 
@@ -90,7 +93,7 @@ impl EntityList {
 }
 
 impl Index<Int, Entity> for EntityList {
-    oper[] &.(index: Int): Entity = .(self.rows[index].id, self.rows[index].generation)
+    oper[] &.(index: Int): Entity = .(self.rows[index].id, self.rows[index].generation, self.rows[index].world)
 }
 
 test "a list keeps entities in the order they came" {

@@ -143,3 +143,17 @@ test "what is asked of somebody who has gone is passed over" {
         storageOf<Smoke>(world).staged.size == 0 panic "and the value given went with them"
     assert storageOf<Smoke>(world).values[0].size == 5 panic "the next value is its own"
 }
+
+test "a command recorded against a foreign entity is passed over" {
+    var one: World = .()
+    var two: World = .()
+    fin foreign = two.spawn()
+    two.insert(foreign, Smoke(4))
+    fin local = one.spawn()
+    var commands = Commands::fromWorld(one)
+    commands.insert(foreign, Smoke(1))
+    commands.despawn(foreign)
+    one.commit()
+    assert one.isAlive(local) && two.isAlive(foreign) && two.get<Smoke>(foreign).size == 4 panic "the other world is unchanged"
+    assert !one.has<Smoke>(local) panic "the foreign insert did not land here"
+}
