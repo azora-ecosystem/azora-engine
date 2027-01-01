@@ -814,7 +814,16 @@ func looseHeights(length: Double, start: Double, end: Double, land: Array<Double
     var heights: Array<Double> = []
     var follows = (form == .Automatic || form == .OnGround) && land.size == count + beyondEnds * 2
     if follows then for height in land then if height == noLand then follows = false
-    fin even: Array<Double> = if follows then evened(evened(land)) else .[count + beyondEnds * 2]
+    var even: Array<Double> = if follows then land.clone() else .[count + beyondEnds * 2]
+    if follows {
+        fin step = length / ((count - 1) as Double)
+        var tight = false
+        for i in 1..<land.size - 1 {
+            fin bend = (land[i + 1] - land[i] * 2.0 + land[i - 1]) / step / step
+            if bend > 0.002 || bend < -0.002 then tight = true
+        }
+        if tight then even = evened(evened(land))
+    }
     fin first = start - even[beyondEnds]
     fin last = end - even[beyondEnds + count - 1]
     for i in 0..<count {
@@ -1059,7 +1068,7 @@ test "a road follows the land evenly, begins and ends where it should, and is a 
     }
     fin road = solveHeights(160.0, .(10.0), .(13.2), land, .OnGround)
     assert road.heights.size == 21 && road.heights[0] == 10.0 && road.heights[20] == 13.2 panic "from end to end"
-    assert absValue(road.heights[4] - 10.64) < 0.12 panic "bumps are evened out: ${road.heights[4]}"
+    assert absValue(road.heights[4] - land[8]) < 0.35 panic "small bumps stay: ${road.heights[4]}"
     fin over = solveHeights(160.0, .(10.0), .(13.2), land, .Bridge)
     assert absValue(over.heights[10] - 11.6) < 0.0001 && over.holds[10] == .Bridge panic "a bridge goes straight over"
     fin flat = solveHeights(160.0, .(10.0, level: 12.0), .(13.2), land, .Automatic)

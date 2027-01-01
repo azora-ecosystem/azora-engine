@@ -265,6 +265,8 @@ Host: Linux cursor 6.12.120+ x86_64. Compiler: Azora 0.1.0-dev.1 native Linux x6
 
 Locked heights held in the mountain-pass case printed by `tests/road-land`. No named check was skipped.
 
+Small undulations inside the crest and hollow limits now stay on the pavement. A wave that would break a crest is smoothed. See the profile test `a gently uneven road follows the waves, and a tight crest is smoothed`.
+
 ## Evidence
 
 All of 2026-12-30, on an Apple M1 Max, with the compiler of that morning.

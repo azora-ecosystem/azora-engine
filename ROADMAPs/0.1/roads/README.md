@@ -8,6 +8,8 @@
 
 **1 January 2027.** Stage 5, following the land, was run again on Linux with Azora 0.1.0-dev.1 (`4330b339e`). `tests/road-land`, `tests/road-shaping`, `tests/road-cells` and the `profile`, `levels` and `limits` unit tests passed. The record is in [the stage 5 plan](../../ROADS_STAGE_5_FOLLOWING_THE_LAND_2026_12_30.md).
 
+On ground whose waves already sit inside the slope, crest and hollow limits, the solved pavement follows those waves. A crest tighter than the type allows is still smoothed. A locked stretch still holds.
+
 **Original baseline.** `SplineRoad` and ordered `RoadPoint` children define the road. `RoadJunction` covers T, crossroads and roundabout presets. The engine already builds bridge geometry, grades heightfields, shares paved triangles with vehicle contact and buckets road spans. `groundCovered` tests lateral span distance and junction rings with a vertical tolerance. The next step is a connected, editable network with exact coverage and local rebuilds.
 
 **Related work** · [Non-Heightfield Terrain](../terrain/README.md) · [Vehicle System](../vehicles/README.md) · [Foliage and Vegetation Builder](../vegetation/README.md) · [Procedural Generation](../procedural-generation/README.md) · [World Partition](../world-partition/README.md)

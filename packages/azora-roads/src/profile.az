@@ -266,9 +266,22 @@ func wishedLine(ground: Array<Double>&, step: Double, limits: RoadLimits, spans:
         fin bare = spanned(ground, line, limits)
         if bare != ground then line = fitted(bare, limits.steepest * step)
     }
+    // Small waves that already sit inside the crest and hollow limits stay.
+    // Only a bend tighter than the type allows is smoothed.
+    if followsLimits(line, step, limits) then return line
     fin near = landSeconds * sqrt(seatPush / limits.hollow) * 0.5 / step
     fin reach = max(nearestWhole(near) as Int, 1)
     return smoothed(smoothed(line, reach), reach)
+}
+
+/** Whether every bend of [line] is inside the crest and hollow limits. */
+func followsLimits(line: Array<Double>&, step: Double, limits: RoadLimits): Bool {
+    if line.size < 3 || step <= 0.0 then return true
+    for i in 1..<line.size - 1 {
+        fin bend = (line[i + 1] - line[i] * 2.0 + line[i - 1]) / step / step
+        if bend > limits.hollow || bend < -limits.crest then return false
+    }
+    return true
 }
 
 /** Each of [values] as the mean of those within [reach] places of it, and at the ends of as many as there are. */
@@ -1139,4 +1152,39 @@ test "any land, any ends and any pins: within the limits, or a height is held th
         assert road.heights.heights == solveProfile(ask).heights.heights panic "asked again it is another"
     }
     assert kept > 120 panic "only ${kept} of 150 are within the limits"
+}
+
+test "a gently uneven road follows the waves, and a tight crest is smoothed" {
+    var gentle = testAsk(240.0, [0.0, 0.0])
+    for i in 0..<gentle.land.size {
+        fin along = gentle.length / ((heightPlaces(gentle.length) - 1) as Double) * ((i - beyondEnds) as Double)
+        gentle.land[i] = 0.08 * sin(along * 0.08)
+    }
+    gentle.start.height = gentle.land[beyondEnds]
+    gentle.end.height = gentle.land[gentle.land.size - 1 - beyondEnds]
+    fin followed = solveProfile(gentle).heights
+    var off: Double = 0.0
+    for i in 0..<followed.heights.size {
+        off = max(off, absValue(followed.heights[i] - gentle.land[beyondEnds + i]))
+    }
+    assert off < 0.06 panic "a gentle wave was flattened by ${off} m"
+    assert beyondLimits(followed, gentle) == "" panic beyondLimits(followed, gentle)
+
+    var sharp = testAsk(240.0, [0.0, 0.0])
+    for i in 0..<sharp.land.size {
+        fin along = sharp.length / ((heightPlaces(sharp.length) - 1) as Double) * ((i - beyondEnds) as Double)
+        sharp.land[i] = 1.2 * sin(along * 0.7)
+    }
+    sharp.start.height = 0.0
+    sharp.end.height = 0.0
+    fin smoothedRoad = solveProfile(sharp).heights
+    assert beyondLimits(smoothedRoad, sharp) == "" panic beyondLimits(smoothedRoad, sharp)
+    var peak: Double = 0.0
+    for height in smoothedRoad.heights then peak = max(peak, absValue(height))
+    assert peak < 1.0 panic "a tight crest stayed at ${peak} m"
+
+    var locked = testAsk(240.0, [0.0, 0.0])
+    locked.locks.add(.(80.0, 140.0, [2.0, 2.0, 2.0, 2.0]))
+    fin held = solveProfile(locked).heights.heightAt(110.0)
+    assert absValue(held - 2.0) < 0.05 panic "a locked stretch moved to ${held}"
 }
