@@ -1,0 +1,102 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/** Sliders: one value, or a low and a high with a least gap. */
+module engine.ui.slider
+
+import engine.core
+import engine.ecs
+import engine.ui.node
+import engine.ui.compose
+
+func sliderEnabled(pass: Composition!, node: Entity): Bool {
+    if !storageHas<Clickable>(store<Clickable>(pass), node) then return true
+    return storageGetOrDefault<Clickable>(store<Clickable>(pass), node, .()).enabled
+}
+
+func clampValue(value: Double, min: Double, max: Double): Double {
+    var next = value
+    if next < min then next = min
+    if next > max then next = max
+    return next
+}
+
+func snapValue(value: Double, min: Double, step: Double): Double {
+    if step <= 0.0 then return value
+    fin steps = ((value - min) / step) + 0.5
+    return min + ((steps as Int) as Double) * step
+}
+
+func labelOf(value: Double): String {
+    fin whole = value as Int
+    if (whole as Double) == value then return "${whole}"
+    return "${value}"
+}
+
+/** Writes [value], clamped and stepped. Answers the value that was stored. */
+func setSlider(pass: Composition!, node: Entity, value: Double): Double {
+    if !sliderEnabled(pass, node) || !storageHas<Slider>(store<Slider>(pass), node) {
+        return storageGetOrDefault<Slider>(store<Slider>(pass), node, .()).value
+    }
+    var slider = storageGet<Slider>(store<Slider>(pass), node).clone()
+    slider.value = clampValue(snapValue(value, slider.min, slider.step), slider.min, slider.max)
+    slider.label = labelOf(slider.value)
+    fin stored = slider.value
+    storageInsert<Slider>(store<Slider>(pass), node, take slider)
+    return stored
+}
+
+/** Moves the slider by [steps] keyboard increments. A continuous slider moves by 1% of its span. */
+func nudgeSlider(pass: Composition!, node: Entity, steps: Int): Double {
+    fin slider = storageGetOrDefault<Slider>(store<Slider>(pass), node, .())
+    fin delta = if slider.step > 0.0 then slider.step else (slider.max - slider.min) / 100.0
+    return setSlider(pass, node, slider.value + delta * (steps as Double))
+}
+
+/** Sets the slider from a pointer x inside its rectangle. */
+func slideTo(pass: Composition!, node: Entity, pointerX: Double): Double {
+    fin rect = storageGetOrDefault<Rect>(store<Rect>(pass), node, .())
+    fin slider = storageGetOrDefault<Slider>(store<Slider>(pass), node, .())
+    if rect.width <= 0.0 then return slider.value
+    var t = (pointerX - rect.x) / rect.width
+    if t < 0.0 then t = 0.0
+    if t > 1.0 then t = 1.0
+    return setSlider(pass, node, slider.min + (slider.max - slider.min) * t)
+}
+
+func setRange(pass: Composition!, node: Entity, low: Double, high: Double) {
+    if !sliderEnabled(pass, node) || !storageHas<RangeSlider>(store<RangeSlider>(pass), node) then return
+    var range = storageGet<RangeSlider>(store<RangeSlider>(pass), node).clone()
+    var nextLow = clampValue(snapValue(low, range.min, range.step), range.min, range.max)
+    var nextHigh = clampValue(snapValue(high, range.min, range.step), range.min, range.max)
+    if nextHigh - nextLow < range.gap {
+        if low != range.low then nextLow = nextHigh - range.gap
+        else nextHigh = nextLow + range.gap
+    }
+    if nextLow < range.min then nextLow = range.min
+    if nextHigh > range.max then nextHigh = range.max
+    if nextHigh - nextLow < range.gap then nextHigh = nextLow + range.gap
+    range.low = nextLow
+    range.high = nextHigh
+    storageInsert<RangeSlider>(store<RangeSlider>(pass), node, take range)
+}
+
+func nudgeRange(pass: Composition!, node: Entity, thumb: Int, steps: Int) {
+    fin range = storageGetOrDefault<RangeSlider>(store<RangeSlider>(pass), node, .())
+    fin delta = if range.step > 0.0 then range.step else (range.max - range.min) / 100.0
+    if thumb == 0 then setRange(pass, node, range.low + delta * (steps as Double), range.high)
+    else setRange(pass, node, range.low, range.high + delta * (steps as Double))
+}

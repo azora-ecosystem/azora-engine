@@ -1,0 +1,34 @@
+import std.io
+import engine.core
+import engine.ecs
+import engine.ui.node
+import engine.ui.compose
+import engine.ui.slider
+
+func main() {
+    var world: World = .()
+    var pass = Composition::of(world, "slider")
+    pass.begin()
+    fin root = pass.claim(::invalid, "root")
+    fin slide = pass.claim(root, "slide")
+    storageInsert<Clickable>(store<Clickable>(pass), slide, .(true))
+    storageInsert<Slider>(store<Slider>(pass), slide, .(0.0, 0.0, 10.0, 2.0, ""))
+    storageInsert<Rect>(store<Rect>(pass), slide, .(0.0, 0.0, 100.0, 10.0))
+    fin locked = pass.claim(root, "locked")
+    storageInsert<Clickable>(store<Clickable>(pass), locked, .(false))
+    storageInsert<Slider>(store<Slider>(pass), locked, .(4.0, 0.0, 10.0, 1.0, "4"))
+    fin range = pass.claim(root, "range")
+    storageInsert<Clickable>(store<Clickable>(pass), range, .(true))
+    storageInsert<RangeSlider>(store<RangeSlider>(pass), range, .(2.0, 8.0, 0.0, 10.0, 1.0, 2.0))
+    pass.commit()
+
+    println("clamp ${setSlider(pass, slide, 40.0)}")
+    println("step ${setSlider(pass, slide, 5.1)}")
+    println("label ${storageGet<Slider>(store<Slider>(pass), slide).label}")
+    println("key ${nudgeSlider(pass, slide, 1)}")
+    println("jump ${slideTo(pass, slide, 0.0)}")
+    println("disabled ${setSlider(pass, locked, 9.0)}")
+    setRange(pass, range, 7.0, 8.0)
+    fin kept = storageGet<RangeSlider>(store<RangeSlider>(pass), range)
+    println("gap ${kept.low} ${kept.high}")
+}
