@@ -1,0 +1,88 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * Tram, bus and trolleybus.
+ *
+ * Dimensions, mass, power and doors come from the setup, not from a city.
+ * A tram stays on rails. A trolleybus stays under its wires unless the setup
+ * allows it to leave. A bus is a long wheeled vehicle with a configurable axle
+ * count. Steps use [transitStep]. The drawn pose is interpolated between steps.
+ */
+module engine.vehicles.transit
+
+import std.math
+import std.core
+import engine.vehicles.bicycle::{parseNumber}
+
+inline fin transitStep: Double = 0.016666666666666666
+
+pack TransitSetup derives Clone {
+    var kind: String = "bus"
+    var length: Double = 12.0
+    var mass: Double = 12000.0
+    var power: Double = 180000.0
+    var doors: Int = 2
+    var axles: Int = 2
+    var mayLeaveWires: Bool = false
+}
+
+pack TransitState derives Clone {
+    var along: Double = 0.0
+    var speed: Double = 0.0
+    var drawn: Double = 0.0
+    var onRails: Bool = true
+    var onWires: Bool = true
+}
+
+func spawnTransit(setup: TransitSetup&): TransitState {
+    var state: TransitState = .()
+    state.onRails = setup.kind == "tram"
+    state.onWires = setup.kind == "trolleybus"
+    return state
+}
+
+func stepTransit(setup: TransitSetup!, state: TransitState!, throttle: Double, brake: Double, leave: Bool) {
+    if setup.kind == "tram" then state.onRails = true
+    if setup.kind == "trolleybus" {
+        if leave && setup.mayLeaveWires then state.onWires = false
+        else state.onWires = true
+    }
+    fin drive = throttle * setup.power / max(state.speed, 1.0)
+    fin stop = brake * setup.mass * 2.5
+    state.speed += (drive - stop) / setup.mass * transitStep
+    if state.speed < 0.0 then state.speed = 0.0
+    fin previous = state.along
+    state.along += state.speed * transitStep
+    state.drawn = (previous + state.along) * 0.5
+}
+
+func writeTransit(setup: TransitSetup&): String =
+    "${setup.kind} ${setup.length} ${setup.mass} ${setup.power} ${setup.doors} ${setup.axles} ${setup.mayLeaveWires}"
+
+func readTransit(text: String): TransitSetup {
+    fin parts = split(text, " ")
+    var setup: TransitSetup = .()
+    if parts.size < 7 then return setup
+    setup.kind = parts[0]
+    setup.length = parseNumber(parts[1])
+    setup.mass = parseNumber(parts[2])
+    setup.power = parseNumber(parts[3])
+    setup.doors = parseNumber(parts[4]) as Int
+    setup.axles = parseNumber(parts[5]) as Int
+    setup.mayLeaveWires = parts[6] == "true"
+    return setup
+}

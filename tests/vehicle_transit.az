@@ -1,0 +1,24 @@
+import std.io
+import engine.vehicles.transit
+
+func run(kind: String) {
+    var setup: TransitSetup = .(kind, 12.0, 12000.0, 180000.0, 3, 3, false)
+    var state = spawnTransit(setup)
+    println("${kind} spawn ${setup.axles} ${setup.doors} rails ${state.onRails} wires ${state.onWires}")
+    for step in 0..<40 then stepTransit(setup, state, 1.0, 0.0, false)
+    println("${kind} run ${state.along > 1.0} drawn ${state.drawn > 0.0}")
+    for step in 0..<400 then stepTransit(setup, state, 0.0, 1.0, false)
+    println("${kind} stop ${state.speed < 0.2}")
+    fin loaded = readTransit(writeTransit(setup))
+    println("${kind} saved ${loaded.kind} ${loaded.axles} ${loaded.mass}")
+}
+
+func main() {
+    run("tram")
+    run("bus")
+    run("trolleybus")
+    var loose: TransitSetup = .("trolleybus", 12.0, 12000.0, 180000.0, 2, 2, true)
+    var state = spawnTransit(loose)
+    stepTransit(loose, state, 0.0, 0.0, true)
+    println("leave ${!state.onWires}")
+}
