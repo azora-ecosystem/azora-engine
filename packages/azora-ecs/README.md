@@ -48,6 +48,8 @@ func drive(cars: @query [Position!, Speed&] without Stopped, world: World!) {
 | Parameter | What the system gets |
 | --- | --- |
 | `@query [Position!, Speed&]` | Every entity that has both; `!` to write, `&` to read |
+| `QueryOf<Position!, Maybe<Speed>>` | Every entity that has `Position`; `Speed` is read where it is present |
+| `QueryOf<Position!, MaybeMut<Speed>>` | The same, and `Speed` may be written where it is present |
 | `… with T` · `… without T` · `… with [Prey, Changed<Fear>]` | The same, narrowed |
 | `QueryWhere<Related<Chases>, Position&>` | Any filter: `With`, `Without`, `AnyOf`, `Added`, `Changed`, `Related` |
 | `Single<Player&, Transform!>` | The one entity that has them |

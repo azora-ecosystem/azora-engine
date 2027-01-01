@@ -26,8 +26,9 @@
  *
  * What a query reads and what it may write is its type. `Velocity&` is read;
  * `Position!` is written, and everybody the query walks over counts as written:
- * `Changed<Position>` finds them. Who is let through is its type too, see
- * `engine.ecs.filter`.
+ * `Changed<Position>` finds them. `Maybe<Velocity>` keeps entities that lack
+ * `Velocity`; `MaybeMut<Velocity>` does the same and may write it where it is
+ * present. Who is let through is its type too, see `engine.ecs.filter`.
  *
  * ## Who is found
  *
@@ -42,6 +43,7 @@
 module engine.ecs.query
 
 import std.container.array
+import std.traits::Copy
 import std.traits.core::Iterator
 import std.math::trailingZeros
 import std.reflection
@@ -92,12 +94,110 @@ pack QueryWhere<F, ...T> {
 typealias QueryOf<...T> = QueryWhere<Everyone, ...T>
 
 /**
+ * An optional query term. The entity is kept whether or not it has `C`.
+ *
+ * ```azora
+ * QueryOf<Position!, Maybe<Velocity>>
+ * QueryOf<Position!, MaybeMut<Velocity>>
+ * ```
+ *
+ * [value] is null where the entity does not have `C`. `Maybe` reads; `MaybeMut` writes.
+ */
+@Experimental(since: "0.1")
+pack Maybe<C> derives Copy {
+    var value: C&? = null
+}
+
+/** An optional query term that writes `C` where the entity has one. */
+@Experimental(since: "0.1")
+pack MaybeMut<C> derives Copy {
+    var value: C!? = null
+}
+
+/**
+ * A query term that does not decide who is found.
+ *
+ * [Maybe] is one. A required component is not.
+ */
+@Experimental(since: "0.1")
+spec OptionalTerm {
+    /** Marks the term as optional. */
+    func optionalTerm(): Bool
+
+    func termPlace(world: World!): Int
+    func termRead(world: World!, place: Int, id: Int): Self
+    func termStamp(world: World!, place: Int, id: Int, now: Long)
+    func termDeclare(term: AccessTerm!)
+    func termRevision(world: World&): Int
+}
+
+impl OptionalTerm for Maybe<C> {
+    func optionalTerm(): Bool = true
+}
+
+impl OptionalTerm for MaybeMut<C> {
+    func optionalTerm(): Bool = true
+}
+
+impl Maybe<C> {
+    /** Whether the entity has the optional component. */
+    prop &.present: Bool = self.value != null
+
+    inline func termPlace(world: World!): Int = storagePlace<C>(world)
+
+    inline func termRead(world: World&, place: Int, id: Int): Self {
+        let store: Storage<C>& = storageOf<C>(world)
+        if !store.present.has(id) then return .()
+        fin cell = storageCellOf<C>(store, world.holder(id))
+        if cell < 0 then return .()
+        return .(store.values.at(cell))
+    }
+
+    inline func termStamp(world: World!, place: Int, id: Int, now: Long) {}
+
+    inline func termDeclare(term: AccessTerm!) {
+        term.read(accessName<C>())
+    }
+
+    inline func termRevision(world: World&): Int = storageOf<C>(world).revision as Int
+}
+
+impl MaybeMut<C> {
+    /** Whether the entity has the optional component. */
+    prop &.present: Bool = self.value != null
+
+    inline func termPlace(world: World!): Int = storagePlace<C>(world)
+
+    inline func termRead(world: World!, place: Int, id: Int): Self {
+        let store: Storage<C>! = storageIn<C>(world, place)
+        if !store.present.has(id) then return .()
+        fin cell = store.cellOf(id)
+        if cell < 0 || cell >= store.holders.size || store.holders[cell] < 0 then return .()
+        return .(store.values.at(cell))
+    }
+
+    inline func termStamp(world: World!, place: Int, id: Int, now: Long) {
+        let store: Storage<C>! = storageIn<C>(world, place)
+        if !store.present.has(id) then return
+        fin cell = store.cellOf(id)
+        if cell >= 0 && cell < store.changedAt.size then store.changedAt[cell] = now
+    }
+
+    inline func termDeclare(term: AccessTerm!) {
+        term.write(accessName<C>())
+    }
+
+    inline func termRevision(world: World&): Int = storageOf<C>(world).revision as Int
+}
+
+/**
  * How a system asks for the entities it wants.
  *
  * ```azora
  * func recolour(shapes: @query [Paint!])
  * func moving(bodies: @query [Position!, Velocity&] without Frozen)
  * func fleeing(prey: @query [Position&, Fear&] with [Prey, Changed<Fear>] without [Asleep, Caught])
+ * func drifting(bodies: QueryOf<Position!, Maybe<Velocity&>>)
  * ```
  */
 @Experimental(since: "0.1")
@@ -129,20 +229,29 @@ impl QueryWhere<F, ...T> {
         var fewest = -1
         var least = world.scene.count
         inline for Ty in ...T with index {
-            fin place$index = storagePlace<Ty>(world)
-            fin size$index = world.storages[place$index].size
-            if size$index < least {
-                fewest = place$index
-                least = size$index
+            var place$index = -1
+            inline if Ty.typeName == "Maybe" || Ty.typeName == "MaybeMut" {
+                place$index = Ty::termPlace(world)
+            } else {
+                place$index = storagePlace<Ty>(world)
+                fin size$index = world.storages[place$index].size
+                if size$index < least {
+                    fewest = place$index
+                    least = size$index
+                }
             }
         }
         var rows = Rows::common(world.scene, if fewest < 0 then world.scene else world.storages[fewest].present)
         inline for Ty in ...T with index {
-            if place$index != fewest then rows.keep(world.storages[place$index].present)
+            inline if (Ty.typeName != "Maybe" && Ty.typeName != "MaybeMut") {
+                if place$index != fewest then rows.keep(world.storages[place$index].present)
+            }
         }
         F::narrow(world, rows)
         var gone = 0
-        inline for Ty in ...T with index then gone += world.storages[place$index].present.departures
+        inline for Ty in ...T with index {
+            inline if (Ty.typeName != "Maybe" && Ty.typeName != "MaybeMut") then gone += world.storages[place$index].present.departures
+        }
         return QueryWhere(
             world
             take rows
@@ -168,7 +277,13 @@ impl QueryWhere<F, ...T> {
     @ProvidesAccess
     func stamp(world: World&): Int {
         var total = 0
-        inline for Ty in ...T then total += storageOf<Ty>(world).revision as Int
+        inline for Ty in ...T {
+            inline if Ty.typeName == "Maybe" || Ty.typeName == "MaybeMut" {
+                total += Ty::termRevision(world)
+            } else {
+                total += storageOf<Ty>(world).revision as Int
+            }
+        }
         return total
     }
 
@@ -186,7 +301,11 @@ impl QueryWhere<F, ...T> {
             self.eight = (self.left >> shift) & 255
             self.left ^= self.eight << shift
             self.lookAgain()
-            inline for Ty in ...T with index then self.cell$index = self.world.storages[self.place$index].cellOf(self.first)
+            inline for Ty in ...T with index {
+                inline if (Ty.typeName != "Maybe" && Ty.typeName != "MaybeMut") {
+                    self.cell$index = self.world.storages[self.place$index].cellOf(self.first)
+                }
+            }
         }
         return true
     }
@@ -194,19 +313,36 @@ impl QueryWhere<F, ...T> {
     /** Leaves out of the eight who has left since the query was made, or lost a part. */
     func !.lookAgain() {
         self.departures = self.departed()
-        inline for Ty in ...T with index
-        then self.eight &= self.world.storages[self.place$index].present.words[self.first >> 6] >> (self.first & 63)
+        inline for Ty in ...T with index {
+            inline if (Ty.typeName != "Maybe" && Ty.typeName != "MaybeMut") {
+                self.eight &= self.world.storages[self.place$index].present.words[self.first >> 6] >> (self.first & 63)
+            }
+        }
     }
 
     /** How many ever left the storages. */
     inline func &.departed(): Int {
         var total = 0
-        inline for Ty in ...T with index then total += self.world.storages[self.place$index].present.departures
+        inline for Ty in ...T with index {
+            inline if (Ty.typeName != "Maybe" && Ty.typeName != "MaybeMut") then total += self.world.storages[self.place$index].present.departures
+        }
         return total
     }
 
     /** Runs [body] for each entity, with what it has of each of `T`, in their order. */
     func !.unpack(body: inline (Entity, ...T) -> Unit) {
+        var optional = false
+        inline for Ty in ...T {
+            inline if Ty.typeName == "Maybe" || Ty.typeName == "MaybeMut" then optional = true
+        }
+        if optional {
+            self.unpackOptional(body)
+            return
+        }
+        self.unpackRequired(body)
+    }
+
+    func !.unpackRequired(body: inline (Entity, ...T) -> Unit) {
         inline for Ty in ...T with index then let store$index: Storage<Ty>! = storageIn<Ty>(self.world, self.place$index)
         for i in 0..<self.rows.words.size {
             fin word = self.rows.words[i]
@@ -252,6 +388,43 @@ impl QueryWhere<F, ...T> {
         }
     }
 
+    func !.unpackOptional(body: inline (Entity, ...T) -> Unit) {
+        for i in 0..<self.rows.words.size {
+            var bits = self.rows.bits[i]
+            while bits != 0 {
+                fin id = (self.rows.words[i] << 6) + trailingZeros(bits)
+                bits &= bits - 1
+                var present = true
+                inline for Ty in ...T with index {
+                    inline if (Ty.typeName != "Maybe" && Ty.typeName != "MaybeMut") {
+                        if !self.world.storages[self.place$index].present.has(id) then present = false
+                    }
+                }
+                if present {
+                    inline for Ty in ...T with index {
+                        inline if Ty.typeName == "Maybe" || Ty.typeName == "MaybeMut" {
+                            Ty::termStamp(self.world, self.place$index, id, self.now)
+                        } else inline if reflect<Ty>.mutability == ParamMutability.Exclusive {
+                            fin cell = self.world.storages[self.place$index].cellOf(id)
+                            self.world.storages[self.place$index].changedAt[cell] = self.now
+                        }
+                    }
+                    inline for Ty in ...T with index {
+                        inline if Ty.typeName == "Maybe" || Ty.typeName == "MaybeMut" {
+                            let value$index: Ty = Ty::termRead(self.world, self.place$index, id)
+                        } else {
+                            let value$index: Ty = valueIn<Ty>(self.world, self.place$index, self.world.storages[self.place$index].cellOf(id))
+                        }
+                    }
+                    body(
+                        self.world.holder(id)
+                        inline for Ty in ...T with index then value$index
+                    )
+                }
+            }
+        }
+    }
+
     /** Everyone found, in order, whatever became of them since. */
     func &.entities(): Array<Entity> {
         var found: Array<Entity> = []
@@ -279,7 +452,9 @@ impl QueryWhere<F, ...T> {
         fin place = trailingZeros(self.eight)
         self.eight &= self.eight - 1
         inline for Ty in ...T with index {
-            inline if reflect<Ty>.mutability == ParamMutability.Exclusive {
+            inline if Ty.typeName == "Maybe" || Ty.typeName == "MaybeMut" {
+                Ty::termStamp(self.world, self.place$index, self.first + place, self.now)
+            } else inline if reflect<Ty>.mutability == ParamMutability.Exclusive {
                 self.world.storages[self.place$index].changedAt[self.cell$index + place] = self.now
             }
         }
@@ -292,12 +467,16 @@ impl SystemParam for QueryWhere<F, ...T> {
     func declareAccess(access: SystemAccess!) {
         let term: AccessTerm! = access.term()
         inline for Ty in ...T {
-            // Who has none of it is not met.
-            term.having.add(accessName<Ty>())
-            inline if reflect<Ty>.mutability == ParamMutability.Exclusive {
-                term.write(accessName<Ty>())
+            inline if Ty.typeName == "Maybe" || Ty.typeName == "MaybeMut" {
+                Ty::termDeclare(term)
             } else {
-                term.read(accessName<Ty>())
+                // Who has none of it is not met.
+                term.having.add(accessName<Ty>())
+                inline if reflect<Ty>.mutability == ParamMutability.Exclusive {
+                    term.write(accessName<Ty>())
+                } else {
+                    term.read(accessName<Ty>())
+                }
             }
         }
         F::declare(term)
@@ -321,7 +500,7 @@ impl Iterator for QueryWhere<F, ...T> assoc Item = Tuple<Entity, ...T> {
         fin place = self.nextPlace()
         return Tuple(
             self.world.holder(self.first + place)
-            inline for Ty in ...T with index then valueIn<Ty>(self.world, self.place$index, self.cell$index + place)
+            inline for Ty in ...T with index then if Ty.typeName == "Maybe" || Ty.typeName == "MaybeMut" then Ty::termRead(self.world, self.place$index, self.first + place) else valueIn<Ty>(self.world, self.place$index, self.cell$index + place)
         )
     }
 
@@ -413,6 +592,30 @@ test scope {
     }
 
     pack TestStill
+
+    pack Hold<...T>
+    impl Hold<...T> {
+        func &.countOptional(): Int {
+            var n = 0
+            inline for Ty in ...T {
+                inline if Ty.typeName == "Maybe" || Ty.typeName == "MaybeMut" then n++
+            }
+            return n
+        }
+    }
+
+    func speedOf(speed: TestSpeed&?): Double = if speed == null then 0.0 else speed.!.x
+
+    func setSpeed(speed: TestSpeed!?, x: Double) {
+        if speed == null then return
+        let moving: TestSpeed! = speed.!
+        moving.x = x
+    }
+}
+
+test "optional terms are told from required ones" {
+    var a: Hold<TestAt&, Maybe<TestSpeed>> = .()
+    assert a.countOptional() == 1 panic "one optional term"
 }
 
 test "a query walks those who have what it reads" {
@@ -534,6 +737,55 @@ test "a single is the only one" {
     var single = Single<TestAt!, TestSpeed&>::provide(world)
     single.unpack { _, at, speed -> at.x += speed.x }
     assert single.entity == player && world.get<TestAt>(player).x == 7 panic "found and written"
+}
+
+test "an optional term keeps those who lack it" {
+    var world: World = .()
+    fin a = world.spawnNamed("a")
+    fin b = world.spawnNamed("b")
+    fin c = world.spawnNamed("c")
+    world.insert(a, TestAt(1))
+    world.insert(b, TestAt(2))
+    world.insert(b, TestSpeed(5))
+    world.insert(c, TestSpeed(9))
+    var query = QueryOf<TestAt!, Maybe<TestSpeed>>::provide(world)
+    assert query.count == 2 panic "those with the required component: ${query.count}"
+    var seen = ""
+    var withSpeed = 0
+    var missing = 0
+    query.unpack { entity, at, speed ->
+        seen += world.names[entity.id]
+        if speed.present {
+            withSpeed++
+            at.x += speedOf(speed.value)
+        } else {
+            missing++
+        }
+    }
+    assert seen == "ab" panic "in id order, without the one that has only speed: ${seen}"
+    assert withSpeed == 1 && missing == 1 panic "one with speed, one without"
+    assert world.get<TestAt>(a).x == 1 && world.get<TestAt>(b).x == 7 panic "only the one with speed moved"
+}
+
+test "writing an optional term stamps only who has it" {
+    var world: World = .()
+    fin a = world.spawn()
+    fin b = world.spawn()
+    world.insert(a, TestAt(1))
+    world.insert(b, TestAt(2))
+    world.insert(b, TestSpeed(3))
+    var outer = world.beginSystem(0)
+    world.endSystem(outer)
+    outer = world.beginSystem(0)
+    var query = QueryOf<TestAt&, MaybeMut<TestSpeed>>::provide(world)
+    query.unpack { _, _, speed ->
+        if speed.present then setSpeed(speed.value, 8)
+    }
+    world.endSystem(outer)
+    outer = world.beginSystem(1)
+    assert QueryWhere<Changed<TestSpeed>, TestSpeed&>::provide(world).count == 1 panic "only the present speed is written"
+    assert world.get<TestSpeed>(b).x == 8 panic "the write landed"
+    world.endSystem(outer)
 }
 
 test "a query says what it uses, and of whom" {
