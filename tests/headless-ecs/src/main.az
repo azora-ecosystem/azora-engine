@@ -76,5 +76,28 @@ func main() {
     runSystems(plan, world)
     assert resource<Tally>(world).healed == 40 panic "an event must reach a system once"
 
+    var warm: World = .()
+    for i in 0..<64 {
+        fin entity = warm.spawn()
+        warm.insert(entity, Health(i))
+    }
+    for turn in 0..<4 {
+        var query = QueryOf<Health&>::provide(warm)
+        var seen = 0
+        query.unpack { _, health -> seen += health.points }
+        assert seen > 0 panic "the warm walk sees the components"
+    }
+    fin plans = warm.queries.size
+    fin hits = warm.queryHits
+    for turn in 0..<8 {
+        var query = QueryOf<Health&>::provide(warm)
+        query.unpack { _, health -> assert health.points >= 0 panic "steady" }
+    }
+    assert warm.queries.size == plans && warm.queryHits == hits + 8 panic "a steady walk reused the cached plan"
+    fin kept = warm.queryHits
+    warm.insert(warm.entityAt(0), Label("moved"))
+    var again = QueryOf<Health&>::provide(warm)
+    assert again.count == 64 && warm.queryHits == kept panic "adding another component rebuilds the health query"
+
     println("headless ecs passed")
 }

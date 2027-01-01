@@ -41,6 +41,8 @@ import engine.ecs.key
 import engine.ecs.log
 import engine.ecs.observestate
 import engine.ecs.presence
+import engine.ecs.querycache
+import engine.ecs.rows
 import engine.ecs.relation
 import engine.ecs.storage
 
@@ -121,6 +123,10 @@ pack World {
     var sweep: Presence = .()
     /** Lifecycle observers and the writes waiting to be told. */
     var observers: ObserverState = .()
+    /** Candidate sets of queries whose membership has not changed. */
+    var queries: Array<QueryPlan> = []
+    var queryHits: Int = 0
+    var queryMisses: Int = 0
 
     // Time.
     var tick: Int = 0

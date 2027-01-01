@@ -53,6 +53,7 @@ import engine.ecs.entity
 import engine.ecs.filter
 import engine.ecs.key
 import engine.ecs.pages
+import engine.ecs.querycache
 import engine.ecs.rows
 import engine.ecs.storage
 import engine.ecs.world
@@ -79,6 +80,8 @@ pack QueryWhere<F, ...T> {
     var first: Int
     /** How many had left the storages when that eight was looked at. */
     var departures: Int
+    /** Where the candidate set is kept on the world, or -1. */
+    var slot: Int = -1
     /** Where each component's storage is among the world's. */
     inline for Ty in ...T with index {
         inline "place$index: Int"
@@ -225,7 +228,66 @@ macro @query {
 impl QueryWhere<F, ...T> {
     /** Finds the entities. Which are looked for is in the type; only the world is given. */
     @ProvidesAccess
-    func provide(world: World!): QueryWhere<F, ...T> {
+    inline func provide(world: World!): QueryWhere<F, ...T> {
+        var key = F.typeName
+        inline for Ty in ...T then key = "${key}|${Ty.typeName}"
+        fin stamp = membershipStamp<F, ...T>(world)
+        for i in 0..<world.queries.size {
+            if world.queries[i].key == key && world.queries[i].stamp == stamp {
+                world.queryHits++
+                var kept: QueryWhere<F, ...T> = ::providePlaces(world)
+                kept.slot = i
+                kept.gone = world.queries[i].gone
+                return take kept
+            }
+        }
+        world.queryMisses++
+        var made: QueryWhere<F, ...T> = ::provideFresh(world)
+        var plan: QueryPlan = .()
+        plan.key = key
+        plan.stamp = stamp
+        plan.rows = made.rows.copied()
+        plan.gone = made.gone
+        var slot = -1
+        for i in 0..<world.queries.size then if world.queries[i].key == key then slot = i
+        if slot < 0 {
+            slot = world.queries.size
+            world.queries.add(take plan)
+        } else {
+            world.queries[slot] = take plan
+        }
+        made.slot = slot
+        return take made
+    }
+
+    /** A query with its storages found and nobody in it yet. */
+    inline func providePlaces(world: World!): QueryWhere<F, ...T> {
+        inline for Ty in ...T with index {
+            var place$index = -1
+            inline if Ty.typeName == "Maybe" || Ty.typeName == "MaybeMut" {
+                place$index = Ty::termPlace(world)
+            } else {
+                place$index = storagePlace<Ty>(world)
+            }
+        }
+        var rows: Rows = .()
+        return QueryWhere(
+            world
+            take rows
+            world.clock
+            0
+            0
+            0
+            0
+            0
+            0
+            -1
+            inline for Ty in ...T with index then place$index
+            inline for Ty in ...T then -1
+        )
+    }
+
+    inline func provideFresh(world: World!): QueryWhere<F, ...T> {
         var fewest = -1
         var least = world.scene.count
         inline for Ty in ...T with index {
@@ -262,6 +324,7 @@ impl QueryWhere<F, ...T> {
             0
             0
             0
+            -1
             inline for Ty in ...T with index then place$index
             inline for Ty in ...T then -1
         )
@@ -287,17 +350,23 @@ impl QueryWhere<F, ...T> {
         return total
     }
 
+    /** The candidate set: the one kept on the world when this query reused it. */
+    func &.foundRows(): Rows& {
+        if self.slot >= 0 && self.slot < self.world.queries.size then return self.world.queries[self.slot].rows
+        return self.rows
+    }
+
     /** Goes on to the next eight with anybody found in it, answering false where there is none. */
     func !.nextEight(): Bool {
         if self.eight != 0 then self.lookAgain()
         while self.eight == 0 {
             while self.left == 0 {
-                if self.at >= self.rows.words.size then return false
-                self.left = self.rows.bits[self.at]
+                if self.at >= self.foundRows().words.size then return false
+                self.left = self.foundRows().bits[self.at]
                 self.at++
             }
             fin shift = trailingZeros(self.left) & 56
-            self.first = (self.rows.words[self.at - 1] << 6) + shift
+            self.first = (self.foundRows().words[self.at - 1] << 6) + shift
             self.eight = (self.left >> shift) & 255
             self.left ^= self.eight << shift
             self.lookAgain()
@@ -344,9 +413,9 @@ impl QueryWhere<F, ...T> {
 
     func !.unpackRequired(body: inline (Entity, ...T) -> Unit) {
         inline for Ty in ...T with index then let store$index: Storage<Ty>! = storageIn<Ty>(self.world, self.place$index)
-        for i in 0..<self.rows.words.size {
-            fin word = self.rows.words[i]
-            var bits = self.rows.bits[i]
+        for i in 0..<self.foundRows().words.size {
+            fin word = self.foundRows().words[i]
+            var bits = self.foundRows().bits[i]
             while bits != 0 {
                 // Eight ids that follow one another have their values side by side in every storage.
                 fin shift = trailingZeros(bits) & 56
@@ -389,10 +458,10 @@ impl QueryWhere<F, ...T> {
     }
 
     func !.unpackOptional(body: inline (Entity, ...T) -> Unit) {
-        for i in 0..<self.rows.words.size {
-            var bits = self.rows.bits[i]
+        for i in 0..<self.foundRows().words.size {
+            var bits = self.foundRows().bits[i]
             while bits != 0 {
-                fin id = (self.rows.words[i] << 6) + trailingZeros(bits)
+                fin id = (self.foundRows().words[i] << 6) + trailingZeros(bits)
                 bits &= bits - 1
                 var present = true
                 inline for Ty in ...T with index {
@@ -428,10 +497,10 @@ impl QueryWhere<F, ...T> {
     /** Everyone found, in order, whatever became of them since. */
     func &.entities(): Array<Entity> {
         var found: Array<Entity> = []
-        for i in 0..<self.rows.words.size {
-            var bits = self.rows.bits[i]
+        for i in 0..<self.foundRows().words.size {
+            var bits = self.foundRows().bits[i]
             while bits != 0 {
-                found.add(self.world.entityAt((self.rows.words[i] << 6) + trailingZeros(bits)))
+                found.add(self.world.entityAt((self.foundRows().words[i] << 6) + trailingZeros(bits)))
                 bits &= bits - 1
             }
         }
@@ -439,9 +508,9 @@ impl QueryWhere<F, ...T> {
     }
 
     /** How many were found. */
-    prop &.count: Int = self.rows.count
+    prop &.count: Int = self.foundRows().count
 
-    prop &.isEmpty: Bool = self.rows.count == 0
+    prop &.isEmpty: Bool = self.foundRows().count == 0
 
     /** The next entity, where only who it is is wanted; [hasNext] says whether there is one. */
     func !.nextEntity(): Entity = self.world.holder(self.first + self.nextPlace())
@@ -460,6 +529,15 @@ impl QueryWhere<F, ...T> {
         }
         return place
     }
+}
+
+/** Membership of the scene, every storage and every relation, plus the asker's clock when a filter may use it. */
+inline func<F, ...T> membershipStamp(world: World&): Long {
+    var stamp = world.scene.members
+    for store in world.storages then stamp = stamp * 1000003 + store.present.members
+    for links in world.relations then stamp = stamp * 1000003 + links.index.revision
+    if F.typeName != "Everyone" then stamp = stamp * 1000003 + world.since
+    return stamp
 }
 
 /** A query uses the components it reads and writes, of those its filter lets through. */
@@ -705,6 +783,25 @@ test "what a query lends stays where it is" {
     for row in QueryOf<TestAt&>::provide(world) then sum += row.1.x
     assert sum == -481 panic "and every other is as it was: ${sum}"
     world.endSystem(outer)
+}
+
+test "an unchanged query reuses its candidate set" {
+    var world: World = .()
+    for i in 0..<8 {
+        fin entity = world.spawn()
+        world.insert(entity, TestAt(i as Double))
+    }
+    var first = QueryOf<TestAt&>::provide(world)
+    assert first.count == 8 && world.queryMisses == 1 panic "the first build is a miss"
+    var second = QueryOf<TestAt&>::provide(world)
+    assert second.count == 8 && world.queryHits == 1 panic "the second build reuses the set"
+    fin extra = world.spawn()
+    world.insert(extra, TestAt(9))
+    var third = QueryOf<TestAt&>::provide(world)
+    assert third.count == 9 && world.queryMisses == 2 panic "an insert rebuilds the set"
+    world.despawn(extra)
+    var fourth = QueryOf<TestAt&>::provide(world)
+    assert fourth.count == 8 && world.queryMisses == 3 panic "a despawn rebuilds the set"
 }
 
 test "what a query may write is written" {

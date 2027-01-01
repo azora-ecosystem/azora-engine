@@ -65,6 +65,8 @@ func drive(cars: @query [Position!, Speed&] without Stopped, world: World!) {
 
 A runner with more to give than a world adds parameters of its own: the frame loop of `engine.game` also gives `time: Time&`.
 
+A query whose storages, relations and scene have not changed membership reuses the candidate set kept on the world. Adding, removing or despawning rebuilds it.
+
 `unpack` is the fastest walk. `for row in cars` gives tuples (`row.0` is the entity) and can be left early.
 
 ### When a system runs
