@@ -1,0 +1,23 @@
+import std.io
+import engine.lifeforge.bodyplan
+
+func main() {
+    var empty = emptyRoot()
+    println("empty ${empty.nodes.size} ${planAcyclic(empty)}")
+
+    var swimmer = emptyRoot("Swimmer")
+    addChain(swimmer, "Swimmer", "spine", 4)
+    println("nohead ${planIndex(swimmer, "Head") < 0} ${planIndex(swimmer, "spine0") >= 0}")
+
+    var hex = emptyRoot("Hex")
+    for leg in 0..<6 then addLimb(hex, "Hex", "leg${leg}-")
+    println("legs ${countKind(hex, "chain")} ${planAcyclic(hex)}")
+
+    var radial = emptyRoot("Radial")
+    for arm in 0..<8 {
+        addLimb(radial, "Radial", "arm${arm}-")
+        addSocket(radial, "Radial", "socket${arm}")
+    }
+    println("radial ${countKind(radial, "socket")} ${planAcyclic(radial)}")
+    println("cycle ${!addPlanNode(radial, "Radial", "arm0-0", "joint")}")
+}

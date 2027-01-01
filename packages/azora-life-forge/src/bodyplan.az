@@ -1,0 +1,104 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * Body plans that start from an empty root.
+ *
+ * Head, spine and legs are optional. Chains, sockets and limbs are added by
+ * name. The parent links stay acyclic: a link that would close a cycle is
+ * rejected.
+ */
+module engine.lifeforge.bodyplan
+
+pack PlanNode derives Clone {
+    var name: String = ""
+    var parent: Int = -1
+    var kind: String = "joint"
+}
+
+pack BodyPlan derives Clone {
+    var nodes: Array<PlanNode> = []
+}
+
+func emptyRoot(name: String = "Root"): BodyPlan {
+    var plan: BodyPlan = .()
+    plan.nodes.add(.(name, -1, "root"))
+    return plan
+}
+
+func planIndex(plan: BodyPlan&, name: String): Int {
+    for i in 0..<plan.nodes.size {
+        if plan.nodes[i].name == name then return i
+    }
+    return -1
+}
+
+func wouldCycle(plan: BodyPlan&, child: Int, parent: Int): Bool {
+    var at = parent
+    for step in 0..<plan.nodes.size + 1 {
+        if at < 0 then return false
+        if at == child then return true
+        at = plan.nodes[at].parent
+    }
+    return true
+}
+
+/** Add a named node under [parent]. Returns false when the link would cycle. */
+func addPlanNode(plan: BodyPlan!, name: String, parent: String, kind: String): Bool {
+    fin parentIndex = planIndex(plan, parent)
+    if parentIndex < 0 || planIndex(plan, name) >= 0 then return false
+    fin child = plan.nodes.size
+    if wouldCycle(plan, child, parentIndex) then return false
+    plan.nodes.add(.(name, parentIndex, kind))
+    return true
+}
+
+func addChain(plan: BodyPlan!, parent: String, prefix: String, count: Int): Bool {
+    var at = parent
+    for i in 0..<count {
+        fin name = "${prefix}${i}"
+        if !addPlanNode(plan, name, at, "chain") then return false
+        at = name
+    }
+    return true
+}
+
+func addSocket(plan: BodyPlan!, parent: String, name: String): Bool =
+    addPlanNode(plan, name, parent, "socket")
+
+func addLimb(plan: BodyPlan!, parent: String, name: String): Bool =
+    addChain(plan, parent, name, 3)
+
+func planAcyclic(plan: BodyPlan&): Bool {
+    for i in 0..<plan.nodes.size {
+        if wouldCycle(plan, i, plan.nodes[i].parent) && plan.nodes[i].parent >= 0 then return false
+        var at = i
+        for step in 0..<plan.nodes.size + 1 {
+            if at < 0 then break
+            at = plan.nodes[at].parent
+            if step == plan.nodes.size then return false
+        }
+    }
+    return true
+}
+
+func countKind(plan: BodyPlan&, kind: String): Int {
+    var count = 0
+    for node in plan.nodes {
+        if node.kind == kind then count++
+    }
+    return count
+}

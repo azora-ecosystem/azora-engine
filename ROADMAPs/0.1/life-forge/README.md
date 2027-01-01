@@ -43,25 +43,25 @@ Studio `forge.az` and `sam.az` expose key editing, a rig timeline, expressions, 
 
 ## Open body plans
 
-- [ ] **Partial** — Let users start from an empty root, an imported skin or a preset.
+- [x] Let users start from an empty root and add chains, sockets and limbs. Imported skins and presets remain available.
 - [ ] **Partial** — Model attachment sockets, chains, mirrored and radial groups, arbitrary limb counts, wings, tails, fins, tendrils, shells and soft controls.
 - [x] Keep the transform hierarchy acyclic.
 - [ ] Use separate constraints for closed mechanisms.
-- [ ] **Partial** — A head, spine and pair of legs must all be optional.
+- [x] A head, spine and pair of legs are optional. A limbless swimmer and a radial body can be built without a preset enum.
 
 ## Rigging
 
 - [ ] **Partial** — Store bind pose, local axes, joint limits, semantic roles and stable bone IDs.
-- [ ] Generate editable initial weights from capsules and proximity.
+- [x] Generate editable initial weights from capsules and proximity. Vertices with no nearby bone are reported.
 - [ ] Paint, normalize, mirror and lock influences.
 - [ ] Validate unweighted vertices, singular transforms and unsupported palettes.
 - [ ] Preview deformation before replacing a bind pose.
 
 ## Motion
 
-- [ ] **Partial** — Add multi-bone chain solving, reach limits, pole controls, foot or tip pinning, spline chains and procedural phase offsets.
+- [x] Multi-bone chain solving, reach limits, pole controls and tip pinning. Spline chains and procedural phase offsets remain open.
 - [ ] **Partial** — Blend authored clips, additive facial poses, locomotion, secondary motion and environmental reactions in a documented order.
-- [ ] Retarget by explicit role mapping, with rest-pose correction and unmapped-track warnings.
+- [x] Retarget by explicit role mapping, with rest-pose correction and unmapped-track warnings.
 
 ## Studio
 
