@@ -1,0 +1,55 @@
+import std.io
+import engine.core
+import engine.ecs
+import engine.io
+
+@Component
+pack Health { var points: Int }
+
+bridge .C {
+    func @foreignName("az_live_heap")(bytes: Long): Long
+}
+
+func heapBlocks(stats: Long): Long = azLiveHeap(stats)
+
+func heapBytes(stats: Long): Long = azPeek64(stats, 0)
+
+func main() {
+    fin stats = azAlloc(32)
+    var world: World = .()
+    for i in 0..<256 {
+        fin entity = world.spawn()
+        world.insert(entity, Health(i))
+    }
+    fin coldBlocks = heapBlocks(stats)
+    fin coldBytes = heapBytes(stats)
+    for turn in 0..<8 {
+        var query = QueryOf<Health&>::provide(world)
+        var seen = 0
+        query.unpack { _, health -> seen += health.points }
+        assert seen > 0 panic "the warm walk sees the components"
+    }
+    fin warmBlocks = heapBlocks(stats)
+    fin warmBytes = heapBytes(stats)
+    for turn in 0..<32 {
+        var query = QueryOf<Health&>::provide(world)
+        var seen = 0
+        query.unpack { _, health -> seen += health.points }
+        assert seen > 0 panic "the steady walk sees the components"
+    }
+    fin steadyBlocks = heapBlocks(stats)
+    fin steadyBytes = heapBytes(stats)
+    fin idleBytes = heapBytes(stats)
+    var probe: Array<Long> = []
+    for i in 0..<4096 then probe.add(i as Long)
+    fin probeBlocks = heapBlocks(stats)
+    fin probeBytes = heapBytes(stats)
+    println("warmup bytes ${warmBytes - coldBytes}")
+    println("steady blocks ${steadyBlocks - warmBlocks} bytes ${steadyBytes - warmBytes}")
+    println("counter saw allocation ${probeBytes > idleBytes}")
+    assert steadyBlocks == warmBlocks && steadyBytes == warmBytes panic
+        "a steady walk allocated ${steadyBlocks - warmBlocks} blocks and ${steadyBytes - warmBytes} bytes"
+    assert probeBytes > idleBytes && probe.size == 4096 panic "the heap counter did not see a real allocation"
+    assert world.queryMisses == 1 && world.queryHits >= 39 panic "the steady walk did not reuse the plan"
+    azFree(stats)
+}
