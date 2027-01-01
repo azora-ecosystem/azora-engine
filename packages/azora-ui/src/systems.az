@@ -42,6 +42,12 @@ import engine.ui.focus
 /** A child's extent across the container's axis. */
 func crossExtent(asked: Double, fills: Bool, available: Double): Double = if asked > 0.0 then asked else available
 
+/** Fixed frame children shrink to the padded content box. Unsized children fill it. */
+func frameExtent(asked: Double, fills: Bool, available: Double): Double {
+    if fills || asked <= 0.0 || asked > available then return available
+    return asked
+}
+
 /** Where a child of [extent] sits within [available], for [alignment]. */
 func alignOffset(alignment: Alignment, available: Double, extent: Double): Double {
     return when alignment {
@@ -61,7 +67,7 @@ impl Composition {
      * order storage happens to hold (§10.3).
      */
     func Composition!.arrange(node: Entity, x: Double, y: Double, width: Double, height: Double) {
-        self.place(node, x, y, width, height)
+        self.place(node, x, y, max(0.0, width), max(0.0, height))
 
         fin layout = storageGetOrDefault<Layout>(store(self), node, .(-1, .Start, .Start, 0.0))
         if layout.direction < 0 then return
@@ -70,12 +76,26 @@ impl Composition {
         fin pad = storageGetOrDefault<Padding>(store(self), node, .(0.0, 0.0, 0.0, 0.0))
         fin innerX = x + pad.start
         fin innerY = y + pad.top
-        fin innerWidth = width - pad.start - pad.end
-        fin innerHeight = height - pad.top - pad.bottom
+        fin innerWidth = max(0.0, width - pad.start - pad.end)
+        fin innerHeight = max(0.0, height - pad.top - pad.bottom)
         fin along = if layout.direction == layoutRow then innerWidth else innerHeight
 
         fin count = self.childCount(node)
         if count == 0 then return
+
+        // A frame gives each child the same constraints. Order only affects stacking.
+        if layout.direction == layoutFrame {
+            for i in 0..<count {
+                fin child = self.childAt(node, i)
+                fin size = storageGetOrDefault<Size>(store(self), child, .())
+                fin w = frameExtent(size.width, size.fillWidth, innerWidth)
+                fin h = frameExtent(size.height, size.fillHeight, innerHeight)
+                self.arrange(child,
+                    innerX + alignOffset(layout.alignment, innerWidth, w),
+                    innerY + alignOffset(layout.vertical, innerHeight, h), w, h)
+            }
+            return
+        }
 
         // A flow places each child at its own size, wrapping at the right edge.
         if layout.direction == layoutFlow {
@@ -110,18 +130,12 @@ impl Composition {
         // column of plain rows look right without anyone stating a size.
         // Annotated because `Array::fill` alone yields `Array<Any>`: the element
         // type does not survive into the local, and every write then fails.
-        var extents: Array<Double> = []
-        var weights: Array<Double> = []
-        var allocated = 0
-        while allocated < count {
-            extents.add(0.0)
-            weights.add(0.0)
-            allocated++
-        }
+        var extents: Array<Double> = .[count]
+        var weights: Array<Double> = .[count]
         var fixedTotal: Double = 0.0
         var weightTotal: Double = 0.0
         var flexible = 0
-        var shares: Array<Bool> = []
+        var shares: Array<Bool> = .[count]
         var index = 0
         while index < count {
             fin child = self.childAt(node, index)
@@ -129,7 +143,6 @@ impl Composition {
             fin asked = if layout.direction == layoutRow then size.width else size.height
             fin fills = if layout.direction == layoutRow then size.fillWidth else size.fillHeight
             weights[index] = size.weight
-            shares.add(false)
             if size.weight > 0.0 {
                 extents[index] = 0.0
                 weightTotal += size.weight
@@ -259,8 +272,8 @@ impl Composition {
         fin asked = if horizontal then size.width else size.height
         if asked > 0.0 then return asked
         fin layout = storageGetOrDefault<Layout>(store(self), node, .(-1, .Start, .Start, 0.0))
-        if layout.direction != layoutRow && layout.direction != layoutColumn then return 0.0
-        fin along = (layout.direction == layoutRow) == horizontal
+        if layout.direction != layoutRow && layout.direction != layoutColumn && layout.direction != layoutFrame then return 0.0
+        fin along = layout.direction != layoutFrame && (layout.direction == layoutRow) == horizontal
         fin count = self.childCount(node)
         var total: Double = 0.0
         for i in 0..<count {
@@ -280,7 +293,7 @@ impl Composition {
     func Composition!.flowHeight(node: Entity, width: Double): Double {
         fin spacing = storageGet<Layout>(store(self), node).spacing
         fin pad = storageGetOrDefault<Padding>(store(self), node, .(0.0, 0.0, 0.0, 0.0))
-        fin inner = width - pad.start - pad.end
+        fin inner = max(0.0, width - pad.start - pad.end)
         var across: Double = 0.0
         var height: Double = 0.0
         var line: Double = 0.0

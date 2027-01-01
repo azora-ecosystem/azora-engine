@@ -1,0 +1,48 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+module app
+import std.io
+import engine.core
+import engine.ecs
+import engine.ui.node
+import engine.ui.compose
+import engine.ui.systems
+
+func main() {
+    var world: World = .()
+    var pass = Composition::of(world, "panel")
+    pass.begin()
+    fin root = pass.column(::invalid, "root", Modifier().padding(all: 12.0), .Start, .Start, 0.0)
+    fin row = pass.row(root, "row", Modifier().fillMaxSize(), .Start, .Start, 0.0)
+    fin overlay = pass.claim(::invalid, "overlay")
+    storageInsert<Layout>(store(pass), overlay, .(layoutFrame, .Start, .End, 0.0, .Center))
+    pass.applyModifier(overlay, Modifier().padding(all: 5.0))
+    fin badge = pass.claim(overlay, "badge")
+    pass.applyModifier(badge, Modifier().size(20.0, 10.0))
+    fin back = pass.claim(overlay, "back")
+    pass.applyModifier(back, Modifier().size(200.0, 50.0))
+    pass.commit()
+    pass.arrange(root, 0.0, 0.0, 8.0, 8.0)
+    fin tiny = storageGet<Rect>(store(pass), row)
+    println("tiny=${tiny.width == 0.0 && tiny.height == 0.0}")
+    pass.arrange(overlay, 0.0, 0.0, 100.0, 40.0)
+    fin at = storageGet<Rect>(store(pass), badge)
+    fin large = storageGet<Rect>(store(pass), back)
+    println("aligned=${at.x == 75.0 && at.y == 15.0 && at.width == 20.0}")
+    println("bounded=${large.x == 5.0 && large.y == 5.0 && large.width == 90.0 && large.height == 30.0}")
+    println("intrinsic=${pass.intrinsicExtent(overlay, true) == 210.0 && pass.intrinsicExtent(overlay, false) == 60.0}")
+}

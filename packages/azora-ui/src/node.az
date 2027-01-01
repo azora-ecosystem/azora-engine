@@ -595,7 +595,7 @@ pack Owned derives Clone {
  */
 @Component
 pack Layout derives Clone {
-    /** 0 stacks children downward, 1 lays them across. */
+    /** One of layoutColumn, layoutRow, layoutFlow or layoutFrame. */
     var direction: Int = 0
     /** How leftover space along the container's own axis is distributed. */
     var arrangement: Arrangement = .Start
@@ -603,6 +603,8 @@ pack Layout derives Clone {
     var alignment: Alignment = .Start
     /** A fixed gap between children, added before [arrangement] distributes. */
     var spacing: Double = 0.0
+    /** Independent vertical alignment for a frame. */
+    var vertical: Alignment = .Start
 }
 
 /** Stacks children downward. */
@@ -613,6 +615,9 @@ inline fin layoutRow = 1
 
 /** Places fixed-size children across, wrapping at the right edge. */
 inline fin layoutFlow = 2
+
+/** Overlays children in declaration order. */
+inline fin layoutFrame = 3
 
 /**
  * A container whose children are offset by [offset] and clipped to its bounds.
