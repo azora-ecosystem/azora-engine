@@ -62,16 +62,46 @@ func clip(field: UiTextField!, text: String): String {
     return substring(text, 0, field.maxLength)
 }
 
+func withoutBreaks(text: String): String {
+    var kept = ""
+    for i in 0..<stringLength(text) {
+        fin ch = charAt(text, i)
+        if ch != '\n' && ch != '\r' then kept = "${kept}${ch}"
+    }
+    return kept
+}
+
+/** What the field shows: its value, or the placeholder while the value is empty. */
+func shownText(pass: Composition!, node: Entity): String {
+    fin field = fieldOf(pass, node)
+    if stringLength(field.value) == 0 then return field.placeholder
+    return field.value
+}
+
+/** Moves the caret by one word. */
+func moveWord(pass: Composition!, node: Entity, forward: Bool, keepSelection: Bool) {
+    var field = fieldOf(pass, node)
+    field.caret = wordStep(field.value, field.caret, forward)
+    if !keepSelection then field.anchor = field.caret
+    writeField(pass, node, field)
+}
+
+/** Inserts clipboard text at the caret, replacing the selection. */
+func pasteText(pass: Composition!, node: Entity, text: String, history: EditHistory!) {
+    insertText(pass, node, text, history)
+}
+
 /** Replaces the selection, or inserts at the caret. */
 func insertText(pass: Composition!, node: Entity, text: String, history: EditHistory!) {
     if !fieldEditable(pass, node) then return
     var field = fieldOf(pass, node)
+    fin incoming = if field.multiline then text else withoutBreaks(text)
     pushHistory(history, field.value)
     fin start = selectionStart(field)
     fin end = selectionEnd(field)
-    fin next = substring(field.value, 0, start) + text + substring(field.value, end, stringLength(field.value))
+    fin next = substring(field.value, 0, start) + incoming + substring(field.value, end, stringLength(field.value))
     field.value = clip(field, next)
-    field.caret = start + stringLength(text)
+    field.caret = start + stringLength(incoming)
     if field.caret > stringLength(field.value) then field.caret = stringLength(field.value)
     field.anchor = field.caret
     writeField(pass, node, field)

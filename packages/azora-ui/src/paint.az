@@ -42,6 +42,7 @@ import engine.ui.compose
 import engine.ui.systems
 import engine.ui.focus
 import engine.ui.choice
+import engine.ui.textfield
 
 func paintTextTop(app: App&, text: String, size: Double, style: TextStyle&, rect: Rect&, inset: Padding&): Double {
     if !style.centerInk then return rect.y + (rect.height - app.uiTextHeight(size)) * 0.5
@@ -334,6 +335,15 @@ func recordTree(
             list.ops.add(PaintOp(2, x, y, width, height,
                 style.r, style.g, style.b, style.alpha, 0.0, size
                 false, 0.0, 0.0, 0.0, 0.0, clipTop, clipBottom, label.value, style.font))
+        }
+        if storageHas<UiTextField>(store(pass), node) {
+            fin shown = shownText(pass, node)
+            if stringLength(shown) > 0 {
+                fin empty = stringLength(storageGetOrDefault<UiTextField>(store(pass), node, .()).value) == 0
+                list.ops.add(PaintOp(2, rect.x + 4.0, rect.y + 4.0, rect.width - 8.0, rect.height - 8.0,
+                    if empty then 0.55 else 0.92, if empty then 0.55 else 0.94, if empty then 0.58 else 0.96, 1.0, 0.0, 14.0
+                    false, 0.0, 0.0, 0.0, 0.0, clipTop, clipBottom, shown, 0))
+            }
         }
     }
     if visible then recordIcon(pass, node, rect, clipTop, clipBottom, list)

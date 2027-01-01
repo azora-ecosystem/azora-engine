@@ -372,9 +372,20 @@ react func runUiColored(
                 history.past = saved.past.clone()
                 history.future = saved.future.clone()
             }
-            if ui.keyPressed(.Left) then moveCaret(pass, focused, -1, ui.keyDown(.Shift))
-            if ui.keyPressed(.Right) then moveCaret(pass, focused, 1, ui.keyDown(.Shift))
+            if ui.keyPressed(.Left) {
+                if ui.keyDown(.Control) then moveWord(pass, focused, false, ui.keyDown(.Shift))
+                else moveCaret(pass, focused, -1, ui.keyDown(.Shift))
+            }
+            if ui.keyPressed(.Right) {
+                if ui.keyDown(.Control) then moveWord(pass, focused, true, ui.keyDown(.Shift))
+                else moveCaret(pass, focused, 1, ui.keyDown(.Shift))
+            }
             if ui.keyPressed(.Backspace) then deleteBackward(pass, focused, history)
+            if ui.keyDown(.Control) && ui.keyPressed(.C) then ui.app.setClipboardText(copySelection(pass, focused))
+            if ui.keyDown(.Control) && ui.keyPressed(.X) then ui.app.setClipboardText(cutSelection(pass, focused, history))
+            if ui.keyDown(.Control) && ui.keyPressed(.V) then pasteText(pass, focused, ui.app.clipboardText(), history)
+            if ui.keyDown(.Control) && ui.keyPressed(.Z) then undoEdit(pass, focused, history)
+            if ui.keyDown(.Control) && ui.keyDown(.Shift) && ui.keyPressed(.Z) then redoEdit(pass, focused, history)
             for i in 0..<textCount() {
                 fin code = textCodePoint(i)
                 if code >= 32 then insertText(pass, focused, "${code as Char}", history)

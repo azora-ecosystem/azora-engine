@@ -3,6 +3,7 @@ import engine.core
 import engine.ecs
 import engine.ui.node
 import engine.ui.compose
+import engine.ui.focus
 import engine.ui.textfield
 
 func main() {
@@ -17,8 +18,15 @@ func main() {
     fin locked = pass.claim(root, "locked")
     storageInsert<Clickable>(store<Clickable>(pass), locked, .(false))
     storageInsert<UiTextField>(store<UiTextField>(pass), locked, .("keep", "", 4, 4, false, false, 0))
+    fin readonly = pass.claim(root, "readonly")
+    storageInsert<Clickable>(store<Clickable>(pass), readonly, .(true))
+    storageInsert<UiTextField>(store<UiTextField>(pass), readonly, .("fixed", "", 5, 5, false, true, 0))
+    fin multi = pass.claim(root, "multi")
+    storageInsert<Clickable>(store<Clickable>(pass), multi, .(true))
+    storageInsert<UiTextField>(store<UiTextField>(pass), multi, .("", "", 0, 0, true, false, 0))
     pass.commit()
 
+    println("placeholder ${shownText(pass, field)}")
     insertText(pass, field, "hello", history)
     println("insert ${storageGet<UiTextField>(store<UiTextField>(pass), field).value}")
     deleteBackward(pass, field, history)
@@ -30,13 +38,27 @@ func main() {
     moveCaret(pass, field, -2, false)
     moveCaret(pass, field, 2, true)
     fin copied = copySelection(pass, field)
-    insertText(pass, field, copied, history)
+    pasteText(pass, field, copied, history)
     println("clip ${copied} ${storageGet<UiTextField>(store<UiTextField>(pass), field).value}")
     undoEdit(pass, field, history)
     println("undo ${storageGet<UiTextField>(store<UiTextField>(pass), field).value}")
+    redoEdit(pass, field, history)
+    println("redo ${storageGet<UiTextField>(store<UiTextField>(pass), field).value}")
     insertText(pass, field, "zzzzzz", history)
     println("max ${storageGet<UiTextField>(store<UiTextField>(pass), field).value}")
     insertText(pass, locked, "x", history)
     println("disabled ${storageGet<UiTextField>(store<UiTextField>(pass), locked).value}")
-    println("word ${wordStep("one two", 0, true)}")
+    insertText(pass, readonly, "x", history)
+    println("readonly ${storageGet<UiTextField>(store<UiTextField>(pass), readonly).value}")
+    insertText(pass, field, "a\nb", history)
+    println("single ${storageGet<UiTextField>(store<UiTextField>(pass), field).value}")
+    insertText(pass, multi, "a\nb", history)
+    println("multi ${storageGet<UiTextField>(store<UiTextField>(pass), multi).value}")
+    insertText(pass, multi, "one two", history)
+    moveCaret(pass, multi, -7, false)
+    moveWord(pass, multi, true, false)
+    println("word ${storageGet<UiTextField>(store<UiTextField>(pass), multi).caret}")
+    focusNode(pass, field)
+    clearFocus(pass)
+    println("kept ${storageGet<UiTextField>(store<UiTextField>(pass), field).value}")
 }
