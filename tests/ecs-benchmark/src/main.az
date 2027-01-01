@@ -171,7 +171,29 @@ func benchmark(count: Int) {
     if sum == 0 then println("nothing was done")
 }
 
+func denseWalk(count: Int) {
+    var crowd = crowdOf(count)
+    let world: World! = crowd.world
+    var sum: Double = 0
+    measure("walk, `unpack`", count * 10) {
+        for turn in 0..<10 {
+            var moving = QueryOf<Position!, Velocity&>::provide(world)
+            moving.unpack { _, position, velocity ->
+                position.x += velocity.x
+                position.y += velocity.y
+                position.z += velocity.z
+                sum += position.x
+            }
+        }
+    }
+    if sum == 0 then println("nothing was done")
+}
+
 func main() {
     benchmark(10000)
     benchmark(100000)
+    println("")
+    println("| 1000000 entities | middle, ns | slowest, ns |")
+    println("|---|---|---|")
+    denseWalk(1000000)
 }

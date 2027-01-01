@@ -114,6 +114,23 @@ Linux x64 cloud VM, release build of `tests/ecs-benchmark`, middle of nine runs,
 | 10,000 | 303.0 | 305.4 |
 | 100,000 | 346.3 | 337.5 |
 
+### Walks · 1 January 2027
+
+Same Linux x64 host, Azora release `tests/ecs-benchmark`, middle of nine runs, nanoseconds as the benchmark prints them. bevy_ecs 0.15.4 and flecs 4.1.1 were built and run on this host. The sparse number is the whole timed loop divided by the entity count, including 100 walks, matching the Azora benchmark. flecs and bevy_ecs rebuilt their queries each turn. No win is claimed: Azora is behind both on the dense walk and the 1% walk.
+
+| 100,000 entities | Azora | bevy_ecs 0.15.4 | flecs 4.1.1 |
+|---|---:|---:|---:|
+| Walk two components | 9.7 | 3.53 | 1.64 |
+| Walk where one in a hundred matches | 17.4 | 0.60 | 1.11 |
+
+| entities | Azora dense walk |
+|---|---:|
+| 10,000 | 9.5 |
+| 100,000 | 9.7 |
+| 1,000,000 | 10.3 |
+
+`unpack` no longer asserts the page size on every group of eight. Query results are unchanged.
+
 `spawnBundle` still writes the two storages one after the other. The API is in place; closing the gap to an archetype bundle spawn is the storage rewrite marked out of scope for that issue.
 
 ## Release evidence

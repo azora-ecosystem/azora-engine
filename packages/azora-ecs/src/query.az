@@ -413,7 +413,8 @@ impl QueryWhere<F, ...T> {
 
     func !.unpackRequired(body: inline (Entity, ...T) -> Unit) {
         inline for Ty in ...T with index then let store$index: Storage<Ty>! = storageIn<Ty>(self.world, self.place$index)
-        for i in 0..<self.foundRows().words.size {
+        fin words = self.foundRows().words.size
+        for i in 0..<words {
             fin word = self.foundRows().words[i]
             var bits = self.foundRows().bits[i]
             while bits != 0 {
@@ -426,7 +427,6 @@ impl QueryWhere<F, ...T> {
                 inline for Ty in ...T with index {
                     fin cell$index = store$index.cellOf(first)
                     let page$index = store$index.values.pages[cell$index >> 6].!
-                    assert page$index.size == 64 panic "a page is made whole"
                     departures += store$index.present.departures
                 }
                 if departures != self.gone {
