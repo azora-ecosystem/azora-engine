@@ -149,28 +149,42 @@ impl Composition {
 }
 
 impl Composition {
-    /**
-     * Starts a pass.
-     *
-     * Every node this composition owns is marked unclaimed; [commit] removes
-     * whatever is still unclaimed at the end. A pass therefore describes the whole
-     * tree, and absence is meaningful.
-     */
+    /** Opening an idle pass is constant-time. Mark nodes only when a description runs. */
     func Composition!.begin()
     in assert !self.disposed panic "cannot compose a disposed owner"
     scope {
-        var index = 0
-        while index < storageLength<Owned>(self.owned()) {
-            fin entity = storageEntityAt<Owned>(self.owned(), index)
-            if entity.isValid {
-                fin mark = storageGetOrDefault<Owned>(self.owned(), entity, .())
-                if mark.owner == self.owner then storageInsert<Owned>(self.owned(), entity, .(mark.owner))
-            }
-            index++
-        }
         self.composed = false
         self.cursor = 0
         self.rootCursor = 0
+    }
+
+    /** A first claim below an existing parent reconciles just its children.
+     * Preserve the parent, its ancestors and all branches outside that subtree. */
+    func !.startClaims(parent: Entity) {
+        if parent.isValid {
+            self.rootCursor = self.rootChildren.size
+            self.unclaimChildren(parent)
+            storageInsert<Cursor>(self.cursors(), parent, .())
+            return
+        }
+        let owners = self.owned()
+        for index in 0..<owners.size {
+            if owners.values[index].owner == self.owner {
+                fin entity = owners.entities[index]
+                storageInsert<Owned>(owners, entity, .(self.owner))
+            }
+        }
+    }
+
+    /** Follow each retained child exactly once. Unrelated owners keep their state. */
+    func !.unclaimChildren(parent: Entity) {
+        for index in 0..<self.childCount(parent) {
+            fin child = self.childAt(parent, index)
+            fin at = storageIndexOf<Owned>(self.owned(), child)
+            if at < 0 || self.owned().values[at].owner != self.owner then continue
+            storageInsert<Owned>(self.owned(), child, .(self.owner))
+            self.unclaimChildren(child)
+        }
     }
 
     /**
@@ -217,6 +231,7 @@ impl Composition {
      * recomposition an update rather than a rebuild.
      */
     func Composition!.claim(parent: Entity, key: String): Entity {
+        if self.cursor == 0 then self.startClaims(parent)
         self.composed = true
         fin position = self.peekChildIndex(parent)
         fin existing = self.findChild(parent, key, position)
@@ -332,6 +347,8 @@ impl Composition {
             self.rootCursor = self.rootChildren.size
             return 0
         }
+        // An explicitly empty description or dispose removes the whole tree.
+        if self.cursor == 0 then self.startClaims(::invalid)
         // Everything this owner holds that the pass did not claim, gathered
         // once: removal compacts the storages, so they are not walked while
         // it happens.
