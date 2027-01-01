@@ -225,6 +225,18 @@ void az_get_region(int64_t obj, int64_t sel,
 
 #endif /* __APPLE__ */
 
+#ifndef __APPLE__
+#include <malloc.h>
+
+/* Linux has no Darwin zone enumerator. mallinfo2 reports the blocks the
+ * allocator still holds, which is what the road-cells memory check reads. */
+int64_t az_live_heap(int64_t bytes_out) {
+    struct mallinfo2 info = mallinfo2();
+    if (bytes_out) *(int64_t *)bytes_out = (int64_t)info.uordblks;
+    return (int64_t)info.ordblks;
+}
+#endif
+
 /* ── Raw memory ────────────────────────────────────────────────────────── */
 
 _Static_assert(sizeof(uintptr_t) <= sizeof(int64_t), "Engine address handle too narrow");

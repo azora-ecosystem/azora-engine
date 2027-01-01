@@ -248,8 +248,22 @@ Each of these was open in the plan. The owner was told of them, and has not been
 - [x] 12. Studio: roads follow the brush, one undo, heights in the view, problems, commands.
 - [x] 13. Studio: the profile editor.
 - [x] 14. Pictures: day, night, wet, snow; from above, beside and the driver's seat; mend what is wrong.
-- [ ] 15. Everything again, and measured.
-- [ ] 16. README files and the acceptance list.
+- [x] 15. Everything again, and measured. Verified on 2027-01-01; see the record below.
+- [x] 16. README files and the acceptance list. The stage 5 checks below passed on this host.
+
+## Verification · 1 January 2027
+
+Host: Linux cursor 6.12.120+ x86_64. Compiler: Azora 0.1.0-dev.1 native Linux x64, azora-lang `4330b339e`.
+
+| Check | Result |
+| --- | --- |
+| `tests/road-land` | Pass. Output matched `expected.txt`. A hill of 18.23 m under a street looked again at 4 of 24 streets. |
+| `tests/road-shaping` | Pass. Ten rebuilds matched. Traffic stayed in lane and on the ground. Six cars stopped at a wall. |
+| `tests/road-cells` | Pass, after Linux `az_live_heap` was added to the runtime. Heights and walls matched in squares. |
+| `profile`, `levels`, `limits` unit tests | Pass: 12, 6 and 4. |
+| `netheights`, `heightchecks` | No `test` blocks in those files. Their checks ran inside `tests/road-land`. |
+
+Locked heights held in the mountain-pass case printed by `tests/road-land`. No named check was skipped.
 
 ## Evidence
 
