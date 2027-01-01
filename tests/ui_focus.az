@@ -1,0 +1,61 @@
+import std.io
+import engine.core
+import engine.ecs
+import engine.ui.node
+import engine.ui.compose
+import engine.ui.focus
+
+func button(pass: Composition!, parent: Entity, key: String, action: Int, enabled: Bool = true) {
+    fin node = pass.claim(parent, key)
+    storageInsert<Clickable>(store<Clickable>(pass), node, .(enabled))
+    storageInsert<Button>(store<Button>(pass), node, .(action))
+}
+
+func main() {
+    var world: World = .()
+    var pass = Composition::of(world, "focus")
+    pass.begin()
+    fin root = pass.claim(::invalid, "root")
+    button(pass, root, "one", 1)
+    fin skip = pass.claim(root, "skip")
+    storageInsert<Clickable>(store<Clickable>(pass), skip, .(false))
+    storageInsert<Button>(store<Button>(pass), skip, .(2))
+    fin hidden = pass.claim(root, "hidden")
+    storageInsert<UiHidden>(store<UiHidden>(pass), hidden, .())
+    button(pass, hidden, "inside", 3)
+    button(pass, root, "two", 4)
+    pass.commit()
+
+    println("order ${focusOrder(pass).size}")
+    fin first = moveFocus(pass, 1)
+    println("first ${storageGet<Button>(store<Button>(pass), first).action}")
+    fin second = moveFocus(pass, 1)
+    println("second ${storageGet<Button>(store<Button>(pass), second).action}")
+    fin wrap = moveFocus(pass, 1)
+    println("wrap ${storageGet<Button>(store<Button>(pass), wrap).action}")
+    fin back = moveFocus(pass, -1)
+    println("back ${storageGet<Button>(store<Button>(pass), back).action}")
+    println("activate ${activateFocused(pass)}")
+
+    fin before = focusOrder(pass)
+    fin gone = focusedNode(pass)
+    pass.begin()
+    fin root2 = pass.claim(::invalid, "root")
+    button(pass, root2, "one", 1)
+    pass.commit()
+    repairFocus(pass, before, gone)
+    println("after remove ${storageGet<Button>(store<Button>(pass), focusedNode(pass)).action}")
+
+    pass.begin()
+    fin root3 = pass.claim(::invalid, "root")
+    button(pass, root3, "two", 4)
+    button(pass, root3, "one", 1)
+    pass.commit()
+    println("reorder keeps ${storageGet<Button>(store<Button>(pass), focusedNode(pass)).action}")
+    println("focused ${storageHas<Focused>(store<Focused>(pass), focusedNode(pass))}")
+    fin one = pass.findChild(pass.rootChildren[0], "one")
+    storageInsert<Rect>(store<Rect>(pass), one, .(0.0, 0.0, 40.0, 20.0))
+    fin hit = hitFocusable(pass, 10.0, 10.0)
+    focusNode(pass, hit)
+    println("click ${storageGet<Button>(store<Button>(pass), focusedNode(pass)).action}")
+}

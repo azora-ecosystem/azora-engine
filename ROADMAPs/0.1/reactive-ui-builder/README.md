@@ -56,7 +56,7 @@ Studio `ui.az`, `panels.az` and `forge.az` use UI primitives to build the editor
 
 - [ ] **Partial** — Reconcile keyed nodes under their parent. Preserve focus, text selection, scroll and animation when siblings move. Dispose observers, effects and pointer captures exactly once when nodes disappear. Define how unresolved streamed targets display fallback values and reconnect.
 - [ ] **Partial** — Observe revisions per dependency. Batch changes, update affected subtrees and distinguish layout, style, text and paint dirtiness. Cache measured text, glyphs and draw batches. Bound reactive update loops and diagnose repeated writes from a binding.
-- [ ] **Partial** — Route pointer, touch, keyboard and controller through hit testing, capture, focus traversal and modal ownership. Support IME composition, text selection, clipboard, semantic role, label, value and focus announcements through platform adapters.
+- [ ] **Partial** — Route pointer, touch, keyboard and controller through hit testing, capture, focus traversal and modal ownership. Tab, Shift+Tab, arrows and the documented controller mapping move focus, skip disabled and hidden nodes, and wrap. A click focuses the control under the pointer. Support IME composition, text selection, clipboard, semantic role, label, value and focus announcements through platform adapters.
 - [ ] Build a canvas with device presets, rulers, snapping, layer tree, inspector, reusable component library, theme editor, binding picker, live data simulator and focus-order preview. Add source navigation, undoable drag/drop, responsive resize and a runtime preview using the actual layout engine.
 
 ## Acceptance

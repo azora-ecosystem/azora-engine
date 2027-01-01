@@ -74,7 +74,7 @@ for source in "$TESTS_DIR"/*.az; do
         module="$(grep -m1 '^module ' "$f" | awk '{print $2}')"
         [ -z "$module" ] && continue
         case "$module" in
-            engine.core|engine.voxel|engine.voxel.*|engine.ecs|engine.ecs.*|engine.ui.node|engine.ui.compose)
+            engine.core|engine.voxel|engine.voxel.*|engine.ecs|engine.ecs.*|engine.ui.node|engine.ui.compose|engine.ui.focus)
                 path="$(echo "$module" | tr '.' '/')"
                 mkdir -p "$stage/$(dirname "$path")"
                 cp "$f" "$stage/$path.az"

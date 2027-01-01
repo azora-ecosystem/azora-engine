@@ -40,6 +40,7 @@ import engine.ecs
 import engine.ui.node
 import engine.ui.compose
 import engine.ui.systems
+import engine.ui.focus
 
 func paintTextTop(app: App&, text: String, size: Double, style: TextStyle&, rect: Rect&, inset: Padding&): Double {
     if !style.centerInk then return rect.y + (rect.height - app.uiTextHeight(size)) * 0.5
@@ -302,6 +303,11 @@ func recordTree(
             list.ops.add(PaintOp(1, rect.x, rect.y, rect.width, rect.height,
                 stroke.r, stroke.g, stroke.b, stroke.alpha, corner.radius, stroke.width
                 false, 0.0, 0.0, 0.0, 0.0, clipTop, clipBottom, "", 0, bottom: stroke.bottom))
+        }
+        if storageHas<Focused>(store(pass), node) {
+            list.ops.add(PaintOp(1, rect.x - 2.0, rect.y - 2.0, rect.width + 4.0, rect.height + 4.0,
+                0.35, 0.62, 0.95, 1.0, corner.radius, 2.0
+                false, 0.0, 0.0, 0.0, 0.0, clipTop, clipBottom, "", 0))
         }
         fin label = storageGetOrDefault<Text>(store(pass), node, .())
         if stringLength(label.value) > 0 {

@@ -1,0 +1,162 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * Keyboard and controller focus for retained controls.
+ *
+ * Tab and Shift+Tab walk the tree in composition order and wrap. Arrow keys
+ * and the controller D-pad do the same. South activates the focused control.
+ * Left bumper moves back; right bumper moves forward. Disabled controls and
+ * hidden subtrees are skipped. Focus stays on the entity when keyed siblings
+ * change order.
+ */
+module engine.ui.focus
+
+import std.container.array
+import engine.core
+import engine.ecs
+import engine.ui.node
+import engine.ui.compose
+
+/** Whether [node] can take focus. */
+func focusable(pass: Composition!, node: Entity): Bool {
+    if !pass.world.isAlive(node) then return false
+    if storageHas<UiHidden>(store<UiHidden>(pass), node) then return false
+    if !storageHas<Clickable>(store<Clickable>(pass), node) then return false
+    return storageGetOrDefault<Clickable>(store<Clickable>(pass), node, .()).enabled
+}
+
+func hiddenAbove(pass: Composition!, node: Entity): Bool {
+    var at = node
+    for step in 0..<64 {
+        if !at.isValid then return false
+        if storageHas<UiHidden>(store<UiHidden>(pass), at) then return true
+        if !storageHas<Child>(store<Child>(pass), at) then return false
+        at = storageGetOrDefault<Child>(store<Child>(pass), at, .(::invalid)).parent
+    }
+    return false
+}
+
+func collectFocus(pass: Composition!, parent: Entity, found: Array<Entity>!) {
+    fin count = if parent.isValid then childList(pass, parent).size else pass.rootChildren.size
+    for i in 0..<count {
+        fin child = if parent.isValid then childList(pass, parent)[i] else pass.rootChildren[i]
+        if storageHas<UiHidden>(store<UiHidden>(pass), child) then continue
+        if focusable(pass, child) && !hiddenAbove(pass, child) then found.add(child)
+        collectFocus(pass, child, found)
+    }
+}
+
+func childList(pass: Composition!, parent: Entity): Array<Entity> {
+    fin at = storageIndexOf<Children>(store<Children>(pass), parent)
+    if at < 0 then return []
+    return store<Children>(pass).values[at].list.clone()
+}
+
+/** Focusable controls in tree order. */
+func focusOrder(pass: Composition!): Array<Entity> {
+    var found: Array<Entity> = []
+    collectFocus(pass, ::invalid, found)
+    return found
+}
+
+/** The focused control, or nobody. */
+func focusedNode(pass: Composition!): Entity {
+    fin order = focusOrder(pass)
+    for node in order {
+        if storageHas<Focused>(store<Focused>(pass), node) then return node
+    }
+    return ::invalid
+}
+
+func clearFocus(pass: Composition!) {
+    fin order = focusOrder(pass)
+    for node in order {
+        if storageHas<Focused>(store<Focused>(pass), node) {
+            storageRemove<Focused>(store<Focused>(pass), node)
+        }
+    }
+}
+
+/** Puts focus on [node] when it can take it. */
+func focusNode(pass: Composition!, node: Entity): Bool {
+    if !focusable(pass, node) || hiddenAbove(pass, node) then return false
+    clearFocus(pass)
+    storageInsert<Focused>(store<Focused>(pass), node, .())
+    return true
+}
+
+/**
+ * Moves focus by [step] places, wrapping at either end.
+ * A missing focus starts at the first control when moving forward.
+ */
+func moveFocus(pass: Composition!, step: Int): Entity {
+    fin order = focusOrder(pass)
+    if order.size == 0 then return ::invalid
+    var at = -1
+    fin current = focusedNode(pass)
+    for i in 0..<order.size then if order[i] == current then at = i
+    if at < 0 then at = if step >= 0 then -1 else 0
+    var next = at + step
+    while next < 0 then next += order.size
+    next = next % order.size
+    focusNode(pass, order[next])
+    return order[next]
+}
+
+/**
+ * If the focused control has gone, focus the neighbour that followed it.
+ * [before] is the focus order from before the removal.
+ */
+func repairFocus(pass: Composition!, before: Array<Entity>&, gone: Entity) {
+    if focusedNode(pass).isValid then return
+    var start = 0
+    for i in 0..<before.size then if before[i] == gone then start = i
+    fin now = focusOrder(pass)
+    if now.size == 0 then return
+    for step in 0..<before.size {
+        fin candidate = before[(start + step) % before.size]
+        for node in now {
+            if node == candidate {
+                focusNode(pass, node)
+                return
+            }
+        }
+    }
+    focusNode(pass, now[0])
+}
+
+/** The action of the focused button, or 0. */
+func activateFocused(pass: Composition!): Int {
+    fin node = focusedNode(pass)
+    if !node.isValid then return 0
+    if !storageHas<Button>(store<Button>(pass), node) then return 0
+    return storageGetOrDefault<Button>(store<Button>(pass), node, .()).action
+}
+
+/** The topmost focusable control under the pointer, or nobody. */
+func hitFocusable(pass: Composition!, pointerX: Double, pointerY: Double): Entity {
+    var found: Entity = ::invalid
+    fin order = focusOrder(pass)
+    for node in order {
+        fin rect = storageGetOrDefault<Rect>(store<Rect>(pass), node, .())
+        if pointerX >= rect.x && pointerX <= rect.x + rect.width &&
+            pointerY >= rect.y && pointerY <= rect.y + rect.height {
+            found = node
+        }
+    }
+    return found
+}
