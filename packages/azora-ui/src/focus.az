@@ -34,16 +34,17 @@ import engine.ui.compose
 /** Whether [node] can take focus. */
 func focusable(pass: Composition!, node: Entity): Bool {
     if !pass.world.isAlive(node) then return false
-    if storageHas<UiHidden>(store<UiHidden>(pass), node) then return false
+    if pass.hidden(node) then return false
+    if !storageHas<Owned>(store(pass), node) || storageGet<Owned>(store(pass), node).owner != pass.owner then return false
     if !storageHas<Clickable>(store<Clickable>(pass), node) then return false
     return storageGetOrDefault<Clickable>(store<Clickable>(pass), node, .()).enabled
 }
 
 func hiddenAbove(pass: Composition!, node: Entity): Bool {
     var at = node
-    for step in 0..<64 {
+    for step in 0..<pass.world.count {
         if !at.isValid then return false
-        if storageHas<UiHidden>(store<UiHidden>(pass), at) then return true
+        if pass.hidden(at) then return true
         if !storageHas<Child>(store<Child>(pass), at) then return false
         at = storageGetOrDefault<Child>(store<Child>(pass), at, .(::invalid)).parent
     }
@@ -51,11 +52,10 @@ func hiddenAbove(pass: Composition!, node: Entity): Bool {
 }
 
 func collectFocus(pass: Composition!, parent: Entity, found: Array<Entity>!) {
-    fin count = if parent.isValid then childList(pass, parent).size else pass.rootChildren.size
-    for i in 0..<count {
-        fin child = if parent.isValid then childList(pass, parent)[i] else pass.rootChildren[i]
-        if storageHas<UiHidden>(store<UiHidden>(pass), child) then continue
-        if focusable(pass, child) && !hiddenAbove(pass, child) then found.add(child)
+    for i in 0..<pass.childCount(parent) {
+        fin child = pass.childAt(parent, i)
+        if !pass.world.isAlive(child) || pass.hidden(child) then continue
+        if focusable(pass, child) then found.add(child)
         collectFocus(pass, child, found)
     }
 }
@@ -68,7 +68,7 @@ func childList(pass: Composition!, parent: Entity): Array<Entity> {
 
 func nodeInside(pass: Composition!, root: Entity, node: Entity): Bool {
     var at = node
-    for step in 0..<64 {
+    for step in 0..<pass.world.count {
         if at == root then return true
         if !storageHas<Child>(store<Child>(pass), at) then return false
         at = storageGetOrDefault<Child>(store<Child>(pass), at, .(::invalid)).parent
@@ -79,7 +79,9 @@ func nodeInside(pass: Composition!, root: Entity, node: Entity): Bool {
 func openModal(pass: Composition!): Entity {
     for i in 0..<storageLength<Dialog>(store<Dialog>(pass)) {
         fin node = storageEntityAt<Dialog>(store<Dialog>(pass), i)
-        if node.isValid && storageGet<Dialog>(store<Dialog>(pass), node).open then return node
+        if pass.world.isAlive(node) && storageHas<Owned>(store(pass), node) &&
+            storageGet<Owned>(store(pass), node).owner == pass.owner &&
+            storageGet<Dialog>(store(pass), node).open && !hiddenAbove(pass, node) then return node
     }
     return ::invalid
 }
@@ -107,10 +109,13 @@ func focusedNode(pass: Composition!): Entity {
 }
 
 func clearFocus(pass: Composition!) {
-    fin order = focusOrder(pass)
-    for node in order {
-        if storageHas<Focused>(store<Focused>(pass), node) {
-            storageRemove<Focused>(store<Focused>(pass), node)
+    // A formerly focused node can be hidden or disabled by the new pass.
+    var i = storageLength<Focused>(store(pass))
+    while i > 0 {
+        i--
+        fin node = storageEntityAt<Focused>(store(pass), i)
+        if storageHas<Owned>(store(pass), node) && storageGet<Owned>(store(pass), node).owner == pass.owner {
+            storageRemove<Focused>(store(pass), node)
         }
     }
 }
@@ -118,6 +123,8 @@ func clearFocus(pass: Composition!) {
 /** Puts focus on [node] when it can take it. */
 func focusNode(pass: Composition!, node: Entity): Bool {
     if !focusable(pass, node) || hiddenAbove(pass, node) then return false
+    fin modal = openModal(pass)
+    if modal.isValid && !nodeInside(pass, modal, node) then return false
     clearFocus(pass)
     storageInsert<Focused>(store<Focused>(pass), node, .())
     return true
@@ -171,17 +178,37 @@ func activateFocused(pass: Composition!): Int {
     return storageGetOrDefault<Button>(store<Button>(pass), node, .()).action
 }
 
-/** The topmost focusable control under the pointer, or nobody. */
-func hitFocusable(pass: Composition!, pointerX: Double, pointerY: Double): Entity {
-    var found: Entity = ::invalid
-    fin order = focusOrder(pass)
-    for node in order {
-        fin rect = storageGetOrDefault<Rect>(store<Rect>(pass), node, .())
-        if pointerX >= rect.x && pointerX <= rect.x + rect.width &&
-            pointerY >= rect.y && pointerY <= rect.y + rect.height {
-            fin modal = openModal(pass)
-            if !modal.isValid || nodeInside(pass, modal, node) then found = node
-        }
+/** Resolve an action from the same entity selected by pointer routing. */
+func actionAt(pass: Composition!, node: Entity): Int {
+    if !node.isValid then return 0
+    return storageGetOrDefault<Action>(store(pass), node, .()).code
+}
+
+/** Walk in reverse paint order. Only clipping ancestors constrain overflow. */
+func hitBranch(pass: Composition!, node: Entity, modal: Entity, x: Double, y: Double): Entity {
+    if !pass.world.isAlive(node) || pass.hidden(node) then return ::invalid
+    fin rect = storageGetOrDefault<Rect>(store(pass), node, .())
+    fin inside = x >= rect.x && x < rect.x + rect.width && y >= rect.y && y < rect.y + rect.height
+    if !inside && (storageHas<Clip>(store(pass), node) || storageHas<Scroll>(store(pass), node)) then return ::invalid
+    var i = pass.childCount(node)
+    while i > 0 {
+        i--
+        fin hit = hitBranch(pass, pass.childAt(node, i), modal, x, y)
+        if hit.isValid then return hit
     }
-    return found
+    if !inside || !focusable(pass, node) then return ::invalid
+    if modal.isValid && !nodeInside(pass, modal, node) then return ::invalid
+    return node
+}
+
+/** The frontmost eligible control, using half-open bounds at common edges. */
+func hitFocusable(pass: Composition!, pointerX: Double, pointerY: Double): Entity {
+    fin modal = openModal(pass)
+    var i = pass.rootChildren.size
+    while i > 0 {
+        i--
+        fin hit = hitBranch(pass, pass.rootChildren[i], modal, pointerX, pointerY)
+        if hit.isValid then return hit
+    }
+    return ::invalid
 }

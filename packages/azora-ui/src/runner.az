@@ -339,20 +339,17 @@ react func runUiColored(
         ui.action = 0
         fin before = focusOrder(pass)
         fin was = focusedNode(pass)
-        if ui.app.mouseClicked(.Left) {
-            fin hit = hitFocusable(pass, ui.app.mouseX(), ui.app.mouseY())
-            if hit.isValid then focusNode(pass, hit)
-            fin modal = openDialogEntity(pass)
-            if !modal.isValid || (hit.isValid && hitAllowed(pass, hit)) {
-                ui.action = pass.hit(ui.app.mouseX(), ui.app.mouseY())
-            }
+        fin hover = hitFocusable(pass, ui.app.mouseX(), ui.app.mouseY())
+        if ui.app.mouseClicked(.Left) && hover.isValid {
+            focusNode(pass, hover)
+            ui.action = actionAt(pass, hover)
+            activateChoice(pass, hover)
         }
         if ui.keyPressed(.Escape) {
             fin modal = openDialogEntity(pass)
             if modal.isValid then cancelDialog(pass, modal)
             hideAllTooltips(pass)
         }
-        fin hover = hitFocusable(pass, ui.app.mouseX(), ui.app.mouseY())
         updateTooltips(pass, hover, focusedNode(pass), ui.deltaSecs, ui.width(), ui.height())
         if ui.keyPressed(.Tab) {
             moveFocus(pass, if ui.keyDown(.Shift) then -1 else 1)
@@ -416,7 +413,6 @@ react func runUiColored(
             ui.action = activateFocused(pass)
             activateChoice(pass, focusedNode(pass))
         }
-        if ui.app.mouseClicked(.Left) then activateChoice(pass, focusedNode(pass))
 
         // Scrolling is the engine's, and it runs *before* the description: a
         // scrollable is scrollable because it carries the component, so this

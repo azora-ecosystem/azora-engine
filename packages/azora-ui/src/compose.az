@@ -286,6 +286,30 @@ impl Composition {
         placeInList(self.childLists().values[at].list, child, position)
     }
 
+    /** How many children [parent] has. */
+    func Composition!.childCount(parent: Entity): Int {
+        fin claimed = self.claimedChildren(parent)
+        if !parent.isValid then return if claimed < self.rootChildren.size then claimed else self.rootChildren.size
+        fin at = storageIndexOf<Children>(self.childLists(), parent)
+        if at < 0 then return 0
+        fin size = self.childLists().values[at].list.size
+        return if claimed < size then claimed else size
+    }
+
+    /** [parent]'s child at composition position [position]. */
+    func Composition!.childAt(parent: Entity, position: Int): Entity {
+        if position < 0 || position >= self.childCount(parent) then return ::invalid
+        if !parent.isValid then return self.rootChildren[position].clone()
+        fin at = storageIndexOf<Children>(self.childLists(), parent)
+        return self.childLists().values[at].list[position].clone()
+    }
+
+    /** Closed dialogs and hidden nodes suppress their entire subtree. */
+    func !.hidden(node: Entity): Bool {
+        if storageHas<UiHidden>(store(self), node) then return true
+        return storageHas<Dialog>(store(self), node) && !storageGet<Dialog>(store(self), node).open
+    }
+
     /** The children this pass claimed under [parent]: the rest of its list is stale. */
     func Composition!.claimedChildren(parent: Entity): Int {
         if !parent.isValid then return self.rootCursor

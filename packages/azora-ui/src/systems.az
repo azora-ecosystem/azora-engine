@@ -37,6 +37,7 @@ import engine.core
 import engine.ecs
 import engine.ui.node
 import engine.ui.compose
+import engine.ui.focus
 
 /** A child's extent across the container's axis. */
 func crossExtent(asked: Double, fills: Bool, available: Double): Double = if asked > 0.0 then asked else available
@@ -337,24 +338,6 @@ impl Composition {
         return moved
     }
 
-    /** How many children [parent] has. */
-    func Composition!.childCount(parent: Entity): Int {
-        fin claimed = self.claimedChildren(parent)
-        if !parent.isValid then return if claimed < self.rootChildren.size then claimed else self.rootChildren.size
-        fin at = storageIndexOf<Children>(self.childLists(), parent)
-        if at < 0 then return 0
-        fin size = self.childLists().values[at].list.size
-        return if claimed < size then claimed else size
-    }
-
-    /** [parent]'s child at composition position [position]. */
-    func Composition!.childAt(parent: Entity, position: Int): Entity {
-        if position < 0 || position >= self.childCount(parent) then return ::invalid
-        if !parent.isValid then return self.rootChildren[position].clone()
-        fin at = storageIndexOf<Children>(self.childLists(), parent)
-        return self.childLists().values[at].list[position].clone()
-    }
-
     /**
      * Recolours every node tagged [group].
      *
@@ -390,21 +373,8 @@ impl Composition {
      * Later siblings are tested first because they draw on top, so the node the
      * user believes they clicked is the one that answers.
      */
-    func Composition!.hit(pointerX: Double, pointerY: Double): Int {
-        var found: Int = 0
-        for i in 0..<storageLength<Action>(store(self)) {
-            fin entity = storageEntityAt<Action>(store(self), i)
-            if entity.isValid {
-                fin rect = storageGetOrDefault<Rect>(store(self), entity, .(0.0, 0.0, 0.0, 0.0))
-                if pointerX >= rect.x && pointerX <= rect.x + rect.width &&
-                    pointerY >= rect.y && pointerY <= rect.y + rect.height {
-                    fin action = storageGetOrDefault<Action>(store(self), entity, .(0))
-                    if action.code != 0 then found = action.code
-                }
-            }
-        }
-        return found
-    }
+    func Composition!.hit(pointerX: Double, pointerY: Double): Int =
+        actionAt(self, hitFocusable(self, pointerX, pointerY))
 
     /** Moves a scroll container by [delta], clamped to its content. */
     func Composition!.scrollBy(node: Entity, delta: Double, viewport: Double) {

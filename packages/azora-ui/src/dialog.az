@@ -23,23 +23,9 @@ import engine.ui.node
 import engine.ui.compose
 import engine.ui.focus
 
-func openDialogEntity(pass: Composition!): Entity {
-    for i in 0..<storageLength<Dialog>(store<Dialog>(pass)) {
-        fin node = storageEntityAt<Dialog>(store<Dialog>(pass), i)
-        if node.isValid && storageGet<Dialog>(store<Dialog>(pass), node).open then return node
-    }
-    return ::invalid
-}
+func openDialogEntity(pass: Composition!): Entity = openModal(pass)
 
-func insideDialog(pass: Composition!, dialog: Entity, node: Entity): Bool {
-    var at = node
-    for step in 0..<64 {
-        if at == dialog then return true
-        if !storageHas<Child>(store<Child>(pass), at) then return false
-        at = storageGetOrDefault<Child>(store<Child>(pass), at, .(::invalid)).parent
-    }
-    return false
-}
+func insideDialog(pass: Composition!, dialog: Entity, node: Entity): Bool = nodeInside(pass, dialog, node)
 
 func openDialog(pass: Composition!, dialog: Entity) {
     var state = storageGetOrDefault<Dialog>(store<Dialog>(pass), dialog, .()).clone()

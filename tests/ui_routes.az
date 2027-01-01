@@ -1,0 +1,63 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+module app
+import std.io
+import engine.core
+import engine.ecs
+import engine.ui.node
+import engine.ui.compose
+import engine.ui.focus
+import engine.ui.dialog
+import engine.ui.systems
+
+func control(pass: Composition!, parent: Entity, key: String, action: Int): Entity {
+    fin node = pass.claim(parent, key)
+    storageInsert<Clickable>(store(pass), node, .(true))
+    storageInsert<Action>(store(pass), node, .(action))
+    pass.place(node, 0.0, 0.0, 80.0, 40.0)
+    return node
+}
+
+func main() {
+    var world: World = .()
+    var pass = Composition::of(world, "menu")
+    pass.begin()
+    fin root = pass.claim(::invalid, "root")
+    pass.place(root, 0.0, 0.0, 50.0, 40.0)
+    storageInsert<Clip>(store(pass), root, .())
+    fin a = control(pass, root, "a", 1)
+    fin b = control(pass, root, "b", 2)
+    fin dialog = pass.claim(root, "dialog")
+    storageInsert<Dialog>(store(pass), dialog, .())
+    fin ok = control(pass, dialog, "ok", 3)
+    pass.commit()
+    println("closed=${pass.hit(10.0, 10.0)}")
+    println("clipped=${!hitFocusable(pass, 60.0, 10.0).isValid && pass.hit(60.0, 10.0) == 0}")
+    openDialog(pass, dialog)
+    println("modal=${!focusNode(pass, b) && focusedNode(pass) == ok}")
+    confirmDialog(pass, dialog)
+    pass.begin()
+    pass.claim(::invalid, "root")
+    control(pass, root, "b", 2)
+    control(pass, root, "a", 1)
+    pass.commit()
+    println("reordered=${pass.hit(10.0, 10.0)}")
+    storageInsert<Clickable>(store(pass), a, .(false))
+    println("disabled=${pass.hit(10.0, 10.0)}")
+    storageInsert<UiHidden>(store(pass), root, .())
+    println("hidden=${pass.hit(10.0, 10.0)}")
+}

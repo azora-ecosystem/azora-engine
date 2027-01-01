@@ -81,6 +81,7 @@ func paintTree(
     clipTop: Double
     clipBottom: Double
 ) {
+    if pass.hidden(node) then return
     fin rect = storageGetOrDefault<Rect>(store(pass), node, .())
     fin visible = rect.y + rect.height >= clipTop && rect.y <= clipBottom
 
@@ -298,6 +299,7 @@ func recordTree(
     clipLeft: Double = -1000000.0
     clipRight: Double = 1000000.0
 ) {
+    if pass.hidden(node) then return
     fin rect = storageGetOrDefault<Rect>(store(pass), node, .())
     fin visible = rect.y + rect.height >= clipTop && rect.y <= clipBottom &&
         rect.x + rect.width >= clipLeft && rect.x <= clipRight
