@@ -53,6 +53,7 @@ import engine.ui.choice
 import engine.ui.slider
 import engine.ui.textfield
 import engine.ui.dialog
+import engine.ui.tooltip
 import engine.ui.paint
 import engine.gpu.draw
 
@@ -349,7 +350,10 @@ react func runUiColored(
         if ui.keyPressed(.Escape) {
             fin modal = openDialogEntity(pass)
             if modal.isValid then cancelDialog(pass, modal)
+            hideAllTooltips(pass)
         }
+        fin hover = hitFocusable(pass, ui.app.mouseX(), ui.app.mouseY())
+        updateTooltips(pass, hover, focusedNode(pass), ui.deltaSecs, ui.width(), ui.height())
         if ui.keyPressed(.Tab) {
             moveFocus(pass, if ui.keyDown(.Shift) then -1 else 1)
         }
@@ -444,6 +448,12 @@ react func runUiColored(
         repairFocus(pass, before, was)
 
         renderFrame(plan, ui)
+        for i in 0..<storageLength<Tooltip>(store<Tooltip>(pass)) {
+            fin node = storageEntityAt<Tooltip>(store<Tooltip>(pass), i)
+            if !node.isValid then continue
+            fin tip = storageGet<Tooltip>(store<Tooltip>(pass), node)
+            if tip.visible then ui.app.uiText(tip.text, tip.x, tip.y, 12.0)
+        }
         dispatch(plan, .Last, ui)
     }
 

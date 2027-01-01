@@ -1,0 +1,31 @@
+import std.io
+import engine.core
+import engine.ecs
+import engine.ui.node
+import engine.ui.compose
+import engine.ui.tooltip
+
+func main() {
+    var world: World = .()
+    var pass = Composition::of(world, "tip")
+    pass.begin()
+    fin root = pass.claim(::invalid, "root")
+    fin button = pass.claim(root, "save")
+    storageInsert<Clickable>(store<Clickable>(pass), button, .(true))
+    storageInsert<Rect>(store<Rect>(pass), button, .(90.0, 90.0, 20.0, 10.0))
+    storageInsert<Tooltip>(store<Tooltip>(pass), button, .("Save", 0.4, 0.0, false, 0.0, 0.0))
+    pass.commit()
+
+    updateTooltips(pass, button, ::invalid, 0.2, 100.0, 100.0)
+    println("early ${storageGet<Tooltip>(store<Tooltip>(pass), button).visible}")
+    updateTooltips(pass, button, ::invalid, 0.3, 100.0, 100.0)
+    fin shown = storageGet<Tooltip>(store<Tooltip>(pass), button)
+    println("shown ${shown.visible} ${shown.x} ${shown.y}")
+    updateTooltips(pass, ::invalid, ::invalid, 0.1, 100.0, 100.0)
+    println("leave ${storageGet<Tooltip>(store<Tooltip>(pass), button).visible}")
+    updateTooltips(pass, ::invalid, button, 0.5, 100.0, 100.0)
+    println("focus ${storageGet<Tooltip>(store<Tooltip>(pass), button).visible}")
+    hideAllTooltips(pass)
+    println("escape ${storageGet<Tooltip>(store<Tooltip>(pass), button).visible}")
+    println("delay ${tooltipDelay}")
+}

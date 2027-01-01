@@ -1,0 +1,88 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * Tooltips on hover and keyboard focus.
+ *
+ * The default delay is 0.4 seconds. A tooltip hides when the pointer leaves,
+ * focus moves away, or Escape is pressed. Placement stays inside the viewport.
+ */
+module engine.ui.tooltip
+
+import engine.core
+import engine.ecs
+import engine.ui.node
+import engine.ui.compose
+
+/** Documented hover and focus delay, in seconds. */
+inline fin tooltipDelay: Double = 0.4
+
+func hideTooltip(pass: Composition!, node: Entity) {
+    if !storageHas<Tooltip>(store<Tooltip>(pass), node) then return
+    var tip = storageGet<Tooltip>(store<Tooltip>(pass), node).clone()
+    tip.visible = false
+    tip.waited = 0.0
+    storageInsert<Tooltip>(store<Tooltip>(pass), node, take tip)
+}
+
+func hideAllTooltips(pass: Composition!) {
+    for i in 0..<storageLength<Tooltip>(store<Tooltip>(pass)) {
+        fin node = storageEntityAt<Tooltip>(store<Tooltip>(pass), i)
+        if node.isValid then hideTooltip(pass, node)
+    }
+}
+
+func placeTooltip(tip: Tooltip!, rect: Rect&, viewW: Double, viewH: Double, width: Double, height: Double) {
+    tip.x = rect.x
+    tip.y = rect.y + rect.height + 4.0
+    if tip.x + width > viewW then tip.x = viewW - width
+    if tip.y + height > viewH then tip.y = rect.y - height - 4.0
+    if tip.x < 0.0 then tip.x = 0.0
+    if tip.y < 0.0 then tip.y = 0.0
+}
+
+/**
+ * Advances tooltip timers. [hover] is the control under the pointer, or nobody.
+ * [focus] is the focused control, or nobody.
+ */
+func updateTooltips(
+    pass: Composition!
+    hover: Entity
+    focus: Entity
+    dt: Double
+    viewW: Double
+    viewH: Double
+) {
+    for i in 0..<storageLength<Tooltip>(store<Tooltip>(pass)) {
+        fin node = storageEntityAt<Tooltip>(store<Tooltip>(pass), i)
+        if !node.isValid then continue
+        var tip = storageGet<Tooltip>(store<Tooltip>(pass), node).clone()
+        fin active = node == hover || node == focus
+        if !active {
+            tip.visible = false
+            tip.waited = 0.0
+        } else {
+            tip.waited += dt
+            fin wait = if tip.wait > 0.0 then tip.wait else tooltipDelay
+            if tip.waited >= wait {
+                tip.visible = true
+                fin rect = storageGetOrDefault<Rect>(store<Rect>(pass), node, .())
+                placeTooltip(tip, rect, viewW, viewH, 80.0, 20.0)
+            }
+        }
+        storageInsert<Tooltip>(store<Tooltip>(pass), node, take tip)
+    }
+}
