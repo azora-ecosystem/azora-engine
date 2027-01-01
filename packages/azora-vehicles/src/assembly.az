@@ -1,0 +1,96 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * A generic vehicle assembly loaded from AZON.
+ *
+ * Chassis, axles, wheels, power, brakes and aero are fields of the assembly.
+ * The document is read with the language AZON parser. A game overrides one
+ * instance without adding a preset. The sport flag on the existing
+ * `VehicleSetup` still loads.
+ */
+module engine.vehicles.assembly
+
+import std.serializer
+import std.azon
+import std.container.list::{ArrayList, List}
+import engine.vehicles.bicycle::{parseNumber}
+
+pack VehicleAssembly derives Clone {
+    var chassisMass: Double = 1200.0
+    var axles: Int = 2
+    var wheels: Int = 4
+    var power: Double = 90000.0
+    var brakes: Double = 8000.0
+    var aero: Double = 0.32
+    var wheelbase: Double = 2.6
+}
+
+pack SpawnedAssembly derives Clone {
+    var mass: Double = 0.0
+    var wheels: Int = 0
+    var grip: Double = 0.0
+}
+
+func numberField(name: String, value: Double): SerialField =
+    SerialField(name, SerialValue.Number("${value}"))
+
+func writeAssembly(assembly: VehicleAssembly&): String {
+    var fields: ArrayList<SerialField> = .()
+    fields.add(numberField("chassisMass", assembly.chassisMass))
+    fields.add(numberField("axles", assembly.axles as Double))
+    fields.add(numberField("wheels", assembly.wheels as Double))
+    fields.add(numberField("power", assembly.power))
+    fields.add(numberField("brakes", assembly.brakes))
+    fields.add(numberField("aero", assembly.aero))
+    fields.add(numberField("wheelbase", assembly.wheelbase))
+    fin tree = SerialValue.Object(take fields)
+    var options = serializerOptions()
+    return writeAzon(tree, options) catch ""
+}
+
+func fieldNumber(tree: SerialValue&, name: String, fallback: Double): Double {
+    fin field = serialField(tree, name) catch SerialValue.Null
+    when field {
+        SerialValue.Number(token) { return parseNumber(token) }
+        else { return fallback }
+    }
+}
+
+func readAssembly(text: String): VehicleAssembly {
+    var options = serializerOptions()
+    fin tree = parseAzon(text, options) catch SerialValue.Null
+    var assembly: VehicleAssembly = .()
+    assembly.chassisMass = fieldNumber(tree, "chassisMass", assembly.chassisMass)
+    assembly.axles = fieldNumber(tree, "axles", assembly.axles as Double) as Int
+    assembly.wheels = fieldNumber(tree, "wheels", assembly.wheels as Double) as Int
+    assembly.power = fieldNumber(tree, "power", assembly.power)
+    assembly.brakes = fieldNumber(tree, "brakes", assembly.brakes)
+    assembly.aero = fieldNumber(tree, "aero", assembly.aero)
+    assembly.wheelbase = fieldNumber(tree, "wheelbase", assembly.wheelbase)
+    return assembly
+}
+
+/** Spawn from the loaded assembly. Grip falls as aero drag rises. */
+func spawnAssembly(assembly: VehicleAssembly&): SpawnedAssembly {
+    fin grip = 1.0 / (1.0 + assembly.aero)
+    return .(assembly.chassisMass, assembly.wheels, grip)
+}
+
+/** Override one instance. No preset enum is involved. */
+func overrideMass(assembly: VehicleAssembly!, mass: Double) {
+    assembly.chassisMass = mass
+}
