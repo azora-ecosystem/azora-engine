@@ -1,0 +1,67 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+module app
+
+import std.io
+import engine.core
+import engine.ecs
+
+@Component
+pack Speed { var value: Int }
+@Component
+pack Visible
+@Component
+pack Parked
+
+func main() {
+    var world: World = .()
+    fin car = world.spawn()
+    fin van = world.spawn()
+    world.insert(car, Speed(1))
+    world.insert(van, Speed(2))
+    world.insert(car, Visible())
+    world.insert(car, Parked())
+    world.insert(van, Parked())
+    println("visible=${QueryWhere<With<Visible>, Speed&>::provide(world).count}")
+    println("parked=${QueryWhere<With<Parked>, Speed&>::provide(world).count}")
+
+    world.beginFrame(0.01)
+    println("before=${QueryWhere<Changed<Speed>, Speed&>::provide(world).count}")
+    world.edit<Speed>(car).value++
+    println("after=${QueryWhere<Changed<Speed>, Speed&>::provide(world).count}")
+    fin revision = storageOf<Speed>(world).revision
+    var speeds = QueryOf<Speed!>::provide(world)
+    speeds.unpack { _, speed -> speed.value++ }
+    println("published=${storageOf<Speed>(world).revision > revision}")
+    println("changed=${QueryWhere<Changed<Speed>, Speed&>::provide(world).count}")
+
+    fin misses = world.queryMisses
+    world.insert(car, Speed(3))
+    println("reused=${QueryOf<Speed!>::provide(world).count == 2 && world.queryMisses == misses}")
+    world.remove<Visible>(car)
+    println("unrelated=${QueryOf<Speed!>::provide(world).count == 2 && world.queryMisses == misses}")
+    world.remove<Speed>(van)
+    println("removed=${QueryOf<Speed!>::provide(world).count}")
+    var replacement: Storage<Speed> = .()
+    storageInsert<Speed>(replacement, van, Speed(7))
+    storageRemove<Speed>(replacement, van)
+    storageInsert<Speed>(replacement, van, Speed(8))
+    registerStorage<Speed>(world, take replacement)
+    println("replaced=${QueryOf<Speed!>::provide(world).entities()[0] == van}")
+    world.despawn(van)
+    println("gone=${QueryOf<Speed!>::provide(world).count}")
+}

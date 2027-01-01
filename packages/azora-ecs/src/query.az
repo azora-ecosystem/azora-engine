@@ -183,7 +183,10 @@ impl MaybeMut<C> {
         let store: Storage<C>! = storageIn<C>(world, place)
         if !store.present.has(id) then return
         fin slot = store.cellOf(id)
-        if slot >= 0 && slot < store.changedAt.size then store.changedAt[slot] = now
+        if slot >= 0 && slot < store.changedAt.size {
+            store.changedAt[slot] = now
+            store.revision++
+        }
     }
 
     inline func termDeclare(term: AccessTerm!) {
@@ -226,23 +229,42 @@ macro @query {
 }
 
 impl QueryWhere<F, ...T> {
+    /** Membership epochs only advance. A sum avoids invalidating a plan on
+     * unrelated storage changes or writes to an optional component. */
+    inline func membershipStamp(world: World&): Long {
+        var stamp = world.scene.members
+        inline for Ty in ...T {
+            inline if (Ty.typeName != "Maybe" && Ty.typeName != "MaybeMut") {
+                stamp += storageOf<Ty>(world).present.members
+            }
+        }
+        return stamp
+    }
+
     /** Finds the entities. Which are looked for is in the type; only the world is given. */
     @ProvidesAccess
     inline func provide(world: World!): QueryWhere<F, ...T> {
         var key = F.typeName
         inline for Ty in ...T then key = "${key}|${Ty.typeName}"
-        fin stamp = membershipStamp<F, ...T>(world)
+        fin stamp = QueryWhere<F, ...T>::membershipStamp(world)
         for i in 0..<world.queries.size {
             if world.queries[i].key == key && world.queries[i].stamp == stamp {
                 world.queryHits++
                 var kept: QueryWhere<F, ...T> = ::providePlaces(world)
-                kept.slot = i
+                // Only structural candidates are reusable. A filter may observe
+                // writes, relations, resources or a different reader clock.
+                inline if F.typeName == "Everyone" {
+                    kept.slot = i
+                } else {
+                    kept.rows = world.queries[i].rows.copied()
+                    F::narrow(world, kept.rows)
+                }
                 kept.gone = world.queries[i].gone
                 return take kept
             }
         }
         world.queryMisses++
-        var made: QueryWhere<F, ...T> = ::provideFresh(world)
+        var made: QueryWhere<F, ...T> = ::candidates(world)
         var plan: QueryPlan = .()
         plan.key = key
         plan.stamp = stamp
@@ -256,7 +278,11 @@ impl QueryWhere<F, ...T> {
         } else {
             world.queries[slot] = take plan
         }
-        made.slot = slot
+        inline if F.typeName == "Everyone" {
+            made.slot = slot
+        } else {
+            F::narrow(world, made.rows)
+        }
         return take made
     }
 
@@ -288,6 +314,13 @@ impl QueryWhere<F, ...T> {
     }
 
     inline func provideFresh(world: World!): QueryWhere<F, ...T> {
+        var made: QueryWhere<F, ...T> = ::candidates(world)
+        F::narrow(world, made.rows)
+        return take made
+    }
+
+    /** Structural intersection before applying any value-dependent filter. */
+    inline func candidates(world: World!): QueryWhere<F, ...T> {
         var fewest = -1
         var least = world.scene.count
         inline for Ty in ...T with index {
@@ -309,7 +342,6 @@ impl QueryWhere<F, ...T> {
                 if place$index != fewest then rows.keep(world.storages[place$index].present)
             }
         }
-        F::narrow(world, rows)
         var gone = 0
         inline for Ty in ...T with index {
             inline if (Ty.typeName != "Maybe" && Ty.typeName != "MaybeMut") then gone += world.storages[place$index].present.departures
@@ -434,8 +466,10 @@ impl QueryWhere<F, ...T> {
                     inline for Ty in ...T with index then eight &= store$index.present.words[word] >> shift
                 }
                 inline for Ty in ...T with index {
-                    inline if reflect<Ty>.mutability == ParamMutability.Exclusive
-                    then stampEight(store$index.changedAt, cell$index, eight, self.now)
+                    inline if reflect<Ty>.mutability == ParamMutability.Exclusive {
+                        if eight != 0 then store$index.revision++
+                        stampEight(store$index.changedAt, cell$index, eight, self.now)
+                    }
                 }
                 while eight != 0 {
                     fin at = trailingZeros(eight)
@@ -474,6 +508,7 @@ impl QueryWhere<F, ...T> {
                         inline if Ty.typeName == "Maybe" || Ty.typeName == "MaybeMut" {
                             Ty::termStamp(self.world, self.place$index, id, self.now)
                         } else inline if reflect<Ty>.mutability == ParamMutability.Exclusive {
+                            self.world.storages[self.place$index].revision++
                             fin written$index = self.world.storages[self.place$index].cellOf(id)
                             self.world.storages[self.place$index].changedAt[written$index] = self.now
                         }
@@ -524,20 +559,12 @@ impl QueryWhere<F, ...T> {
             inline if Ty.typeName == "Maybe" || Ty.typeName == "MaybeMut" {
                 Ty::termStamp(self.world, self.place$index, self.first + place, self.now)
             } else inline if reflect<Ty>.mutability == ParamMutability.Exclusive {
+                self.world.storages[self.place$index].revision++
                 self.world.storages[self.place$index].changedAt[self.cell$index + place] = self.now
             }
         }
         return place
     }
-}
-
-/** Membership of the scene, every storage and every relation, plus the asker's clock when a filter may use it. */
-inline func<F, ...T> membershipStamp(world: World&): Long {
-    var stamp = world.scene.members
-    for store in world.storages then stamp = stamp * 1000003 + store.present.members
-    for links in world.relations then stamp = stamp * 1000003 + links.index.revision
-    if F.typeName != "Everyone" then stamp = stamp * 1000003 + world.since
-    return stamp
 }
 
 /** A query uses the components it reads and writes, of those its filter lets through. */

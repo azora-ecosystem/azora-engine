@@ -114,7 +114,15 @@ func<T> registerStorageNamed(world: World!, name: String, store: Storage<T>): Bo
         store.addedAt[cell] = store.now
         store.changedAt[cell] = store.now
     }
-    if known < 0 then world.storages.add(take store) else world.storages[place] = take store
+    if known < 0 {
+        world.storages.add(take store)
+    } else {
+        // A replacement may have the same counters but completely different rows.
+        // Keep both epochs monotonic for cached candidates and reactive readers.
+        store.present.members += world.storages[place].present.members + 1
+        store.revision += world.storages[place].revision + 1
+        world.storages[place] = take store
+    }
     return known >= 0
 }
 
