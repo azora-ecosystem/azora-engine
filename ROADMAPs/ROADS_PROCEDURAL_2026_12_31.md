@@ -20,7 +20,7 @@
    Two opposing railway arms generate raised gates on incoming approaches. Choose **Game-controlled barriers**
    on the railway strip when the game provides moving arms and lights. TestRoads does this at three crossings.
    Keep bridges on separate levels. Tram tracks, bus lanes and wires can turn between two matching approaches.
-   Automatic switches and wires through roundabouts remain open work.
+   A tram or trolley strip that enters a roundabout continues on a matching exit. A switch chooses between a through route and a turning route, and contact wires follow that path without a gap at the ring. Covered by `tests/road_roundtram.az`.
 6. In **Layouts**, pick a junction and place its centre, then its direction and size. Edit the resulting
    nodes and segments normally. For large junctions start on empty, nearly level land. Diamond and Cloverleaf
    reserve at least 560 m per side along the axis. Trumpet and Stack use at least 1,232 m. Check all levels

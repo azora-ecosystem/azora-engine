@@ -74,7 +74,7 @@ for source in "$TESTS_DIR"/*.az; do
         module="$(grep -m1 '^module ' "$f" | awk '{print $2}')"
         [ -z "$module" ] && continue
         case "$module" in
-            engine.core|engine.voxel|engine.voxel.*|engine.ecs|engine.ecs.*|engine.ui.node|engine.ui.compose|engine.ui.focus|engine.ui.choice|engine.ui.slider|engine.ui.textfield|engine.ui.menu|engine.ui.focus|engine.ui.dialog|engine.ui.tabs|engine.ui.tooltip|engine.ui.theme|engine.ui.virtual|engine.lifeforge.chainik|engine.lifeforge.skinweights|engine.lifeforge.retarget|engine.lifeforge.bodyplan|engine.lifeforge.crowdbudget|engine.roads.signals|engine.roads.solve)
+            engine.core|engine.voxel|engine.voxel.*|engine.ecs|engine.ecs.*|engine.ui.node|engine.ui.compose|engine.ui.focus|engine.ui.choice|engine.ui.slider|engine.ui.textfield|engine.ui.menu|engine.ui.focus|engine.ui.dialog|engine.ui.tabs|engine.ui.tooltip|engine.ui.theme|engine.ui.virtual|engine.lifeforge.chainik|engine.lifeforge.skinweights|engine.lifeforge.retarget|engine.lifeforge.bodyplan|engine.lifeforge.crowdbudget|engine.roads.signals|engine.roads.solve|engine.roads.roundtram)
                 path="$(echo "$module" | tr '.' '/')"
                 mkdir -p "$stage/$(dirname "$path")"
                 cp "$f" "$stage/$path.az"

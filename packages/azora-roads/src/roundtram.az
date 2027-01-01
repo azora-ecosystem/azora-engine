@@ -1,0 +1,93 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * Tram tracks and trolley wires through a roundabout.
+ *
+ * A strip that enters on one arm continues to a matching exit. Where a
+ * through route and a turning route share the entry, a switch chooses the
+ * exit. Contact-wire samples follow that path and stay continuous on the ring.
+ */
+module engine.roads.roundtram
+
+import std.math
+
+pack RingPoint derives Clone {
+    var x: Double = 0.0
+    var z: Double = 0.0
+}
+
+pack RingRoute derives Clone {
+    var entry: Int = 0
+    var exit: Int = 0
+    var switched: Bool = false
+    var track: Array<RingPoint> = []
+    var wire: Array<RingPoint> = []
+}
+
+func armAngle(arm: Int, arms: Int): Double =
+    (arm as Double) * 6.283185307179586 / (arms as Double)
+
+func ringPoint(radius: Double, angle: Double): RingPoint =
+    .(radius * cos(angle), radius * sin(angle))
+
+/**
+ * Route from [entry] to [exit] around a ring of [arms] arms and [radius] metres.
+ * [turn] is true when the exit is not the opposite arm, so the entry needs a switch.
+ */
+func roundaboutRoute(arms: Int, radius: Double, entry: Int, exit: Int): RingRoute {
+    var route: RingRoute = .(entry, exit, false, [], [])
+    if arms < 3 || radius <= 0.0 then return route
+    fin opposite = (entry + arms / 2) % arms
+    route.switched = exit != opposite
+    var angle = armAngle(entry, arms)
+    fin end = armAngle(exit, arms)
+    fin step: Double = 6.283185307179586 / 32.0
+    // Travel anticlockwise from the entry to the exit.
+    route.track.add(ringPoint(radius + 8.0, angle))
+    route.wire.add(ringPoint(radius + 8.0, angle))
+    route.track.add(ringPoint(radius + 4.0, angle))
+    route.wire.add(ringPoint(radius + 4.0, angle))
+    var guard = 0
+    while guard < 40 {
+        route.track.add(ringPoint(radius, angle))
+        route.wire.add(ringPoint(radius, angle))
+        fin delta = end - angle
+        fin wrapped = delta - 6.283185307179586 * floor(delta / 6.283185307179586)
+        if wrapped < step then break
+        angle += step
+        guard++
+    }
+    route.track.add(ringPoint(radius, end))
+    route.wire.add(ringPoint(radius, end))
+    route.track.add(ringPoint(radius + 4.0, end))
+    route.wire.add(ringPoint(radius + 4.0, end))
+    route.track.add(ringPoint(radius + 8.0, end))
+    route.wire.add(ringPoint(radius + 8.0, end))
+    return route
+}
+
+/** Largest gap between consecutive wire samples. */
+func wireGap(route: RingRoute&): Double {
+    var gap: Double = 0.0
+    for i in 1..<route.wire.size {
+        fin dx = route.wire[i].x - route.wire[i - 1].x
+        fin dz = route.wire[i].z - route.wire[i - 1].z
+        fin away = sqrt(dx * dx + dz * dz)
+        if away > gap then gap = away
+    }
+    return gap
+}
