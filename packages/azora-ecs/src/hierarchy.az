@@ -1,0 +1,76 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/** Atomic edits of the ordered ChildOf relation. */
+module engine.ecs.hierarchy
+
+import std.container.array
+import engine.ecs.entity
+import engine.ecs.key
+import engine.ecs.world
+
+impl World {
+    /**
+     * Change several parents at one barrier. An invalid parent detaches the
+     * child. Duplicate children, stale handles and cycles reject the whole edit.
+     * Unchanged links retain their sibling position. New links append in input
+     * order. A successful edit advances the world revision at most once.
+     */
+    func !.reparentAll(children: Array<Entity>&, parents: Array<Entity>&): Bool {
+        if children.size != parents.size then return false
+        var edits: KeyTable = .()
+        for i in 0..<children.size {
+            fin child = children[i]
+            fin parent = parents[i]
+            if !self.isAlive(child) || (parent.isValid && !self.isAlive(parent)) then return false
+            if edits.find(child.id as Long) >= 0 then return false
+            edits.put(child.id as Long, i)
+        }
+
+        // Every new cycle contains a changed child. Follow the proposed parent
+        // where supplied, otherwise the existing one. Stop at a verified path.
+        var visited: KeyTable = .()
+        for child in children {
+            var id = child.id
+            while id >= 0 {
+                fin origin = visited.find(id as Long)
+                if origin == child.id then return false
+                if origin >= 0 then break
+                visited.put(id as Long, child.id)
+                fin edit = edits.find(id as Long)
+                id = if edit < 0 then self.hierarchy.targetOf(id) else parents[edit].id
+            }
+        }
+
+        // Detach first. Every intermediate graph is now a subgraph of the
+        // validated result, even if a parent and child reverse their order.
+        var changed = false
+        for i in 0..<children.size {
+            fin id = children[i].id
+            fin target = if parents[i].isValid then parents[i].id else -1
+            if self.hierarchy.targetOf(id) == target then continue
+            self.hierarchy.unlinkSource(id)
+            changed = true
+        }
+        if changed {
+            for i in 0..<children.size {
+                if parents[i].isValid then self.hierarchy.link(children[i].id, parents[i].id)
+            }
+            self.revision++
+        }
+        return true
+    }
+}
