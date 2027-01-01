@@ -15,6 +15,17 @@ func show(bodies: @query [Pace&]) {
     bodies.unpack { _, pace -> assert pace.speed >= 0 panic "read" }
 }
 
+@Resource
+pack Score { var value: Int = 0 }
+
+@System(phase: .PostUpdate)
+func count(score: ResMut<Score>) {
+    score.edit().value++
+}
+
+@System(phase: .Audio)
+func listen(score: Res<Score>) {}
+
 func hasName(names: Array<String>&, want: String): Bool {
     for name in names {
         if name == want then return true
@@ -26,13 +37,18 @@ func main() {
     var world: World = .()
     fin entity = world.spawn()
     world.insert(entity, Pace(1))
+    insertResource(world, Score())
     var plan = systemPlan()
     plan.measured = true
     fin before = plan.resolved.clone()
     fin views = planViews(plan, world)
+    var sawScore = false
+    var sawListener = false
     var sawPush = false
     var sawShow = false
     for view in views {
+        if view.name == "count" then sawScore = view.phase == "PostUpdate" && hasName(view.writes, "resource Score")
+        if view.name == "listen" then sawListener = view.phase == "Audio" && hasName(view.reads, "resource Score")
         if view.name == "push" {
             sawPush = view.phase == "Update" && hasName(view.writes, "Pace")
         }
@@ -46,9 +62,13 @@ func main() {
     for view in after {
         if view.name == "push" && view.lastMs >= 0.0 then timed = true
     }
+    println("resources ${sawScore && sawListener}")
+    println("shadow ${phaseName(.RenderShadow)}")
     println("push ${sawPush}")
     println("show ${sawShow}")
-    println("order ${before.size == plan.resolved.size}")
+    var unchanged = before.size == plan.resolved.size
+    for i in 0..<before.size then if before[i] != plan.resolved[i] then unchanged = false
+    println("order ${unchanged}")
     println("timed ${timed}")
     println("speed ${world.get<Pace>(entity).speed}")
 }

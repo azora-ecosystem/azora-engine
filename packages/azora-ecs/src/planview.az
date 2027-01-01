@@ -33,14 +33,24 @@ pack SystemView derives Clone {
     var lastMs: Double = 0.0
 }
 
-func phaseName(phase: SystemPhase): String {
-    return when phase {
-        .Startup then "Startup"
-        .FixedUpdate then "FixedUpdate"
-        .Update then "Update"
-        .Render then "Render"
-        else "Other"
-    }
+/** Stable host labels. An added phase must supply its own label. */
+func phaseName(phase: SystemPhase): String = when phase {
+    .Startup then "Startup"
+    .PreUpdate then "PreUpdate"
+    .FixedUpdate then "FixedUpdate"
+    .Update then "Update"
+    .PostUpdate then "PostUpdate"
+    .RenderSky then "RenderSky"
+    .RenderLampShadow then "RenderLampShadow"
+    .RenderShadow then "RenderShadow"
+    .RenderOpaque then "RenderOpaque"
+    .RenderLighting then "RenderLighting"
+    .RenderVolumes then "RenderVolumes"
+    .RenderTransparent then "RenderTransparent"
+    .RenderPost then "RenderPost"
+    .Render then "Render"
+    .Audio then "Audio"
+    .Last then "Last"
 }
 
 /** Registered systems, their phase, access sets and last duration. */
