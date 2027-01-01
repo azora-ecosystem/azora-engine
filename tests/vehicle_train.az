@@ -1,0 +1,16 @@
+import std.io
+import engine.vehicles.train
+
+func main() {
+    var setup: TrainSetup = .(3, 120000.0, 60.0, 800000.0, 400000.0, true)
+    var train: TrainState = .()
+    for step in 0..<60 then stepTrain(setup, train, 1.0, false, 0.0)
+    println("consist ${setup.coaches} ${train.along > 1.0}")
+    for step in 0..<400 then stepTrain(setup, train, 0.0, true, 0.0)
+    println("stop ${train.speed < 0.2}")
+    var arriving: TrainState = .(180.0, 8.0)
+    for step in 0..<400 then stepTrain(setup, arriving, 0.0, false, 200.0)
+    println("station ${arriving.along <= 200.0} ${arriving.speed < 0.2}")
+    fin loaded = readTrain(writeTrain(setup))
+    println("saved ${loaded.coaches} ${loaded.mass}")
+}

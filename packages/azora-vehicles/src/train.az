@@ -1,0 +1,70 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * A configurable train consist.
+ *
+ * Coach count, mass, length, power and brake come from the setup. The train
+ * follows a railway distance and can stop at a station. Steps use [trainStep].
+ */
+module engine.vehicles.train
+
+import std.math
+import std.core
+import engine.vehicles.bicycle::{parseNumber}
+
+inline fin trainStep: Double = 0.016666666666666666
+
+pack TrainSetup derives Clone {
+    var coaches: Int = 3
+    var mass: Double = 120000.0
+    var length: Double = 60.0
+    var power: Double = 800000.0
+    var brake: Double = 400000.0
+    var powered: Bool = true
+}
+
+pack TrainState derives Clone {
+    var along: Double = 0.0
+    var speed: Double = 0.0
+}
+
+func stepTrain(setup: TrainSetup&, state: TrainState!, throttle: Double, braking: Bool, station: Double) {
+    var drive: Double = 0.0
+    if setup.powered && throttle > 0.0 then drive = setup.power * throttle / max(state.speed, 1.0)
+    fin stop = if braking || (station > 0.0 && station - state.along < 40.0) then setup.brake else 0.0
+    state.speed += (drive - stop) / setup.mass * trainStep
+    if state.speed < 0.0 then state.speed = 0.0
+    state.along += state.speed * trainStep
+    if station > 0.0 && state.along > station then state.along = station
+    if station > 0.0 && state.along >= station - 0.05 then state.speed = 0.0
+}
+
+func writeTrain(setup: TrainSetup&): String =
+    "${setup.coaches} ${setup.mass} ${setup.length} ${setup.power} ${setup.brake} ${setup.powered}"
+
+func readTrain(text: String): TrainSetup {
+    fin parts = split(text, " ")
+    var setup: TrainSetup = .()
+    if parts.size < 6 then return setup
+    setup.coaches = parseNumber(parts[0]) as Int
+    setup.mass = parseNumber(parts[1])
+    setup.length = parseNumber(parts[2])
+    setup.power = parseNumber(parts[3])
+    setup.brake = parseNumber(parts[4])
+    setup.powered = parts[5] == "true"
+    return setup
+}
