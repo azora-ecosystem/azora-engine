@@ -20,7 +20,7 @@ Parents are a relation like any other, so children are found, moved and despawne
 
 Studio reads the world's own child lists for its hierarchy, duplicate, delete and reparenting. No relation or schedule inspector exists.
 
-**Main gap** — Systems on several threads, relation joins, and spawning several components at once.
+**Main gap** — Systems on several threads.
 
 **Checklist key** — Checked items are implemented at the scope stated. **Partial** marks existing work with remaining requirements. An unmarked empty box means missing implementation or outstanding verification.
 
@@ -51,6 +51,7 @@ Studio reads the world's own child lists for its hierarchy, duplicate, delete an
 - [ ] **Partial** — Register component and relation schemas with stable symbols, size, alignment, move, drop, clone policy, reflection and version. Keep compact numeric IDs in hot loops. Support zero-sized tags, unique resources, dense table columns for frequently iterated sets and sparse stores for high-churn or rare components. **Left:** versions, and dense table columns.
 - [ ] Group dense columns into aligned chunks. Cache archetype transitions and per-query matching layouts. Migrate a row once per structural batch, update swapped row locations and drop each removed value exactly once. Allow sparse membership changes without relocating unrelated dense columns. Separate transient frame storage from long-lived pools.
 - [ ] **Partial** — Compile typed `@query` terms into a plan. Cover required, optional, excluded, any-of, singleton, resource, added, changed and removed data. Select the smallest useful candidate set. Cache layout matches independently of row revisions. Make unchanged hot iterations allocation-free after warm-up. Optional terms are `Maybe<C>` to read and `MaybeMut<C>` to write: the entity is kept whether or not it has `C`, and the value is null where it does not. **Left:** queries that stay made between runs.
+- [x] Spawn an entity with several components in one operation, and insert several components onto an existing entity in one operation. `spawnBundle` and `insertBundle` store each component once. A dead handle refuses the insert. The headless test covers spawn, replace, a missing entity and despawn.
 - [x] Define last-seen ticks per reader, including skipped systems, wraparound and removal records. Separate buffered events with independent cursors from lifecycle observers. Dispatch observers after consistent commit, queue nested writes for the next barrier and diagnose feedback loops. `observe` registers the seven lifecycle kinds. Nested writes wait for the next flush. A loop sets `observers.looped`.
 
 ## Relation semantics
@@ -96,13 +97,24 @@ Nanoseconds for one entity, the middle of nine runs: Apple M1 Max, one thread, r
 | Link and unlink two entities | 102 | 667 | Azora 6.5 times faster |
 | Add and remove a component | 62 | 67 sparse, 121 table | Azora slightly faster |
 | Read by entity, in no order | 10.7 | 11 | Level |
-| Spawn, then two inserts | 140 | 127, or 35 as a bundle | 1.1 times slower; no bundles yet |
+| Spawn, then two inserts | 140 | 127, or 35 as a bundle | 1.1 times slower on the M1 Max run. `spawnBundle` and `insertBundle` now store each component once. |
 | The same add and remove through commands | 101 | 86 | 1.2 times slower |
 | Walk two components | 2.9 | 2.0 | 1.5 times slower |
 | Spawn and despawn through commands | 188 | 109 | 1.7 times slower |
 | Walk where one in a hundred matches | 10.7 | 4.7 | 2.3 times slower |
 
-At 10,000 entities, reading by entity (8.8 and 9.2), adding and removing (59 and 72 sparse) and the thin walk (11.0 and 12.2) are level or better. Plain components now stand in the pages of their storage instead of a heap block each, which made the walk, spawning and commands 1.4 to 1.9 times faster than the day before. Two walks did not gain: `for row in` (12.2, was 11.8) and the thin walk (10.7, was 9.7). Spawning as a bundle is the largest difference left.
+At 10,000 entities, reading by entity (8.8 and 9.2), adding and removing (59 and 72 sparse) and the thin walk (11.0 and 12.2) are level or better. Plain components now stand in the pages of their storage instead of a heap block each, which made the walk, spawning and commands 1.4 to 1.9 times faster than the day before. Two walks did not gain: `for row in` (12.2, was 11.8) and the thin walk (10.7, was 9.7).
+
+### Bundle spawn · 1 January 2027
+
+Linux x64 cloud VM, release build of `tests/ecs-benchmark`, middle of nine runs, nanoseconds for one entity. This machine is not the M1 Max used above, so the numbers are a record of this run and are not a comparison with bevy_ecs.
+
+| entities | spawn, then two inserts | spawn a two-component bundle |
+|---|---:|---:|
+| 10,000 | 303.0 | 305.4 |
+| 100,000 | 346.3 | 337.5 |
+
+`spawnBundle` still writes the two storages one after the other. The API is in place; closing the gap to an archetype bundle spawn is the storage rewrite marked out of scope for that issue.
 
 ## Release evidence
 

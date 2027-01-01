@@ -105,6 +105,13 @@ func benchmark(count: Int) {
         var made = crowdOf(count)
         sum += made.world.count
     }
+    measure("spawn a two-component bundle", count) {
+        var world: World = .()
+        for i: Int in 0..<count {
+            fin entity = world.spawnBundle(Position(i as Double, 0, 0), Velocity(1, 2, 3))
+            sum += entity.id
+        }
+    }
     measure("walk, `unpack`", count * 10) {
         for turn in 0..<10 {
             var moving = QueryOf<Position!, Velocity&>::provide(world)

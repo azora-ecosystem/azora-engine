@@ -46,6 +46,16 @@ func main() {
     assert world.isAlive(first) panic "removing a component must preserve its entity"
     assert world.get<Label>(first).text == "original" panic "removal must preserve another storage's row"
 
+    fin bundled = world.spawnBundle(Label("bundle"), Health(7))
+    assert world.get<Label>(bundled).text == "bundle" && world.get<Health>(bundled).points == 7 panic "a bundle stores each component once"
+    assert world.insertBundle(bundled, Label("again"), Health(8)) panic "a bundle replaces what the entity has"
+    assert world.storage<Health>().count == 1 && world.get<Health>(bundled).points == 8 panic "replace keeps one row"
+    fin gone = world.spawn()
+    world.despawn(gone)
+    assert !world.insertBundle(gone, Label("no"), Health(1)) panic "a failed bundle leaves the dead handle alone"
+    world.despawn(bundled)
+    assert !world.isAlive(bundled) && !world.has<Label>(bundled) && world.storage<Label>().count == 1 panic "despawn drops the bundled components"
+
     world.despawn(first)
     assert !world.isAlive(first) panic "despawn must invalidate the handle"
     fin second = world.spawn()

@@ -28,6 +28,7 @@ world.despawn(thief)
 | You want | Write |
 | --- | --- |
 | Give, take, ask | `world.insert(e, value)` · `world.remove<T>(e)` · `world.has<T>(e)` |
+| Several at once | `world.spawnBundle(a, b)` · `world.insertBundle(e, a, b)` |
 | Read, write, look for | `world.get<T>(e)` · `world.edit<T>(e)` · `world.find<T>(e)`, null where there is none |
 | A tree of entities | `world.setParent(child, parent)` · `world.childrenOf(e)` · `world.despawnTree(e)` |
 | A copy, with its links | `world.cloneEntity(e)` · `world.cloneTree(e)` |

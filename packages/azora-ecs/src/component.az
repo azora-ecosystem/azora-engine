@@ -129,6 +129,25 @@ impl World {
     /** Takes component `T` from [entity], answering whether it had one. */
     inline func<T> !.remove(entity: Entity): Bool = removeComponent<T>(self, keyOf(T.typeName), T.typeName, entity)
 
+    /** An entity that has [a] and [b]. Both are stored once. */
+    inline func<A, B> !.spawnBundle(a: A, b: B): Entity {
+        fin entity = self.spawn()
+        self.insert(entity, take a)
+        self.insert(entity, take b)
+        return entity
+    }
+
+    /**
+     * Gives [entity] [a] and [b] in one operation. Answers false, and leaves
+     * [entity] as it was, where the entity is gone.
+     */
+    inline func<A, B> !.insertBundle(entity: Entity, a: A, b: B): Bool {
+        if !self.isAlive(entity) then return false
+        self.insert(entity, take a)
+        self.insert(entity, take b)
+        return true
+    }
+
     inline func<T> &.has(entity: Entity): Bool = storageHas<T>(storageKeyed<T>(self, keyOf(T.typeName)), entity)
 
     /** [entity]'s component `T`, which it has: [has] says. */
