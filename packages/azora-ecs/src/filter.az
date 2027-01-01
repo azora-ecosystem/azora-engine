@@ -180,12 +180,17 @@ impl Filter for Changed<T> {
 
 impl Filter for Related<R> {
     inline func narrow(world: World&, rows: Rows!) { keepLinked(linksIn<R>(world).index, rows) }
+
+    inline func declare(term: AccessTerm!) { term.read(R.typeName) }
 }
 
 impl Filter for RelatedTo<R, T> {
     inline func narrow(world: World&, rows: Rows!) { keepRelatedTo<R, T>(world, rows) }
 
-    inline func declare(term: AccessTerm!) { term.read(T.typeName) }
+    inline func declare(term: AccessTerm!) {
+        term.read(R.typeName)
+        term.readTarget(T.typeName)
+    }
 }
 
 /** Leaves those whose value was added, or [written], after [since]. */

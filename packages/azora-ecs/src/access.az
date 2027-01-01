@@ -45,6 +45,8 @@ import std.container.array
 pack AccessTerm {
     var reads: Array<String> = []
     var writes: Array<String> = []
+    /** Reads reached through a relation. Source filters cannot disprove a target alias. */
+    var indirectReads: Array<String> = []
     /** The components everybody it meets has. */
     var having: Array<String> = []
     /** The components nobody it meets has. */
@@ -54,6 +56,12 @@ pack AccessTerm {
 impl AccessTerm {
     func !.read(name: String) scope self.reads.add(name)
 
+    /** Also report these reads in the ordinary access list for plan inspection. */
+    func !.readTarget(name: String) {
+        self.read(name)
+        self.indirectReads.add(name)
+    }
+
     func !.write(name: String) scope self.writes.add(name)
 
     /** Adds only what [declare] reads: whom it lets through says nothing of whom this does. */
@@ -61,6 +69,7 @@ impl AccessTerm {
         var those = AccessTerm()
         declare(those)
         for name in those.reads then self.read(name)
+        for name in those.indirectReads then self.indirectReads.add(name)
     }
 
     /** Whether no entity is met by both this and [other]. */
@@ -69,6 +78,7 @@ impl AccessTerm {
 
     /** Whether one of this and [other] writes what the other uses, for somebody both meet. */
     func &.conflicts(other: AccessTerm&): Bool {
+        if shareName(self.indirectReads, other.writes) || shareName(other.indirectReads, self.writes) then return true
         if self.apart(other) then return false
         return shareName(self.writes, other.writes) || shareName(self.writes, other.reads) ||
             shareName(self.reads, other.writes)
