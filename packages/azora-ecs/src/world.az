@@ -195,31 +195,29 @@ impl World {
         return entity
     }
 
-    /**
-     * Ends [entity] and everything it has.
-     *
-     * Its children stay, belonging to nobody, as do those linked to it by a
-     * relation; those of a relation whose rules say so (`onTargetGone: .Despawn`)
-     * go with it.
-     */
-    func !.despawn(entity: Entity) {
-        if !self.isAlive(entity) then return
+    /** Ends [entity] unless a surviving reference restricts its removal. */
+    func !.despawn(entity: Entity) { self.tryDespawn(entity) }
+
+    /** Returns false for a stale handle or a restricted deletion. No partial edits. */
+    func !.tryDespawn(entity: Entity): Bool {
+        if !self.isAlive(entity) then return false
         for links in self.relations {
-            if links.index.rules.onTargetGone == .Despawn && links.index.countTo(entity.id) > 0 {
+            if links.index.rules.onTargetGone != .Detach && links.index.countTo(entity.id) > 0 {
                 var leaving = take self.sweep
                 leaving.add(entity.id)
-                self.despawnAll(leaving)
+                fin accepted = self.despawnAll(leaving)
                 self.sweep = take leaving
-                return
+                return accepted
             }
         }
         self.strip(entity.id)
         self.bury(entity.id)
         self.revision++
         self.note(.Despawn, entity, ::invalid, "")
+        return true
     }
 
-    /** Ends [entity], its children, theirs, and so on. */
+    /** Ends a whole subtree or leaves it intact when a surviving reference restricts it. */
     func !.despawnTree(entity: Entity) {
         if !self.isAlive(entity) then return
         var leaving = take self.sweep
@@ -229,15 +227,51 @@ impl World {
         self.sweep = take leaving
     }
 
-    /**
-     * Ends every entity whose id [leaving] holds, and empties it. Each storage
-     * closes its gaps once, however many of them leave it.
-     */
-    func !.despawnAll(leaving: Presence!) {
-        for links in self.relations {
-            if links.index.rules.onTargetGone != .Despawn || links.index.count == 0 then continue
-            self.gather(links.index, leaving)
+    /** Expands all cascade edges together, so alternating relation types and cycles
+     * are independent of registration order. Each departing id enters the queue once.
+     * Check restrictions against the final set, before touching either index. */
+    func &.canRemoveAll(leaving: Presence!): Bool {
+        var pending: Array<Int> = []
+        var id = leaving.next(0)
+        while id >= 0 {
+            pending.add(id)
+            id = leaving.next(id + 1)
         }
+        var cursor = 0
+        while cursor < pending.size {
+            fin target = pending[cursor]
+            cursor++
+            for links in self.relations {
+                if links.index.rules.onTargetGone != .Despawn then continue
+                var edge = links.index.firstLinkTo(target)
+                while edge >= 0 {
+                    fin source = links.index.sources[edge]
+                    if leaving.add(source) then pending.add(source)
+                    edge = links.index.targetNext[edge]
+                }
+            }
+        }
+        for links in self.relations {
+            if links.index.rules.onTargetGone != .Restrict then continue
+            for target in pending {
+                var edge = links.index.firstLinkTo(target)
+                while edge >= 0 {
+                    if !leaving.has(links.index.sources[edge]) then return false
+                    edge = links.index.targetNext[edge]
+                }
+            }
+        }
+        return true
+    }
+
+    /** Consumes [leaving] as one deletion group. No observer sees a partial group. */
+    func !.despawnAll(leaving: Presence!): Bool {
+        if leaving.count == 0 then return true
+        if self.relations.size > 0 && !self.canRemoveAll(leaving) {
+            leaving.clear()
+            return false
+        }
+        self.observers.barriers++
         for store in self.storages {
             store.now = self.clock
             storageRemoveAll<Any>(store, leaving)
@@ -253,6 +287,8 @@ impl World {
         }
         leaving.clear()
         self.revision++
+        self.endBarrier()
+        return true
     }
 
     /** Takes from [id] every component it has. */
@@ -461,19 +497,25 @@ impl World {
      */
     func !.restartSystems() scope self.runs.clear()
 
-    /** Ends what [beginSystem] started. */
+    /** Publish only after every index and storage reflects the completed operation. */
+    func !.endBarrier() {
+        self.observers.barriers--
+        if self.running == 0 && !self.batching then self.flushObservers()
+    }
+
     func !.note(kind: ObserveKind, entity: Entity, other: Entity, typeName: String) {
+        if self.observers.slots.size == 0 then return
         fin seen: Observation = .(kind, entity, other, typeName)
         if self.observers.dispatching {
             self.observers.deferred.add(seen)
         } else {
             self.observers.pending.add(seen)
-            if self.running == 0 then self.flushObservers()
+            if self.running == 0 && !self.batching then self.flushObservers()
         }
     }
 
     func !.flushObservers() {
-        if self.observers.dispatching then return
+        if self.observers.dispatching || self.observers.barriers > 0 then return
         if self.observers.pending.size == 0 && self.observers.deferred.size == 0 then return
         self.observers.dispatching = true
         self.observers.depth++
@@ -533,6 +575,7 @@ impl World {
 
     func !.commit() {
         if self.pending.size == 0 then return
+        self.observers.barriers++
         fin log = take self.pending
         self.pending = .()
         var leaving: Presence = .()
@@ -564,6 +607,7 @@ impl World {
             }
         }
         self.close(closing)
+        self.endBarrier()
     }
 
     /** Has everyone who is to leave the storages at [places] do so: each closes its gaps once. */
