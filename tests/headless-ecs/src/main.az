@@ -97,7 +97,10 @@ func main() {
     fin kept = warm.queryHits
     warm.insert(warm.entityAt(0), Label("moved"))
     var again = QueryOf<Health&>::provide(warm)
-    assert again.count == 64 && warm.queryHits == kept panic "adding another component rebuilds the health query"
+    assert again.count == 64 && warm.queryHits == kept + 1 panic "an unrelated label preserves the health candidates"
+    warm.remove<Health>(warm.entityAt(0))
+    var fewer = QueryOf<Health&>::provide(warm)
+    assert fewer.count == 63 && warm.queryHits == kept + 1 panic "removing health invalidates the plan"
 
     println("headless ecs passed")
 }
