@@ -85,7 +85,71 @@ func waterSurfaceAt(world: World!, x: Double, z: Double, time: Double): WaterSam
         }
         if !sample.found || height > sample.height then sample = .(true, height, normal, .(0.0, 0.0, 0.0), entity)
     }
+    sample = higherWater(sample, lakeAt(world, x, z))
+    sample = higherWater(sample, riverAt(world, x, z))
     return take sample
+}
+
+func higherWater(current: WaterSample&, next: WaterSample&): WaterSample {
+    if next.found && (!current.found || next.height > current.height) then return next.clone()
+    return current.clone()
+}
+
+/** A lake covers a point within its reach, at the lake entity's height. */
+func lakeAt(world: World!, x: Double, z: Double): WaterSample {
+    var sample: WaterSample = .()
+    let lakes = ensureStorage<Lake>(world)
+    for row: Int in 0..<storageLength<Lake>(lakes) {
+        fin entity = storageEntityAt<Lake>(lakes, row)
+        if !lakes.values[row].enabled || !world.isAlive(entity) || !visibleInWorld(world, entity) then continue
+        fin at = worldPosition(world, entity)
+        fin dx = x - at.x
+        fin dz = z - at.z
+        if dx * dx + dz * dz > lakes.values[row].reach * lakes.values[row].reach then continue
+        if !sample.found || at.y > sample.height then sample = .(true, at.y, .(0.0, 1.0, 0.0), .(0.0, 0.0, 0.0), entity)
+    }
+    return sample
+}
+
+/** A river covers a point within half the local width of its course. */
+func riverAt(world: World!, x: Double, z: Double): WaterSample {
+    var sample: WaterSample = .()
+    let rivers = ensureStorage<River>(world)
+    let points = ensureStorage<RiverPoint>(world)
+    for row: Int in 0..<storageLength<River>(rivers) {
+        fin entity = storageEntityAt<River>(rivers, row)
+        if !rivers.values[row].enabled || !world.isAlive(entity) || !visibleInWorld(world, entity) then continue
+        fin kids = world.childrenOf(entity)
+        for i in 0..<kids.size {
+            if i + 1 >= kids.size then break
+            if !storageHas<RiverPoint>(points, kids[i]) || !storageHas<RiverPoint>(points, kids[i + 1]) then continue
+            fin a = worldPosition(world, kids[i])
+            fin b = worldPosition(world, kids[i + 1])
+            fin wide = storageGet<RiverPoint>(points, kids[i]).width
+            fin abx = b.x - a.x
+            fin abz = b.z - a.z
+            fin span = abx * abx + abz * abz
+            var t: Double = 0.0
+            if span > 0.000001 {
+                t = ((x - a.x) * abx + (z - a.z) * abz) / span
+                if t < 0.0 then t = 0.0
+                if t > 1.0 then t = 1.0
+            }
+            fin px = a.x + abx * t
+            fin pz = a.z + abz * t
+            fin dx = x - px
+            fin dz = z - pz
+            if dx * dx + dz * dz > (wide * 0.5) * (wide * 0.5) then continue
+            fin height = a.y + (b.y - a.y) * t
+            fin length = sqrt(span)
+            var flow: Vec3 = .(0.0, 0.0, 0.0)
+            if length > 0.000001 {
+                flow = .(abx / length * rivers.values[row].flow, 0.0, abz / length * rivers.values[row].flow)
+            }
+            if !sample.found || height > sample.height then sample = .(true, height, .(0.0, 1.0, 0.0), flow, entity)
+        }
+    }
+    return sample
 }
 
 /**
@@ -117,6 +181,16 @@ func waterLevelAt(world: World!, x: Double, z: Double, time: Double): Double {
             best = height
             found = true
         }
+    }
+    fin lake = lakeAt(world, x, z)
+    if lake.found && (!found || lake.height > best) {
+        best = lake.height
+        found = true
+    }
+    fin river = riverAt(world, x, z)
+    if river.found && (!found || river.height > best) {
+        best = river.height
+        found = true
     }
     return best
 }

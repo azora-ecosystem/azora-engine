@@ -14,7 +14,7 @@
 
 **Engine — Partial** · **Studio — Foundation** · [Test record and scope](../AUDIT.md)
 
-Engine [ocean systems](../../../packages/azora-water/src/ocean.az) contain wave drawing and shoreline updates. `waterSurfaceAt` and `waterLevelAt` iterate oceans only. The first returns zero flow. `River`, `RiverPoint`, `Lake` and `Buoyancy` have schemas but no corresponding complete solver was found. Hull flotation is a separate vehicle path.
+Engine [ocean systems](../../../packages/azora-water/src/ocean.az) contain wave drawing and shoreline updates. `waterSurfaceAt` and `waterLevelAt` hit a lake or river that covers the sample, and return that body's id. An ocean still answers where it is the highest enabled water. A river returns its flow; a lake or ocean returns zero flow. `River`, `RiverPoint`, `Lake` and `Buoyancy` have schemas but no corresponding complete solver was found. Hull flotation is a separate vehicle path.
 
 Studio `viewport.az` runs shared scene phases and `fields.az` supplies generic inspection. No dedicated ocean, river, lake or downhill-tracing tool was found in the native command set. Ocean visual quality was not measured.
 

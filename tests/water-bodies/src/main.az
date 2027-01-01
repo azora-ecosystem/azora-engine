@@ -1,0 +1,44 @@
+import std.io
+import engine.ecs
+import engine.scene
+import engine.math
+import engine.water.components
+import engine.water.query
+
+func place(world: World!, x: Double, y: Double, z: Double): Entity {
+    fin entity = world.spawn()
+    storageInsert<Transform>(ensureStorage(world), entity, .(translation: .(x, y, z)))
+    return entity
+}
+
+func main() {
+    var lakeWorld: World = .()
+    fin lake = place(lakeWorld, 0.0, 4.0, 0.0)
+    storageInsert<Lake>(ensureStorage(lakeWorld), lake, .())
+    fin lakeHit = waterSurfaceAt(lakeWorld, 2.0, 1.0, 0.0)
+    println("lake ${lakeHit.found} ${lakeHit.body == lake} ${waterLevelAt(lakeWorld, 2.0, 1.0, 0.0)}")
+
+    var riverWorld: World = .()
+    fin river = place(riverWorld, 0.0, 0.0, 0.0)
+    storageInsert<River>(ensureStorage(riverWorld), river, .())
+    fin a = place(riverWorld, 0.0, 3.0, 0.0)
+    fin b = place(riverWorld, 20.0, 3.0, 0.0)
+    riverWorld.setParent(a, river)
+    riverWorld.setParent(b, river)
+    storageInsert<RiverPoint>(ensureStorage(riverWorld), a, .(0, 8.0, 1.6))
+    storageInsert<RiverPoint>(ensureStorage(riverWorld), b, .(1, 8.0, 1.6))
+    fin riverHit = waterSurfaceAt(riverWorld, 10.0, 1.0, 0.0)
+    println("river ${riverHit.found} ${riverHit.body == river} ${riverHit.flow.x > 0.0}")
+
+    var both: World = .()
+    fin under = place(both, 0.0, 2.0, 0.0)
+    storageInsert<Lake>(ensureStorage(both), under, .())
+    fin sea = place(both, 0.0, 5.0, 0.0)
+    storageInsert<Ocean>(ensureStorage(both), sea, .())
+    fin top = waterSurfaceAt(both, 1.0, 1.0, 0.0)
+    println("under ocean ${top.body == sea}")
+
+    var dry: World = .()
+    fin none = waterSurfaceAt(dry, 0.0, 0.0, 0.0)
+    println("dry ${!none.found} ${waterLevelAt(dry, 0.0, 0.0, 0.0) < -1000.0}")
+}
