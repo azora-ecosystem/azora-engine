@@ -4,7 +4,9 @@
 
 **Experimental** · [Vehicle physics](../../../packages/azora-vehicles/src/vehicles.az) · [Workshop](../../../packages/azora-vehicles/src/workshop.az) · [Boat](../../../packages/azora-vehicles/src/boat.az) · [Aircraft](../../../packages/azora-vehicles/src/aircraft.az) · [Crashes](../../../packages/azora-vehicles/src/crashes.az) · [Driving and racing](../../../packages/azora-driving/README.md) · [Chases](../../../packages/azora-pursuit/README.md)
 
-**Baseline.** Vehicle types cover cars, bicycles, motorcycles, boats, helicopters and planes. Existing work includes sprung wheel contacts, drivetrain, hull and aircraft simulation, pilot systems, collision and synthesized audio. `VehicleSetup` provides tuning presets. Vehicles run into each other. Drivers, traffic and races are components of `azora-driving`, and chases of `azora-pursuit`.
+**Baseline.** Vehicle types cover cars, bicycles, motorcycles, boats, helicopters and planes.
+
+**1 January 2027.** A bicycle has its own setup: two wheels, pedal power, freewheel, rider mass and lean. It starts, brakes, weaves and falls at a fixed step of 1/60 s. Motorcycle behaviour is unchanged. Covered by `tests/vehicle_bicycle.az`. Existing work includes sprung wheel contacts, drivetrain, hull and aircraft simulation, pilot systems, collision and synthesized audio. `VehicleSetup` provides tuning presets. Vehicles run into each other. Drivers, traffic and races are components of `azora-driving`, and chases of `azora-pursuit`.
 
 **Related work** · [Full ECS with Relations](../ecs/README.md) · [Road System](../roads/README.md) · [Water Dynamics](../water/README.md) · [Destructions](../destructions/README.md) · [Procedural Audio](../procedural-audio/README.md)
 
