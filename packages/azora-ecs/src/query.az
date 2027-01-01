@@ -151,9 +151,9 @@ impl Maybe<C> {
     inline func termRead(world: World&, place: Int, id: Int): Self {
         let store: Storage<C>& = storageOf<C>(world)
         if !store.present.has(id) then return .()
-        fin cell = storageCellOf<C>(store, world.holder(id))
-        if cell < 0 then return .()
-        return .(store.values.at(cell))
+        fin slot = storageCellOf<C>(store, world.holder(id))
+        if slot < 0 then return .()
+        return .(store.values.at(slot))
     }
 
     inline func termStamp(world: World!, place: Int, id: Int, now: Long) {}
@@ -174,16 +174,16 @@ impl MaybeMut<C> {
     inline func termRead(world: World!, place: Int, id: Int): Self {
         let store: Storage<C>! = storageIn<C>(world, place)
         if !store.present.has(id) then return .()
-        fin cell = store.cellOf(id)
-        if cell < 0 || cell >= store.holders.size || store.holders[cell] < 0 then return .()
-        return .(store.values.at(cell))
+        fin slot = store.cellOf(id)
+        if slot < 0 || slot >= store.holders.size || store.holders[slot] < 0 then return .()
+        return .(store.values.at(slot))
     }
 
     inline func termStamp(world: World!, place: Int, id: Int, now: Long) {
         let store: Storage<C>! = storageIn<C>(world, place)
         if !store.present.has(id) then return
-        fin cell = store.cellOf(id)
-        if cell >= 0 && cell < store.changedAt.size then store.changedAt[cell] = now
+        fin slot = store.cellOf(id)
+        if slot >= 0 && slot < store.changedAt.size then store.changedAt[slot] = now
     }
 
     inline func termDeclare(term: AccessTerm!) {
@@ -474,8 +474,8 @@ impl QueryWhere<F, ...T> {
                         inline if Ty.typeName == "Maybe" || Ty.typeName == "MaybeMut" {
                             Ty::termStamp(self.world, self.place$index, id, self.now)
                         } else inline if reflect<Ty>.mutability == ParamMutability.Exclusive {
-                            fin cell = self.world.storages[self.place$index].cellOf(id)
-                            self.world.storages[self.place$index].changedAt[cell] = self.now
+                            fin written$index = self.world.storages[self.place$index].cellOf(id)
+                            self.world.storages[self.place$index].changedAt[written$index] = self.now
                         }
                     }
                     inline for Ty in ...T with index {

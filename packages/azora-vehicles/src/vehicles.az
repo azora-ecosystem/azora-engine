@@ -879,15 +879,17 @@ func mountVehicleBody(world: World!, entity: Entity, body: Entity, tire: String,
     world.setParent(body,entity)
     storageInsert<Transform>(ensureStorage(world),body,.())
     let meshes = ensureStorage<MeshGeometry>(world)
-    fin state = storageGet<Vehicle>(ensureStorage(world),entity)
-    for part in state.parts {
+    fin parts = storageGet<Vehicle>(ensureStorage(world),entity).parts.clone()
+    var hidden: Array<Entity> = []
+    for part in parts {
         fin at = storageIndexOf<MeshGeometry>(meshes,part)
         if at < 0 then continue
         fin name = meshes.values[at].name
         if name == wheelRubber then meshes.values[at].name = tire
         else if name == wheelAlloy then meshes.values[at].name = rim
-        else storageInsert<Visibility>(ensureStorage(world),part,.(visible: false))
+        else hidden.add(part)
     }
+    for part in hidden then storageInsert<Visibility>(ensureStorage(world),part,.(visible: false))
 }
 
 /** Let gravity and the dampers take up the spawn clearance before rendering. */
