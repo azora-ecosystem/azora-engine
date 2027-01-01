@@ -1,0 +1,121 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/** Seeded differential test. The reference graph stores just one parent per id. */
+module graphProbe
+import std.io
+import std.container.array
+import engine.ecs
+
+pack Trace {
+    var seed: Long = 20270101
+    var parents: Array<Int> = []
+}
+
+impl Trace {
+    /** Park-Miller sequence with a fixed seed for reproducible failures. */
+    func !.pick(limit: Int): Int {
+        self.seed = (self.seed * 48271) % 2147483647
+        return (self.seed % (limit as Long)) as Int
+    }
+
+    func !.attach(id: Int, target: Int): Bool {
+        var next = target
+        while next >= 0 {
+            if next == id then return false
+            next = self.parents[next]
+        }
+        self.parents[id] = target
+        return true
+    }
+
+    func !.erase(id: Int) {
+        self.parents[id] = -1
+        for child in 0..<self.parents.size {
+            if self.parents[child] == id then self.parents[child] = -1
+        }
+    }
+
+    /** Compare every forward edge and every inverse entry, including multiplicity. */
+    func &.check(world: World&, batch: Int) {
+        var found: Array<Bool> = .[self.parents.size]
+        for id in 0..<self.parents.size {
+            fin node = world.entityAt(id)
+            assert world.isAlive(node) && world.getParent(node).id == self.parents[id] panic
+                "forward edge at batch ${batch}, id ${id}"
+            fin children = world.childrenOf(node)
+            assert world.getChildCount(node) == children.size panic "count at batch ${batch}"
+            for child in children {
+                assert !found[child.id] && self.parents[child.id] == id panic "inverse edge at batch ${batch}"
+                found[child.id] = true
+            }
+        }
+        for id in 0..<self.parents.size {
+            assert found[id] == (self.parents[id] >= 0) panic "missing edge at batch ${batch}"
+        }
+    }
+}
+
+func main() {
+    var world: World = .()
+    var model: Trace = .()
+    for i in 0..<256 {
+        world.spawn()
+        model.parents.add(-1)
+    }
+    // Start with a long chain, then convert it to a hub before random edits.
+    for i in 1..<256 {
+        model.attach(i, i - 1)
+        world.setParent(world.entityAt(i), world.entityAt(i - 1))
+    }
+    model.check(world, -2)
+    assert !world.setParent(world.entityAt(0), world.entityAt(255)) panic "cycle through the whole chain"
+    for i in 1..<256 {
+        model.attach(i, 0)
+        world.setParent(world.entityAt(i), world.entityAt(0))
+    }
+    model.check(world, -1)
+
+    var gone = 0
+    var born = 0
+    observe(world, .Despawn, "", [gone.!] { note: Observation! -> gone++ })
+    observe(world, .Spawn, "", [born.!] { note: Observation! -> born++ })
+    var reused = 0
+    for batch in 0..<1000 {
+        for step in 0..<1000 {
+            fin id = model.pick(256)
+            fin node = world.entityAt(id)
+            fin op = model.pick(20)
+            if op == 0 {
+                model.erase(id)
+                world.despawn(node)
+                fin replacement = world.spawn()
+                reused++
+                assert replacement.id == id && !world.isAlive(node) panic "reuse at ${batch}/${step}"
+            } else if op < 4 {
+                model.attach(id, -1)
+                world.removeParent(node)
+            } else {
+                fin target = model.pick(256)
+                fin accepted = model.attach(id, target)
+                assert world.setParent(node, world.entityAt(target)) == accepted panic "cycle at ${batch}/${step}"
+            }
+        }
+        model.check(world, batch)
+        assert gone == reused && born == reused && world.count == 256 panic "lifecycle at batch ${batch}"
+    }
+    println("1000000 graph operations passed")
+}
