@@ -219,7 +219,7 @@ impl Composition {
     func Composition!.claim(parent: Entity, key: String): Entity {
         self.composed = true
         fin position = self.peekChildIndex(parent)
-        fin existing = self.findChild(parent, key)
+        fin existing = self.findChild(parent, key, position)
         if existing.isValid {
             self.placeChild(parent, existing, position)
             storageInsert<Owned>(self.owned(), existing, .(self.owner, true))
@@ -229,9 +229,7 @@ impl Composition {
             // index 0 - the tree arranged one node and silently dropped the rest.
             storageInsert<SiblingOrder>(self.order(), existing, .(self.nextChildIndex(parent)))
             // A claimed node is about to have its own children enumerated, so its
-            // sibling counter starts over here rather than in `begin`: that way a
-            // node claimed twice in one self is a visible key collision, not a
-            // silently continuing count.
+            // sibling counter starts over here, once per claimed entity.
             storageInsert<Cursor>(self.cursors(), existing, .())
             self.cursor++
             return existing
@@ -250,14 +248,10 @@ impl Composition {
         return created
     }
 
-    /**
-     * The child of [parent] keyed [key], or an invalid entity.
-     *
-     * Looked for among [parent]'s own children, starting where the next child
-     * goes: a tree described the way it was last time finds each node first try.
-     */
-    func Composition!.findChild(parent: Entity, key: String): Entity {
-        fin start = self.peekChildIndex(parent)
+    /** First matching sibling at or after [start]. Claims search only the
+     * unclaimed suffix. Repeated keys retain separate state by occurrence. */
+    func Composition!.findChild(parent: Entity, key: String, start: Int = 0): Entity {
+        if start < 0 then return ::invalid
         let keys = self.keys()
         let owners = self.owned()
         fin owner = self.owner
@@ -266,10 +260,9 @@ impl Composition {
         return if at < 0 then ::invalid else Composition::keyedIn(self.childLists().values[at].list, keys, owners, owner, start, key)
     }
 
-    /** The entity in [list] this owner keyed [key], looking from [start] onwards first. */
+    /** The entity in [list] this owner keyed [key], looking from [start] onwards. */
     func keyedIn(list: Array<Entity>&, keys: Storage<Key>&, owners: Storage<Owned>&, owner: String, start: Int, key: String): Entity {
-        for step: Int in 0..<list.size {
-            fin index = (start + step) % list.size
+        for index: Int in start..<list.size {
             fin keyAt = storageIndexOf<Key>(keys, list[index])
             if keyAt >= 0 && keys.values[keyAt].value == key {
                 fin ownerAt = storageIndexOf<Owned>(owners, list[index])
@@ -350,7 +343,11 @@ impl Composition {
         trimList(self.rootChildren, self.rootCursor)
         index = 0
         while index < storageLength<Children>(self.childLists()) {
-            trimList(self.childLists().values[index].list, self.claimedChildren(self.childLists().entities[index]))
+            fin parent = self.childLists().entities[index]
+            fin ownerAt = storageIndexOf<Owned>(self.owned(), parent)
+            if ownerAt >= 0 && self.owned().values[ownerAt].owner == self.owner {
+                trimList(self.childLists().values[index].list, self.claimedChildren(parent))
+            }
             index++
         }
         self.version += 1

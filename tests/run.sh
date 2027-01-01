@@ -74,7 +74,7 @@ for source in "$TESTS_DIR"/*.az; do
         module="$(grep -m1 '^module ' "$f" | awk '{print $2}')"
         [ -z "$module" ] && continue
         case "$module" in
-            engine.core|engine.voxel|engine.voxel.*|engine.ecs|engine.ecs.*|engine.ui.node|engine.ui.compose|engine.ui.reactive|engine.ui.focus|engine.ui.choice|engine.ui.slider|engine.ui.textfield|engine.ui.menu|engine.ui.focus|engine.ui.dialog|engine.ui.tabs|engine.ui.tooltip|engine.ui.theme|engine.ui.virtual|engine.lifeforge.chainik|engine.lifeforge.skinweights|engine.lifeforge.retarget|engine.lifeforge.bodyplan|engine.lifeforge.crowdbudget|engine.roads.signals|engine.roads.solve|engine.roads.roundtram|engine.roads.structures|engine.vehicles.bicycle|engine.vehicles.transit|engine.vehicles.bicycle|engine.vehicles.train|engine.vehicles.scooter|engine.vehicles.ship|engine.vehicles.assembly|engine.ecs.planview)
+            engine.core|engine.voxel|engine.voxel.*|engine.ecs|engine.ecs.*|engine.ui.node|engine.ui.compose|engine.ui.systems|engine.ui.reactive|engine.ui.focus|engine.ui.choice|engine.ui.slider|engine.ui.textfield|engine.ui.menu|engine.ui.focus|engine.ui.dialog|engine.ui.tabs|engine.ui.tooltip|engine.ui.theme|engine.ui.virtual|engine.lifeforge.chainik|engine.lifeforge.skinweights|engine.lifeforge.retarget|engine.lifeforge.bodyplan|engine.lifeforge.crowdbudget|engine.roads.signals|engine.roads.solve|engine.roads.roundtram|engine.roads.structures|engine.vehicles.bicycle|engine.vehicles.transit|engine.vehicles.bicycle|engine.vehicles.train|engine.vehicles.scooter|engine.vehicles.ship|engine.vehicles.assembly|engine.ecs.planview)
                 path="$(echo "$module" | tr '.' '/')"
                 mkdir -p "$stage/$(dirname "$path")"
                 cp "$f" "$stage/$path.az"
