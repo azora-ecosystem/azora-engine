@@ -449,6 +449,13 @@ func readScene(world: World!, text: String): Int {
  * leave the landscape and its collision to the main scene.
  */
 func readSceneInto(world: World!, text: String, spawned: Array<Entity>!, contentOnly: Bool = false): Int {
+    fin mark = world.beginImport(spawned.size)
+    fin count = importScene(world, text, spawned, contentOnly)
+    if count < 0 then world.abortImport(mark, spawned) else world.endBarrier()
+    return count
+}
+
+func importScene(world: World!, text: String, spawned: Array<Entity>!, contentOnly: Bool): Int {
     var options = serializerOptions()
     options.reuseTokens = true
     fin root = decodeSerialValue(text, options) catch SerialValue.Null
@@ -478,7 +485,7 @@ func readSceneInto(world: World!, text: String, spawned: Array<Entity>!, content
                                     }
                                 }
                             }
-                            else { }
+                            else return -1
                         }
                         index++
                     }
@@ -490,12 +497,10 @@ func readSceneInto(world: World!, text: String, spawned: Array<Entity>!, content
     }
     for index: Int in 0..<parents.size {
         fin parent = parents[index]
-        if parent >= 0 && parent < parents.size && parent != index then world.setParent(spawned[first + index], spawned[first + parent])
+        if parent < -1 || parent >= parents.size then return -1
+        if parent >= 0 && !world.setParent(spawned[first + index], spawned[first + parent]) then return -1
     }
-    if !readRelations(world, root, spawned, first) {
-        for i in first..<spawned.size then world.despawn(spawned[i])
-        return -1
-    }
+    if !readRelations(world, root, spawned, first) then return -1
     return spawned.size - first
 }
 
@@ -519,7 +524,13 @@ func readRelations(world: World!, root: SerialValue&, spawned: Array<Entity>&, f
                                 fin count = spawned.size - first
                                 if source < 0 || target < 0 || source >= count || target >= count then return false
                                 if kind == "ChildOf" {
-                                    if !world.setParent(spawned[first + source], spawned[first + target]) then return false
+                                    fin child = spawned[first + source]
+                                    fin parent = spawned[first + target]
+                                    fin existing = world.getParent(child)
+                                    if existing.isValid && existing != parent then return false
+                                    if !world.setParent(child, parent) then return false
+                                    // Appending each saved child in file order also restores reordered siblings.
+                                    world.moveChild(child, ::invalid)
                                 } else if !relateNamed(world, kind, spawned[first + source], spawned[first + target], fields) {
                                     return false
                                 }
@@ -532,47 +543,6 @@ func readRelations(world: World!, root: SerialValue&, spawned: Array<Entity>&, f
             }
         }
         else return false
-    }
-    // Child rows are written in sibling order. Put each child before the next one saved.
-    when root {
-        .Object(members) {
-            fin at = memberIndex(members, "relations")
-            if at >= 0 {
-                when members[at].value {
-                    .Array(rows) {
-                        var children: Array<Int> = []
-                        var parentsOf: Array<Int> = []
-                        for row in rows {
-                            when row {
-                                .Object(fields) {
-                                    fin typeAt = memberIndex(fields, "type")
-                                    if typeAt >= 0 && (serialAsText(fields[typeAt].value) catch "") == "ChildOf" {
-                                        children.add(serialNumberOr(fields[memberIndex(fields, "source")].value, -1.0) as Int)
-                                        parentsOf.add(serialNumberOr(fields[memberIndex(fields, "target")].value, -1.0) as Int)
-                                    }
-                                }
-                                else { }
-                            }
-                        }
-                        for i in 0..<children.size {
-                            var next = -1
-                            for j in (i + 1)..<children.size {
-                                if parentsOf[j] == parentsOf[i] {
-                                    next = children[j]
-                                    break
-                                }
-                            }
-                            if children[i] >= 0 && children[i] < spawned.size - first {
-                                fin follower = if next >= 0 then spawned[first + next] else Entity.invalid
-                                world.moveChild(spawned[first + children[i]], follower)
-                            }
-                        }
-                    }
-                    else { }
-                }
-            }
-        }
-        else { }
     }
     return true
 }

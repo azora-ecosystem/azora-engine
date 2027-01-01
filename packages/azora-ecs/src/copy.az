@@ -46,6 +46,7 @@ import engine.ecs.component
 import engine.ecs.entity
 import engine.ecs.key
 import engine.ecs.link
+import engine.ecs.presence
 import engine.ecs.relation
 import engine.ecs.storage
 import engine.ecs.world
@@ -57,6 +58,8 @@ enum OutsideLinks {
     Keep
     /** The copy has no such link. */
     Drop
+    /** Refuse the entire copy if a cloneable relation would leave the tree. */
+    Reject
 }
 
 /** Who is copied, and into whom. */
@@ -69,7 +72,32 @@ pack CopyMap {
     var copies: Array<Int> = []
 }
 
+/** Only entities appended by this import may own new links. Existing entities
+ * can be targets, so removing the new sources together undoes all edits. */
+pack ImportMark {
+    fin first: Int
+    fin pending: Int
+    fin deferred: Int
+}
+
 impl World {
+    func !.beginImport(first: Int): ImportMark {
+        self.observers.barriers++
+        return .(first, self.observers.pending.size, self.observers.deferred.size)
+    }
+
+    /** Discard just this import, preserving the caller's handles and notifications. */
+    func !.abortImport(mark: ImportMark&, made: Array<Entity>!) {
+        var leaving: Presence = .()
+        while made.size > mark.first then leaving.add(made.removeLast().id)
+        // Restricted links within the import must disappear in the same group.
+        fin removed = self.despawnAll(leaving)
+        assert removed panic "an existing entity references an unpublished import"
+        while self.observers.pending.size > mark.pending then self.observers.pending.removeLast()
+        while self.observers.deferred.size > mark.deferred then self.observers.deferred.removeLast()
+        self.endBarrier()
+    }
+
     /** A new entity with a copy of what [source] has; its children stay its own. Invalid where it is gone. */
     @ProvidesAccess
     func !.cloneEntity(source: Entity, outside: OutsideLinks = .Keep): Entity {
@@ -99,6 +127,7 @@ impl World {
     /** Makes a copy of everybody [map] lists, answering the first one's. */
     @ProvidesAccess
     func !.copyAll(map: CopyMap!, outside: OutsideLinks): Entity {
+        fin mark = self.beginImport(map.made.size)
         map.copies = .[self.entityCount]
         for id in map.sources {
             fin copied = self.spawnNamed(self.names[id])
@@ -110,15 +139,26 @@ impl World {
             fin parent = self.hierarchy.targetOf(id)
             // The first one's own parent is not of the tree.
             if parent < 0 || parent >= map.copies.size || map.copies[parent] == 0 then continue
-            self.hierarchy.link(map.copies[id] - 1, map.copies[parent] - 1)
+            if self.hierarchy.link(map.copies[id] - 1, map.copies[parent] - 1) < 0 {
+                self.abortImport(mark, map.made)
+                return ::invalid
+            }
+        }
+        var accepted = true
+        inline for R in reflect<*>.withAnnot<Relation> {
+            inline if R is Clone {
+                if accepted && linksIn<R>(self).index.count > 0 then accepted = copyLinks<R>(linksOf<R>(self), map, outside)
+            }
+        }
+        if !accepted {
+            self.abortImport(mark, map.made)
+            return ::invalid
         }
         inline for C in reflect<*>.withAnnot<Component> {
             inline if C is Clone then copyRows<C>(ensureStorage<C>(self), map)
         }
-        inline for R in reflect<*>.withAnnot<Relation> {
-            inline if R is Clone then copyLinks<R>(linksOf<R>(self), map, outside)
-        }
         self.revision++
+        self.endBarrier()
         return map.made[0]
     }
 }
@@ -134,23 +174,22 @@ func<T: Clone> copyRows(store: Storage<T>!, map: CopyMap&) {
 }
 
 /** Links the copies as those they are copies of are linked. */
-func<R: Clone> copyLinks(links: Links<R>!, map: CopyMap&, outside: OutsideLinks) {
-    if links.index.count == 0 then return
+func<R: Clone> copyLinks(links: Links<R>!, map: CopyMap&, outside: OutsideLinks): Bool {
     for id in map.sources {
-        // The links there are now; those made here come after them.
-        var from: Array<Int> = []
+        // Copies have fresh ids. Linking them cannot change this source's chain.
         var link = links.index.firstLinkOf(id)
         while link >= 0 {
-            from.add(link)
+            fin target = links.index.targets[link]
+            fin copied = if target < map.copies.size then map.copies[target] - 1 else -1
+            if copied < 0 && outside == .Reject then return false
+            if copied >= 0 || outside == .Keep {
+                fin destination = if copied < 0 then target else copied
+                if !linkWith<R>(links, map.copies[id] - 1, destination, links.values[link].clone()) then return false
+            }
             link = links.index.sourceNext[link]
         }
-        for each in from {
-            fin target = links.index.targets[each]
-            fin copied = if target < map.copies.size then map.copies[target] - 1 else -1
-            if copied < 0 && outside == .Drop then continue
-            linkWith<R>(links, map.copies[id] - 1, if copied < 0 then target else copied, links.values[each].clone())
-        }
     }
+    return true
 }
 
 test scope {

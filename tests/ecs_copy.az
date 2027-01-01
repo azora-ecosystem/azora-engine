@@ -1,0 +1,61 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+import std.io
+import std.traits::Clone
+import engine.core
+import engine.ecs
+
+@Component
+pack Label derives Clone { var value: String }
+
+@Relation(onTargetGone: .Restrict)
+pack Wire derives Clone { var resistance: Int = 0 }
+
+func main() {
+    var world: World = .()
+    fin root = world.spawnNamed("root")
+    fin child = world.spawnNamed("child")
+    fin other = world.spawnNamed("other")
+    world.setParent(child, root)
+    world.insert(child, Label("lamp"))
+    world.relate(root, child, Wire(7))
+    world.relate(child, root, Wire(2))
+    world.relate(child, other, Wire(3))
+
+    var born = 0
+    var gone = 0
+    observe(world, .Spawn, "", [born.!] { note: Observation! -> born++ })
+    observe(world, .Despawn, "", [gone.!] { note: Observation! -> gone++ })
+    // Reject after two internal links, including a cycle of restricted targets.
+    fin rejected = world.cloneTree(root, .Reject)
+    assert !rejected.isValid && world.count == 3 && born == 0 && gone == 0 panic "failed copy was visible"
+    assert world.hierarchy.count == 1 && linksIn<Wire>(world).index.count == 3 panic "leaked links"
+    assert world.countTo<Wire>(root) == 1 && world.countTo<Wire>(other) == 1 panic "changed inverse index"
+    assert world.observers.barriers == 0 && world.get<Label>(child).value == "lamp" panic "damaged source"
+
+    fin copy = world.cloneTree(root, .Drop)
+    fin lamp = world.childrenOf(copy)[0]
+    assert born == 2 && world.count == 5 && world.entityCount == 5 panic "failed destinations were not reused"
+    assert world.targetOf<Wire>(copy) == lamp && world.relation<Wire>(copy, lamp).resistance == 7 panic "missing payload"
+    assert world.targetOf<Wire>(lamp) == copy && world.targetsOf<Wire>(lamp).size == 1 panic "outside link survived"
+    assert world.get<Label>(lamp).value == "lamp" && world.countTo<Wire>(other) == 1 panic "copied component"
+    fin kept = world.cloneEntity(child)
+    fin targets = world.targetsOf<Wire>(kept)
+    assert targets.size == 2 && targets[0] == root && targets[1] == other panic "external order"
+    assert world.countTo<Wire>(other) == 2 && world.relation<Wire>(kept, other).resistance == 3 panic "external inverse"
+    println("clone rollback passed")
+}

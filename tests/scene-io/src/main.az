@@ -9,6 +9,9 @@ import engine.scene.io
 @Relation
 pack SceneTurn { var cost: Double = 1 }
 
+@Relation(onTargetGone: .Restrict)
+pack SceneGuard
+
 @Relation(exclusive: true)
 pack SceneWheel
 
@@ -67,5 +70,18 @@ func main() {
     var broken: World = .()
     assert readScene(broken, "{\"format\": \"azora-scene\", \"version\": 2, \"entities\": [{\"parent\": -1, \"components\": {}}], \"relations\": [{\"type\": \"SceneTurn\", \"source\": 0, \"target\": 4, \"order\": 0, \"payload\": {}}]}") == -1 panic "a missing target fails the load"
     assert broken.count == 0 panic "a failed load leaves no half-built graph"
+    fin original = broken.spawn()
+    var handles: Array<Entity> = [original]
+    var births = 0
+    observe(broken, .Spawn, "", [births.!] { note: Observation! -> births++ })
+    fin invalid = sceneText(["{}", "{}"], "[{\"type\":\"SceneGuard\",\"source\":1,\"target\":0},{\"type\":\"SceneTurn\",\"source\":0,\"target\":2}]")
+    assert readSceneInto(broken, invalid, handles) == -1 panic "late invalid edge"
+    assert handles.size == 1 && handles[0] == original && broken.isAlive(original) panic "caller handles"
+    assert broken.count == 1 && linksIn<SceneGuard>(broken).index.count == 0 && births == 0 panic "restricted rollback"
+    assert readSceneInto(broken, sceneText(["{\"parent\":1}", "{\"parent\":0}"]), handles) == -1 panic "cycle"
+    assert readSceneInto(broken, sceneText(["{\"parent\":3}"]), handles) == -1 panic "parent outside import"
+    assert handles.size == 1 && broken.count == 1 && births == 0 panic "invalid parent rollback"
+    assert readSceneInto(broken, savedLinks, handles) == 3 && births == 3 && handles.size == 4 panic "retry"
+    assert broken.getParent(handles[3]) == handles[1] && broken.countTo<SceneTurn>(handles[3]) == 2 panic "remap"
     println("scene io passed")
 }
