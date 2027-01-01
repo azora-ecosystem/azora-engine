@@ -42,7 +42,9 @@ import std.reflection
 import engine.core
 import engine.ecs.entity
 import engine.ecs.key
+import engine.ecs.component
 import engine.ecs.relation
+import engine.ecs.rows
 import engine.ecs.world
 
 /** Every link of relation `R`, to be read or changed; made where there is none yet. */
@@ -232,6 +234,54 @@ inline func<R> walkRelated(world: World&, root: Entity, depth: Int, forward: Boo
  * Pairs of sources of `R` that share a target. Each pair is one result;
  * a source is not paired with itself.
  */
+/**
+ * One result per `R` edge whose source is in [sources] and whose target is in
+ * [targets]. The walk follows indexed neighbours of the smaller side.
+ */
+inline func<R> joinRelated(world: World&, sources: Rows&, targets: Rows&): Array<Entity> {
+    var found: Array<Entity> = []
+    fin links = linksIn<R>(world)
+    for i in 0..<sources.words.size {
+        var bits = sources.bits[i]
+        while bits != 0 {
+            fin id = (sources.words[i] << 6) + trailingZeros(bits)
+            bits &= bits - 1
+            var link = links.index.firstLinkOf(id)
+            while link >= 0 {
+                fin target = links.index.targets[link]
+                if targets.has(target) {
+                    found.add(world.entityAt(id))
+                    found.add(world.entityAt(target))
+                }
+                link = links.index.sourceNext[link]
+            }
+        }
+    }
+    return found
+}
+
+/**
+ * Sources of `R` and sources of `S` that share a target. One result per pair
+ * of edges that meet.
+ */
+inline func<R, S> joinOnTarget(world: World&): Array<Entity> {
+    var found: Array<Entity> = []
+    fin left = linksIn<R>(world)
+    fin right = linksIn<S>(world)
+    for link in 0..<left.index.sources.size {
+        if left.index.sources[link] < 0 then continue
+        fin target = left.index.targets[link]
+        var other = right.index.firstLinkTo(target)
+        while other >= 0 {
+            found.add(world.entityAt(left.index.sources[link]))
+            found.add(world.entityAt(right.index.sources[other]))
+            found.add(world.entityAt(target))
+            other = right.index.targetNext[other]
+        }
+    }
+    return found
+}
+
 inline func<R> sharedTargets(world: World&): Array<Entity> {
     var found: Array<Entity> = []
     fin links = linksIn<R>(world)
@@ -257,6 +307,24 @@ test scope {
 
     @Relation
     pack TestRoad { var cost: Double = 1 }
+
+    @Relation
+    pack TestTurn {
+        var cost: Double = 1
+        var vehicle: Int = 0
+    }
+
+    @Component
+    pack TestLane
+
+    @Component
+    pack TestWet
+
+    @Component
+    pack TestOpen
+
+    @Component
+    pack TestShut
 }
 
 test "a relation links two entities, both ways" {
@@ -302,6 +370,50 @@ test "wildcard edges, shared targets and bounded walks" {
     assert up.size == 2 panic "a and d reach c: ${up.size}"
     fin shared = sharedTargets<TestRoad>(world)
     assert shared.size == 3 && shared[2] == c panic "a and d share c"
+    assert descendantsOf<TestRoad>(world, a, 0).size == 0 panic "depth 0 walks nobody"
+    var exclusive = 0
+    world.relate<TestWheelOf>(b, a)
+    world.relate<TestWheelOf>(b, c)
+    assert world.targetsOf<TestWheelOf>(b).size == 1 && world.targetOf<TestWheelOf>(b) == c panic "exclusive keeps one target"
+    linksOf<TestWheelOf>(world).eachEdge { _, _, _ -> exclusive++ }
+    assert exclusive == 1 panic "exclusive still yields one edge per source"
+}
+
+test "wet lanes join open lanes and filter the turn payload" {
+    var world: World = .()
+    fin wet = world.spawnNamed("wet")
+    fin dry = world.spawnNamed("dry")
+    fin open = world.spawnNamed("open")
+    fin shut = world.spawnNamed("shut")
+    world.insert(wet, TestWet())
+    world.insert(open, TestOpen())
+    world.insert(shut, TestShut())
+    world.relate(wet, open, TestTurn(cost: 4, vehicle: 1))
+    world.relate(wet, shut, TestTurn(cost: 9, vehicle: 1))
+    world.relate(dry, open, TestTurn(cost: 2, vehicle: 2))
+    fin sources = Rows::common(world.scene, storageOf<TestWet>(world).present)
+    fin targets = Rows::common(world.scene, storageOf<TestOpen>(world).present)
+    fin joined = joinRelated<TestTurn>(world, sources, targets)
+    var found = 0
+    var cost: Double = 0
+    fin links = linksIn<TestTurn>(world)
+    for i in 0..<(joined.size / 2) {
+        fin source = joined[i * 2]
+        fin target = joined[i * 2 + 1]
+        fin link = links.index.linkBetween(source.id, target.id)
+        if links.values[link].vehicle == 1 {
+            found++
+            cost += links.values[link].cost
+            assert source == wet && target == open panic "the wet lane reaches the open one"
+        }
+    }
+    assert found == 1 && cost == 4 panic "payload and open target: ${found} ${cost}"
+    fin joinedTargets = joinOnTarget<TestTurn, TestTurn>(world)
+    var meets = 0
+    for i in 0..<(joinedTargets.size / 3) {
+        if joinedTargets[i * 3] != joinedTargets[i * 3 + 1] && joinedTargets[i * 3 + 2] == open then meets++
+    }
+    assert meets == 2 panic "two sources meet at the open lane: ${meets}"
 }
 
 test "what a target takes with it is the relation's to say" {

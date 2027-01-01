@@ -37,7 +37,7 @@ module engine.ecs.filter
 import std.container.array
 import std.math::trailingZeros
 import std.reflection
-import engine.core::Relation
+import engine.core::{Component, Relation}
 import engine.ecs.access
 import engine.ecs.component
 import engine.ecs.entity
@@ -105,6 +105,10 @@ pack Changed<T>
 /** Those who are linked to somebody by relation `R`. */
 @Experimental(since: "0.1")
 pack Related<R>
+
+/** Those linked by `R` to at least one target that has `T`. */
+@Experimental(since: "0.1")
+pack RelatedTo<R, T>
 
 impl Filter for With<...T> {
     func narrow(world: World&, rows: Rows!) {
@@ -178,6 +182,12 @@ impl Filter for Related<R> {
     inline func narrow(world: World&, rows: Rows!) { keepLinked(linksIn<R>(world).index, rows) }
 }
 
+impl Filter for RelatedTo<R, T> {
+    inline func narrow(world: World&, rows: Rows!) { keepRelatedTo<R, T>(world, rows) }
+
+    inline func declare(term: AccessTerm!) { term.read(T.typeName) }
+}
+
 /** Leaves those whose value was added, or [written], after [since]. */
 func<T> keepSince(store: Storage<T>&, rows: Rows!, since: Long, written: Bool) {
     rows.keep(store.present)
@@ -202,6 +212,30 @@ scope for i in 0..<rows.words.size {
     }
 }
 
+/** Leaves sources of `R` that have a target with `T`. Walks indexed neighbours. */
+inline func<R, T> keepRelatedTo(world: World&, rows: Rows!) {
+    fin links = linksIn<R>(world)
+    let present: Presence& = storageOf<T>(world).present
+    for i in 0..<rows.words.size {
+        var bits = rows.bits[i]
+        while bits != 0 {
+            fin bit = bits & -bits
+            bits ^= bit
+            fin id = (rows.words[i] << 6) + trailingZeros(bit)
+            var link = links.index.firstLinkOf(id)
+            var found = false
+            while link >= 0 {
+                if present.has(links.index.targets[link]) {
+                    found = true
+                    break
+                }
+                link = links.index.sourceNext[link]
+            }
+            if !found then rows.bits[i] ^= bit
+        }
+    }
+}
+
 test scope {
     pack TestTall
 
@@ -211,6 +245,12 @@ test scope {
 
     @Relation
     pack TestFriend
+
+    @Relation
+    pack TestTurn
+
+    @Component
+    pack TestOpen
 
     /** The names of whoever is left. */
     func testNames(world: World&, rows: Rows&): String {
@@ -271,4 +311,18 @@ test "what is new is new to who asks" {
     With<Changed<TestTall>, Without<Added<TestTall>>>::narrow(world, rows)
     assert testNames(world, rows) == "a" panic "given again, it is written and not new"
     world.endSystem(outer)
+}
+
+test "related-to keeps sources whose target has the component" {
+    var world: World = .()
+    fin wet = world.spawnNamed("wet")
+    fin dry = world.spawnNamed("dry")
+    fin open = world.spawnNamed("open")
+    fin shut = world.spawnNamed("shut")
+    world.insert(open, TestOpen())
+    world.relate<TestTurn>(wet, open)
+    world.relate<TestTurn>(dry, shut)
+    var rows = Rows::common(world.scene, world.scene)
+    RelatedTo<TestTurn, TestOpen>::narrow(world, rows)
+    assert testNames(world, rows) == "wet" panic "only the lane that reaches an open target"
 }
