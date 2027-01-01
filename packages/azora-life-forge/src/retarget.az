@@ -1,0 +1,68 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * Retarget a clip by semantic bone roles.
+ *
+ * Roles are explicit names: hips, spine, head, left and right limbs, or a
+ * custom role. A track whose role is missing on the target is skipped and
+ * named in [RetargetResult.skipped]. Rest-pose correction scales the source
+ * rotation by the ratio of target rest to source rest, so a longer limb does
+ * not inherit the source joint angle blindly.
+ */
+module engine.lifeforge.retarget
+
+pack BoneRole derives Clone {
+    var role: String = ""
+    var bone: String = ""
+    var rest: Double = 0.0
+}
+
+pack ClipTrack derives Clone {
+    var role: String = ""
+    var angle: Double = 0.0
+}
+
+pack RetargetResult derives Clone {
+    var tracks: Array<ClipTrack> = []
+    var skipped: Array<String> = []
+}
+
+func roleIndex(roles: Array<BoneRole>&, role: String): Int {
+    for i in 0..<roles.size {
+        if roles[i].role == role then return i
+    }
+    return -1
+}
+
+func retargetClip(source: Array<BoneRole>&, target: Array<BoneRole>&, tracks: Array<ClipTrack>&): RetargetResult {
+    var result: RetargetResult = .()
+    for track in tracks {
+        fin from = roleIndex(source, track.role)
+        fin to = roleIndex(target, track.role)
+        if from < 0 || to < 0 {
+            result.skipped.add(track.role)
+            continue
+        }
+        var angle = track.angle
+        fin sourceRest = source[from].rest
+        fin targetRest = target[to].rest
+        if sourceRest != 0.0 then angle = track.angle * (targetRest / sourceRest)
+        else angle = track.angle + (targetRest - sourceRest)
+        result.tracks.add(.(track.role, angle))
+    }
+    return result
+}

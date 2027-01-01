@@ -1,0 +1,28 @@
+import std.io
+import engine.lifeforge.retarget
+
+func main() {
+    var source: Array<BoneRole> = [
+        .("hips", "Hips", 1.0),
+        .("leftUpperLeg", "LeftUpLeg", 0.4),
+        .("tail", "Tail", 0.2),
+        .("customWing", "Wing", 1.0)
+    ]
+    var target: Array<BoneRole> = [
+        .("hips", "Pelvis", 1.0),
+        .("leftUpperLeg", "Thigh.L", 0.8),
+        .("customWing", "Wing.L", 1.0)
+    ]
+    var tracks: Array<ClipTrack> = [
+        .("hips", 0.2),
+        .("leftUpperLeg", 0.4),
+        .("tail", 0.5),
+        .("customWing", 0.1)
+    ]
+    fin mapped = retargetClip(source, target, tracks)
+    println("hips ${mapped.tracks[0].angle}")
+    println("proportion ${mapped.tracks[1].angle}")
+    println("skipped ${mapped.skipped.size} ${mapped.skipped[0]}")
+    println("custom ${mapped.tracks[2].role}")
+    println("rest ${mapped.tracks[1].angle != 0.4}")
+}
