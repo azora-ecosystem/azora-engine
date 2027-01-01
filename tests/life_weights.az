@@ -1,0 +1,24 @@
+import std.io
+import engine.lifeforge.skinweights
+
+func main() {
+    var capsules: Array<BoneCapsule> = [
+        .(0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.2),
+        .(0.0, 1.0, 0.0, 0.0, 2.0, 0.0, 0.2)
+    ]
+    // A two-bone strip, a vertex between the bones, and a far vertex.
+    var vertices: Array<Double> = [
+        0.05, 0.4, 0.0,
+        0.05, 1.0, 0.0,
+        4.0, 4.0, 4.0
+    ]
+    fin built = generateWeights(vertices, capsules)
+    println("near ${built.boneIndices[0]} ${built.weights[0] > 0.9}")
+    println("between ${built.weights[4] > 0.2 && built.weights[5] > 0.2}")
+    var sum: Double = 0.0
+    for slot in 0..<4 then sum += built.weights[4 + slot]
+    println("normalized ${sum > 0.99 && sum < 1.01}")
+    println("unweighted ${built.unweighted.size} ${built.unweighted[0]}")
+    var posed: Array<Double> = [0.0, 1.0]
+    println("sample ${sampleWeight(built, 0, posed) < 0.2}")
+}

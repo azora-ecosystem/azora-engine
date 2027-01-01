@@ -1,0 +1,118 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * Initial skin weights from bone capsules.
+ *
+ * Each vertex keeps up to four influences. Weights are normalized. A vertex
+ * with no nearby capsule is listed in [WeightBuild.unweighted] and is not
+ * bound to the root.
+ */
+module engine.lifeforge.skinweights
+
+import std.math
+
+pack BoneCapsule derives Clone {
+    var ax: Double = 0.0
+    var ay: Double = 0.0
+    var az: Double = 0.0
+    var bx: Double = 0.0
+    var endY: Double = 0.0
+    var bz: Double = 0.0
+    var radius: Double = 0.1
+}
+
+pack WeightBuild derives Clone {
+    var boneIndices: Array<Int> = []
+    var weights: Array<Double> = []
+    var vertexCount: Int = 0
+    var unweighted: Array<Int> = []
+}
+
+func weightAbs(value: Double): Double = if value < 0.0 then -value else value
+
+func capsuleDistance(capsule: BoneCapsule&, x: Double, y: Double, z: Double): Double {
+    fin abx = capsule.bx - capsule.ax
+    fin aby = capsule.endY - capsule.ay
+    fin abz = capsule.bz - capsule.az
+    fin span = abx * abx + aby * aby + abz * abz
+    var t: Double = 0.0
+    if span > 0.0000001 {
+        t = ((x - capsule.ax) * abx + (y - capsule.ay) * aby + (z - capsule.az) * abz) / span
+        if t < 0.0 then t = 0.0
+        if t > 1.0 then t = 1.0
+    }
+    fin dx = x - (capsule.ax + abx * t)
+    fin dy = y - (capsule.ay + aby * t)
+    fin dz = z - (capsule.az + abz * t)
+    fin away = sqrt(dx * dx + dy * dy + dz * dz) - capsule.radius
+    return if away < 0.0 then 0.0 else away
+}
+
+/** Assign up to four normalized influences per vertex. */
+func generateWeights(vertices: Array<Double>&, capsules: Array<BoneCapsule>&): WeightBuild {
+    var built: WeightBuild = .()
+    built.vertexCount = vertices.size / 3
+    for vertex in 0..<built.vertexCount {
+        fin x = vertices[vertex * 3]
+        fin y = vertices[vertex * 3 + 1]
+        fin z = vertices[vertex * 3 + 2]
+        var bestBone: Array<Int> = [-1, -1, -1, -1]
+        var bestScore: Array<Double> = [0.0, 0.0, 0.0, 0.0]
+        for bone in 0..<capsules.size {
+            fin distance = capsuleDistance(capsules[bone], x, y, z)
+            if distance > capsules[bone].radius * 2.0 then continue
+            fin score = 1.0 / (0.0001 + distance)
+            for slot in 0..<4 {
+                if score > bestScore[slot] {
+                    for shift in 0..<3 - slot {
+                        fin at = 3 - shift
+                        bestScore[at] = bestScore[at - 1]
+                        bestBone[at] = bestBone[at - 1]
+                    }
+                    bestScore[slot] = score
+                    bestBone[slot] = bone
+                    break
+                }
+            }
+        }
+        var sum: Double = 0.0
+        for slot in 0..<4 then sum += bestScore[slot]
+        if sum <= 0.0 {
+            built.unweighted.add(vertex)
+            for slot in 0..<4 {
+                built.boneIndices.add(-1)
+                built.weights.add(0.0)
+            }
+        } else {
+            for slot in 0..<4 {
+                built.boneIndices.add(bestBone[slot])
+                built.weights.add(bestScore[slot] / sum)
+            }
+        }
+    }
+    return built
+}
+
+/** Sample one vertex the way the existing skin path does: a weighted sum. */
+func sampleWeight(built: WeightBuild&, vertex: Int, boneX: Array<Double>&): Double {
+    var x: Double = 0.0
+    for slot in 0..<4 {
+        fin bone = built.boneIndices[vertex * 4 + slot]
+        if bone >= 0 && bone < boneX.size then x += boneX[bone] * built.weights[vertex * 4 + slot]
+    }
+    return x
+}
