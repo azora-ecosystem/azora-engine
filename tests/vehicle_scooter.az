@@ -1,0 +1,20 @@
+import std.io
+import engine.vehicles.scooter
+
+func main() {
+    var setup: ScooterSetup = .("scooter", 110.0, 0.22, 4000.0, 80.0, 600.0, 0.5, 1.0, true)
+    var ride: ScooterState = .()
+    for step in 0..<40 then stepScooter(setup, ride, 1.0, 0.0, 0.0)
+    println("launch ${ride.speed > 1.0}")
+    fin moving = ride.speed
+    for step in 0..<80 then stepScooter(setup, ride, 0.0, 1.0, 0.0)
+    println("brake ${ride.speed < moving}")
+    stepScooter(setup, ride, 0.0, 0.0, 1.0)
+    println("lean ${ride.lean > 0.0}")
+    var kick: ScooterSetup = .("kick", 18.0, 0.1, 350.0, 40.0, 200.0, 0.4, 0.01, true)
+    var small: ScooterState = .(0.0, 0.0, 0.01, 0.0)
+    for step in 0..<20 then stepScooter(kick, small, 1.0, 0.0, 0.0)
+    println("battery ${small.battery < 0.01}")
+    fin loaded = readScooter(writeScooter(setup))
+    println("saved ${loaded.mass} ${loaded.wheel > 0.21 && loaded.wheel < 0.23}")
+}

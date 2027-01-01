@@ -1,0 +1,90 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * Scooter and electric kick scooter.
+ *
+ * Mass, wheel size, power or rider push, brake and lean are editable. A kick
+ * scooter is battery-limited. A scooter may be combustion or electric through
+ * the same setup. Steps use [scooterStep].
+ */
+module engine.vehicles.scooter
+
+import std.math
+import std.core
+import engine.vehicles.bicycle::{parseNumber}
+
+inline fin scooterStep: Double = 0.016666666666666666
+
+pack ScooterSetup derives Clone {
+    var kind: String = "scooter"
+    var mass: Double = 110.0
+    var wheel: Double = 0.22
+    var power: Double = 4000.0
+    var push: Double = 80.0
+    var brake: Double = 600.0
+    var leanLimit: Double = 0.5
+    var battery: Double = 1.0
+    var electric: Bool = true
+}
+
+pack ScooterState derives Clone {
+    var speed: Double = 0.0
+    var lean: Double = 0.0
+    var battery: Double = 1.0
+    var drawn: Double = 0.0
+}
+
+func stepScooter(setup: ScooterSetup&, state: ScooterState!, throttle: Double, brake: Double, steer: Double) {
+    var drive: Double = 0.0
+    if setup.kind == "kick" {
+        if state.battery > 0.0 && throttle > 0.0 {
+            drive = setup.power * throttle / max(state.speed, 1.0)
+            state.battery -= 0.002 * throttle
+            if state.battery < 0.0 then state.battery = 0.0
+        }
+    } else if throttle > 0.0 {
+        drive = setup.power * throttle / max(state.speed, 1.0)
+        if setup.electric {
+            state.battery -= 0.001 * throttle
+            if state.battery <= 0.0 then drive = 0.0
+        }
+    } else {
+        drive = setup.push * 0.0
+    }
+    fin stop = brake * setup.brake
+    state.speed += (drive - stop) / setup.mass * scooterStep
+    if state.speed < 0.0 then state.speed = 0.0
+    state.lean = steer * setup.leanLimit * 0.5
+    state.drawn = state.speed
+}
+
+func writeScooter(setup: ScooterSetup&): String =
+    "${setup.kind} ${setup.mass} ${setup.wheel} ${setup.power} ${setup.brake} ${setup.leanLimit} ${setup.electric}"
+
+func readScooter(text: String): ScooterSetup {
+    fin parts = split(text, " ")
+    var setup: ScooterSetup = .()
+    if parts.size < 7 then return setup
+    setup.kind = parts[0]
+    setup.mass = parseNumber(parts[1])
+    setup.wheel = parseNumber(parts[2])
+    setup.power = parseNumber(parts[3])
+    setup.brake = parseNumber(parts[4])
+    setup.leanLimit = parseNumber(parts[5])
+    setup.electric = parts[6] == "true"
+    return setup
+}
