@@ -511,6 +511,10 @@ pack Anchor derives Clone {
 }
 
 impl Anchor {
+    /** Explicit keys survive reorder. Keyless widgets are identified by role and position. */
+    func !.widgetKey(role: String, key: String): String =
+        if key == "" then self.pass.positionalKey(self.parent, role) else key
+
     /** The anchor one level down, under [node]. */
     func &.inside(node: Entity): Self = .(self.pass, node)
 

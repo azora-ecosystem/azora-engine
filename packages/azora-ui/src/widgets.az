@@ -17,14 +17,23 @@
 /** Standard retained containers and indicators. All dimensions are in layout points. */
 module engine.ui.widgets
 
+import std.math::clamp
 import engine.core
 import engine.ecs
 import engine.ui.node
 import engine.ui.compose
 
+impl Anchor {
+    /** Claim and style a leaf without introducing another layout container. */
+    func !.leaf(role: String, key: String, modifier: Modifier&): Entity {
+        fin node = self.pass.claim(self.parent, self.widgetKey(role, key))
+        self.pass.applyModifier(node, modifier)
+        return node
+    }
+}
+
 /** Overlay children in paint order. Use modifier.clip() to clip descendants too. */
-pack Frame
-impl Frame {
+impl pack Frame {
     react ctor (anchor: Anchor!).(
         modifier: Modifier& = .()
         horizontal: Alignment = .Start
@@ -32,82 +41,62 @@ impl Frame {
         key: String = ""
         children: inline react Anchor!.() -> Unit
     ): Entity {
-        fin id = if key == "" then anchor.pass.positionalKey(anchor.parent, "frame") else key
-        fin node = anchor.pass.claim(anchor.parent, id)
+        fin node = anchor.leaf("frame", key, modifier)
         storageInsert<Layout>(store(anchor.pass), node, .(layoutFrame, .Start, horizontal, 0.0, vertical))
-        anchor.pass.applyModifier(node, modifier)
         using anchor.inside(node) then children()
         return node
     }
 }
 
 /** Empty space. By default it shares remaining room with weighted siblings. */
-pack Spacer
-impl Spacer {
+impl pack Spacer {
     react ctor (anchor: Anchor!).(
-        modifier: Modifier& = Modifier().weight(1.0)
+        modifier: Modifier& = ::weight(1.0)
         key: String = ""
-    ): Entity {
-        fin id = if key == "" then anchor.pass.positionalKey(anchor.parent, "spacer") else key
-        fin node = anchor.pass.claim(anchor.parent, id)
-        anchor.pass.applyModifier(node, modifier)
-        return node
-    }
+    ): Entity { return anchor.leaf("spacer", key, modifier) }
 }
 
 /** A horizontal or vertical rule. Supply a background modifier to override its colour. */
-pack Separator
-impl Separator {
+impl pack Separator {
     react ctor (anchor: Anchor!).(
         vertical: Bool = false
         thickness: Double = 1.0
-        modifier: Modifier& = Modifier().background(0.35, 0.38, 0.43)
+        modifier: Modifier& = ::background(0.35, 0.38, 0.43)
         key: String = ""
     ): Entity {
-        fin id = if key == "" then anchor.pass.positionalKey(anchor.parent, "separator") else key
-        fin node = anchor.pass.claim(anchor.parent, id)
         fin points = if thickness > 0.0 then thickness else 1.0
-        if vertical then anchor.pass.applyModifier(node, modifier.width(points).fillMaxHeight())
-        else anchor.pass.applyModifier(node, modifier.height(points).fillMaxWidth())
-        return node
+        return anchor.leaf("separator", key, if vertical then modifier.width(points).fillMaxHeight()
+            else modifier.height(points).fillMaxWidth())
     }
 }
 
 /** A padded column with a rounded surface. Override the complete style through modifier. */
-pack Card
-impl Card {
+impl pack Card {
     react ctor (anchor: Anchor!).(
-        modifier: Modifier& = Modifier().padding(all: 12.0).rounded(8.0).background(0.13, 0.15, 0.18)
+        modifier: Modifier& = ::padding(all: 12.0).rounded(8.0).background(0.13, 0.15, 0.18)
         spacing: Double = 8.0
         key: String = ""
         children: inline react Anchor!.() -> Unit
     ): Entity {
-        fin id = if key == "" then anchor.pass.positionalKey(anchor.parent, "card") else key
-        fin node = anchor.pass.column(anchor.parent, id, modifier, .Start, .Start, spacing)
+        fin node = anchor.pass.column(anchor.parent, anchor.widgetKey("card", key), modifier, .Start, .Start, spacing)
         using anchor.inside(node) then children()
         return node
     }
 }
 
 /** A determinate horizontal indicator. Values outside 0..1 saturate at the ends. */
-pack ProgressBar
-impl ProgressBar {
+impl pack ProgressBar {
     react ctor (anchor: Anchor!).(
         value: Double
-        modifier: Modifier& = Modifier().height(6.0).fillMaxWidth().background(0.21, 0.23, 0.27)
-        fill: Modifier& = Modifier().background(0.23, 0.51, 0.96)
+        modifier: Modifier& = ::height(6.0).fillMaxWidth().background(0.21, 0.23, 0.27)
+        fill: Modifier& = ::background(0.23, 0.51, 0.96)
         key: String = ""
     ): Entity {
-        fin id = if key == "" then anchor.pass.positionalKey(anchor.parent, "progress") else key
-        fin node = anchor.pass.row(anchor.parent, id, modifier, .Start, .Start, 0.0)
-        fin amount = if value > 1.0 then 1.0 else if value > 0.0 then value else 0.0
-        if amount > 0.0 {
-            fin done = anchor.pass.claim(node, "fill")
-            anchor.pass.applyModifier(done, fill.weight(amount))
-        }
-        if amount < 1.0 {
-            fin remaining = anchor.pass.claim(node, "remaining")
-            anchor.pass.applyModifier(remaining, Modifier().weight(1.0 - amount))
+        fin node = anchor.pass.row(anchor.parent, anchor.widgetKey("progress", key), modifier, .Start, .Start, 0.0)
+        fin amount = clamp(value, 0.0, 1.0)
+        using anchor.inside(node) {
+            if amount > 0.0 then Spacer(modifier: fill.weight(amount), key: "fill")
+            if amount < 1.0 then Spacer(modifier: ::weight(1.0 - amount), key: "remaining")
         }
         return node
     }

@@ -113,7 +113,7 @@ impl Text {
     ): Entity {
         self.value = value
 
-        fin id = if key == "" then anchor.pass.positionalKey(anchor.parent, "text") else key
+        fin id = anchor.widgetKey("text", key)
         return self.compose(anchor.pass, anchor.parent, id, modifier)
     }
 }
@@ -349,7 +349,7 @@ impl Button {
     ): Entity {
         self.action = action
 
-        fin id = if key == "" then anchor.pass.positionalKey(anchor.parent, "button") else key
+        fin id = anchor.widgetKey("button", key)
         fin node = self.compose(anchor.pass, anchor.parent, id, modifier)
         using anchor.inside(node) then children()
         return node
@@ -370,7 +370,7 @@ impl Column {
         children: inline react Anchor!.() -> Unit
     ): Entity {
         self.spacing = spacing
-        fin id = if key == "" then anchor.pass.positionalKey(anchor.parent, "column") else key
+        fin id = anchor.widgetKey("column", key)
         fin node = anchor.pass.column(anchor.parent, id, modifier, verticalArrangement, horizontalAlignment, spacing)
         using anchor.inside(node) then children()
         return node
@@ -391,7 +391,7 @@ impl Row {
         children: inline react Anchor!.() -> Unit
     ): Entity {
         self.spacing = spacing
-        fin id = if key == "" then anchor.pass.positionalKey(anchor.parent, "row") else key
+        fin id = anchor.widgetKey("row", key)
         fin node = anchor.pass.row(anchor.parent, id, modifier, horizontalArrangement, verticalAlignment, spacing)
         using anchor.inside(node) then children()
         return node
@@ -414,7 +414,7 @@ impl FlowRow {
         children: inline react Anchor!.() -> Unit
     ): Entity {
         self.spacing = spacing
-        fin id = if key == "" then anchor.pass.positionalKey(anchor.parent, "flow") else key
+        fin id = anchor.widgetKey("flow", key)
         fin node = anchor.pass.flow(anchor.parent, id, modifier, spacing)
         using anchor.inside(node) then children()
         return node
@@ -435,7 +435,7 @@ impl ScrollColumn {
         children: inline react Anchor!.() -> Unit
     ): Entity {
         self.spacing = spacing
-        fin id = if key == "" then anchor.pass.positionalKey(anchor.parent, "scroll") else key
+        fin id = anchor.widgetKey("scroll", key)
         fin node = anchor.pass.scrollColumn(anchor.parent, id, modifier, verticalArrangement, horizontalAlignment, spacing)
         using anchor.inside(node) then children()
         return node
@@ -498,7 +498,7 @@ impl Shape {
         key: String = ""
     ): Entity {
         self.group = group
-        fin id = if key == "" then anchor.pass.positionalKey(anchor.parent, "shape") else key
+        fin id = anchor.widgetKey("shape", key)
         return anchor.pass.shape(anchor.parent, id, modifier, group)
     }
 }
@@ -516,7 +516,7 @@ impl ImageView {
         alpha: Double = 1.0
         key: String = ""
     ): Entity {
-        fin id = if key == "" then anchor.pass.positionalKey(anchor.parent, "image") else key
+        fin id = anchor.widgetKey("image", key)
         fin node = anchor.pass.shape(anchor.parent, id, modifier.fill(.(0.0, 0.0, 0.0, 0.0)), 0)
         storageInsert<ImageFill>(ensureStorage(anchor.pass.world), node, .(texture, alpha))
         return node
@@ -536,7 +536,7 @@ impl Icon {
         size: Double = 16.0
         key: String = ""
     ): Entity {
-        fin id = if key == "" then anchor.pass.positionalKey(anchor.parent, "icon") else key
+        fin id = anchor.widgetKey("icon", key)
         // Transparent paint: a shape with none gets a default fill, and an icon is only its glyph.
         fin node = anchor.pass.shape(anchor.parent, id, Modifier::size(size, size).fill(color.withAlpha(0.0)), 0)
         storageInsert<IconGlyph>(ensureStorage<IconGlyph>(anchor.pass.world), node,
@@ -875,7 +875,7 @@ impl Modifier {
 
 
 /**
- * Starting a chain: `Modifier::fillMaxSize()`, as Compose writes it.
+ * Start with `::fillMaxSize()` where a Modifier is expected.
  *
  * Each is the first link; everything after it is an ordinary method on the
  * value returned, so a chain reads the same whether it is one link or six. A
@@ -884,30 +884,30 @@ impl Modifier {
  */
 impl Modifier {
     /** Take all the width the parent offers. */
-    func fillMaxWidth(): Modifier = Modifier().fillMaxWidth()
+    func fillMaxWidth(): Modifier = .().fillMaxWidth()
 
     /** Take all the height the parent offers. */
-    func fillMaxHeight(): Modifier = Modifier().fillMaxHeight()
+    func fillMaxHeight(): Modifier = .().fillMaxHeight()
 
     /** Take all of both. */
-    func fillMaxSize(): Modifier = Modifier().fillMaxSize()
+    func fillMaxSize(): Modifier = .().fillMaxSize()
 
     /** A fixed width. */
-    func width(value: Double): Modifier = Modifier().width(value)
+    func width(value: Double): Modifier = .().width(value)
 
     /** A fixed height. */
-    func height(value: Double): Modifier = Modifier().height(value)
+    func height(value: Double): Modifier = .().height(value)
 
     /** A fixed size on both axes. */
-    func size(width: Double, height: Double): Modifier = Modifier().size(width, height)
+    func size(width: Double, height: Double): Modifier = .().size(width, height)
 
     /** Inset from the edges. */
     func padding(
         all: Double = 0.0
-        start: Double = 0.0
-        top: Double = 0.0
-        end: Double = 0.0
-        bottom: Double = 0.0
+        start: Double = -1.0
+        top: Double = -1.0
+        end: Double = -1.0
+        bottom: Double = -1.0
     ): Modifier {
         return .().padding(all: all, start: start, top: top, end: end, bottom: bottom)
     }
