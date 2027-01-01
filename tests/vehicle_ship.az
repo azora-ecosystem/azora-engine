@@ -1,0 +1,19 @@
+import std.io
+import engine.vehicles.ship
+
+func main() {
+    var setup: ShipSetup = .(28.0, 7.0, 2.4, 180000.0, 0.35, 900000.0)
+    var ship: ShipState = .()
+    stepShip(setup, ship, 0.0, 0.0, 3.0)
+    println("float ${ship.floating} ${ship.height < 3.0}")
+    for step in 0..<40 then stepShip(setup, ship, 1.0, 0.0, 3.0)
+    println("throttle ${ship.speed > 0.2}")
+    fin before = ship.heading
+    for step in 0..<40 then stepShip(setup, ship, 0.4, 1.0, 3.0)
+    println("rudder ${ship.heading > before}")
+    var boatTurn: Double = 1.0 * 0.35 * ship.speed / 6.0
+    var shipTurn: Double = 1.0 * setup.rudder * ship.speed / setup.length
+    println("slower ${shipTurn < boatTurn}")
+    fin loaded = readShip(writeShip(setup))
+    println("saved ${loaded.length > 27.0 && loaded.draft > 2.0}")
+}

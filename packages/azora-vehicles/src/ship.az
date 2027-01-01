@@ -1,0 +1,79 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * A small ship, distinct from the existing boat hull.
+ *
+ * Length, beam, draft, displacement, rudder and propulsion are editable.
+ * Handling follows those sizes: a longer ship turns more slowly. Water height
+ * is the same level a boat reads. The current water query returns a level and
+ * no current vector, so the ship does not drift with a current.
+ */
+module engine.vehicles.ship
+
+import std.math
+import std.core
+import engine.vehicles.bicycle::{parseNumber}
+
+inline fin shipStep: Double = 0.016666666666666666
+
+pack ShipSetup derives Clone {
+    var length: Double = 28.0
+    var beam: Double = 7.0
+    var draft: Double = 2.4
+    var displacement: Double = 180000.0
+    var rudder: Double = 0.35
+    var propulsion: Double = 900000.0
+}
+
+pack ShipState derives Clone {
+    var speed: Double = 0.0
+    var heading: Double = 0.0
+    var height: Double = 0.0
+    var floating: Bool = false
+}
+
+func floatShip(setup: ShipSetup&, state: ShipState!, water: Double) {
+    state.height = water - setup.draft * 0.5
+    state.floating = water > setup.draft * 0.25
+}
+
+func stepShip(setup: ShipSetup&, state: ShipState!, throttle: Double, rudder: Double, water: Double) {
+    floatShip(setup, state, water)
+    fin drive = throttle * setup.propulsion / max(state.speed, 1.0)
+    fin drag = state.speed * setup.displacement * 0.002
+    state.speed += (drive - drag) / setup.displacement * shipStep
+    if state.speed < 0.0 then state.speed = 0.0
+    // A longer hull turns more slowly than a short boat of the same rudder.
+    fin turn = rudder * setup.rudder * state.speed / max(setup.length, 1.0)
+    state.heading += turn * shipStep
+}
+
+func writeShip(setup: ShipSetup&): String =
+    "${setup.length} ${setup.beam} ${setup.draft} ${setup.displacement} ${setup.rudder} ${setup.propulsion}"
+
+func readShip(text: String): ShipSetup {
+    fin parts = split(text, " ")
+    var setup: ShipSetup = .()
+    if parts.size < 6 then return setup
+    setup.length = parseNumber(parts[0])
+    setup.beam = parseNumber(parts[1])
+    setup.draft = parseNumber(parts[2])
+    setup.displacement = parseNumber(parts[3])
+    setup.rudder = parseNumber(parts[4])
+    setup.propulsion = parseNumber(parts[5])
+    return setup
+}
