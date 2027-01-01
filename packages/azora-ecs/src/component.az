@@ -156,7 +156,7 @@ impl World {
         return true
     }
 
-    inline func<T> &.has(entity: Entity): Bool = storageHas<T>(storageKeyed<T>(self, keyOf(T.typeName)), entity)
+    inline func<T> &.has(entity: Entity): Bool = self.isAlive(entity) && storageHas<T>(storageKeyed<T>(self, keyOf(T.typeName)), entity)
 
     /** [entity]'s component `T`, which it has: [has] says. */
     inline func<T> &.get(entity: Entity): T& = componentOf<T>(self, keyOf(T.typeName), T.typeName, entity)
@@ -177,6 +177,7 @@ func<T> insertComponent(world: World!, key: Long, name: String, entity: Entity, 
 }
 
 func<T> removeComponent(world: World!, key: Long, name: String, entity: Entity): Bool {
+    if !world.isAlive(entity) then return false
     fin place = world.components.find(key)
     if place < 0 then return false
     let store: Storage<T>! = world.storages[place] as Storage<T>!
@@ -187,6 +188,7 @@ func<T> removeComponent(world: World!, key: Long, name: String, entity: Entity):
 }
 
 func<T> componentOf(world: World&, key: Long, name: String, entity: Entity): T& {
+    if !world.isAlive(entity) then panic "invalid entity ${entity.id} for '${name}'"
     let store: Storage<T>& = storageKeyed<T>(world, key)
     fin cell = storageCellOf<T>(store, entity)
     if cell < 0 then panic "entity ${entity.id} has no '${name}'"
@@ -194,6 +196,7 @@ func<T> componentOf(world: World&, key: Long, name: String, entity: Entity): T& 
 }
 
 func<T> componentToEdit(world: World!, key: Long, name: String, entity: Entity): T! {
+    if !world.isAlive(entity) then panic "invalid entity ${entity.id} for '${name}'"
     let store: Storage<T>! = ensureStorageKeyed<T>(world, key, name)
     fin cell = storageCellOf<T>(store, entity)
     if cell < 0 then panic "entity ${entity.id} has no '${name}'"
@@ -204,6 +207,7 @@ func<T> componentToEdit(world: World!, key: Long, name: String, entity: Entity):
 }
 
 func<T> componentIfAny(world: World&, key: Long, entity: Entity): T&? {
+    if !world.isAlive(entity) then return null
     let store: Storage<T>& = storageKeyed<T>(world, key)
     fin cell = storageCellOf<T>(store, entity)
     return if cell < 0 then null else store.values.at(cell)
