@@ -1,0 +1,81 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+import std.io
+import engine.core
+import engine.ecs
+
+@Component
+pack Total { var value: Int = 0 }
+
+@Relation
+pack Transfer { var amount: Int = 0 }
+
+@System(phase: .Update)
+func accumulate(transfers: TargetMut<Transfer, Total>) {
+    transfers.eachSerial { _, _, transfer, total -> total.value = total.value * 10 + transfer.amount }
+}
+
+@System(phase: .Update)
+func inspect(totals: @query [Total&]) {}
+
+@System(phase: .PostUpdate)
+func adjust(edges: Links<Transfer>!) {
+    edges.eachEdge { _, _, transfer -> transfer.amount++ }
+}
+
+func main() {
+    var world: World = .()
+    fin first = world.spawn()
+    fin second = world.spawn()
+    fin distinct = world.spawn()
+    fin shared = world.spawn()
+    fin missing = world.spawn()
+    world.insert(distinct, Total())
+    world.insert(shared, Total())
+    world.relate(first, distinct, Transfer(5))
+    world.relate(second, shared, Transfer(2))
+    world.relate(first, shared, Transfer(1))
+    world.relate(first, missing, Transfer(9))
+    world.relate(second, missing, Transfer(9))
+
+    fin plan = systemPlan()
+    fin writes = plan.systems[0].access.&
+    fin reads = plan.systems[1].access.&
+    assert !writes.exclusive && !reads.exclusive && writes.conflicts(reads) panic "inferred target hazard"
+    fin edit = plan.systems[2].access.&
+    assert !edit.exclusive && edit.conflicts(writes) && !edit.conflicts(reads) panic "edge payload and topology"
+    fin before = storageOf<Total>(world).revision
+    var join = TargetMut<Transfer, Total>::fromWorld(world)
+    fin accepted = join.tryEach { _, _, transfer, total -> total.value += transfer.amount }
+    assert !accepted && storageOf<Total>(world).revision == before panic "partial target writes"
+    assert world.get<Total>(distinct).value == 0 panic "unique prefix was visited"
+    runPhase(plan, .Update, world)
+    assert world.get<Total>(shared).value == 12 && world.get<Total>(distinct).value == 5 panic "source order"
+    assert storageOf<Total>(world).revision == before + 3 panic "each write stamped once"
+    world.unrelate<Transfer>(first, shared)
+    var unique = TargetMut<Transfer, Total>::fromWorld(world)
+    fin done = unique.tryEach { _, _, transfer, total -> total.value += transfer.amount }
+    assert done && world.get<Total>(shared).value == 14 && world.get<Total>(distinct).value == 10 panic "unique pass"
+    fin stamp = Links<Transfer>::stamp(world)
+    runPhase(plan, .PostUpdate, world)
+    fin changed = Links<Transfer>::stamp(world)
+    assert changed > stamp && world.relation<Transfer>(first, distinct).amount == 6 panic "payload system"
+    fin prior = Links<Transfer>::stamp(world)
+    world.relate(first, distinct, Transfer(7))
+    assert Links<Transfer>::stamp(world) > prior panic "payload replacement"
+    println("target join passed")
+}

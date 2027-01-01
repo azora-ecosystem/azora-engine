@@ -66,7 +66,7 @@ pack RelationIndex {
     var fromCounts: Array<Int> = []
     /** Which entities are the source of a link. */
     var linked: Presence = .()
-    /** Moves whenever a link is made or broken. */
+    /** Moves when topology changes or a payload is opened for writing. */
     var revision: Long = 0
 }
 
@@ -256,8 +256,11 @@ pack Links<R> {
  * where the relation's rules forbid the link.
  */
 func<R> linkWith(links: Links<R>!, source: Int, target: Int, value: R): Bool {
+    fin before = links.index.revision
     fin link = links.index.link(source, target)
     if link < 0 then return false
+    // Replacing a payload leaves the two indices unchanged.
+    if links.index.revision == before then links.index.revision++
     links.values.reach(link + 1)
     links.values[link] = take value
     return true

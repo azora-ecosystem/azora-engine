@@ -40,6 +40,8 @@ module engine.ecs.link
 import std.container.array
 import std.reflection
 import engine.core
+import engine.ecs.access
+import engine.ecs.storage
 import engine.ecs.entity
 import engine.ecs.key
 import engine.ecs.component
@@ -167,13 +169,25 @@ func sourcesIn(world: World&, index: RelationIndex&, target: Entity): Array<Enti
     return found
 }
 
+/** A system taking Links<R>! may change both the topology and edge payloads. */
+impl SystemParam for Links<R> {
+    inline func declareAccess(access: SystemAccess!) { access.term().write(R.typeName) }
+}
+
 impl Links<R> {
+    @ProvidesAccess
+    inline func fromWorld(world: World!): Links<R>! = linksOf<R>(world)
+
+    @ProvidesAccess
+    inline func stamp(world: World&): Int = linksIn<R>(world).index.revision as Int
+
     /** Runs [body] for each entity [source] is linked to, by its id, with what the link carries. */
     func !.eachTarget(source: Entity, body: inline (Int, R!) -> Unit) {
         var link = self.index.firstLinkOf(source.id)
         while link >= 0 {
             // Read first, so that the block may break this very link.
             fin next = self.index.sourceNext[link]
+            self.index.revision++
             body(self.index.targets[link], self.values[link])
             link = next
         }
@@ -184,6 +198,7 @@ impl Links<R> {
         var link = self.index.firstLinkTo(target.id)
         while link >= 0 {
             fin next = self.index.targetNext[link]
+            self.index.revision++
             body(self.index.sources[link], self.values[link])
             link = next
         }
@@ -193,6 +208,7 @@ impl Links<R> {
     func !.eachEdge(body: inline (Int, Int, R!) -> Unit) {
         for link in 0..<self.index.sources.size {
             if self.index.sources[link] >= 0 {
+                self.index.revision++
                 body(self.index.sources[link], self.index.targets[link], self.values[link])
             }
         }
@@ -240,12 +256,88 @@ inline func<R> walkRelated(world: World&, root: Entity, depth: Int, forward: Boo
 }
 
 /**
- * Pairs of sources of `R` that share a target. Each pair is one result;
- * a source is not paired with itself.
+ * A system parameter joining each scene source to a target with T.
+ * The edge is borrowed, the target component is writable. Queue structural
+ * changes through Commands so the graph stays fixed for the pass.
  */
+@Experimental(since: "0.1")
+pack TargetMut<R, T> {
+    var world: World!
+    fin relationKey: Long
+    fin place: Int
+}
+
+impl TargetMut<R, T> {
+    @ProvidesAccess
+    inline func fromWorld(world: World!): TargetMut<R, T> =
+        TargetMut<R, T>(world, keyOf(R.typeName), storagePlace<T>(world))
+
+    @ProvidesAccess
+    inline func stamp(world: World&): Int =
+        (linksIn<R>(world).index.revision + storageOf<T>(world).revision + world.scene.members) as Int
+
+    /** Refuse the whole pass before the first write if two matching edges share a target. */
+    func !.tryEach(body: inline (Entity, Entity, R&, T!) -> Unit): Bool {
+        fin index = linksFound<R>(self.world, self.relationKey).index.&
+        fin present = self.world.storages[self.place].present.&
+        if index.count == 0 || present.count == 0 then return true
+        var target = if index.count > 1 then present.next(0) else -1
+        while target >= 0 {
+            if index.countTo(target) > 1 && self.world.scene.has(target) {
+                var seen = false
+                var edge = index.firstLinkTo(target)
+                while edge >= 0 {
+                    if self.world.scene.has(index.sources[edge]) {
+                        if seen then return false
+                        seen = true
+                    }
+                    edge = index.targetNext[edge]
+                }
+            }
+            target = present.next(target + 1)
+        }
+        self.eachSerial(body)
+        return true
+    }
+
+    /** Fold shared targets in ascending source id, then outgoing link order. */
+    func !.eachSerial(body: inline (Entity, Entity, R&, T!) -> Unit) {
+        fin links = linksFound<R>(self.world, self.relationKey)
+        fin index = links.index.&
+        let store: Storage<T>! = self.world.storages[self.place] as Storage<T>!
+        store.now = self.world.clock
+        var source = index.linked.next(0)
+        while source >= 0 {
+            if self.world.scene.has(source) {
+                var edge = index.firstLinkOf(source)
+                while edge >= 0 {
+                    fin target = index.targets[edge]
+                    if self.world.scene.has(target) && store.present.has(target) {
+                        fin entity = self.world.holder(target)
+                        let component: T! = storageEdit<T>(store, entity)
+                        body(self.world.holder(source), entity, links.values[edge], component)
+                    }
+                    edge = index.sourceNext[edge]
+                }
+            }
+            source = index.linked.next(source + 1)
+        }
+    }
+}
+
+impl SystemParam for TargetMut<R, T> {
+    inline func declareAccess(access: SystemAccess!) {
+        // R covers both topology and payload. This term has no source filters:
+        // a writer can reach T on a target outside its own source set.
+        let term: AccessTerm! = access.term()
+        term.read(R.typeName)
+        term.write(T.typeName)
+    }
+}
+
 /**
  * One result per `R` edge whose source is in [sources] and whose target is in
- * [targets]. The walk follows indexed neighbours of the smaller side.
+ * [targets]. The walk follows outgoing links in source order.
  */
 inline func<R> joinRelated(world: World&, sources: Rows&, targets: Rows&): Array<Entity> {
     var found: Array<Entity> = []

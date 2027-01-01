@@ -143,6 +143,8 @@ A clone takes its links with it. A scene file writes each link once, with its ty
 
 `Related<R>` keeps sources that have any outgoing link. `RelatedTo<R, T>` keeps sources whose target has `T`. `linksOf<R>(world).eachEdge` walks one result per link. `joinRelated<R>` returns source and target for every edge between two row sets. `joinOnTarget<R, S>` returns left source, right source and shared target. `descendantsOf<R>` and `ancestorsOf<R>` walk a bounded depth and visit a cycle once. `sharedTargets<R>` returns source, source, target for every pair that meets.
 
+A system can take `Links<R>!` to edit edge payloads or `TargetMut<R, T>` to edit a target component through a borrowed edge. The scheduler records the relation and component accesses separately. For a mutable join, `tryEach` returns false before any callback if two matching scene sources share a target. Use `eachSerial` to accumulate in source ID order, then outgoing edge order. Each callback receives the source, target, payload and writable component. Queue structural edits through `Commands` during the walk. See the [transfer example](../../tests/ecs_join.az).
+
 ## Observers
 
 An observer is told after a write has finished. Buffered events stay on their own channels.
