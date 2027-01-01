@@ -1,0 +1,86 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * Bridge decks and tunnel bores.
+ *
+ * A bridge keeps a deck, parapets and piers, and leaves the ground and water
+ * under the deck open. A tunnel sweeps a clearance profile, keeps the terrain
+ * above the bore, and builds lining and portals. A wheel stands on the deck or
+ * the tunnel floor.
+ */
+module engine.roads.structures
+
+pack BridgeSpan derives Clone {
+    var length: Double = 0.0
+    var deck: Double = 0.0
+    var ground: Double = 0.0
+    var width: Double = 8.0
+    var parapet: Double = 0.88
+    var piers: Int = 0
+    var openBelow: Bool = false
+}
+
+pack TunnelBore derives Clone {
+    var length: Double = 0.0
+    var floor: Double = 0.0
+    var cover: Double = 0.0
+    var width: Double = 8.0
+    var clearance: Double = 4.7
+    var lining: Bool = false
+    var portals: Int = 0
+    var roofKept: Bool = false
+}
+
+/** A valley bridge. Piers stand every 20 m and the space under the deck stays open. */
+func valleyBridge(length: Double, deck: Double, ground: Double, width: Double): BridgeSpan {
+    var span: BridgeSpan = .(length, deck, ground, width, 0.88, 0, deck > ground + 1.0)
+    var along: Double = 20.0
+    while along < length - 1.0 {
+        span.piers++
+        along += 20.0
+    }
+    if span.piers < 1 then span.piers = 1
+    return span
+}
+
+/** A hill tunnel. The bore keeps [clearance] metres and the cover stays above it. */
+func hillTunnel(length: Double, floor: Double, cover: Double, width: Double, clearance: Double): TunnelBore {
+    fin roof = floor + clearance
+    return .(length, floor, cover, width, clearance, true, 2, cover > roof)
+}
+
+/** Height a wheel stands on. Below a bridge the land stays; on the deck the wheel is on the deck. */
+func bridgeWheel(span: BridgeSpan&, along: Double, onDeck: Bool): Double {
+    if along < 0.0 || along > span.length then return span.ground
+    if onDeck then return span.deck
+    return span.ground
+}
+
+/** Height a wheel stands on inside the bore. Above the roof the land stays. */
+func tunnelWheel(bore: TunnelBore&, along: Double, above: Bool): Double {
+    if above then return bore.cover
+    if along < 0.0 || along > bore.length then return bore.cover
+    return bore.floor
+}
+
+/** Whether a point is inside the swept clearance of the bore. */
+func insideBore(bore: TunnelBore&, along: Double, across: Double, height: Double): Bool {
+    if along < 0.0 || along > bore.length then return false
+    fin half = bore.width * 0.5
+    if across < -half || across > half then return false
+    return height >= bore.floor && height <= bore.floor + bore.clearance
+}
