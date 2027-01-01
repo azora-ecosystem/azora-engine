@@ -55,6 +55,27 @@ else
     echo "note: clang not found - native halves will be skipped"
 fi
 
+# Stage a single source snapshot for the suite. Each compiler invocation
+# still gets an isolated project, including its own output files.
+mkdir -p "$BUILD_DIR" || exit 1
+modules="$(mktemp -d "$BUILD_DIR/modules.XXXXXX")" || exit 1
+trap 'rm -rf "$modules"' EXIT
+while IFS= read -r -d '' file; do
+    module="$(awk '/^module / { print $2; exit }' "$file")"
+    case "$module" in
+        engine.core|engine.voxel|engine.voxel.*|engine.ecs|engine.ecs.*|\
+        engine.ui.node|engine.ui.compose|engine.ui.systems|engine.ui.widgets|engine.ui.binding|engine.ui.reactive|\
+        engine.ui.focus|engine.ui.choice|engine.ui.slider|engine.ui.textfield|engine.ui.menu|engine.ui.dialog|\
+        engine.ui.tabs|engine.ui.tooltip|engine.ui.theme|engine.ui.virtual|\
+        engine.lifeforge.chainik|engine.lifeforge.skinweights|engine.lifeforge.retarget|engine.lifeforge.bodyplan|engine.lifeforge.crowdbudget|\
+        engine.roads.signals|engine.roads.solve|engine.roads.roundtram|engine.roads.structures|\
+        engine.vehicles.bicycle|engine.vehicles.transit|engine.vehicles.train|engine.vehicles.scooter|engine.vehicles.ship|engine.vehicles.assembly)
+            path="$modules/${module//.//}.az"
+            mkdir -p "${path%/*}" && cp "$file" "$path" || exit 1
+            ;;
+    esac
+done < <(find "$ENGINE_DIR/packages" -name '*.az' -print0)
+
 pass=0
 fail=0
 
@@ -70,17 +91,7 @@ for source in "$TESTS_DIR"/*.az; do
     stage="$BUILD_DIR/$name"
     rm -rf "$stage"
     mkdir -p "$stage"
-    for f in $(find "$ENGINE_DIR/packages" -name '*.az'); do
-        module="$(grep -m1 '^module ' "$f" | awk '{print $2}')"
-        [ -z "$module" ] && continue
-        case "$module" in
-            engine.core|engine.voxel|engine.voxel.*|engine.ecs|engine.ecs.*|engine.ui.node|engine.ui.widgets|engine.ui.binding|engine.ui.compose|engine.ui.systems|engine.ui.reactive|engine.ui.focus|engine.ui.choice|engine.ui.slider|engine.ui.textfield|engine.ui.menu|engine.ui.focus|engine.ui.dialog|engine.ui.tabs|engine.ui.tooltip|engine.ui.theme|engine.ui.virtual|engine.lifeforge.chainik|engine.lifeforge.skinweights|engine.lifeforge.retarget|engine.lifeforge.bodyplan|engine.lifeforge.crowdbudget|engine.roads.signals|engine.roads.solve|engine.roads.roundtram|engine.roads.structures|engine.vehicles.bicycle|engine.vehicles.transit|engine.vehicles.bicycle|engine.vehicles.train|engine.vehicles.scooter|engine.vehicles.ship|engine.vehicles.assembly|engine.ecs.planview)
-                path="$(echo "$module" | tr '.' '/')"
-                mkdir -p "$stage/$(dirname "$path")"
-                cp "$f" "$stage/$path.az"
-                ;;
-        esac
-    done
+    cp -R "$modules/engine" "$stage/" || exit 1
     cp "$source" "$stage/main.az"
 
     report() { # report <backend> <actual>
