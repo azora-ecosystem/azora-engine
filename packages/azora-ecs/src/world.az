@@ -303,10 +303,7 @@ impl World {
     /** Ends who has [id], once it has no components. */
     func !.bury(id: Int) {
         for links in self.relations {
-            if links.index.count > 0 {
-                links.index.unlinkSource(id)
-                links.index.unlinkTarget(id)
-            }
+            if links.index.count > 0 then links.removeIncident(id)
         }
         if self.hierarchy.count > 0 {
             self.hierarchy.unlinkSource(id)

@@ -37,5 +37,14 @@ func main() {
     assert one.getName(one.entityAt(0)) == many.getName(many.entityAt(0)) panic "one worker and four workers must agree"
     assert world.consumeFixedStep() panic "world progress must accumulate fixed simulation steps"
     assert !world.consumeFixedStep() panic "fixed simulation step must consume its accumulator"
+    // A queued despawn removes both indices at the same barrier.
+    fin parent = world.entityAt(0)
+    fin child = world.spawn()
+    world.setParent(child, parent)
+    var commands = Commands::fromWorld(world)
+    commands.despawn(parent)
+    assert world.getParent(child) == parent && world.getChildCount(parent) == 1 panic "early structural change"
+    world.commit()
+    assert !world.getParent(child).isValid && world.hierarchy.count == 0 panic "dangling parent"
     println("scheduled ecs passed")
 }

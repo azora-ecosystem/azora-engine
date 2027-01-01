@@ -95,9 +95,12 @@ func main() {
     observe(world, .Spawn, "", [born.!] { note: Observation! -> born++ })
     var reused = 0
     for batch in 0..<1000 {
-        for step in 0..<1000 {
+        // Count only accepted changes. Still compare rejections and no-ops.
+        var step = 0
+        while step < 1000 {
             fin id = model.pick(256)
             fin node = world.entityAt(id)
+            fin previous = model.parents[id]
             fin op = model.pick(20)
             if op == 0 {
                 model.erase(id)
@@ -113,9 +116,10 @@ func main() {
                 fin accepted = model.attach(id, target)
                 assert world.setParent(node, world.entityAt(target)) == accepted panic "cycle at ${batch}/${step}"
             }
+            if op == 0 || model.parents[id] != previous then step++
         }
         model.check(world, batch)
         assert gone == reused && born == reused && world.count == 256 panic "lifecycle at batch ${batch}"
     }
-    println("1000000 graph operations passed")
+    println("1000000 graph mutations passed")
 }

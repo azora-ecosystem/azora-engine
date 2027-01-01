@@ -1,6 +1,7 @@
 module ownedEcs
 import std.io
 import std.traits
+import engine.core
 import engine.ecs
 
 pack Audit { var destroyed: Int = 0 }
@@ -18,13 +19,21 @@ pack OwnedResource {
 impl OwnedResource {
     dtor .() { self.audit.destroyed += 1 }
 }
+threadlocal var edgeDrops: Int = 0
+
+@Relation
+pack OwnedEdge { var id: Int = 0 }
+impl OwnedEdge {
+    dtor .() { if self.id != 0 then edgeDrops++ }
+}
+
 pack Tally { var counts: Array<Int> }
 
 func main() {
     var audit: Audit = .()
     var world: World = .()
     fin entity = world.spawn()
-    var store = Storage<OwnedComponent>(Array<Entity>(), Array<OwnedComponent>(), Array<Bool>(), Array<Bool>(), Long(0))
+    var store: Storage<OwnedComponent> = .()
     storageInsert<OwnedComponent>(store, entity, OwnedComponent(1, audit))
     assert audit.destroyed == 0 panic "insert must transfer component into storage"
     storageInsert<OwnedComponent>(store, entity, OwnedComponent(2, audit))
@@ -65,5 +74,21 @@ func main() {
         assert copy.counts.size == 3 panic "a resource copy must be the reader's own"
     }
     assert audit.destroyed == 7 panic "world scope cleanup must destroy its resources"
+    if true {
+        var edges: World = .()
+        fin a = edges.spawn()
+        fin b = edges.spawn()
+        edges.relate(a, b, OwnedEdge(8))
+        edges.relate(a, b, OwnedEdge(9))
+        assert edgeDrops == 1 panic "replace drops the old payload"
+        edges.unrelate<OwnedEdge>(a, b)
+        assert edgeDrops == 2 panic "unlink drops the payload immediately"
+        edges.relate(a, b, OwnedEdge(10))
+        edges.relate(b, a, OwnedEdge(11))
+        edges.relate(b, b, OwnedEdge(12))
+        edges.despawn(b)
+        assert edgeDrops == 5 panic "incoming, outgoing and self links drop once"
+    }
+    assert edgeDrops == 5 panic "a cleared link was dropped again"
     println("owned ecs passed")
 }

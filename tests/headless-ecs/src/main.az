@@ -9,6 +9,9 @@ pack Health { var points: Int }
 @Component
 pack Label { var text: String }
 
+@Relation
+pack Heals
+
 pack Healed { var points: Int }
 
 @Resource
@@ -102,5 +105,18 @@ func main() {
     var fewer = QueryOf<Health&>::provide(warm)
     assert fewer.count == 63 && warm.queryHits == kept + 1 panic "removing health invalidates the plan"
 
+    // A cached relation join must forget the old generation even when its
+    // replacement has exactly the same component type.
+    fin healer = warm.entityAt(2)
+    fin patient = warm.entityAt(1)
+    warm.relate<Heals>(healer, patient)
+    fin matched = QueryWhere<RelatedTo<Heals, Health>, Health&>::provide(warm)
+    assert matched.count == 1 panic "live target"
+    warm.despawn(patient)
+    fin replacement = warm.spawn()
+    warm.insert(replacement, Health(50))
+    assert replacement.id == patient.id && !warm.relate<Heals>(healer, patient) panic "stale join"
+    fin stale = QueryWhere<RelatedTo<Heals, Health>, Health&>::provide(warm)
+    assert stale.count == 0 && warm.countTo<Heals>(replacement) == 0 panic "join followed a reused slot"
     println("headless ecs passed")
 }

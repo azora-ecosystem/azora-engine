@@ -250,6 +250,22 @@ pack Links<R> {
     var values: Pages<R> = .()
 }
 
+impl Links<R> {
+    /** Release the payload with the edge, even if its slot is never reused. */
+    func !.detach(link: Int): Bool {
+        if link < 0 || link >= self.index.sources.size || self.index.sources[link] < 0 then return false
+        self.index.unlink(link)
+        self.values.clear(link)
+        return true
+    }
+
+    /** Removing the outgoing links first also consumes any self-link exactly once. */
+    func !.removeIncident(id: Int) {
+        while self.index.firstLinkOf(id) >= 0 then self.detach(self.index.firstTo[id])
+        while self.index.firstLinkTo(id) >= 0 then self.detach(self.index.firstFrom[id])
+    }
+}
+
 /**
  * Links [source] to [target], the link carrying [value]; where the two are
  * linked already, [value] takes the place of what it carried. Answers false

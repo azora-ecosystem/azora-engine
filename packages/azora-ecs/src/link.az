@@ -107,7 +107,8 @@ impl World {
     inline func<R> !.unrelate(source: Entity, target: Entity): Bool
     scope {
         if !self.isAlive(source) || !self.isAlive(target) then return false
-        if !breakLink(linksOf<R>(self).index, source.id, target.id) then return false
+        let links: Links<R>! = linksOf<R>(self)
+        if !links.detach(links.index.linkBetween(source.id, target.id)) then return false
         self.note(.Unrelate, source, target, R.typeName)
         return true
     }
@@ -131,12 +132,6 @@ impl World {
     /** How many are linked to [target]. */
     inline func<R> &.countTo(target: Entity): Int
     scope return if self.isAlive(target) then linksIn<R>(self).index.countTo(target.id) else 0
-}
-
-func breakLink(index: RelationIndex!, source: Int, target: Int): Bool {
-    fin link = index.linkBetween(source, target)
-    index.unlink(link)
-    return link >= 0
 }
 
 func<R> linkValue(links: Links<R>!, source: Entity, target: Entity): R! {

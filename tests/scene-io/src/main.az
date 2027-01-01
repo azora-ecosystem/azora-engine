@@ -83,5 +83,14 @@ func main() {
     assert handles.size == 1 && broken.count == 1 && births == 0 panic "invalid parent rollback"
     assert readSceneInto(broken, savedLinks, handles) == 3 && births == 3 && handles.size == 4 panic "retry"
     assert broken.getParent(handles[3]) == handles[1] && broken.countTo<SceneTurn>(handles[3]) == 2 panic "remap"
+    // Unload the imported cell and reload the same content into recycled slots.
+    fin oldTarget = handles[3]
+    for i in 1..<handles.size then broken.despawn(handles[i])
+    assert broken.count == 1 && linksIn<SceneTurn>(broken).index.count == 0 panic "cell links survived unload"
+    var reloaded: Array<Entity> = []
+    assert readSceneInto(broken, savedLinks, reloaded, contentOnly: true) == 3 panic "reload"
+    assert !broken.isAlive(oldTarget) && broken.countTo<SceneTurn>(oldTarget) == 0 panic "stale cell handle"
+    assert broken.countTo<SceneTurn>(reloaded[2]) == 2 && broken.getParent(reloaded[1]) == reloaded[0] panic "reloaded graph"
+    assert broken.relation<SceneTurn>(reloaded[0], reloaded[2]).cost == 4 && births == 6 panic "reload payload"
     println("scene io passed")
 }
