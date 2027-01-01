@@ -478,7 +478,7 @@ func runSystemsWorkers(plan: SystemPlan&, world: World!, workers: Int) {
     world.cancelled = false
     runPhaseWorkers(plan, .Startup, world, workers)
     runPhaseWorkers(plan, .PreUpdate, world, workers)
-    while world.consumeFixedStep() && !world.cancelled then runPhaseWorkers(plan, .FixedUpdate, world, workers)
+    while !world.cancelled && world.consumeFixedStep() then runPhaseWorkers(plan, .FixedUpdate, world, workers)
     runPhaseWorkers(plan, .Update, world, workers)
     runPhaseWorkers(plan, .PostUpdate, world, workers)
     runPhaseWorkers(plan, .Render, world, 1)
@@ -493,7 +493,6 @@ func runPhaseWorkers(plan: SystemPlan&, phase: SystemPhase, world: World!, worke
     for group in groups {
         if world.cancelled then return
         world.batching = true
-        var order: Array<Int> = []
         for slot in group {
             if !plan.takesPart(slot) then continue
             for turn: Int in 0..<plan.turns(slot, world) {
@@ -502,11 +501,15 @@ func runPhaseWorkers(plan: SystemPlan&, phase: SystemPhase, world: World!, worke
                         if index == at then S(inline for P in reflect<S>.params { P::fromWorld(world) })
                     }
                 }
-                order.add(slot)
             }
         }
-        world.pending = mergeCommandLogs(world.logs, order)
-        for i in 0..<world.logs.size then world.logs[i] = .()
+        // Each log already contains every catch-up turn of this system.
+        // Drain it once, after any host commands staged before the batch.
+        for slot in group {
+            if slot >= world.logs.size || world.logs[slot].size == 0 then continue
+            world.pending.append(world.logs[slot])
+            world.logs[slot] = .()
+        }
         world.batching = false
         world.commit()
         world.flushObservers()

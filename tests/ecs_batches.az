@@ -1,0 +1,54 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+module app
+import std.io
+import std.time
+import engine.core
+import engine.ecs
+
+@Component
+pack Tick { var value: Int }
+
+@System(phase: .Update)
+func enqueue(commands: Commands) {
+    fin node = commands.spawn()
+    commands.insert(node, Tick(node.id))
+}
+
+func replay(workers: Int) {
+    var plan = systemPlanEmpty()
+    systemPlanDeclare(plan, "enqueue", .Update, interval: .Fixed(Duration(0, 250000000)))
+    plan.resolve()
+    var world: World = .()
+    fin queued = world.spawn()
+    var commands = Commands::fromWorld(world)
+    commands.insert(queued, Tick(0))
+    world.beginFrame(0.75)
+    runPhaseWorkers(plan, .Update, world, workers)
+    var total = 0
+    var ticks = QueryOf<Tick&>::provide(world)
+    ticks.unpack { entity, tick ->
+        if tick.value == entity.id then total++
+    }
+    println("workers=${workers} rows=${total} staged=${storageOf<Tick>(world).staged.size}")
+}
+
+func main() {
+    replay(1)
+    replay(2)
+    replay(8)
+}
