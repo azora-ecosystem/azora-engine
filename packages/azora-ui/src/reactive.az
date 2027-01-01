@@ -16,47 +16,65 @@
  */
 module engine.ui.reactive
 
+import std.container.array
 import engine.core
 import engine.ecs
 
 /** Revisions observed by one reactive UI owner. */
 @Experimental(since: "0.1")
 pack EcsObserver {
-    var _worldRevision: Long
-    var _storageRevision: Long
-    var _navigationRevision: Long
-    var _initialized: Bool
+    var worldId: Int = -1
+    var worldRevision: Long = -1
+    var names: NameTable = .()
+    var revisions: Array<Long> = []
+    /** Advances once per changed dependency. Pass this to composeIfChanged after polling. */
+    var stamp: Long = 0
 }
 
-func ecsObserver(): EcsObserver = .(-1, -1, -1, false)
+func ecsObserver(): EcsObserver = .()
 
 impl EcsObserver {
-    /**
-     * Observes structural world changes.
-     *
-     * Returns true exactly once for each distinct world revision.
-     */
+    /** One observer follows one world at a time. Changing worlds drops all old cursors. */
     func !.observeWorld(world: World&): Bool {
-        if self._worldRevision == world.revision then return false
-        self._worldRevision = world.revision
-        self._initialized = true
+        if self.worldId != world.worldId {
+            self.worldId = world.worldId
+            self.names = .()
+            self.revisions.clear()
+        } else if self.worldRevision == world.revision then return false
+        self.worldRevision = world.revision
+        self.stamp++
         return true
     }
 
-    /** Observes insertions, removals, and writes in one component storage. */
-    func <T> !.observeStorage(storage: Storage<T>&): Bool {
-        if self._storageRevision == storage.revision then return false
-        self._storageRevision = storage.revision
-        self._initialized = true
+    /** Consume a named revision exactly once, including an initial -1 (missing resource). */
+    func !.observeDependency(name: String, revision: Long): Bool {
+        fin slot = self.names.place(keyOf(name), name)
+        if slot == self.revisions.size {
+            self.revisions.add(revision)
+        } else {
+            if self.revisions[slot] == revision then return false
+            self.revisions[slot] = revision
+        }
+        self.stamp++
         return true
     }
 
-    /** Observes any independent revisioned state such as navigation. */
-    func !.observeRevision(revision: Long): Bool {
-        if self._navigationRevision == revision then return false
-        self._navigationRevision = revision
-        self._initialized = true
-        return true
+    /** Poll once per component type. Use observeDependency for named stores of one type. */
+    inline func<T> !.observeStorage(storage: Storage<T>&): Bool =
+        self.observeDependency(T.typeName, storage.revision)
+
+    /** Resource insertion, removal and writes share the world's resource clock. */
+    inline func<T> !.observeResource(world: World&): Bool =
+        self.observeDependency("resource ${T.typeName}", resourceStamp(world, T.typeName) as Long)
+
+    /** Default cursor for navigation or a single external signal. */
+    func !.observeRevision(revision: Long): Bool = self.observeDependency("", revision)
+
+    /** Forget dependencies when the view changes. The next sample invalidates it. */
+    func !.reset() {
+        self.worldId = -1
+        self.names = .()
+        self.revisions.clear()
     }
 }
 

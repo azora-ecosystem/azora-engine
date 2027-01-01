@@ -1,0 +1,51 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+module app
+
+import std.io
+import engine.core
+import engine.ecs
+import engine.ui.reactive
+
+@Component
+pack Speed { var value: Int }
+@Component
+pack Fuel { var value: Int }
+
+func main() {
+    var game: World = .()
+    fin car = game.spawnBundle(Speed(0), Fuel(100))
+    var hud = ecsObserver()
+    println("speed=${hud.observeStorage<Speed>(storageOf<Speed>(game))}")
+    println("fuel=${hud.observeStorage<Fuel>(storageOf<Fuel>(game))}")
+    game.edit<Speed>(car).value++
+    println("changed=${hud.observeStorage<Speed>(storageOf<Speed>(game))}")
+    println("fuelIdle=${!hud.observeStorage<Fuel>(storageOf<Fuel>(game))}")
+    println("speedIdle=${!hud.observeStorage<Speed>(storageOf<Speed>(game))}")
+    fin before = hud.stamp
+    hud.observeStorage<Speed>(storageOf<Speed>(game))
+    hud.observeStorage<Fuel>(storageOf<Fuel>(game))
+    println("batchedIdle=${hud.stamp == before}")
+    println("missing=${hud.observeResource<Fuel>(game) && !hud.observeResource<Fuel>(game)}")
+    insertResource(game, Fuel(10))
+    println("resource=${hud.observeResource<Fuel>(game) && !hud.observeStorage<Fuel>(storageOf<Fuel>(game))}")
+    var other: World = .()
+    other.spawnBundle(Speed(9), Fuel(50))
+    hud.observeWorld(game)
+    println("world=${hud.observeWorld(other)}")
+    println("idle=${!hud.observeWorld(other)}")
+}
