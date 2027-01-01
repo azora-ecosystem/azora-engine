@@ -1,0 +1,52 @@
+import std.io
+import engine.core
+import engine.ecs
+import engine.ui.node
+import engine.ui.compose
+import engine.ui.focus
+import engine.ui.dialog
+
+func button(pass: Composition!, parent: Entity, key: String) {
+    fin node = pass.claim(parent, key)
+    storageInsert<Clickable>(store<Clickable>(pass), node, .(true))
+    storageInsert<Rect>(store<Rect>(pass), node, .(0.0, 0.0, 40.0, 20.0))
+}
+
+func main() {
+    var world: World = .()
+    var pass = Composition::of(world, "dialog")
+    pass.begin()
+    fin root = pass.claim(::invalid, "root")
+    button(pass, root, "behind")
+    fin behind = pass.findChild(root, "behind")
+    storageInsert<Rect>(store<Rect>(pass), behind, .(0.0, 0.0, 40.0, 20.0))
+    fin dialog = pass.claim(root, "dialog")
+    storageInsert<Dialog>(store<Dialog>(pass), dialog, .(false, "Save?", "Keep changes", true, 0, ::invalid))
+    button(pass, dialog, "confirm")
+    fin confirm = pass.findChild(dialog, "confirm")
+    storageInsert<Rect>(store<Rect>(pass), confirm, .(50.0, 50.0, 40.0, 20.0))
+    button(pass, dialog, "cancel")
+    fin cancel = pass.findChild(dialog, "cancel")
+    storageInsert<Rect>(store<Rect>(pass), cancel, .(50.0, 80.0, 40.0, 20.0))
+    pass.commit()
+
+    focusNode(pass, behind)
+    openDialog(pass, dialog)
+    println("trapped ${focusedNode(pass) == confirm}")
+    println("blocked ${hitFocusable(pass, 10.0, 10.0).isValid}")
+    println("inside ${hitFocusable(pass, 60.0, 60.0) == confirm}")
+    confirmDialog(pass, dialog)
+    println("confirm ${storageGet<Dialog>(store<Dialog>(pass), dialog).result} ${focusedNode(pass) == behind}")
+
+    focusNode(pass, behind)
+    openDialog(pass, dialog)
+    cancelDialog(pass, dialog)
+    println("cancel ${storageGet<Dialog>(store<Dialog>(pass), dialog).result} ${focusedNode(pass) == behind}")
+
+    var locked = storageGet<Dialog>(store<Dialog>(pass), dialog).clone()
+    locked.allowEscape = false
+    storageInsert<Dialog>(store<Dialog>(pass), dialog, take locked)
+    openDialog(pass, dialog)
+    cancelDialog(pass, dialog)
+    println("held ${storageGet<Dialog>(store<Dialog>(pass), dialog).open}")
+}

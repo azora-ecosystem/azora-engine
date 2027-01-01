@@ -66,11 +66,35 @@ func childList(pass: Composition!, parent: Entity): Array<Entity> {
     return store<Children>(pass).values[at].list.clone()
 }
 
-/** Focusable controls in tree order. */
+func nodeInside(pass: Composition!, root: Entity, node: Entity): Bool {
+    var at = node
+    for step in 0..<64 {
+        if at == root then return true
+        if !storageHas<Child>(store<Child>(pass), at) then return false
+        at = storageGetOrDefault<Child>(store<Child>(pass), at, .(::invalid)).parent
+    }
+    return false
+}
+
+func openModal(pass: Composition!): Entity {
+    for i in 0..<storageLength<Dialog>(store<Dialog>(pass)) {
+        fin node = storageEntityAt<Dialog>(store<Dialog>(pass), i)
+        if node.isValid && storageGet<Dialog>(store<Dialog>(pass), node).open then return node
+    }
+    return ::invalid
+}
+
+/** Focusable controls in tree order. An open dialog keeps only its own controls. */
 func focusOrder(pass: Composition!): Array<Entity> {
     var found: Array<Entity> = []
     collectFocus(pass, ::invalid, found)
-    return found
+    fin modal = openModal(pass)
+    if !modal.isValid then return found
+    var kept: Array<Entity> = []
+    for node in found {
+        if nodeInside(pass, modal, node) then kept.add(node)
+    }
+    return kept
 }
 
 /** The focused control, or nobody. */
@@ -155,7 +179,8 @@ func hitFocusable(pass: Composition!, pointerX: Double, pointerY: Double): Entit
         fin rect = storageGetOrDefault<Rect>(store<Rect>(pass), node, .())
         if pointerX >= rect.x && pointerX <= rect.x + rect.width &&
             pointerY >= rect.y && pointerY <= rect.y + rect.height {
-            found = node
+            fin modal = openModal(pass)
+            if !modal.isValid || nodeInside(pass, modal, node) then found = node
         }
     }
     return found

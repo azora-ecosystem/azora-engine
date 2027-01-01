@@ -1,0 +1,80 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/** Modal dialogs: focus stays inside, and the scene behind does not receive hits. */
+module engine.ui.dialog
+
+import engine.core
+import engine.ecs
+import engine.ui.node
+import engine.ui.compose
+import engine.ui.focus
+
+func openDialogEntity(pass: Composition!): Entity {
+    for i in 0..<storageLength<Dialog>(store<Dialog>(pass)) {
+        fin node = storageEntityAt<Dialog>(store<Dialog>(pass), i)
+        if node.isValid && storageGet<Dialog>(store<Dialog>(pass), node).open then return node
+    }
+    return ::invalid
+}
+
+func insideDialog(pass: Composition!, dialog: Entity, node: Entity): Bool {
+    var at = node
+    for step in 0..<64 {
+        if at == dialog then return true
+        if !storageHas<Child>(store<Child>(pass), at) then return false
+        at = storageGetOrDefault<Child>(store<Child>(pass), at, .(::invalid)).parent
+    }
+    return false
+}
+
+func openDialog(pass: Composition!, dialog: Entity) {
+    var state = storageGetOrDefault<Dialog>(store<Dialog>(pass), dialog, .()).clone()
+    state.open = true
+    state.result = 0
+    state.restore = focusedNode(pass)
+    storageInsert<Dialog>(store<Dialog>(pass), dialog, take state)
+    fin order = focusOrder(pass)
+    for node in order {
+        if insideDialog(pass, dialog, node) {
+            focusNode(pass, node)
+            return
+        }
+    }
+}
+
+func closeDialog(pass: Composition!, dialog: Entity, result: Int) {
+    var state = storageGet<Dialog>(store<Dialog>(pass), dialog).clone()
+    state.open = false
+    state.result = result
+    fin restore = state.restore
+    storageInsert<Dialog>(store<Dialog>(pass), dialog, take state)
+    if restore.isValid then focusNode(pass, restore)
+}
+
+func confirmDialog(pass: Composition!, dialog: Entity) { closeDialog(pass, dialog, 1) }
+
+func cancelDialog(pass: Composition!, dialog: Entity) {
+    fin state = storageGetOrDefault<Dialog>(store<Dialog>(pass), dialog, .())
+    if state.allowEscape then closeDialog(pass, dialog, 2)
+}
+
+/** Whether a pointer hit may reach [node] while a dialog is open. */
+func hitAllowed(pass: Composition!, node: Entity): Bool {
+    fin dialog = openDialogEntity(pass)
+    if !dialog.isValid then return true
+    return insideDialog(pass, dialog, node)
+}

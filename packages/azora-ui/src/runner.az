@@ -52,6 +52,7 @@ import engine.ui.focus
 import engine.ui.choice
 import engine.ui.slider
 import engine.ui.textfield
+import engine.ui.dialog
 import engine.ui.paint
 import engine.gpu.draw
 
@@ -340,7 +341,14 @@ react func runUiColored(
         if ui.app.mouseClicked(.Left) {
             fin hit = hitFocusable(pass, ui.app.mouseX(), ui.app.mouseY())
             if hit.isValid then focusNode(pass, hit)
-            ui.action = pass.hit(ui.app.mouseX(), ui.app.mouseY())
+            fin modal = openDialogEntity(pass)
+            if !modal.isValid || (hit.isValid && hitAllowed(pass, hit)) {
+                ui.action = pass.hit(ui.app.mouseX(), ui.app.mouseY())
+            }
+        }
+        if ui.keyPressed(.Escape) {
+            fin modal = openDialogEntity(pass)
+            if modal.isValid then cancelDialog(pass, modal)
         }
         if ui.keyPressed(.Tab) {
             moveFocus(pass, if ui.keyDown(.Shift) then -1 else 1)
