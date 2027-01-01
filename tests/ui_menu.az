@@ -1,0 +1,45 @@
+import std.io
+import engine.core
+import engine.ecs
+import engine.ui.node
+import engine.ui.compose
+import engine.ui.menu
+
+func item(pass: Composition!, menu: Entity, key: String, enabled: Bool = true, separator: Bool = false) {
+    fin node = pass.claim(menu, key)
+    storageInsert<MenuItem>(store<MenuItem>(pass), node, .(key, enabled, separator, key))
+}
+
+func main() {
+    var world: World = .()
+    var pass = Composition::of(world, "menu")
+    pass.begin()
+    fin root = pass.claim(::invalid, "root")
+    fin popup = pass.claim(root, "popup")
+    storageInsert<Menu>(store<Menu>(pass), popup, .())
+    storageInsert<Dropdown>(store<Dropdown>(pass), popup, .())
+    item(pass, popup, "cut")
+    item(pass, popup, "sep", true, true)
+    item(pass, popup, "paste", false)
+    item(pass, popup, "copy")
+    pass.commit()
+
+    openMenu(pass, popup, 90.0, 90.0, 100.0, 100.0, 40.0, 40.0)
+    fin opened = storageGet<Menu>(store<Menu>(pass), popup)
+    println("open ${opened.open} ${opened.x} ${opened.y} ${opened.highlight}")
+    moveMenu(pass, popup, 1)
+    println("skip ${storageGet<Menu>(store<Menu>(pass), popup).highlight}")
+    println("choose ${chooseMenu(pass, popup)}")
+    println("selected ${storageGet<Dropdown>(store<Dropdown>(pass), popup).selected}")
+    openMenu(pass, popup, 10.0, 10.0, 100.0, 100.0, 20.0, 20.0)
+    println("outside ${dismissIfOutside(pass, popup, 0.0, 0.0, 20.0, 20.0)} ${storageGet<Menu>(store<Menu>(pass), popup).open}")
+    openMenu(pass, popup, 10.0, 10.0, 100.0, 100.0, 20.0, 20.0)
+    dismissMenu(pass, popup)
+    println("escape ${storageGet<Menu>(store<Menu>(pass), popup).open}")
+    storageGet<MenuItem>(store<MenuItem>(pass), pass.findChild(popup, "paste"))
+    openMenu(pass, popup, 0.0, 0.0, 100.0, 100.0, 10.0, 10.0)
+    var menu = storageGet<Menu>(store<Menu>(pass), popup).clone()
+    menu.highlight = 2
+    storageInsert<Menu>(store<Menu>(pass), popup, take menu)
+    println("disabled '${chooseMenu(pass, popup)}'")
+}

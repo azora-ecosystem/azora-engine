@@ -1,0 +1,114 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/** Popup, dropdown and context menus. */
+module engine.ui.menu
+
+import std.container.array
+import engine.core
+import engine.ecs
+import engine.ui.node
+import engine.ui.compose
+
+func menuOf(pass: Composition!, node: Entity): Menu =
+    storageGetOrDefault<Menu>(store<Menu>(pass), node, .()).clone()
+
+func openMenu(pass: Composition!, node: Entity, x: Double, y: Double, viewW: Double, viewH: Double, width: Double, height: Double) {
+    var menu = menuOf(pass, node)
+    menu.open = true
+    menu.highlight = firstEnabled(pass, node)
+    menu.x = x
+    menu.y = y
+    if menu.x + width > viewW then menu.x = viewW - width
+    if menu.y + height > viewH then menu.y = viewH - height
+    if menu.x < 0.0 then menu.x = 0.0
+    if menu.y < 0.0 then menu.y = 0.0
+    storageInsert<Menu>(store<Menu>(pass), node, take menu)
+}
+
+func dismissMenu(pass: Composition!, node: Entity) {
+    var menu = menuOf(pass, node)
+    menu.open = false
+    storageInsert<Menu>(store<Menu>(pass), node, take menu)
+    if storageHas<Dropdown>(store<Dropdown>(pass), node) {
+        var drop = storageGet<Dropdown>(store<Dropdown>(pass), node).clone()
+        drop.open = false
+        storageInsert<Dropdown>(store<Dropdown>(pass), node, take drop)
+    }
+}
+
+func menuItems(pass: Composition!, node: Entity): Array<Entity> {
+    var items: Array<Entity> = []
+    fin at = storageIndexOf<Children>(store<Children>(pass), node)
+    if at < 0 then return items
+    fin list = store<Children>(pass).values[at].list.clone()
+    for child in list {
+        if storageHas<MenuItem>(store<MenuItem>(pass), child) then items.add(child)
+    }
+    return items
+}
+
+func firstEnabled(pass: Composition!, node: Entity): Int {
+    fin items = menuItems(pass, node)
+    for i in 0..<items.size {
+        fin item = storageGet<MenuItem>(store<MenuItem>(pass), items[i])
+        if item.enabled && !item.separator then return i
+    }
+    return 0
+}
+
+func moveMenu(pass: Composition!, node: Entity, step: Int) {
+    fin items = menuItems(pass, node)
+    if items.size == 0 then return
+    var menu = menuOf(pass, node)
+    var at = menu.highlight
+    for n in 0..<items.size {
+        at += step
+        if at < 0 then at = items.size - 1
+        if at >= items.size then at = 0
+        fin item = storageGet<MenuItem>(store<MenuItem>(pass), items[at])
+        if item.enabled && !item.separator {
+            menu.highlight = at
+            storageInsert<Menu>(store<Menu>(pass), node, take menu)
+            return
+        }
+    }
+}
+
+/** Chooses the highlighted item. Answers its key, or empty when it cannot be chosen. */
+func chooseMenu(pass: Composition!, node: Entity): String {
+    fin items = menuItems(pass, node)
+    fin menu = menuOf(pass, node)
+    if menu.highlight < 0 || menu.highlight >= items.size then return ""
+    fin item = storageGet<MenuItem>(store<MenuItem>(pass), items[menu.highlight])
+    if !item.enabled || item.separator then return ""
+    if storageHas<Dropdown>(store<Dropdown>(pass), node) {
+        var drop = storageGet<Dropdown>(store<Dropdown>(pass), node).clone()
+        drop.selected = menu.highlight
+        drop.open = false
+        storageInsert<Dropdown>(store<Dropdown>(pass), node, take drop)
+    }
+    dismissMenu(pass, node)
+    return item.key
+}
+
+func dismissIfOutside(pass: Composition!, node: Entity, pointerX: Double, pointerY: Double, width: Double, height: Double): Bool {
+    fin menu = menuOf(pass, node)
+    if !menu.open then return false
+    if pointerX >= menu.x && pointerX <= menu.x + width && pointerY >= menu.y && pointerY <= menu.y + height then return false
+    dismissMenu(pass, node)
+    return true
+}
