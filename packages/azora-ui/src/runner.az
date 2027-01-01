@@ -49,6 +49,7 @@ import engine.ui.node
 import engine.ui.compose
 import engine.ui.systems
 import engine.ui.focus
+import engine.ui.controller
 import engine.ui.choice
 import engine.ui.slider
 import engine.ui.textfield
@@ -330,6 +331,10 @@ react func runUiColored(
     dispatchDescriptions(plan, ui)
     pass.commit()
 
+    var controller: ControllerEdges = .()
+    fin navigation: Array<GamepadButton> = [
+        .RightBumper, .DpadRight, .DpadDown, .LeftBumper, .DpadLeft, .DpadUp, .South
+    ]
     while ui.app.frame() {
         ui.deltaSecs = ui.app.deltaTime()
         ui.at.pass.world.progress(ui.deltaSecs)
@@ -344,6 +349,7 @@ react func runUiColored(
             focusNode(pass, hover)
             ui.action = actionAt(pass, hover)
             activateChoice(pass, hover)
+            if storageHas<Slider>(store(pass), hover) then slideTo(pass, hover, ui.app.mouseX())
         }
         if ui.keyPressed(.Escape) {
             fin modal = openDialogEntity(pass)
@@ -368,13 +374,7 @@ react func runUiColored(
             if ui.keyPressed(.Right) || ui.keyPressed(.Down) then moveFocus(pass, 1)
             if ui.keyPressed(.Left) || ui.keyPressed(.Up) then moveFocus(pass, -1)
         }
-        if ui.app.mouseClicked(.Left) {
-            fin hit = hitFocusable(pass, ui.app.mouseX(), ui.app.mouseY())
-            if hit.isValid && storageHas<Slider>(store<Slider>(pass), hit) {
-                slideTo(pass, hit, ui.app.mouseX())
-            }
-        }
-        if focused.isValid && storageHas<UiTextField>(store<UiTextField>(pass), focused) {
+        if editing {
             var history: EditHistory = .()
             if storageHas<FieldHistory>(store<FieldHistory>(pass), focused) {
                 fin saved = storageGet<FieldHistory>(store<FieldHistory>(pass), focused)
@@ -393,23 +393,31 @@ react func runUiColored(
             if ui.keyDown(.Control) && ui.keyPressed(.C) then ui.app.setClipboardText(copySelection(pass, focused))
             if ui.keyDown(.Control) && ui.keyPressed(.X) then ui.app.setClipboardText(cutSelection(pass, focused, history))
             if ui.keyDown(.Control) && ui.keyPressed(.V) then pasteText(pass, focused, ui.app.clipboardText(), history)
-            if ui.keyDown(.Control) && ui.keyPressed(.Z) then undoEdit(pass, focused, history)
-            if ui.keyDown(.Control) && ui.keyDown(.Shift) && ui.keyPressed(.Z) then redoEdit(pass, focused, history)
-            for i in 0..<textCount() {
-                fin code = textCodePoint(i)
-                if code >= 32 then insertText(pass, focused, "${code as Char}", history)
+            if ui.keyDown(.Control) && ui.keyPressed(.Z) {
+                if ui.keyDown(.Shift) then redoEdit(pass, focused, history)
+                else undoEdit(pass, focused, history)
             }
-            storageInsert<FieldHistory>(store<FieldHistory>(pass), focused, .(history.past.clone(), history.future.clone()))
+            fin typed = ui.app.textInput()
+            if typed != "" then insertText(pass, focused, typed, history)
+            storageInsert<FieldHistory>(store(pass), focused, .(history.past.clone(), history.future.clone()))
         }
-        if ui.keyPressed(.Enter) || ui.keyPressed(.Space) {
-            ui.action = activateFocused(pass)
-            activateChoice(pass, focusedNode(pass))
-        }
-        if controllerButtonPressed(0, .RightBumper) || controllerButtonPressed(0, .DpadRight) ||
-            controllerButtonPressed(0, .DpadDown) then moveFocus(pass, 1)
-        if controllerButtonPressed(0, .LeftBumper) || controllerButtonPressed(0, .DpadLeft) ||
-            controllerButtonPressed(0, .DpadUp) then moveFocus(pass, -1)
-        if controllerButtonPressed(0, .South) {
+
+        var forward = false
+        var backward = false
+        var confirm = false
+        if App::controllerConnected(0) {
+            for button in navigation {
+                if !controller.sample(button, App::controllerButtonValue(0, button)) then continue
+                when button {
+                    .RightBumper, .DpadRight, .DpadDown then forward = true
+                    .LeftBumper, .DpadLeft, .DpadUp then backward = true
+                    .South then confirm = true
+                    else {}
+                }
+            }
+        } else controller.held = 0
+        if forward != backward then moveFocus(pass, if forward then 1 else -1)
+        if confirm || (!editing && (ui.keyPressed(.Enter) || ui.keyPressed(.Space))) {
             ui.action = activateFocused(pass)
             activateChoice(pass, focusedNode(pass))
         }
