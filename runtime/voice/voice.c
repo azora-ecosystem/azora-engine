@@ -6,6 +6,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include "flite.h"
+#ifdef _WIN32
+// Flite declares these C99 inline functions without an external definition.
+extern int c99_vsnprintf(char *, size_t, const char *, va_list);
+extern int c99_snprintf(char *, size_t, const char *, ...);
+#endif
 
 extern cst_voice *register_cmu_us_slt(const char *);
 extern cst_voice *register_cmu_us_rms(const char *);

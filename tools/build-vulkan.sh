@@ -56,6 +56,7 @@ else
         LINK+=("${LIBS_NATIVE[@]}" -lm)
         case "$TARGET" in
             macos) LINK+=(-lobjc) ;;
+            windows) LINK=(-lSDL2 -lvulkan-1 -lwinpthread -lm) ;;
             linux) LINK+=(-ldl -pthread) ;;
         esac
     fi
@@ -76,6 +77,10 @@ fi
 if grep -q '@az_speech_start(' "$IR"; then
     if [ -n "${AZORA_VOICE_LIB:-}" ]; then
         LINK=("$AZORA_VOICE_LIB" ${LINK[@]+"${LINK[@]}"})
+    elif [[ "$TARGET" == windows && "$HOST" == windows ]]; then
+        voice="$RUNTIME/build/windows-voice/libazora_voice.a"
+        AZORA_TARGET=windows AZORA_CLANG="$CLANG_BIN" AR=llvm-ar bash "$RUNTIME/voice/build.sh" "$(dirname "$voice")"
+        LINK=("$voice" "${LINK[@]}")
     elif [ "$TARGET" = android ] || { [ "$TARGET" = "$HOST" ] && [ "$TARGET" != windows ]; }; then
         ARCHIVER="${AR:-ar}"
         if [ "$TARGET" = android ]; then ARCHIVER="${TOOLCHAINS[0]}/bin/llvm-ar"; fi

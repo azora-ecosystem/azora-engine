@@ -1631,7 +1631,12 @@ int vkPresentFrame(H h, const char *path) {
         return 0;
     Texture *screen = vk.screen;
     Buffer *capture = NULL;
-    if (path && *path) {
+    bool embedded = false;
+#ifdef _WIN32
+    extern int vkGameLinked(void);
+    embedded = vkGameLinked();
+#endif
+    if (embedded || (path && *path)) {
         capture = buffer((VkDeviceSize)vk.extent.width * vk.extent.height * 4);
         if (!capture)
             return 0;
@@ -1676,7 +1681,11 @@ int vkPresentFrame(H h, const char *path) {
     }
     if (capture) {
         gfxWaitUntilCompleted(h);
-        if (!writeFrame(path, capture->data, vk.extent.width, vk.extent.height,
+#ifdef _WIN32
+        extern void vkPublishGame(const void *, unsigned, unsigned);
+        if (embedded) vkPublishGame(capture->data, vk.extent.width, vk.extent.height);
+#endif
+        if (path && *path && !writeFrame(path, capture->data, vk.extent.width, vk.extent.height,
                         vk.format == VK_FORMAT_B8G8R8A8_UNORM))
             fprintf(stderr, "azora-vulkan: capture failed: %s\n", path);
         release(capture);

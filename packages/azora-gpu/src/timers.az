@@ -53,7 +53,7 @@ impl GpuTimers {
             self.current = free
             self.frames[free].commands = commands
             // Kept until it is read, so that no other can be taken for it.
-            send0(commands, sel("retain"))
+            gfxKeepTimedCommands(commands)
             self.frames[free].names.clear()
         }
         fin at = self.frames[self.current].names.size

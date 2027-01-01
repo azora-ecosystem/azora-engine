@@ -24,7 +24,13 @@ static char *clipboard;
 static int width, height;
 static double mouse[2];
 
+#ifdef _WIN32
+#include "embed_windows.h"
+#endif
 void hostClose(void) {
+#ifdef _WIN32
+    closeGameLink();
+#endif
     for (int i = 0; i < 4; i++) {
         if (pads[i])
             SDL_GameControllerClose(pads[i]);
@@ -54,6 +60,10 @@ int64_t vkWindowOpen(const char *title, int w, int h) {
     }
     width = w;
     height = h;
+#ifdef _WIN32
+    const char *link = getenv("AZORA_EMBED");
+    if (link && *link) return openGameLink(link);
+#endif
     const char *offscreen = getenv("AZORA_HEADLESS");
     if (offscreen && !strcmp(offscreen, "1"))
         return 1;
@@ -165,6 +175,9 @@ int vkPoll(int64_t state) {
     uint8_t *s = (uint8_t *)state;
     memset(s + 2048, 0, 2048);
     memset(s + 4100, 0, 556);
+#ifdef _WIN32
+    if (linkData) return pollGameLink(s);
+#endif
     if (!window)
         return 1;
     do {

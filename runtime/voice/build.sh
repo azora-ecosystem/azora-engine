@@ -12,8 +12,16 @@ trap 'rm -rf "$scratch"' EXIT
 cd "$scratch"
 tar -xzf "$here/flite-2.2.tar.gz"
 # The generated lexicon tables are included by their parent translation unit.
-find src lang -name '*.c' | grep -vE '(palmos|wince|mmap_win32|mmap_none|_raw|_huff_table|_num_bytes)\.c$' |
-    xargs -P 4 -n 5 "$CC" -O2 -w -fPIC -DCST_AUDIO_NONE -Iinclude -Ilang/cmulex -Ilang/usenglish -c
-"$CC" -O2 -fPIC -Wall -Wextra -Werror -Iinclude -c "$here/voice.c"
+excluded=mmap_win32
+platform=-fPIC
+batch=5
+if [[ ${AZORA_TARGET:-} == windows ]]; then
+    excluded=mmap_posix
+    platform=-DCST_NO_SOCKETS
+    batch=1
+fi
+find src lang -name '*.c' | grep -vE "(palmos|wince|$excluded|mmap_none|_raw|_huff_table|_num_bytes)\.c$" |
+    xargs -P 4 -n "$batch" "$CC" -O2 -w "$platform" -DCST_AUDIO_NONE -Iinclude -Ilang/cmulex -Ilang/usenglish -c
+"$CC" -O2 "$platform" -Wall -Wextra -Werror -Iinclude -c "$here/voice.c"
 "${AR:-ar}" rcs voice.a *.o
 mv voice.a "$lib"
