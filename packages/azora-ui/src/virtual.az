@@ -1,0 +1,90 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * A virtual list with a bounded pool of row nodes.
+ *
+ * Only the rows that fit the view, plus one, are kept. A row height of 0 means
+ * the row has not been measured yet and uses [VirtualList.rowHeight] until it
+ * is measured when first shown.
+ */
+module engine.ui.virtual
+
+import engine.core
+import engine.ecs
+import engine.ui.node
+import engine.ui.compose
+
+func rowHeightAt(list: VirtualList&, heights: Array<Double>&, index: Int): Double {
+    if index >= 0 && index < heights.size && heights[index] > 0.0 then return heights[index]
+    return list.rowHeight
+}
+
+func firstVisible(list: VirtualList&, heights: Array<Double>&): Int {
+    var y: Double = 0.0
+    var index = 0
+    while index < list.count && y + rowHeightAt(list, heights, index) <= list.scroll {
+        y += rowHeightAt(list, heights, index)
+        index++
+    }
+    return index
+}
+
+func poolSize(list: VirtualList&, viewHeight: Double): Int {
+    var fit = (viewHeight / list.rowHeight) as Int + 2
+    if fit < 1 then fit = 1
+    if fit > list.count then fit = list.count
+    return fit
+}
+
+/**
+ * Reuses the pool for the rows now in view. [keys] names each logical row.
+ * Returns the number of live row nodes.
+ */
+func syncVirtualList(
+    pass: Composition!
+    listNode: Entity
+    keys: Array<String>&
+    heights: Array<Double>&
+    viewHeight: Double
+): Int {
+    var list = storageGetOrDefault<VirtualList>(store<VirtualList>(pass), listNode, .())
+    list.count = keys.size
+    list.pool = poolSize(list, viewHeight)
+    list.first = firstVisible(list, heights)
+    storageInsert<VirtualList>(store<VirtualList>(pass), listNode, list.clone())
+
+    var live = 0
+    for slot in 0..<list.pool {
+        fin index = list.first + slot
+        if index >= list.count then break
+        fin row = pass.claim(listNode, "pool-${slot}")
+        var height = rowHeightAt(list, heights, index)
+        storageInsert<VirtualRow>(store<VirtualRow>(pass), row, .(index, keys[index], height))
+        storageInsert<Rect>(store<Rect>(pass), row, .(0.0, 0.0, 100.0, height))
+        live++
+    }
+    return live
+}
+
+/** The pooled node currently showing [key], or nobody. */
+func rowForKey(pass: Composition!, listNode: Entity, key: String): Entity {
+    for i in 0..<storageLength<VirtualRow>(store<VirtualRow>(pass)) {
+        fin child = storageEntityAt<VirtualRow>(store<VirtualRow>(pass), i)
+        if child.isValid && storageGet<VirtualRow>(store<VirtualRow>(pass), child).key == key then return child
+    }
+    return ::invalid
+}

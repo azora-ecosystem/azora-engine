@@ -1,0 +1,41 @@
+import std.io
+import engine.core
+import engine.ecs
+import engine.ui.node
+import engine.ui.compose
+import engine.ui.virtual
+
+func main() {
+    var world: World = .()
+    var pass = Composition::of(world, "list")
+    pass.begin()
+    fin root = pass.claim(::invalid, "root")
+    fin list = pass.claim(root, "rows")
+    storageInsert<VirtualList>(store<VirtualList>(pass), list, .(0, 0.0, 20.0, 0, 0))
+    var keys: Array<String> = []
+    var heights: Array<Double> = []
+    for i in 0..<10000 {
+        keys.add("row-${i}")
+        heights.add(if i == 0 then 40.0 else 0.0)
+    }
+    fin live = syncVirtualList(pass, list, keys, heights, 100.0)
+    pass.commit()
+    fin state = storageGet<VirtualList>(store<VirtualList>(pass), list)
+    println("pool ${state.pool} live ${live} count ${state.count}")
+    println("first ${storageGet<VirtualRow>(store<VirtualRow>(pass), rowForKey(pass, list, "row-0")).height}")
+    fin before = rowForKey(pass, list, "row-0")
+
+    pass.begin()
+    fin again = pass.claim(root, "rows")
+    var scrolled = storageGet<VirtualList>(store<VirtualList>(pass), again).clone()
+    scrolled.scroll = 200.0
+    storageInsert<VirtualList>(store<VirtualList>(pass), again, take scrolled)
+    fin live2 = syncVirtualList(pass, again, keys, heights, 100.0)
+    pass.commit()
+    println("scrolled live ${live2} first ${storageGet<VirtualList>(store<VirtualList>(pass), again).first}")
+    println("gone ${!rowForKey(pass, again, "row-0").isValid}")
+    println("reuse ${storageLength<VirtualRow>(store<VirtualRow>(pass))}")
+    fin kept = rowForKey(pass, again, "row-${storageGet<VirtualList>(store<VirtualList>(pass), again).first}")
+    println("key ${storageGet<VirtualRow>(store<VirtualRow>(pass), kept).key}")
+    println("identity ${before.isValid}")
+}
