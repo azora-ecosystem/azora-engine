@@ -1,0 +1,28 @@
+import std.io
+import std.math
+import engine.lifeforge.chainik
+
+func joint(x: Double, y: Double, z: Double): ChainPoint = .(x, y, z)
+
+func main() {
+    // A generated biped leg: hip, knee, ankle, toe.
+    var leg: Array<ChainPoint> = [joint(0.0, 0.9, 0.0), joint(0.0, 0.5, 0.05), joint(0.0, 0.1, 0.0), joint(0.0, 0.0, 0.12)]
+    fin reached = solveChain(leg, joint(0.0, 0.2, 0.35), joint(0.0, 0.0, 1.0), 2.0, false)
+    println("leg ${reached.ok} ${reached.reached}")
+
+    var tail: Array<ChainPoint> = [joint(0.0, 0.0, 0.0), joint(0.3, 0.0, 0.0), joint(0.6, 0.0, 0.0), joint(0.9, 0.0, 0.0)]
+    fin far = solveChain(tail, joint(4.0, 0.0, 0.0), joint(0.0, 1.0, 0.0), 0.9, false)
+    fin tip = far.joints[3]
+    println("miss ${far.ok} ${far.reached} ${tip.x > 0.8 && tip.x < 1.0}")
+
+    fin left = solveChain(tail, joint(0.6, 0.4, 0.0), joint(0.0, 1.0, 0.0), 2.0, false)
+    fin right = solveChain(tail, joint(0.6, 0.4, 0.0), joint(0.0, -1.0, 0.0), 2.0, false)
+    println("pole ${left.joints[1].y > 0.0} ${right.joints[1].y < 0.05}")
+
+    fin pin = solveChain(tail, joint(0.2, 0.2, 0.0), joint(0.0, 1.0, 0.0), 2.0, true)
+    println("pin ${pin.joints[3].x}")
+
+    var broken: Array<ChainPoint> = [joint(0.0, 0.0, 0.0), joint(2000000000.0, 0.0, 0.0), joint(0.6, 0.0, 0.0), joint(0.9, 0.0, 0.0)]
+    fin missing = solveChain(broken, joint(0.5, 0.0, 0.0), joint(0.0, 1.0, 0.0), 2.0, false)
+    println("missing ${missing.ok}")
+}

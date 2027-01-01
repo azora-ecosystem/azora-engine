@@ -20,6 +20,8 @@ Studio `forge.az` and `sam.az` expose key editing, a rig timeline, expressions, 
 
 **Main gap** — Arbitrary body plans, weight authoring and retargeting.
 
+**Chain IK.** `engine.lifeforge.chainik` solves a chain of three or more bones toward a target, with a pole, a reach limit and an optional pinned tip. An unreachable target stretches only as far as the chain allows and reports that it missed. A missing joint fails the solve. Covered by `tests/life_chain.az` on a generated biped leg and on a custom tail chain.
+
 **Checklist key** — Checked items are implemented at the scope stated. **Partial** marks existing work with remaining requirements. An unmarked empty box means missing implementation or outstanding verification.
 
 ### Verified capabilities

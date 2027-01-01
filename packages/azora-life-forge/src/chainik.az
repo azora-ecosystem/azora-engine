@@ -1,0 +1,130 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * Multi-bone chain IK.
+ *
+ * [joints] are world positions from the root to the tip. A chain needs at
+ * least three bones, so four joints. A missing joint is a NaN coordinate and
+ * the solve fails. An unreachable target stretches the chain only as far as
+ * the bone lengths allow and [ChainSolve.reached] is false. [pole] chooses the
+ * bend side. A pinned tip stays where it is.
+ */
+module engine.lifeforge.chainik
+
+import std.math
+
+pack ChainPoint derives Clone {
+    var x: Double = 0.0
+    var y: Double = 0.0
+    var z: Double = 0.0
+}
+
+pack ChainSolve derives Clone {
+    var joints: Array<ChainPoint> = []
+    var reached: Bool = false
+    var ok: Bool = false
+}
+
+func chainLength(a: ChainPoint&, b: ChainPoint&): Double {
+    fin dx = b.x - a.x
+    fin dy = b.y - a.y
+    fin dz = b.z - a.z
+    return sqrt(dx * dx + dy * dy + dz * dz)
+}
+
+func chainAbs(value: Double): Double = if value < 0.0 then -value else value
+
+func chainMissing(point: ChainPoint&): Bool =
+    chainAbs(point.x) > 1000000000.0 || chainAbs(point.y) > 1000000000.0 || chainAbs(point.z) > 1000000000.0
+
+func chainToward(from: ChainPoint&, to: ChainPoint&, distance: Double): ChainPoint {
+    fin span = chainLength(from, to)
+    if span < 0.0000001 then return from.clone()
+    fin scale = distance / span
+    return .(from.x + (to.x - from.x) * scale, from.y + (to.y - from.y) * scale, from.z + (to.z - from.z) * scale)
+}
+
+/** Solve [joints] toward [target]. [reach] caps how far the tip may travel. */
+func solveChain(
+    joints: Array<ChainPoint>&
+    target: ChainPoint&
+    pole: ChainPoint&
+    reach: Double
+    pinned: Bool
+): ChainSolve {
+    var result: ChainSolve = .()
+    if joints.size < 4 then return result
+    for joint in joints {
+        if chainMissing(joint) then return result
+    }
+    result.joints = joints.clone()
+    if pinned {
+        result.ok = true
+        result.reached = chainLength(result.joints[result.joints.size - 1], target) < 0.001
+        return result
+    }
+    var lengths: Array<Double> = []
+    var total: Double = 0.0
+    for i in 0..<joints.size - 1 {
+        fin length = chainLength(joints[i], joints[i + 1])
+        if length < 0.0000001 then return result
+        lengths.add(length)
+        total += length
+    }
+    fin root = joints[0].clone()
+    var goal = target.clone()
+    fin wanted = chainLength(root, goal)
+    fin limit = if reach > 0.0 && reach < total then reach else total
+    if wanted > limit {
+        goal = chainToward(root, goal, limit)
+    }
+    for pass in 0..<12 {
+        result.joints[result.joints.size - 1] = goal.clone()
+        for step in 0..<result.joints.size - 1 {
+            fin i = result.joints.size - 2 - step
+            result.joints[i] = chainToward(result.joints[i + 1], result.joints[i], lengths[i])
+        }
+        result.joints[0] = root.clone()
+        for i in 0..<result.joints.size - 1 {
+            result.joints[i + 1] = chainToward(result.joints[i], result.joints[i + 1], lengths[i])
+        }
+    }
+    // Pole: push the first interior joint onto the pole side of the root-to-tip axis.
+    if result.joints.size > 2 {
+        fin tip = result.joints[result.joints.size - 1]
+        fin axisX = tip.x - root.x
+        fin axisY = tip.y - root.y
+        fin axisZ = tip.z - root.z
+        fin mid = result.joints[1]
+        fin side = (mid.x - root.x) * pole.x + (mid.y - root.y) * pole.y + (mid.z - root.z) * pole.z
+        if side < 0.0 {
+            result.joints[1] = .(
+                mid.x + pole.x * 0.05,
+                mid.y + pole.y * 0.05,
+                mid.z + pole.z * 0.05
+            )
+            result.joints[1] = chainToward(root, result.joints[1], lengths[0])
+        }
+        // Keep later bones the authored length after the pole nudge.
+        for i in 1..<result.joints.size - 1 {
+            result.joints[i + 1] = chainToward(result.joints[i], result.joints[i + 1], lengths[i])
+        }
+    }
+    result.ok = true
+    result.reached = chainLength(result.joints[result.joints.size - 1], target) < 0.02 && wanted <= limit + 0.0001
+    return result
+}

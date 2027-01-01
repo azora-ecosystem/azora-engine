@@ -74,7 +74,7 @@ for source in "$TESTS_DIR"/*.az; do
         module="$(grep -m1 '^module ' "$f" | awk '{print $2}')"
         [ -z "$module" ] && continue
         case "$module" in
-            engine.core|engine.voxel|engine.voxel.*|engine.ecs|engine.ecs.*|engine.ui.node|engine.ui.compose|engine.ui.focus|engine.ui.choice|engine.ui.slider|engine.ui.textfield|engine.ui.menu|engine.ui.focus|engine.ui.dialog|engine.ui.tabs|engine.ui.tooltip|engine.ui.theme|engine.ui.virtual)
+            engine.core|engine.voxel|engine.voxel.*|engine.ecs|engine.ecs.*|engine.ui.node|engine.ui.compose|engine.ui.focus|engine.ui.choice|engine.ui.slider|engine.ui.textfield|engine.ui.menu|engine.ui.focus|engine.ui.dialog|engine.ui.tabs|engine.ui.tooltip|engine.ui.theme|engine.ui.virtual|engine.lifeforge.chainik)
                 path="$(echo "$module" | tr '.' '/')"
                 mkdir -p "$stage/$(dirname "$path")"
                 cp "$f" "$stage/$path.az"
@@ -98,7 +98,7 @@ for source in "$TESTS_DIR"/*.az; do
 
     if [ "$NATIVE" = "1" ]; then
         if "$AZORA" compile llvm "$stage/main.az" > "$stage/$name.ll" 2>"$stage/$name.err" \
-            && clang -w -o "$stage/$name" "$stage/$name.ll" 2>>"$stage/$name.err"; then
+            && clang -w -o "$stage/$name" "$stage/$name.ll" -lm 2>>"$stage/$name.err"; then
             # A construct the backend gave up on is a silent wrong answer, not a
             # build failure, so it is worth failing the test outright.
             if grep -q "not lowered" "$stage/$name.ll"; then
