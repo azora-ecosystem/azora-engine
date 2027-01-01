@@ -134,7 +134,9 @@ linksOf<Chases>(world).eachTarget(police) { id, chase -> … }
 | `acyclic: true` | Nobody may be reached from itself, so the links make a tree |
 | `onTargetGone: .Despawn` | Those linked to it go with it; with `.Detach`, the default, only the link goes |
 
-A clone takes its links with it. One to an entity inside the tree that was cloned leads to that entity's copy; one that leaves the tree still leads where it did, or is dropped with `outside: .Drop`.
+A clone takes its links with it.
+
+`runSystemsWorkers(plan, world, workers)` runs a frame and merges each batch's commands by system order. Render, audio and last stay on the calling thread. `world.cancelled` stops the next batch. One to an entity inside the tree that was cloned leads to that entity's copy; one that leaves the tree still leads where it did, or is dropped with `outside: .Drop`.
 
 `Related<R>` keeps sources that have any outgoing link. `RelatedTo<R, T>` keeps sources whose target has `T`. `linksOf<R>(world).eachEdge` walks one result per link. `joinRelated<R>` returns source and target for every edge between two row sets. `joinOnTarget<R, S>` returns left source, right source and shared target. `descendantsOf<R>` and `ancestorsOf<R>` walk a bounded depth and visit a cycle once. `sharedTargets<R>` returns source, source, target for every pair that meets.
 

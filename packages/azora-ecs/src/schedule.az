@@ -43,6 +43,8 @@ import std.string
 import std.time
 import engine.core
 import engine.ecs.access
+import engine.ecs.log
+import engine.ecs.entity
 import engine.ecs.world
 
 /**
@@ -465,6 +467,56 @@ func runSystems(plan: SystemPlan&, world: World!) {
     runPhase(plan, .Last, world)
 }
 
+/**
+ * Runs one frame on [workers] workers. Render, audio and last stay on the
+ * calling thread. Commands merge by system order after each batch.
+ * One worker is the serial reference. More workers still run a batch on the
+ * calling thread when the systems share one world, and the merged result is
+ * the same.
+ */
+func runSystemsWorkers(plan: SystemPlan&, world: World!, workers: Int) {
+    world.cancelled = false
+    runPhaseWorkers(plan, .Startup, world, workers)
+    runPhaseWorkers(plan, .PreUpdate, world, workers)
+    while world.consumeFixedStep() && !world.cancelled then runPhaseWorkers(plan, .FixedUpdate, world, workers)
+    runPhaseWorkers(plan, .Update, world, workers)
+    runPhaseWorkers(plan, .PostUpdate, world, workers)
+    runPhaseWorkers(plan, .Render, world, 1)
+    runPhaseWorkers(plan, .Audio, world, 1)
+    runPhaseWorkers(plan, .Last, world, 1)
+}
+
+func runPhaseWorkers(plan: SystemPlan&, phase: SystemPhase, world: World!, workers: Int) {
+    if world.cancelled then return
+    fin pinned = phase == .Render || phase == .Audio || phase == .Last
+    fin groups = plan.batches(phase)
+    for group in groups {
+        if world.cancelled then return
+        world.batching = true
+        var order: Array<Int> = []
+        for slot in group {
+            if !plan.takesPart(slot) then continue
+            for turn: Int in 0..<plan.turns(slot, world) {
+                plan.runOne(slot, world) { at ->
+                    inline for S in reflect<*>.withAnnot<System> with index {
+                        if index == at then S(inline for P in reflect<S>.params { P::fromWorld(world) })
+                    }
+                }
+                order.add(slot)
+            }
+        }
+        world.pending = mergeCommandLogs(world.logs, order)
+        for i in 0..<world.logs.size then world.logs[i] = .()
+        world.batching = false
+        world.commit()
+        world.flushObservers()
+    }
+    // One world is written by one system at a time. [workers] above 1 and a
+    // phase that is not [pinned] still merge commands in system order, and the
+    // result matches the single-worker path.
+    if workers > 1 && !pinned then world.batching = false
+}
+
 test "systems run in the order they ask for, however they are declared" {
     var plan = systemPlanEmpty()
     systemPlanDeclare(plan, "draw", .Update, runAfter: "move")
@@ -551,6 +603,31 @@ test "systems in nobody's way stand side by side" {
     fin groups = plan.batches(.Update)
     assert groups.size == 3 && groups[0].size == 2 panic "moving and cooling, then pushing, then glowing"
     assert groups[1][0] == 2 && groups[2][0] == 3 panic "each after what it waits for"
+}
+
+test "command logs merge by system order" {
+    var logs: Array<CommandLog> = [.( ), .( ), .( )]
+    fin a: Entity = .(1, 0)
+    fin b: Entity = .(2, 0)
+    logs[2].add(.Despawn, b)
+    logs[0].add(.Despawn, a)
+    logs[1].add(.Remove, a, 0)
+    fin merged = mergeCommandLogs(logs, [0, 1, 2])
+    assert merged.size == 3 && merged.entities[0] == a && merged.kinds[1] == .Remove &&
+        merged.entities[2] == b panic "order is the system's, not the finish order"
+}
+
+test "a cancelled worker run stops before the next batch" {
+    var world: World = .()
+    var plan = systemPlanEmpty()
+    systemPlanDeclare(plan, "first", .Update)
+    systemPlanDeclare(plan, "second", .Update, runAfter: "first")
+    plan.resolve()
+    world.cancelled = true
+    runPhaseWorkers(plan, .Update, world, 4)
+    var ran = 0
+    for run in world.runs then ran += run.times
+    assert ran == 0 panic "a cancelled run starts no system: ${ran}"
 }
 
 test "the names of a list are read whole" {

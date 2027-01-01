@@ -76,14 +76,16 @@ impl Commands {
     scope askInsert<T>(self.world, storagePlace<T>(self.world), entity, take value)
 
     /** Takes component `T` from [entity]. */
-    inline func<T> !.remove(entity: Entity)
-    scope self.world.pending.add(.Remove, entity, storagePlace<T>(self.world))
+    inline func<T> !.remove(entity: Entity) {
+        fin place = storagePlace<T>(self.world)
+        self.world.asked().add(.Remove, entity, place)
+    }
 
     /** Ends [entity] and everything it has. */
-    func !.despawn(entity: Entity) scope self.world.pending.add(.Despawn, entity)
+    func !.despawn(entity: Entity) scope self.world.asked().add(.Despawn, entity)
 
     /** Makes [child] a child of [parent], or nobody's where [parent] is invalid. */
-    func !.setParent(child: Entity, parent: Entity) scope self.world.pending.attach(child, parent)
+    func !.setParent(child: Entity, parent: Entity) scope self.world.asked().attach(child, parent)
 }
 
 /**
@@ -96,7 +98,7 @@ impl SystemParam for Commands {
 
 func<T> askInsert(world: World!, place: Int, entity: Entity, value: T) {
     storageStage<T>(storageIn<T>(world, place), take value)
-    world.pending.add(.Insert, entity, place)
+    world.asked().add(.Insert, entity, place)
 }
 
 test scope {

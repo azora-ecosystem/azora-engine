@@ -104,6 +104,14 @@ pack World {
     var events: Array<Events<Any>> = []
     /** What systems asked for and is still to be done. */
     var pending: CommandLog = .()
+    /** One log for each system while a batch records commands apart. */
+    var logs: Array<CommandLog> = []
+    /** The system whose commands are being recorded, or -1. */
+    var writing: Int = -1
+    /** Whether a batch keeps each system's commands until the batch ends. */
+    var batching: Bool = false
+    /** Stops the worker executor before the next batch. */
+    var cancelled: Bool = false
     /** Who is to go in the despawn at hand; kept for the room it has. */
     var sweep: Presence = .()
     /** Lifecycle observers and the writes waiting to be told. */
@@ -416,6 +424,7 @@ impl World {
         self.clock++
         self.since = self.runs[slot].began
         self.runs[slot].began = self.clock
+        self.writing = slot
         return outer
     }
 
@@ -475,8 +484,9 @@ impl World {
 
     func !.endSystem(outer: Long) {
         self.clock++
-        self.commit()
-        self.flushObservers()
+        if !self.batching then self.commit()
+        if !self.batching then self.flushObservers()
+        self.writing = -1
         self.since = outer
         self.running--
         if self.running > 0 then return
@@ -490,6 +500,15 @@ impl World {
      * What was asked of an entity that has gone meanwhile is passed over. Those
      * asked to go one after another go together, for what one costs.
      */
+    /** Where the system now running writes what it asks for. */
+    func !.asked(): CommandLog! {
+        if self.batching && self.writing >= 0 {
+            for i in self.logs.size..self.writing then self.logs.add(.())
+            return self.logs[self.writing]
+        }
+        return self.pending
+    }
+
     func !.commit() {
         if self.pending.size == 0 then return
         fin log = take self.pending

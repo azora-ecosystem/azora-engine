@@ -59,4 +59,24 @@ impl CommandLog {
         self.add(.Attach, child, self.parents.size)
         self.parents.add(parent)
     }
+
+    /** Adds every command of [other], in the order it was asked. */
+    func !.append(other: CommandLog&) {
+        for i in 0..<other.size {
+            if other.kinds[i] == .Attach {
+                self.attach(other.entities[i], other.parents[other.places[i]])
+            } else {
+                self.add(other.kinds[i], other.entities[i], other.places[i])
+            }
+        }
+    }
+}
+
+/** Joins logs in system order. Worker completion does not change the result. */
+func mergeCommandLogs(logs: Array<CommandLog>&, order: Array<Int>&): CommandLog {
+    var merged: CommandLog = .()
+    for slot in order {
+        if slot >= 0 && slot < logs.size then merged.append(logs[slot])
+    }
+    return take merged
 }

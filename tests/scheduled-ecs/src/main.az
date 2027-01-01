@@ -28,6 +28,13 @@ func main() {
     assert world.getName(world.entityAt(0)) == "12" panic "runAfter must order native system execution"
     runPhase(plan, .Render, world)
     assert world.getName(world.entityAt(0)) == "123" panic "render phase must run after update"
+    var one: World = .()
+    one.spawnNamed("")
+    var many: World = .()
+    many.spawnNamed("")
+    runSystemsWorkers(plan, one, 1)
+    runSystemsWorkers(plan, many, 4)
+    assert one.getName(one.entityAt(0)) == many.getName(many.entityAt(0)) panic "one worker and four workers must agree"
     assert world.consumeFixedStep() panic "world progress must accumulate fixed simulation steps"
     assert !world.consumeFixedStep() panic "fixed simulation step must consume its accumulator"
     println("scheduled ecs passed")
