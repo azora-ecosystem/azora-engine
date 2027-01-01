@@ -51,6 +51,7 @@ import engine.ui.systems
 import engine.ui.focus
 import engine.ui.choice
 import engine.ui.slider
+import engine.ui.textfield
 import engine.ui.paint
 import engine.gpu.draw
 
@@ -345,7 +346,10 @@ react func runUiColored(
             moveFocus(pass, if ui.keyDown(.Shift) then -1 else 1)
         }
         fin focused = focusedNode(pass)
-        if focused.isValid && storageHas<Slider>(store<Slider>(pass), focused) {
+        fin editing = focused.isValid && storageHas<UiTextField>(store<UiTextField>(pass), focused)
+        if editing {
+            // Caret keys stay in the field.
+        } else if focused.isValid && storageHas<Slider>(store<Slider>(pass), focused) {
             if ui.keyPressed(.Right) || ui.keyPressed(.Up) then nudgeSlider(pass, focused, 1)
             if ui.keyPressed(.Left) || ui.keyPressed(.Down) then nudgeSlider(pass, focused, -1)
         } else if focused.isValid && storageHas<RangeSlider>(store<RangeSlider>(pass), focused) {
@@ -360,6 +364,22 @@ react func runUiColored(
             if hit.isValid && storageHas<Slider>(store<Slider>(pass), hit) {
                 slideTo(pass, hit, ui.app.mouseX())
             }
+        }
+        if focused.isValid && storageHas<UiTextField>(store<UiTextField>(pass), focused) {
+            var history: EditHistory = .()
+            if storageHas<FieldHistory>(store<FieldHistory>(pass), focused) {
+                fin saved = storageGet<FieldHistory>(store<FieldHistory>(pass), focused)
+                history.past = saved.past.clone()
+                history.future = saved.future.clone()
+            }
+            if ui.keyPressed(.Left) then moveCaret(pass, focused, -1, ui.keyDown(.Shift))
+            if ui.keyPressed(.Right) then moveCaret(pass, focused, 1, ui.keyDown(.Shift))
+            if ui.keyPressed(.Backspace) then deleteBackward(pass, focused, history)
+            for i in 0..<textCount() {
+                fin code = textCodePoint(i)
+                if code >= 32 then insertText(pass, focused, "${code as Char}", history)
+            }
+            storageInsert<FieldHistory>(store<FieldHistory>(pass), focused, .(history.past.clone(), history.future.clone()))
         }
         if ui.keyPressed(.Enter) || ui.keyPressed(.Space) {
             ui.action = activateFocused(pass)

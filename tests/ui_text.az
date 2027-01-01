@@ -1,0 +1,42 @@
+import std.io
+import engine.core
+import engine.ecs
+import engine.ui.node
+import engine.ui.compose
+import engine.ui.textfield
+
+func main() {
+    var world: World = .()
+    var pass = Composition::of(world, "text")
+    var history: EditHistory = .()
+    pass.begin()
+    fin root = pass.claim(::invalid, "root")
+    fin field = pass.claim(root, "field")
+    storageInsert<Clickable>(store<Clickable>(pass), field, .(true))
+    storageInsert<UiTextField>(store<UiTextField>(pass), field, .("", "name", 0, 0, false, false, 8))
+    fin locked = pass.claim(root, "locked")
+    storageInsert<Clickable>(store<Clickable>(pass), locked, .(false))
+    storageInsert<UiTextField>(store<UiTextField>(pass), locked, .("keep", "", 4, 4, false, false, 0))
+    pass.commit()
+
+    insertText(pass, field, "hello", history)
+    println("insert ${storageGet<UiTextField>(store<UiTextField>(pass), field).value}")
+    deleteBackward(pass, field, history)
+    println("delete ${storageGet<UiTextField>(store<UiTextField>(pass), field).value}")
+    moveCaret(pass, field, -4, false)
+    moveCaret(pass, field, 2, true)
+    insertText(pass, field, "i", history)
+    println("replace ${storageGet<UiTextField>(store<UiTextField>(pass), field).value}")
+    moveCaret(pass, field, -2, false)
+    moveCaret(pass, field, 2, true)
+    fin copied = copySelection(pass, field)
+    insertText(pass, field, copied, history)
+    println("clip ${copied} ${storageGet<UiTextField>(store<UiTextField>(pass), field).value}")
+    undoEdit(pass, field, history)
+    println("undo ${storageGet<UiTextField>(store<UiTextField>(pass), field).value}")
+    insertText(pass, field, "zzzzzz", history)
+    println("max ${storageGet<UiTextField>(store<UiTextField>(pass), field).value}")
+    insertText(pass, locked, "x", history)
+    println("disabled ${storageGet<UiTextField>(store<UiTextField>(pass), locked).value}")
+    println("word ${wordStep("one two", 0, true)}")
+}
