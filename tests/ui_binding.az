@@ -1,0 +1,63 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+module app
+import std.io
+import engine.core
+import engine.ecs
+import engine.ui.node
+import engine.ui.compose
+import engine.ui.binding
+
+@Component
+pack Speed { var kph: Int }
+
+func update(view: Composition!, game: World&, car: Entity, binding: TextBinding<Speed>!): Bool =
+    refreshText<Speed>(binding, view, storageOf<Speed>(game), car) { speed -> "${speed.kph} km/h" }
+
+func main() {
+    var game: World = .()
+    var ui: World = .()
+    var view = Composition::of(ui, "vehicle")
+    view.begin()
+    fin label = view.claim(::invalid, "speed")
+    ui.insert(label, Text(""))
+    view.commit()
+    fin version = view.version
+    fin car = game.spawn()
+    var binding = TextBinding<Speed>(label, "—")
+    update(view, game, car, binding)
+    println("missing=${ui.get<Text>(label).value}")
+    game.insert(car, Speed(0))
+    update(view, game, car, binding)
+    fin writes = storageOf<Text>(ui).revision
+    for i in 1..1000 {
+        game.edit<Speed>(car).kph = i
+        update(view, game, car, binding)
+        update(view, game, car, binding)
+    }
+    println("speed=${ui.get<Text>(label).value} writes=${storageOf<Text>(ui).revision - writes}")
+    println("stable=${view.version == version && view.nodeCount() == 1}")
+    game.despawn(car)
+    fin replacement = game.spawn()
+    game.insert(replacement, Speed(5))
+    update(view, game, car, binding)
+    println("stale=${ui.get<Text>(label).value}")
+    update(view, game, replacement, binding)
+    println("reconnect=${ui.get<Text>(label).value}")
+    view.dispose()
+    println("disposed=${!update(view, game, replacement, binding)}")
+}

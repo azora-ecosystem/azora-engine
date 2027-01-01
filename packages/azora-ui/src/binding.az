@@ -1,0 +1,65 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/** One-way ECS projections onto existing retained labels. */
+module engine.ui.binding
+
+import engine.core
+import engine.ecs
+import engine.ui.node
+import engine.ui.compose
+
+/**
+ * One typed component and one retained Text recipient. Keep this cursor with
+ * the view. Poll after simulation and composition, before painting. The
+ * projection must be pure. A missing source displays the fallback until its
+ * component returns or the caller supplies the new handle for a streamed id.
+ */
+pack TextBinding<T> {
+    fin node: Entity
+    fin fallback: String = ""
+    var source: Entity = ::invalid
+    var revision: Long = -1
+    var treeVersion: Long = -1
+    var connected: Bool = false
+}
+
+/** True only when the label was written. No subscription survives removal.
+ * An idle poll does not format text or start a composition or layout pass. */
+inline func<T> refreshText(
+    binding: TextBinding<T>!
+    pass: Composition!
+    data: Storage<T>&
+    source: Entity
+    display: inline (T&) -> String
+): Bool {
+    if pass.disposed || !pass.world.isAlive(binding.node) then return false
+    if !pass.world.has<Owned>(binding.node) || pass.world.get<Owned>(binding.node).owner != pass.owner then return false
+    if !pass.world.has<Text>(binding.node) then return false
+    fin revision = data.revision
+    // A row number and generation can be identical across game worlds.
+    fin row = storageIndexOf<T>(data, source)
+    fin connected = row >= 0 && data.entities[row] == source
+    if binding.connected == connected && binding.source == source &&
+        binding.revision == revision && binding.treeVersion == pass.version then return false
+    binding.connected = connected
+    binding.source = source
+    binding.revision = revision
+    binding.treeVersion = pass.version
+    fin value = if connected then display(data.values[row]) else binding.fallback
+    if pass.world.get<Text>(binding.node).value == value then return false
+    return pass.world.insert(binding.node, Text(value))
+}
