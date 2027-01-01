@@ -33,33 +33,13 @@ pack SystemView derives Clone {
     var lastMs: Double = 0.0
 }
 
-/** Stable host labels. An added phase must supply its own label. */
-func phaseName(phase: SystemPhase): String = when phase {
-    .Startup then "Startup"
-    .PreUpdate then "PreUpdate"
-    .FixedUpdate then "FixedUpdate"
-    .Update then "Update"
-    .PostUpdate then "PostUpdate"
-    .RenderSky then "RenderSky"
-    .RenderLampShadow then "RenderLampShadow"
-    .RenderShadow then "RenderShadow"
-    .RenderOpaque then "RenderOpaque"
-    .RenderLighting then "RenderLighting"
-    .RenderVolumes then "RenderVolumes"
-    .RenderTransparent then "RenderTransparent"
-    .RenderPost then "RenderPost"
-    .Render then "Render"
-    .Audio then "Audio"
-    .Last then "Last"
-}
-
 /** Registered systems, their phase, access sets and last duration. */
 func planViews(plan: SystemPlan&, world: World&): Array<SystemView> {
     var views: Array<SystemView> = []
     for i in 0..<plan.systems.size {
         var view: SystemView = .()
         view.name = plan.systems[i].name
-        view.phase = phaseName(plan.systems[i].phase)
+        view.phase = plan.systems[i].phase.name
         for term in plan.systems[i].access.terms {
             for name in term.reads then view.reads.add(name)
             for name in term.writes then view.writes.add(name)

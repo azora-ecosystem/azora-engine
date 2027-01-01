@@ -26,6 +26,9 @@ func count(score: ResMut<Score>) {
 @System(phase: .Audio)
 func listen(score: Res<Score>) {}
 
+@System(phase: .RenderShadow)
+func shadow() {}
+
 func hasName(names: Array<String>&, want: String): Bool {
     for name in names {
         if name == want then return true
@@ -46,7 +49,9 @@ func main() {
     var sawListener = false
     var sawPush = false
     var sawShow = false
+    var shadowPhase = ""
     for view in views {
+        if view.name == "shadow" then shadowPhase = view.phase
         if view.name == "count" then sawScore = view.phase == "PostUpdate" && hasName(view.writes, "resource Score")
         if view.name == "listen" then sawListener = view.phase == "Audio" && hasName(view.reads, "resource Score")
         if view.name == "push" {
@@ -63,7 +68,7 @@ func main() {
         if view.name == "push" && view.lastMs >= 0.0 then timed = true
     }
     println("resources ${sawScore && sawListener}")
-    println("shadow ${phaseName(.RenderShadow)}")
+    println("shadow ${shadowPhase}")
     println("push ${sawPush}")
     println("show ${sawShow}")
     var unchanged = before.size == plan.resolved.size
