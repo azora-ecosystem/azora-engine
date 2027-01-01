@@ -1,0 +1,114 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/** Standard retained containers and indicators. All dimensions are in layout points. */
+module engine.ui.widgets
+
+import engine.core
+import engine.ecs
+import engine.ui.node
+import engine.ui.compose
+
+/** Overlay children in paint order. Use modifier.clip() to clip descendants too. */
+pack Frame
+impl Frame {
+    react ctor (anchor: Anchor!).(
+        modifier: Modifier& = .()
+        horizontal: Alignment = .Start
+        vertical: Alignment = .Start
+        key: String = ""
+        children: inline react Anchor!.() -> Unit
+    ): Entity {
+        fin id = if key == "" then anchor.pass.positionalKey(anchor.parent, "frame") else key
+        fin node = anchor.pass.claim(anchor.parent, id)
+        storageInsert<Layout>(store(anchor.pass), node, .(layoutFrame, .Start, horizontal, 0.0, vertical))
+        anchor.pass.applyModifier(node, modifier)
+        using anchor.inside(node) then children()
+        return node
+    }
+}
+
+/** Empty space. By default it shares remaining room with weighted siblings. */
+pack Spacer
+impl Spacer {
+    react ctor (anchor: Anchor!).(
+        modifier: Modifier& = Modifier().weight(1.0)
+        key: String = ""
+    ): Entity {
+        fin id = if key == "" then anchor.pass.positionalKey(anchor.parent, "spacer") else key
+        fin node = anchor.pass.claim(anchor.parent, id)
+        anchor.pass.applyModifier(node, modifier)
+        return node
+    }
+}
+
+/** A horizontal or vertical rule. Supply a background modifier to override its colour. */
+pack Separator
+impl Separator {
+    react ctor (anchor: Anchor!).(
+        vertical: Bool = false
+        thickness: Double = 1.0
+        modifier: Modifier& = Modifier().background(0.35, 0.38, 0.43)
+        key: String = ""
+    ): Entity {
+        fin id = if key == "" then anchor.pass.positionalKey(anchor.parent, "separator") else key
+        fin node = anchor.pass.claim(anchor.parent, id)
+        fin points = if thickness > 0.0 then thickness else 1.0
+        if vertical then anchor.pass.applyModifier(node, modifier.width(points).fillMaxHeight())
+        else anchor.pass.applyModifier(node, modifier.height(points).fillMaxWidth())
+        return node
+    }
+}
+
+/** A padded column with a rounded surface. Override the complete style through modifier. */
+pack Card
+impl Card {
+    react ctor (anchor: Anchor!).(
+        modifier: Modifier& = Modifier().padding(all: 12.0).rounded(8.0).background(0.13, 0.15, 0.18)
+        spacing: Double = 8.0
+        key: String = ""
+        children: inline react Anchor!.() -> Unit
+    ): Entity {
+        fin id = if key == "" then anchor.pass.positionalKey(anchor.parent, "card") else key
+        fin node = anchor.pass.column(anchor.parent, id, modifier, .Start, .Start, spacing)
+        using anchor.inside(node) then children()
+        return node
+    }
+}
+
+/** A determinate horizontal indicator. Values outside 0..1 saturate at the ends. */
+pack ProgressBar
+impl ProgressBar {
+    react ctor (anchor: Anchor!).(
+        value: Double
+        modifier: Modifier& = Modifier().height(6.0).fillMaxWidth().background(0.21, 0.23, 0.27)
+        fill: Modifier& = Modifier().background(0.23, 0.51, 0.96)
+        key: String = ""
+    ): Entity {
+        fin id = if key == "" then anchor.pass.positionalKey(anchor.parent, "progress") else key
+        fin node = anchor.pass.row(anchor.parent, id, modifier, .Start, .Start, 0.0)
+        fin amount = if value > 1.0 then 1.0 else if value > 0.0 then value else 0.0
+        if amount > 0.0 {
+            fin done = anchor.pass.claim(node, "fill")
+            anchor.pass.applyModifier(done, fill.weight(amount))
+        }
+        if amount < 1.0 {
+            fin remaining = anchor.pass.claim(node, "remaining")
+            anchor.pass.applyModifier(remaining, Modifier().weight(1.0 - amount))
+        }
+        return node
+    }
+}
