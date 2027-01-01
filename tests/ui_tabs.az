@@ -1,0 +1,42 @@
+import std.io
+import engine.core
+import engine.ecs
+import engine.ui.node
+import engine.ui.compose
+import engine.ui.tabs
+
+func addTab(pass: Composition!, strip: Entity, key: String, enabled: Bool, index: Int) {
+    fin tab = pass.claim(strip, key)
+    storageInsert<Tab>(store<Tab>(pass), tab, .(key, enabled))
+    fin panel = pass.claim(strip, "${key}-panel")
+    storageInsert<TabPanel>(store<TabPanel>(pass), panel, .(index))
+}
+
+func main() {
+    var world: World = .()
+    var pass = Composition::of(world, "tabs")
+    pass.begin()
+    fin root = pass.claim(::invalid, "root")
+    fin strip = pass.claim(root, "strip")
+    storageInsert<TabStrip>(store<TabStrip>(pass), strip, .(0))
+    addTab(pass, strip, "one", true, 0)
+    addTab(pass, strip, "two", false, 1)
+    addTab(pass, strip, "three", true, 2)
+    pass.commit()
+
+    println("select ${selectTab(pass, strip, 2)} ${storageGet<TabStrip>(store<TabStrip>(pass), strip).selected}")
+    fin panel = pass.findChild(strip, "one-panel")
+    println("panel hidden ${storageHas<UiHidden>(store<UiHidden>(pass), panel)}")
+    println("disabled ${selectTab(pass, strip, 1)}")
+    println("key ${moveTab(pass, strip, 1)}")
+
+    pass.begin()
+    fin root2 = pass.claim(::invalid, "root")
+    fin strip2 = pass.claim(root2, "strip")
+    storageInsert<TabStrip>(store<TabStrip>(pass), strip2, .(2))
+    addTab(pass, strip2, "one", true, 0)
+    addTab(pass, strip2, "two", false, 1)
+    pass.commit()
+    repairTabs(pass, strip2)
+    println("removed ${storageGet<TabStrip>(store<TabStrip>(pass), strip2).selected}")
+}

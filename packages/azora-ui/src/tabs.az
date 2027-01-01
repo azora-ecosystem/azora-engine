@@ -1,0 +1,91 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/** Tab strips and the panel that matches the selected tab. */
+module engine.ui.tabs
+
+import std.container.array
+import engine.core
+import engine.ecs
+import engine.ui.node
+import engine.ui.compose
+
+func tabNodes(pass: Composition!, strip: Entity): Array<Entity> {
+    var tabs: Array<Entity> = []
+    fin at = storageIndexOf<Children>(store<Children>(pass), strip)
+    if at < 0 then return tabs
+    fin list = store<Children>(pass).values[at].list.clone()
+    for child in list {
+        if storageHas<Tab>(store<Tab>(pass), child) then tabs.add(child)
+    }
+    return tabs
+}
+
+func selectTab(pass: Composition!, strip: Entity, index: Int): Bool {
+    fin tabs = tabNodes(pass, strip)
+    if index < 0 || index >= tabs.size then return false
+    if !storageGet<Tab>(store<Tab>(pass), tabs[index]).enabled then return false
+    var bar = storageGetOrDefault<TabStrip>(store<TabStrip>(pass), strip, .()).clone()
+    bar.selected = index
+    storageInsert<TabStrip>(store<TabStrip>(pass), strip, take bar)
+    showSelectedPanel(pass, strip)
+    return true
+}
+
+func moveTab(pass: Composition!, strip: Entity, step: Int): Int {
+    fin tabs = tabNodes(pass, strip)
+    if tabs.size == 0 then return -1
+    var at = storageGetOrDefault<TabStrip>(store<TabStrip>(pass), strip, .()).selected
+    for n in 0..<tabs.size {
+        at += step
+        if at < 0 then at = tabs.size - 1
+        if at >= tabs.size then at = 0
+        if selectTab(pass, strip, at) then return at
+    }
+    return storageGetOrDefault<TabStrip>(store<TabStrip>(pass), strip, .()).selected
+}
+
+func showSelectedPanel(pass: Composition!, strip: Entity) {
+    fin selected = storageGetOrDefault<TabStrip>(store<TabStrip>(pass), strip, .()).selected
+    fin at = storageIndexOf<Children>(store<Children>(pass), strip)
+    if at < 0 then return
+    fin list = store<Children>(pass).values[at].list.clone()
+    for child in list {
+        if !storageHas<TabPanel>(store<TabPanel>(pass), child) then continue
+        fin index = storageGet<TabPanel>(store<TabPanel>(pass), child).index
+        if index == selected {
+            if storageHas<UiHidden>(store<UiHidden>(pass), child) {
+                storageRemove<UiHidden>(store<UiHidden>(pass), child)
+            }
+        } else if !storageHas<UiHidden>(store<UiHidden>(pass), child) {
+            storageInsert<UiHidden>(store<UiHidden>(pass), child, .())
+        }
+    }
+}
+
+/** After the selected tab is removed, select a remaining neighbour. */
+func repairTabs(pass: Composition!, strip: Entity) {
+    fin tabs = tabNodes(pass, strip)
+    if tabs.size == 0 then return
+    var selected = storageGetOrDefault<TabStrip>(store<TabStrip>(pass), strip, .()).selected
+    if selected >= tabs.size then selected = tabs.size - 1
+    if selected < 0 then selected = 0
+    if !storageGet<Tab>(store<Tab>(pass), tabs[selected]).enabled {
+        moveTab(pass, strip, 1)
+        return
+    }
+    selectTab(pass, strip, selected)
+}
