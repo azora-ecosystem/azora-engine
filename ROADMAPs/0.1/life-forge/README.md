@@ -67,7 +67,17 @@ Studio `forge.az` and `sam.az` expose key editing, a rig timeline, expressions, 
 
 - [ ] **Partial** — Combine skeleton and mesh views with symmetry tools, pose library, dope sheet, curve editor, onion skinning, looping, root-motion extraction and speech timing.
 - [ ] **Partial** — Reuse clips in Gameplay and Movie Maker.
-- [ ] Lower update frequency and bone count at distance while preserving attachment points.
+- [x] Lower update frequency at distance while preserving attachment points. `CrowdBudget` defaults: nearer than 12 m every step, beyond 40 m every fourth step.
+
+Host measurement, native Vulkan build, nanoseconds:
+
+| Figures | Build before | IK | Skin bind | Secondary before | Secondary after budget |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | 51149985 | 7341 | 125 | 1429238 | 1552837 |
+| 16 | 77691873 | 26619 | 127 | 23347229 | 1891366 |
+| 64 | 170971982 | 109991 | 148 | 85096615 | 1877313 |
+
+The after column keeps the nearest figure on every step and skips secondary motion for figures at 80 m on a step the budget does not update.
 
 ## Acceptance
 

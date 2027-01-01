@@ -12,6 +12,7 @@ import engine.weather.wind
 import engine.render.geometry
 import engine.render.skincontrols
 import engine.lifeforge.rig
+import engine.lifeforge.crowdbudget
 
 @SceneEnum
 enum FlexiblePart: Int { Cloth(0) Hair(1) }
@@ -123,9 +124,14 @@ func releaseGuides(world: World!, node: Entity, state: FlexState&) {
 
 /** Sample after posing. Preview callers can add a local test breeze without
  * creating a weather entity or writing a pose back to the scene. */
-func simulateSecondary(world: World!, seconds: Double, delta: Double, breezeRig: Entity = .(-1,0)) {
+func simulateSecondary(world: World!, seconds: Double, delta: Double, breezeRig: Entity = .(-1,0), step: Int = 0) {
     let parts = ensureStorage<SecondaryMotion>(world)
     let states = ensureStorage<FlexState>(world)
+    var budget: CrowdBudget = .()
+    let budgets = ensureStorage<CrowdBudget>(world)
+    if storageLength<CrowdBudget>(budgets) > 0 {
+        budget = budgets.values[0].clone()
+    }
     var index = storageLength<FlexState>(states)
     while index > 0 {
         index--
@@ -147,6 +153,18 @@ func simulateSecondary(world: World!, seconds: Double, delta: Double, breezeRig:
         fin node = storageEntityAt<SecondaryMotion>(parts,i)
         fin settings = parts.values[i].&
         if !settings.enabled || !visibleInWorld(world,node) then continue
+        var carrier = node
+        var away: Double = -1.0
+        for hop in 0..<32 {
+            if storageHas<CrowdDistance>(ensureStorage(world), carrier) {
+                away = storageGet<CrowdDistance>(ensureStorage(world), carrier).metres
+                break
+            }
+            fin parent = world.getParent(carrier)
+            if !parent.isValid then break
+            carrier = parent
+        }
+        if away >= 0.0 && !shouldUpdate(budget, away, step) then continue
         fin model = worldMatrix(world,node)
         fin pos: Vec3 = .(model.m03,model.m13,model.m23)
         if !storageHas<FlexState>(states,node) {
