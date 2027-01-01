@@ -1,0 +1,54 @@
+import std.io
+import engine.core
+import engine.ecs
+
+@Component
+pack Pace { var speed: Int }
+
+@System(phase: .Update)
+func push(bodies: @query [Pace!]) {
+    bodies.unpack { _, pace -> pace.speed += 1 }
+}
+
+@System(phase: .Render)
+func show(bodies: @query [Pace&]) {
+    bodies.unpack { _, pace -> assert pace.speed >= 0 panic "read" }
+}
+
+func hasName(names: Array<String>&, want: String): Bool {
+    for name in names {
+        if name == want then return true
+    }
+    return false
+}
+
+func main() {
+    var world: World = .()
+    fin entity = world.spawn()
+    world.insert(entity, Pace(1))
+    var plan = systemPlan()
+    plan.measured = true
+    fin before = plan.resolved.clone()
+    fin views = planViews(plan, world)
+    var sawPush = false
+    var sawShow = false
+    for view in views {
+        if view.name == "push" {
+            sawPush = view.phase == "Update" && hasName(view.writes, "Pace")
+        }
+        if view.name == "show" {
+            sawShow = view.phase == "Render" && hasName(view.reads, "Pace")
+        }
+    }
+    runPhase(plan, .Update, world)
+    fin after = planViews(plan, world)
+    var timed = false
+    for view in after {
+        if view.name == "push" && view.lastMs >= 0.0 then timed = true
+    }
+    println("push ${sawPush}")
+    println("show ${sawShow}")
+    println("order ${before.size == plan.resolved.size}")
+    println("timed ${timed}")
+    println("speed ${world.get<Pace>(entity).speed}")
+}
