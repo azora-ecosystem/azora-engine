@@ -1,0 +1,37 @@
+import std.io
+import engine.core
+import engine.ecs
+import engine.ui.node
+import engine.ui.compose
+import engine.ui.theme
+
+func main() {
+    var world: World = .()
+    var pass = Composition::of(world, "theme")
+    pass.begin()
+    fin root = pass.claim(::invalid, "root")
+    var theme: UiTheme = .()
+    theme.accentR = 0.1
+    theme.spacing = 12.0
+    storageInsert<UiTheme>(store<UiTheme>(pass), root, take theme)
+    fin button = pass.claim(root, "ok")
+    storageInsert<Clickable>(store<Clickable>(pass), button, .(true))
+    fin local = pass.claim(root, "local")
+    storageInsert<Clickable>(store<Clickable>(pass), local, .(true))
+    storageInsert<ThemeOverride>(store<ThemeOverride>(pass), local, .(0.9, 0.2, 0.2))
+    fin off = pass.claim(root, "off")
+    storageInsert<Clickable>(store<Clickable>(pass), off, .(false))
+    pass.commit()
+
+    fin inherited = resolveTheme(pass, button)
+    println("inherit ${inherited.accentR} ${inherited.spacing}")
+    fin overridden = resolveTheme(pass, local)
+    println("override ${overridden.accentR}")
+    fin disabled = paintState(resolveTheme(pass, off), controlState(pass, off, false, false))
+    println("disabled ${controlState(pass, off, false, false)} ${disabled.r}")
+    println("hover ${paintState(inherited, "hover").r}")
+    println("pressed ${paintState(inherited, "pressed").r}")
+    println("focused ${paintState(inherited, "focused").r}")
+    println("selected ${paintState(inherited, "selected").r}")
+    println("normal ${paintState(inherited, "normal").r}")
+}

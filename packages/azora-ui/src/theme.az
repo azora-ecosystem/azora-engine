@@ -1,0 +1,110 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/** Theme tokens and the paint of each interaction state. */
+module engine.ui.theme
+
+import engine.core
+import engine.ecs
+import engine.ui.node
+import engine.ui.compose
+
+pack ThemePaint derives Clone {
+    var r: Double = 0.0
+    var g: Double = 0.0
+    var b: Double = 0.0
+    var textR: Double = 0.0
+    var textG: Double = 0.0
+    var textB: Double = 0.0
+    var radius: Double = 0.0
+    var spacing: Double = 0.0
+}
+
+func defaultTheme(): UiTheme = .()
+
+/** The nearest theme on [node] or an ancestor, with a local accent override. */
+func resolveTheme(pass: Composition!, node: Entity): UiTheme {
+    var theme = defaultTheme()
+    var at = node
+    var found = false
+    for step in 0..<64 {
+        if storageHas<UiTheme>(store<UiTheme>(pass), at) {
+            theme = storageGet<UiTheme>(store<UiTheme>(pass), at).clone()
+            found = true
+            break
+        }
+        if !storageHas<Child>(store<Child>(pass), at) then break
+        at = storageGetOrDefault<Child>(store<Child>(pass), at, .(::invalid)).parent
+        if !at.isValid then break
+    }
+    if !found then theme = defaultTheme()
+    if storageHas<ThemeOverride>(store<ThemeOverride>(pass), node) {
+        fin over = storageGet<ThemeOverride>(store<ThemeOverride>(pass), node)
+        theme.accentR = over.accentR
+        theme.accentG = over.accentG
+        theme.accentB = over.accentB
+    }
+    return theme
+}
+
+/**
+ * Paint for one interaction state.
+ * [state] is normal, hover, pressed, focused, disabled or selected.
+ */
+func paintState(theme: UiTheme&, state: String): ThemePaint {
+    var paint: ThemePaint = .(theme.surfaceR, theme.surfaceG, theme.surfaceB, theme.textR, theme.textG, theme.textB, theme.radius, theme.spacing)
+    if state == "hover" {
+        paint.r = theme.surfaceR + 0.06
+        paint.g = theme.surfaceG + 0.06
+        paint.b = theme.surfaceB + 0.06
+    } else if state == "pressed" || state == "selected" {
+        paint.r = theme.accentR
+        paint.g = theme.accentG
+        paint.b = theme.accentB
+    } else if state == "focused" {
+        paint.r = theme.accentR
+        paint.g = theme.accentG
+        paint.b = theme.accentB
+    } else if state == "disabled" {
+        paint.r = theme.surfaceR * 0.6
+        paint.g = theme.surfaceG * 0.6
+        paint.b = theme.surfaceB * 0.6
+        paint.textR = theme.textR * 0.5
+        paint.textG = theme.textG * 0.5
+        paint.textB = theme.textB * 0.5
+    } else if state == "danger" {
+        paint.r = theme.dangerR
+        paint.g = theme.dangerG
+        paint.b = theme.dangerB
+    }
+    return paint
+}
+
+/** The interaction state a control is in. */
+func controlState(pass: Composition!, node: Entity, hover: Bool, pressed: Bool): String {
+    if storageHas<Clickable>(store<Clickable>(pass), node) &&
+        !storageGetOrDefault<Clickable>(store<Clickable>(pass), node, .()).enabled then return "disabled"
+    if pressed then return "pressed"
+    if storageHas<Focused>(store<Focused>(pass), node) then return "focused"
+    if hover then return "hover"
+    if storageHas<Checkbox>(store<Checkbox>(pass), node) &&
+        storageGet<Checkbox>(store<Checkbox>(pass), node).state == 1 then return "selected"
+    if storageHas<Radio>(store<Radio>(pass), node) &&
+        storageGet<Radio>(store<Radio>(pass), node).selected then return "selected"
+    if storageHas<Switch>(store<Switch>(pass), node) &&
+        storageGet<Switch>(store<Switch>(pass), node).on then return "selected"
+    return "normal"
+}
