@@ -1,0 +1,102 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * Stop lines, pedestrian markings and signal heads from solved intersection arms.
+ *
+ * Each approach gets a stop line [stopAway] metres past its cut, a zebra at
+ * [crossingAway], and a signal head beside the stop line. Signal groups run on
+ * fixed ticks: green, amber, all-red, then a pedestrian interval. Two groups
+ * that the conflict matrix marks as incompatible cannot both be green.
+ */
+module engine.roads.signals
+
+import engine.roads.solve::{crossingAway, stopAway}
+
+pack ApproachControl derives Clone {
+    var arm: Int = 0
+    var stop: Double = 0.0
+    var zebra: Double = 0.0
+    var headAlong: Double = 0.0
+    var group: Int = 0
+}
+
+pack SignalPlan derives Clone {
+    var approaches: Array<ApproachControl> = []
+    var conflicts: Array<Int> = []
+    var greenTicks: Int = 40
+    var amberTicks: Int = 8
+    var allRedTicks: Int = 4
+    var walkTicks: Int = 20
+}
+
+/** Controls for a solved junction. [cuts] is the solved cut of each arm, in metres. */
+func controlsOf(cuts: Array<Double>&): SignalPlan {
+    var plan: SignalPlan = .()
+    for arm in 0..<cuts.size {
+        // Opposite arms share a group on a crossroads; a T gives the stem its own group.
+        fin group = if cuts.size == 4 then arm % 2 else arm
+        plan.approaches.add(.(arm, cuts[arm] + stopAway, cuts[arm] + crossingAway, cuts[arm] + stopAway, group))
+    }
+    for a in 0..<plan.approaches.size {
+        for b in 0..<plan.approaches.size {
+            if plan.approaches[a].group != plan.approaches[b].group then plan.conflicts.add(1)
+            else plan.conflicts.add(0)
+        }
+    }
+    return plan
+}
+
+func cycleTicks(plan: SignalPlan&): Int =
+    plan.greenTicks + plan.amberTicks + plan.allRedTicks + plan.walkTicks
+
+/** The aspect of [group] at [tick]. Rendering and drivers read this same value. */
+func signalAspect(plan: SignalPlan&, group: Int, tick: Int): String {
+    fin cycle = cycleTicks(plan)
+    fin groups = groupCount(plan)
+    if groups < 1 || cycle < 1 then return "red"
+    fin slot = cycle
+    fin phase = tick % (slot * groups)
+    fin active = phase / slot
+    fin local = phase % slot
+    if group != active then return "red"
+    if local < plan.greenTicks then return "green"
+    if local < plan.greenTicks + plan.amberTicks then return "amber"
+    if local < plan.greenTicks + plan.amberTicks + plan.allRedTicks then return "red"
+    return "walk"
+}
+
+func groupCount(plan: SignalPlan&): Int {
+    var count = 0
+    for approach in plan.approaches {
+        if approach.group + 1 > count then count = approach.group + 1
+    }
+    return count
+}
+
+/** Whether the greens now showing are allowed by the conflict matrix. */
+func greensAllowed(plan: SignalPlan&, tick: Int): Bool {
+    fin n = plan.approaches.size
+    for a in 0..<n {
+        if signalAspect(plan, plan.approaches[a].group, tick) != "green" then continue
+        for b in 0..<n {
+            if a == b then continue
+            if signalAspect(plan, plan.approaches[b].group, tick) != "green" then continue
+            if plan.conflicts[a * n + b] != 0 then return false
+        }
+    }
+    return true
+}
