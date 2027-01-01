@@ -135,7 +135,7 @@ linksOf<Chases>(world).eachTarget(police) { id, chase -> … }
 | `acyclic: true` | Nobody may be reached from itself, so the links make a tree |
 | `onTargetGone: .Despawn` | Those linked to it go with it; with `.Detach`, the default, only the link goes |
 
-A clone takes its links with it.
+A clone takes its links with it. A scene file writes each link once, with its type, ends, order and payload, and load rebuilds both indices.
 
 `runSystemsWorkers(plan, world, workers)` runs a frame and merges each batch's commands by system order. Render, audio and last stay on the calling thread. `world.cancelled` stops the next batch. One to an entity inside the tree that was cloned leads to that entity's copy; one that leaves the tree still leads where it did, or is dropped with `outside: .Drop`.
 

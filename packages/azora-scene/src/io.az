@@ -199,14 +199,89 @@ func writeScene(world: World!): String {
         }
         id++
     }
-    return sceneText(records)
+    return sceneText(records, relationsAzon(world, positions))
+}
+
+/** Relation links whose ends are both in this scene, in source order. */
+inline func relationsAzon(world: World!, positions: Array<Int>&): String {
+    var text = "["
+    var first = true
+    inline for R in reflect<*>.withAnnot<Relation> {
+        fin links = linksIn<R>(world)
+        for id in 0..<world.entityCount {
+            if positions[id] < 0 then continue
+            var link = links.index.firstLinkOf(id)
+            var order = 0
+            while link >= 0 {
+                fin target = links.index.targets[link]
+                if target >= 0 && target < positions.size && positions[target] >= 0 {
+                    var payload = ""
+                    inline for f in reflect<R>.fields {
+                        inline if f.typeName == "Double" {
+                            payload = azonMember(payload, f.name, formatDecimal(links.values[link].${f.name}, 6))
+                        }
+                        inline if f.typeName == "Int" {
+                            payload = azonMember(payload, f.name, "${links.values[link].${f.name}}")
+                        }
+                        inline if f.typeName == "Bool" {
+                            payload = azonMember(payload, f.name, if links.values[link].${f.name} { "true" } else { "false" })
+                        }
+                        inline if f.typeName == "String" {
+                            payload = azonMember(payload, f.name, azonText(links.values[link].${f.name}))
+                        }
+                    }
+                    fin row = "{\"type\": ${azonText(R.typeName)}, \"source\": ${positions[id]}, \"target\": ${positions[target]}, \"order\": ${order}, \"payload\": {${payload}}}"
+                    text += if first then row else ", ${row}"
+                    first = false
+                    order++
+                }
+                link = links.index.sourceNext[link]
+            }
+        }
+    }
+    // Children keep the order they were given.
+    for id in 0..<world.entityCount {
+        if positions[id] < 0 then continue
+        var link = world.hierarchy.firstLinkTo(id)
+        var order = 0
+        while link >= 0 {
+            fin child = world.hierarchy.sources[link]
+            if child >= 0 && child < positions.size && positions[child] >= 0 {
+                fin row = "{\"type\": \"ChildOf\", \"source\": ${positions[child]}, \"target\": ${positions[id]}, \"order\": ${order}, \"payload\": {}}"
+                text += if first then row else ", ${row}"
+                first = false
+                order++
+            }
+            link = world.hierarchy.targetNext[link]
+        }
+    }
+    return text + "]"
+}
+
+inline func<R> payloadAzon(value: R&): String {
+    var fields = ""
+    inline for f in reflect<R>.fields {
+        inline if f.typeName == "Double" {
+            fields = azonMember(fields, f.name, formatDecimal(value.${f.name}, 6))
+        }
+        inline if f.typeName == "Int" {
+            fields = azonMember(fields, f.name, "${value.${f.name}}")
+        }
+        inline if f.typeName == "Bool" {
+            fields = azonMember(fields, f.name, if value.${f.name} { "true" } else { "false" })
+        }
+        inline if f.typeName == "String" {
+            fields = azonMember(fields, f.name, azonText(value.${f.name}))
+        }
+    }
+    return "{${fields}}"
 }
 
 /** The text of a scene that has [records], each an entity's AZON object, one on a line. */
-func sceneText(records: Array<String>&): String {
+func sceneText(records: Array<String>&, relations: String = "[]"): String {
     var text = "{\"format\": \"azora-scene\", \"version\": 2, \"entities\": [\n    "
     for i in 0..<records.size then text += if i == 0 then records[i] else ",\n    ${records[i]}"
-    return text + "\n]}\n"
+    return text + "\n], \"relations\": ${relations}}\n"
 }
 
 // ── Reading ─────────────────────────────────────────────────────────────
@@ -417,5 +492,127 @@ func readSceneInto(world: World!, text: String, spawned: Array<Entity>!, content
         fin parent = parents[index]
         if parent >= 0 && parent < parents.size && parent != index then world.setParent(spawned[first + index], spawned[first + parent])
     }
+    if !readRelations(world, root, spawned, first) {
+        for i in first..<spawned.size then world.despawn(spawned[i])
+        return -1
+    }
     return spawned.size - first
+}
+
+func readRelations(world: World!, root: SerialValue&, spawned: Array<Entity>&, first: Int): Bool {
+    when root {
+        .Object(members) {
+            fin at = memberIndex(members, "relations")
+            if at < 0 then return true
+            when members[at].value {
+                .Array(rows) {
+                    for row in rows {
+                        when row {
+                            .Object(fields) {
+                                fin typeAt = memberIndex(fields, "type")
+                                fin sourceAt = memberIndex(fields, "source")
+                                fin targetAt = memberIndex(fields, "target")
+                                if typeAt < 0 || sourceAt < 0 || targetAt < 0 then return false
+                                fin kind = serialAsText(fields[typeAt].value) catch ""
+                                fin source = serialNumberOr(fields[sourceAt].value, -1.0) as Int
+                                fin target = serialNumberOr(fields[targetAt].value, -1.0) as Int
+                                fin count = spawned.size - first
+                                if source < 0 || target < 0 || source >= count || target >= count then return false
+                                if kind == "ChildOf" {
+                                    if !world.setParent(spawned[first + source], spawned[first + target]) then return false
+                                } else if !relateNamed(world, kind, spawned[first + source], spawned[first + target], fields) {
+                                    return false
+                                }
+                            }
+                            else return false
+                        }
+                    }
+                }
+                else return false
+            }
+        }
+        else return false
+    }
+    // Child rows are written in sibling order. Put each child before the next one saved.
+    when root {
+        .Object(members) {
+            fin at = memberIndex(members, "relations")
+            if at >= 0 {
+                when members[at].value {
+                    .Array(rows) {
+                        var children: Array<Int> = []
+                        var parentsOf: Array<Int> = []
+                        for row in rows {
+                            when row {
+                                .Object(fields) {
+                                    fin typeAt = memberIndex(fields, "type")
+                                    if typeAt >= 0 && (serialAsText(fields[typeAt].value) catch "") == "ChildOf" {
+                                        children.add(serialNumberOr(fields[memberIndex(fields, "source")].value, -1.0) as Int)
+                                        parentsOf.add(serialNumberOr(fields[memberIndex(fields, "target")].value, -1.0) as Int)
+                                    }
+                                }
+                                else { }
+                            }
+                        }
+                        for i in 0..<children.size {
+                            var next = -1
+                            for j in (i + 1)..<children.size {
+                                if parentsOf[j] == parentsOf[i] {
+                                    next = children[j]
+                                    break
+                                }
+                            }
+                            if children[i] >= 0 && children[i] < spawned.size - first {
+                                fin follower = if next >= 0 then spawned[first + next] else Entity.invalid
+                                world.moveChild(spawned[first + children[i]], follower)
+                            }
+                        }
+                    }
+                    else { }
+                }
+            }
+        }
+        else { }
+    }
+    return true
+}
+
+inline func relateNamed(world: World!, kind: String, source: Entity, target: Entity, fields: List<SerialField>&): Bool {
+    var linked = false
+    inline for R in reflect<*>.withAnnot<Relation> {
+        if R.typeName == kind {
+            var value: R = .()
+            fin payloadAt = memberIndex(fields, "payload")
+            if payloadAt >= 0 {
+                when fields[payloadAt].value {
+                    .Object(payload) {
+                        inline for f in reflect<R>.fields {
+                            fin at = memberIndex(payload, f.name)
+                            if at >= 0 {
+                                inline if f.typeName == "Double" { value.${f.name} = serialNumberOr(payload[at].value, 0.0) }
+                                inline if f.typeName == "Int" { value.${f.name} = serialNumberOr(payload[at].value, 0.0) as Int }
+                                inline if f.typeName == "Bool" { value.${f.name} = (serialAsText(payload[at].value) catch "") == "true" }
+                                inline if f.typeName == "String" { value.${f.name} = serialAsText(payload[at].value) catch "" }
+                            }
+                        }
+                    }
+                    else { }
+                }
+            }
+            linked = world.relate(source, target, take value)
+        }
+    }
+    return linked
+}
+
+inline func<R> readPayload(value: R!, payload: List<SerialField>&) {
+    inline for f in reflect<R>.fields {
+        fin at = memberIndex(payload, f.name)
+        if at >= 0 {
+            inline if f.typeName == "Double" { value.${f.name} = serialNumberOr(payload[at].value, 0.0) }
+            inline if f.typeName == "Int" { value.${f.name} = serialNumberOr(payload[at].value, 0.0) as Int }
+            inline if f.typeName == "Bool" { value.${f.name} = (serialAsText(payload[at].value) catch "") == "true" }
+            inline if f.typeName == "String" { value.${f.name} = serialAsText(payload[at].value) catch "" }
+        }
+    }
 }

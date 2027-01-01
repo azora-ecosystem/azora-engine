@@ -1,9 +1,16 @@
 import std.io
 import std.traits
+import engine.core
 import engine.ecs
 import engine.math
 import engine.scene
 import engine.scene.io
+
+@Relation
+pack SceneTurn { var cost: Double = 1 }
+
+@Relation(exclusive: true)
+pack SceneWheel
 
 // Round-trips a scene through its file form: what is written, read into a
 // fresh world and written again must be the same text.
@@ -34,5 +41,31 @@ func main() {
     assert loaded.getParent(loaded.entityAt(1)).id == 0 panic "parent was not restored"
     assert storageGet<Transform>(ensureStorage(loaded), loaded.entityAt(1)).translation.y == 1.25 panic "a field did not survive"
     assert readScene(loaded, "{\"format\": \"other\"}") == -1 panic "a foreign file was accepted"
+
+    var linked: World = .()
+    fin roadA = linked.spawnNamed("a")
+    fin roadB = linked.spawnNamed("b")
+    fin roadC = linked.spawnNamed("c")
+    linked.relate(roadA, roadC, SceneTurn(cost: 4))
+    linked.relate(roadB, roadC, SceneTurn(cost: 7))
+    linked.relate<SceneWheel>(roadA, roadB)
+    linked.setParent(roadB, roadA)
+    linked.setParent(roadC, roadA)
+    linked.moveChild(roadC, roadB)
+    fin savedLinks = writeScene(linked)
+    var restored: World = .()
+    assert readScene(restored, savedLinks) == 3 panic "the linked scene reads back"
+    fin a2 = restored.entityAt(0)
+    fin b2 = restored.entityAt(1)
+    fin c2 = restored.entityAt(2)
+    assert restored.isRelated<SceneTurn>(a2, c2) && restored.relation<SceneTurn>(a2, c2).cost == 4 panic "payload survives"
+    assert restored.isRelated<SceneTurn>(b2, c2) && restored.countTo<SceneTurn>(c2) == 2 panic "many-to-many survives"
+    assert restored.targetOf<SceneWheel>(a2) == b2 panic "exclusive link survives"
+    fin kids = restored.childrenOf(a2)
+    assert kids.size == 2 && kids[0] == c2 && kids[1] == b2 panic "child order survives"
+    assert writeScene(restored) == savedLinks panic "relation round trip changed the text"
+    var broken: World = .()
+    assert readScene(broken, "{\"format\": \"azora-scene\", \"version\": 2, \"entities\": [{\"parent\": -1, \"components\": {}}], \"relations\": [{\"type\": \"SceneTurn\", \"source\": 0, \"target\": 4, \"order\": 0, \"payload\": {}}]}") == -1 panic "a missing target fails the load"
+    assert broken.count == 0 panic "a failed load leaves no half-built graph"
     println("scene io passed")
 }
