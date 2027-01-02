@@ -43,8 +43,7 @@ Read in the sources on 2026-12-23.
 
 ## Packages
 
-`azora-hydro` becomes `azora-hydro` first, module `engine.water` becomes `engine.hydro`. Components keep their names, so
-saved scenes load unchanged.
+The `azora-hydro` package exposes `engine.hydro`. Existing scenes keep their component names.
 
 | Package | Module | Built on | What is in it |
 | --- | --- | --- | --- |
@@ -177,7 +176,7 @@ Each is usable by itself, and ends with module tests, a headless project under `
 old tests of every package touched, a Studio script, measurements and this file brought up to date. Test data is
 written by the tests themselves, so no data set enters the repository.
 
-- [ ] **0. `azora-hydro`.** The rename everywhere it is named.
+- [x] **0. `azora-hydro`.** The package, modules, shaders and imports use the new name.
 - [ ] **1. Relief.** Core, GeoTIFF, projection, tiled fields with distance levels, collision, the panel with a file or a
   download. *Usable: drive over real mountains.*
 - [ ] **2. Roads.** `.osm.pbf`, roads, junctions with any arms, bridges, tunnels, cutting the field, the lane graph.

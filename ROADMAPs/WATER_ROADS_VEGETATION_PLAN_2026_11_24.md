@@ -88,7 +88,7 @@ the same systems on the edited scene: those marked `@System(editor: true)`.
   `vegetationChecks.az`; the same project runs as a game with scenes for each
   area (coast, city, forest) and opens in Studio.
 
-## Water (W) — `azora-hydro`, module `engine.water.*`
+## Water (W) — `azora-hydro`, module `engine.hydro.*`
 
 - [x] W1 Spectrum: `OceanSpectrum` (wind speed/bearing or the scene wind,
   fetch, JONSWAP peak sharpening, directional spread, swell, choppiness, three
@@ -204,7 +204,7 @@ Test project and a look in Studio/game before it is ticked.
   `SceneDrawFrame`, `sceneDrawOrder`); `App.drawSceneFeatures` runs them in
   `drawScene` and in the sun's cascade. azora-render no longer depends on
   azora-hydro: water registers `drawWaterSurfaces`, azora-game (the scene
-  game's composition) and the facade import engine.water. Also
+  game's composition) and the facade import engine.hydro. Also
   `App.writeSceneUniforms` / `App.bindSceneLighting` (engine.gpu.draw): a
   package's own pipeline gets the standard `U3` block and the scene's lighting
   buffers (Photon Field, baked and cascade shadows, local lights, weather,
@@ -229,7 +229,7 @@ Test project and a look in Studio/game before it is ticked.
   soft edges, a replacing shelter, a turned box, gust bounds, the GPU block,
   scene round trip - PASS; scene-environment, weather-parts, particles,
   foliage pass.
-- W1-W4 (ocean): engine.water.{components, spectrum, seas, waves, ocean,
+- W1-W4 (ocean): engine.hydro.{components, spectrum, seas, waves, ocean,
   oceanshader, query}. Components Ocean, WaterWaves, WaterSwell, WaterOptics,
   WaterFoam (+ Lake, River, RiverPoint, Buoyancy declared for W5-W7). `Sea`
   (runtime) is kept by the systems: the sea's wind eases toward the Wind over
@@ -269,7 +269,7 @@ another scene (coastShore, coastSurf, coastAerial, coastDip, coastBoatView), and
 (`src/sceneCamera.az`); captures with `AZORA_CAPTURE=frame:path`, sound with
 `AZORA_AUDIO_CAPTURE=path.wav`.
 
-- Shore maps (engine.water.shore, baked by the system `mapOceanShores`, PostUpdate,
+- Shore maps (engine.hydro.shore, baked by the system `mapOceanShores`, PostUpdate,
   editor): two RGBA32F 256² maps around the eye (fine 1.2-12 km, far 8x),
   per texel depth, signed distance to the shoreline (chamfer sweeps) and the
   waves' travel time to the shore (weighted chamfer, speed √(g h) capped at
@@ -354,7 +354,7 @@ incremental compile: the Engine compiled on every run).
   Not done: real separate compilation (the Engine as a precompiled library) needs
   module interfaces and per-module codegen in the compiler - its own task.
 - Boats moved to `engine.vehicles.boat` (azora-vehicles/src/boat.az; the owner's
-  call); `WaterExclusion` stays in engine.water (`engine.water.exclusion`).
+  call); `WaterExclusion` stays in engine.hydro (`engine.hydro.exclusion`).
   Root causes of the boat "going haywire": (1) the hull stepped on FixedUpdate but
   sampled the sea at the FRAME's time, so with 2 steps in a frame (physics is
   60 Hz by default now, and any hitch) the water froze then jumped: false water

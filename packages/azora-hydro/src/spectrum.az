@@ -15,7 +15,7 @@
  */
 
 /**
- * @file engine.water.spectrum
+ * @file engine.hydro.spectrum
  *
  * A wind sea as Tessendorf's statistical ocean: each wave vector k of a
  * square tile gets a random complex amplitude h0(k) whose energy is the
@@ -26,11 +26,11 @@
  * slopes over the tile, which repeats seamlessly. Three tiles of different
  * sizes (cascades) cover swell to ripples without repeating visibly.
  *
- * The same h0 drives the GPU surface ([engine.water.waves]) and, through the
+ * The same h0 drives the GPU surface ([engine.hydro.waves]) and, through the
  * low frequencies of each cascade, [CpuWaves]: the sea that floating bodies
  * and gameplay ask (`waterSurfaceAt`).
  */
-module engine.water.spectrum
+module engine.hydro.spectrum
 
 import std.math
 import std.traits::Clone
@@ -39,7 +39,7 @@ import engine.ecs
 import engine.io
 import engine.math
 import engine.scene
-import engine.water.components
+import engine.hydro.components
 
 inline fin waterGravity: Double = 9.81
 inline fin waterTau: Double = 6.283185307179586
@@ -679,7 +679,7 @@ func sampleWaveGrid(grid: CpuWaveGrid&, x: Double, z: Double): Vec3 = .(
  * repeating pattern: each cascade turned its own way ([cascadeTurn]), and a
  * second reading of it - turned further and moved half a tile - blended in
  * where a slow, never-repeating weight ([tileBlend]) says. Both readings are
- * the same moving sea, so the blend is too. The GPU (engine.water.oceanshader)
+ * the same moving sea, so the blend is too. The GPU (engine.hydro.oceanshader)
  * lays the tiles the same way.
  */
 func cascadeTurn(cascade: Int): Double = when cascade {
@@ -727,7 +727,7 @@ func laidWaveGrid(grid: CpuWaveGrid&, cascade: Int, x: Double, z: Double): Vec3 
  * The surface's displacement (x, y, z) of the undisturbed point (x, z) at the
  * moment [waves] was advanced to, [blend] between its two, each cascade laid
  * as the GPU lays it ([laidWaveGrid]); the largest scaled by [large] and the
- * others by [rest] (the shallows calm them, see engine.water.shore).
+ * others by [rest] (the shallows calm them, see engine.hydro.shore).
  */
 func waveDisplacement(waves: CpuWaves&, x: Double, z: Double, blend: Double, large: Double = 1.0, rest: Double = 1.0): Vec3 {
     if waves.moments.size == 0 then return .(0.0, 0.0, 0.0)

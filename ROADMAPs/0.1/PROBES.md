@@ -115,8 +115,8 @@ import engine
 import engine.math
 import std.io
 import engine.ecs
-import engine.water.components
-import engine.water.query
+import engine.hydro.components
+import engine.hydro.query
 func main() {
     var w: World = .()
     fin l = w.spawn()
