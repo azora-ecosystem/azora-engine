@@ -99,6 +99,7 @@ func azonText(text: String): String {
             '"' { escaped = "${escaped}\\\"" }
             '\\' { escaped = "${escaped}\\\\" }
             '\n' { escaped = "${escaped}\\n" }
+            '\r' { escaped = "${escaped}\\r" }
             '\t' { escaped = "${escaped}\\t" }
             else { escaped = "${escaped}${ch}" }
         }
@@ -122,11 +123,12 @@ func realsAzon(values: Array<Double>&): String {
 }
 
 /** Every inspectable component [entity] carries, as one AZON object. */
-func componentsAzon(world: World!, entity: Entity): String {
+func componentsAzon(world: World&, entity: Entity): String {
     var members = ""
     inline for C in reflect<*>.withAnnot<Inspectable> {
-        if storageHas<C>(ensureStorage(world), entity) {
-            fin value = storageGet<C>(ensureStorage(world), entity).clone()
+        fin store = storageKeyed<C>(world, typeKey<C>())
+        if storageHas<C>(store, entity) {
+            fin value = storageGet<C>(store, entity)
             var fields = ""
             inline for f in reflect<C>.fields {
                 inline if !reflect<f>.hasAnnot<SerialIgnore> {
@@ -164,9 +166,8 @@ func componentsAzon(world: World!, entity: Entity): String {
             members = azonMember(members, name, "{${fields}}")
         }
     }
-    let external = ensureStorage<ExternalSceneComponents>(world)
-    if storageHas<ExternalSceneComponents>(external, entity) {
-        fin saved = storageGet<ExternalSceneComponents>(external, entity)
+    if world.has<ExternalSceneComponents>(entity) {
+        fin saved = world.get<ExternalSceneComponents>(entity)
         for field in saved.values then members = azonMember(members, field.name, field.text)
     }
     return "{${members}}"

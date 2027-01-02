@@ -1,0 +1,36 @@
+/** Read-only snapshots taken after the last phase of a completed game frame. */
+module engine.game.inspection
+
+import std.io
+import engine.ecs
+import engine.scene.io
+
+/** Stream one snapshot without retaining the scene or copying its component stores.
+ * Hosts discard an incomplete frame. No path or command is accepted from a reader.
+ */
+func writePlaySnapshot(world: World&, plan: SystemPlan&, frame: Int): Unit ?! StreamError {
+    try stdout.writeLine("AZORA_PLAY_V1_BEGIN ${frame}")
+    try stdout.write("{\"frame\":${frame},\"tick\":${world.tick},\"entities\":[")
+    var separator = ""
+    for id in 0..<world.entityCount {
+        if !world.alive[id] || world.resourceMarks[id] then continue
+        fin entity = world.entityAt(id)
+        fin parent = world.getParent(entity)
+        fin name = azonText(world.getName(entity))
+        fin components = componentsAzon(world, entity)
+        try stdout.write("${separator}{\"id\":${id},\"generation\":${entity.generation},\"parent\":${parent.id},\"name\":${name},\"components\":${components}}")
+        separator = ","
+    }
+    try stdout.write("],\"systems\":[")
+    for slot in 0..<plan.systems.size {
+        if slot > 0 then try stdout.write(",")
+        fin name = azonText(plan.systems[slot].name)
+        fin phase = plan.systems[slot].phase.name
+        fin times = if slot < world.runs.size then world.runs[slot].times else 0
+        fin cost = if slot < world.runs.size then world.runs[slot].cost else 0.0
+        try stdout.write("{\"name\":${name},\"phase\":\"${phase}\",\"runs\":${times},\"lastMs\":${cost}}")
+    }
+    try stdout.writeLine("]}")
+    try stdout.writeLine("AZORA_PLAY_V1_END ${frame}")
+    try stdout.flush()
+}

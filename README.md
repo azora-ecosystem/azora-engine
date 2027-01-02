@@ -144,6 +144,32 @@ Use `game.run()` for an interactive session. For a bounded integration test,
 [platform implementation](packages/azora-platform/src/platform.az) for
 projects that manage `appInit`, `frame` and `present` directly.
 
+### Inspect a running scene game
+
+A host can set `AZORA_PLAY_SNAPSHOT_EVERY=N` on a child running
+`runSceneGame` and continuously drain its standard output. A positive integer
+enables system timing and emits frames 1, 1 + N, 1 + 2N and so on, after
+`.Last` has completed. Unset or zero disables the stream. Use a larger
+interval for large scenes. Serialization and a slow reader can delay a frame.
+
+Read the AZON object between `AZORA_PLAY_V1_BEGIN <frame>` and
+`AZORA_PLAY_V1_END <frame>` on their own lines. Match the frame numbers,
+discard incomplete frames and ignore unrelated output outside the markers.
+The game flushes each completed snapshot. The protocol is one-way.
+
+- `frame` is the presented frame number. `tick` is the world tick.
+- `entities` includes live entities, including streamed content, and excludes
+  ECS resources. Use the pair `id` and `generation` within this session.
+  `parent` is an ID in the same frame or -1. `name` is the ECS name.
+  `components` uses the scene's inspectable field names and serialization rules.
+- Each entry in `systems` gives the registered `name`, `phase`, cumulative
+  `runs` and last measured duration `lastMs` in milliseconds. A system that
+  has never run reports zero for both numbers.
+
+The [writer](packages/azora-game/src/inspection.az) borrows the world and
+schedule read-only. It accepts no commands and opens no scene file. See the
+[headless reader](tests/scene-game/inspect.py) for a working example.
+
 ## Packages and projects
 
 The [workspace manifest](workspace.azon) lists Engine packages. Each

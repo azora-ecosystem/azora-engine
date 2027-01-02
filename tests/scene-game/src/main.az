@@ -1,6 +1,7 @@
 module sceneGame
 
 import std.io
+import std.traits
 import engine.core
 import engine.ecs
 import engine.game
@@ -9,12 +10,14 @@ import engine.platform
 fin game: GameConfig = .(title: "Scene game probe", width: 320, height: 240)
 
 @Component
-pack Counter { var updates: Int = 0 }
+@Inspectable
+pack Counter derives Clone { var updates: Int = 0 }
 
 @System(phase: .Startup)
 func setup(world: World!) {
     fin player = world.spawn()
-    storageInsert<Counter>(ensureStorage(world), player, .())
+    world.setName(player, "Play \"probe\"")
+    world.insert(player, Counter())
 }
 
 @System(phase: .PreUpdate)

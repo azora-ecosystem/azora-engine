@@ -17,6 +17,7 @@ import engine.render.roofs
 import engine.render.atmosphere
 import engine.scene
 import engine.scene.io
+exposed import engine.game.inspection
 exposed import engine.atmosphere.view
 exposed import engine.post
 exposed import engine.post.render
@@ -499,6 +500,8 @@ scope {
     fin rate = physicsRateOf(config)
     world.setFixedTimestep(1.0 / (rate as Double))
     frame.time.setFixedDelta(world.fixedTimestep)
+    var inspectEvery = leadingNumber(envVar("AZORA_PLAY_SNAPSHOT_EVERY"))
+    if inspectEvery > 0 then plan.measured = true
     dispatchGame(plan, .Startup, frame)
 
     while window.frame() {
@@ -544,5 +547,8 @@ scope {
             audio.endBlock()
         }
         dispatchGame(plan, .Last, frame)
+        if inspectEvery > 0 && (window.framesRun - 1) % inspectEvery == 0 {
+            if try! writePlaySnapshot(world, plan, window.framesRun) then inspectEvery = 0
+        }
     }
 }

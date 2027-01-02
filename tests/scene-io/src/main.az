@@ -36,6 +36,11 @@ func main() {
     storageInsert<Name>(ensureStorage(world), light, .("Sun"))
     storageInsert<Light3d>(ensureStorage(world), light, .())
 
+    fin slots = world.storages.size
+    fin revision = world.revision
+    fin sample = componentsAzon(world, cube)
+    assert sample != "{}" && world.storages.size == slots && world.revision == revision panic "inspection mutated the world"
+
     fin first = writeScene(world)
     var loaded: World = .()
     assert readScene(loaded, first) == 3 panic "scene did not read back three entities"

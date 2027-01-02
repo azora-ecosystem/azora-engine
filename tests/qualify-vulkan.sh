@@ -10,8 +10,14 @@ for project in particles render-stages local-lights foliage weather-parts; do
     bash tools/harness.sh "tests/$project"
 done
 
-# scene-game tests a 120 Hz fixed timestep even when the game default differs.
-AZORA_PHYSICS_RATE=120 bash tools/build.sh tests/scene-game run | grep -Fx 'scene game passed'
+# Exercise pause/resume at 120 Hz with and without a play-world reader.
+bash tools/build.sh tests/scene-game build
+case "$(uname -s)" in
+    Darwin) game=vulkan-macos/scene-game ;;
+    Linux) game=vulkan-linux/scene-game ;;
+    *) game=vulkan-windows/scene-game.exe ;;
+esac
+python3 tests/scene-game/inspect.py "tests/scene-game/.azora-build/$game"
 
 # The third-person scene also exercises skinning, project materials and textures.
 scratch="$(mktemp -d "${TMPDIR:-/tmp}/azora-vulkan.XXXXXX")"
