@@ -530,9 +530,10 @@ scope {
         overlay.begin()
         dispatchGame(plan, .Render, frame)
         overlay.commit()
+        measureLabels(window, overlay)
         for child: Int in 0..<overlay.childCount(overlay.root) {
             fin node = overlay.childAt(overlay.root, child)
-            overlay.arrange(node, 0.0, 0.0, rect.width, rect.height)
+            overlay.arrangeViewport(node, rect.width, rect.height, window.gpu.scale)
             paintTree(window, overlay, node, 0.0, rect.height)
         }
         window.present()

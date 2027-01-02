@@ -477,13 +477,12 @@ react func renderFrame(plan: SystemPlan&, ui: Ui!) {
     fin w = ui.width()
     fin h = ui.height()
 
-    // Every root-level node is given the whole window; a tree with one root -
-    // the usual shape - therefore fills it.
+    measureLabels(ui.app, ui.at.pass)
     fin count = ui.at.pass.childCount(ui.at.pass.root)
     for i in 0..<count {
         fin node = ui.at.pass.childAt(ui.at.pass.root, i)
         if node.isValid {
-            ui.at.pass.arrange(node, 0.0, 0.0, w, h)
+            ui.at.pass.arrangeViewport(node, w, h, ui.app.gpu.scale)
             paintTree(ui.app, ui.at.pass, node, 0.0, h)
         }
     }

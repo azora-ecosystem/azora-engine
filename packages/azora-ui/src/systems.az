@@ -33,20 +33,75 @@ module engine.ui.systems
 
 import std.container.array
 import std.math::max
+import std.math::min
+import std.math::round
 import engine.core
 import engine.ecs
 import engine.ui.node
 import engine.ui.compose
 import engine.ui.focus
 
-/** A child's extent across the container's axis. */
-func crossExtent(asked: Double, fills: Bool, available: Double): Double = if asked > 0.0 then asked else available
+impl AxisBounds {
+    /** Minimum wins for an inverted interval. The parent still caps the cross axis. */
+    func &.limit(value: Double): Double {
+        fin requested = if self.upper < 0.0 then value else min(value, self.upper)
+        return max(0.0, max(self.lower, requested))
+    }
 
-/** Fixed frame children shrink to the padded content box. Unsized children fill it. */
-func frameExtent(asked: Double, fills: Bool, available: Double): Double {
-    if fills || asked <= 0.0 || asked > available then return available
-    return asked
+    func &.fit(asked: Double, fills: Bool, available: Double): Double =
+        min(available, self.limit(if fills || asked <= 0.0 then available else asked))
 }
+
+pack LayoutSpan {
+    var extent: Double
+    var weight: Double
+    fin bounds: AxisBounds
+}
+
+/**
+ * Distribute among weighted children first, then unsized children (weight -1).
+ * If clamping overcommits the budget only minima are final, otherwise only
+ * maxima are final. Recompute the other shares with the remaining budget.
+ */
+func distribute(spans: Array<LayoutSpan>!, budget: Double, flexible: Bool): Double {
+    var remaining = budget
+    // Each redistribution freezes at least one child. Bound even malformed inputs.
+    for step in 0..<spans.size {
+        var total: Double = 0.0
+        for i in 0..<spans.size {
+            fin weight = spans[i].weight
+            if flexible && weight < 0.0 then total += 1.0
+            if !flexible && weight > 0.0 then total += weight
+        }
+        if total <= 0.0 then return remaining
+        fin unit = remaining / total
+        var adjustment: Double = 0.0
+        for i in 0..<spans.size {
+            fin weight = spans[i].weight
+            if weight == 0.0 || (weight < 0.0) != flexible then continue
+            fin share = if flexible then unit else unit * weight
+            fin extent = spans[i].bounds.limit(share)
+            spans[i].extent = extent
+            adjustment += extent - share
+        }
+        if adjustment == 0.0 then return 0.0
+        fin over = adjustment > 0.0
+        for i in 0..<spans.size {
+            fin weight = spans[i].weight
+            if weight == 0.0 || (weight < 0.0) != flexible then continue
+            fin share = if flexible then unit else unit * weight
+            fin extent = spans[i].extent
+            if (over && extent > share) || (!over && extent < share) {
+                remaining = max(0.0, remaining - extent)
+                spans[i].weight = 0.0
+            }
+        }
+    }
+    return remaining
+}
+
+func pixelEdge(value: Double, scale: Double): Double =
+    if scale > 0.0 then (round(value * scale) as Double) / scale else value
 
 /** Where a child of [extent] sits within [available], for [alignment]. */
 func alignOffset(alignment: Alignment, available: Double, extent: Double): Double {
@@ -58,6 +113,15 @@ func alignOffset(alignment: Alignment, available: Double, extent: Double): Doubl
 }
 
 impl Composition {
+    /** Apply window insets once. Keep intermediate geometry in logical points. */
+    func !.arrangeViewport(node: Entity, width: Double, height: Double, scale: Double) {
+        fin safe = resourceOr<SafeArea>(self.world, .())
+        fin x = min(max(0.0, width), max(0.0, safe.start))
+        fin y = min(max(0.0, height), max(0.0, safe.top))
+        self.arrange(node, x, y, max(0.0, width - x - max(0.0, safe.end)),
+            max(0.0, height - y - max(0.0, safe.bottom)), scale)
+    }
+
     /**
      * Arranges [node]'s subtree inside the given rectangle.
      *
@@ -66,8 +130,12 @@ impl Composition {
      * [SiblingOrder], so the arranged order is the composed order rather than whatever
      * order storage happens to hold (§10.3).
      */
-    func Composition!.arrange(node: Entity, x: Double, y: Double, width: Double, height: Double) {
-        self.place(node, x, y, max(0.0, width), max(0.0, height))
+    func !.arrange(node: Entity, x: Double, y: Double, width: Double, height: Double, scale: Double = 0.0) {
+        // Adjacent children share one rounded edge, even for thirds at fractional scale.
+        fin left = pixelEdge(x, scale)
+        fin top = pixelEdge(y, scale)
+        self.place(node, left, top, max(0.0, pixelEdge(x + width, scale) - left),
+            max(0.0, pixelEdge(y + height, scale) - top))
 
         fin layout = storageGetOrDefault<Layout>(store(self), node, .(-1, .Start, .Start, 0.0))
         if layout.direction < 0 then return
@@ -88,123 +156,50 @@ impl Composition {
             for i in 0..<count {
                 fin child = self.childAt(node, i)
                 fin size = storageGetOrDefault<Size>(store(self), child, .())
-                fin w = frameExtent(size.width, size.fillWidth, innerWidth)
-                fin h = frameExtent(size.height, size.fillHeight, innerHeight)
+                fin w = size.horizontal.fit(size.width, size.fillWidth, innerWidth)
+                fin h = size.vertical.fit(size.height, size.fillHeight, innerHeight)
                 self.arrange(child,
                     innerX + alignOffset(layout.alignment, innerWidth, w),
-                    innerY + alignOffset(layout.vertical, innerHeight, h), w, h)
+                    innerY + alignOffset(layout.vertical, innerHeight, h), w, h, scale)
             }
             return
         }
 
-        // A flow places each child at its own size, wrapping at the right edge.
         if layout.direction == layoutFlow {
-            var cursorX: Double = 0.0
-            var cursorY: Double = -scroll.offset
-            var lineHeight: Double = 0.0
-            for flowIndex: Int in 0..<count {
-                fin child = self.childAt(node, flowIndex)
-                if child.isValid {
-                    fin size = storageGetOrDefault<Size>(store(self), child, .(false, false, 0.0, 0.0, 0.0))
-                    fin childWidth = if size.width > 0.0 then size.width else innerWidth
-                    fin childHeight = if size.height > 0.0 then size.height else 24.0
-                    if cursorX > 0.0 && cursorX + childWidth > innerWidth {
-                        cursorX = 0.0
-                        cursorY += lineHeight + layout.spacing
-                        lineHeight = 0.0
-                    }
-                    self.arrange(child, innerX + cursorX, innerY + cursorY, childWidth, childHeight)
-                    cursorX += childWidth + layout.spacing
-                    if childHeight > lineHeight then lineHeight = childHeight
-                }
-            }
-            if storageHas<Scroll>(store(self), node) then storageInsert<Scroll>(store(self), node, .(scroll.offset, cursorY + lineHeight + scroll.offset))
+            fin contentHeight = self.flowLines(node, innerWidth, layout.spacing, true, innerX, innerY - scroll.offset, scale)
+            if storageHas<Scroll>(store(self), node) then storageInsert<Scroll>(store(self), node, .(scroll.offset, contentHeight))
             return
         }
 
-        // ── Pass 1: how much each child wants along the axis ─────────────────
-        //
-        // No measure self exists yet (§12.2), so a child's extent is what its own
-        // modifier asked for. A child that asked for nothing shares what is left
-        // with the others that also asked for nothing - which is what makes a
-        // column of plain rows look right without anyone stating a size.
-        // Annotated because `Array::fill` alone yields `Array<Any>`: the element
-        // type does not survive into the local, and every write then fails.
-        var extents: Array<Double> = .[count]
-        var weights: Array<Double> = .[count]
+        // Fixed and intrinsic sizes reserve space before weight distribution.
+        fin horizontal = layout.direction == layoutRow
+        var spans: Array<LayoutSpan> = []
         var fixedTotal: Double = 0.0
-        var weightTotal: Double = 0.0
-        var flexible = 0
-        var shares: Array<Bool> = .[count]
-        var index = 0
-        while index < count {
-            fin child = self.childAt(node, index)
-            fin size = storageGetOrDefault<Size>(store(self), child, .(false, false, 0.0, 0.0, 0.0))
-            fin asked = if layout.direction == layoutRow then size.width else size.height
-            fin fills = if layout.direction == layoutRow then size.fillWidth else size.fillHeight
-            weights[index] = size.weight
-            if size.weight > 0.0 {
-                extents[index] = 0.0
-                weightTotal += size.weight
-            } else if asked > 0.0 {
-                extents[index] = asked
-                fixedTotal += asked
-            } else if fills {
-                // Filling is a weight of one: it shares the leftover with any
-                // weighted siblings, and takes all of it when it is alone.
-                extents[index] = 0.0
-                weights[index] = 1.0
-                weightTotal += 1.0
-            } else {
-                // A container that asked for nothing wraps what it holds: a bar of
-                // fixed buttons is as wide as the buttons. Only a child with no
-                // extent of its own to offer shares what is left.
-                fin wrapped = if layout.direction == layoutColumn && self.isFlow(child)
-                    then self.flowHeight(child, crossExtent(size.width, size.fillWidth, innerWidth))
-                    else self.intrinsicExtent(child, layout.direction == layoutRow)
-                if wrapped > 0.0 {
-                    extents[index] = wrapped
-                    fixedTotal += wrapped
-                } else {
-                    extents[index] = 0.0
-                    shares[index] = true
-                    flexible++
-                }
+        for i in 0..<count {
+            fin child = self.childAt(node, i)
+            fin size = storageGetOrDefault<Size>(store(self), child, .())
+            fin asked = if horizontal then size.width else size.height
+            fin fills = if horizontal then size.fillWidth else size.fillHeight
+            fin bounds = if horizontal then size.horizontal else size.vertical
+            if size.weight > 0.0 || (fills && asked <= 0.0) {
+                spans.add(.(0.0, if size.weight > 0.0 then size.weight else 1.0, bounds))
+                continue
             }
-            index++
+            fin wrapped = if asked > 0.0 then asked else if !horizontal && self.isFlow(child)
+                then self.flowHeight(child, size.horizontal.fit(size.width, size.fillWidth, innerWidth))
+                else self.intrinsicExtent(child, horizontal)
+            fin extent = bounds.limit(wrapped)
+            fixedTotal += extent
+            spans.add(.(extent, if extent > 0.0 || asked > 0.0 then 0.0 else -1.0, bounds))
         }
 
         fin gaps = layout.spacing * ((count - 1) as Double)
-        var leftover = along - fixedTotal - gaps
-        if leftover < 0.0 then leftover = 0.0
-
-        // Weighted children take their share first; whatever remains is split
-        // between the children that asked for nothing at all.
-        if weightTotal > 0.0 {
-            fin unit = leftover / weightTotal
-            index = 0
-            while index < count {
-                if weights[index] > 0.0 then extents[index] = unit * weights[index]
-                index++
-            }
-            fin used = unit * weightTotal
-            leftover -= used
-            if leftover < 0.0 then leftover = 0.0
-        }
-        if flexible > 0 {
-            fin share = leftover / (flexible as Double)
-            index = 0
-            while index < count {
-                if shares[index] then extents[index] = share
-                index++
-            }
-            leftover = 0.0
-        }
+        fin rest = distribute(spans, max(0.0, along - fixedTotal - gaps), false)
+        fin leftover = distribute(spans, rest, true)
 
         // ── Pass 2: where the arrangement puts them ──────────────────────────
         //
-        // `leftover` is only non-zero when nothing claimed the free space, which
-        // is exactly when an arrangement has something to distribute.
+        // Capped children can leave free space for the arrangement.
         var lead: Double = 0.0
         var between = layout.spacing
         fin holes = (count - 1) as Double
@@ -229,25 +224,23 @@ impl Composition {
 
         var cursor = lead - scroll.offset
         var content: Double = 0.0
-        index = 0
-        while index < count {
+        for index in 0..<count {
             fin child = self.childAt(node, index)
-            fin span = extents[index]
+            fin span = spans[index].extent
             if child.isValid {
-                fin size = storageGetOrDefault<Size>(store(self), child, .(false, false, 0.0, 0.0, 0.0))
+                fin size = storageGetOrDefault<Size>(store(self), child, .())
                 if layout.direction == layoutRow {
-                    fin across = crossExtent(size.height, size.fillHeight, innerHeight)
+                    fin across = size.vertical.fit(size.height, size.fillHeight, innerHeight)
                     fin offset = alignOffset(layout.alignment, innerHeight, across)
-                    self.arrange(child, innerX + cursor, innerY + offset, span, across)
+                    self.arrange(child, innerX + cursor, innerY + offset, span, across, scale)
                 } else {
-                    fin across = crossExtent(size.width, size.fillWidth, innerWidth)
+                    fin across = size.horizontal.fit(size.width, size.fillWidth, innerWidth)
                     fin offset = alignOffset(layout.alignment, innerWidth, across)
-                    self.arrange(child, innerX + offset, innerY + cursor, across, span)
+                    self.arrange(child, innerX + offset, innerY + cursor, across, span, scale)
                 }
                 content = cursor + span
             }
             cursor += span + between
-            index++
         }
 
         // Record how much room a scroll container's children wanted, so its
@@ -260,55 +253,59 @@ impl Composition {
         }
     }
 
-    /**
-     * The room [node] needs across ([horizontal]) or down when nothing gives
-     * it a size: its own fixed extent, or for a row or column what its
-     * children need - their sum along its axis, their largest across it - with
-     * its padding and spacing. 0 when it cannot tell, as for text, whose width
-     * the layout does not measure.
-     */
-    func Composition!.intrinsicExtent(node: Entity, horizontal: Bool): Double {
-        fin size = storageGetOrDefault<Size>(store(self), node, .(false, false, 0.0, 0.0, 0.0))
+    /** Preferred outer extent before the parent allocates spare space. */
+    func !.intrinsicExtent(node: Entity, horizontal: Bool): Double {
+        fin size = storageGetOrDefault<Size>(store(self), node, .())
+        fin bounds = if horizontal then size.horizontal else size.vertical
         fin asked = if horizontal then size.width else size.height
-        if asked > 0.0 then return asked
+        if asked > 0.0 then return bounds.limit(asked)
         fin layout = storageGetOrDefault<Layout>(store(self), node, .(-1, .Start, .Start, 0.0))
-        if layout.direction != layoutRow && layout.direction != layoutColumn && layout.direction != layoutFrame then return 0.0
-        fin along = layout.direction != layoutFrame && (layout.direction == layoutRow) == horizontal
-        fin count = self.childCount(node)
+        fin row = layout.direction == layoutRow || layout.direction == layoutFlow
+        fin along = if horizontal then row else layout.direction == layoutColumn
+        fin count = if layout.direction < 0 then 0 else self.childCount(node)
         var total: Double = 0.0
         for i in 0..<count {
             fin extent = self.intrinsicExtent(self.childAt(node, i), horizontal)
-            if along then total += extent else if extent > total then total = extent
+            if along then total += extent else total = max(total, extent)
         }
-        if total <= 0.0 then return 0.0
         if along && count > 1 then total += layout.spacing * ((count - 1) as Double)
-        fin pad = storageGetOrDefault<Padding>(store(self), node, .(0.0, 0.0, 0.0, 0.0))
-        return total + if horizontal then pad.start + pad.end else pad.top + pad.bottom
+        fin content = storageGetOrDefault<IntrinsicSize>(store(self), node, .())
+        total = max(total, if horizontal then content.width else content.height)
+        fin pad = storageGetOrDefault<Padding>(store(self), node, .())
+        return bounds.limit(total + if horizontal then pad.start + pad.end else pad.top + pad.bottom)
     }
 
-    func Composition!.isFlow(node: Entity): Bool =
+    func !.isFlow(node: Entity): Bool =
         storageGetOrDefault<Layout>(store(self), node, .(-1, .Start, .Start, 0.0)).direction == layoutFlow
 
-    /** How high the lines are that the flow [node] breaks its children into, [width] across. */
-    func Composition!.flowHeight(node: Entity, width: Double): Double {
+    func !.flowHeight(node: Entity, width: Double): Double {
         fin spacing = storageGet<Layout>(store(self), node).spacing
-        fin pad = storageGetOrDefault<Padding>(store(self), node, .(0.0, 0.0, 0.0, 0.0))
+        fin pad = storageGetOrDefault<Padding>(store(self), node, .())
         fin inner = max(0.0, width - pad.start - pad.end)
+        return self.flowLines(node, inner, spacing, false, 0.0, 0.0, 0.0) + pad.top + pad.bottom
+    }
+
+    /** Measurement and placement must break at exactly the same child. */
+    func !.flowLines(node: Entity, inner: Double, spacing: Double, place: Bool, x: Double, y: Double, scale: Double): Double {
         var across: Double = 0.0
         var height: Double = 0.0
         var line: Double = 0.0
         for i in 0..<self.childCount(node) {
-            fin size = storageGetOrDefault<Size>(store(self), self.childAt(node, i), .(false, false, 0.0, 0.0, 0.0))
-            fin wide = if size.width > 0.0 then size.width else inner
+            fin child = self.childAt(node, i)
+            fin size = storageGetOrDefault<Size>(store(self), child, .())
+            fin wide = size.horizontal.fit(self.intrinsicExtent(child, true), size.fillWidth, inner)
+            fin asked = self.intrinsicExtent(child, false)
+            fin tall = size.vertical.limit(if asked > 0.0 then asked else 24.0)
             if across > 0.0 && across + wide > inner {
                 height += line + spacing
                 across = 0.0
                 line = 0.0
             }
+            if place then self.arrange(child, x + across, y + height, wide, tall, scale)
             across += wide + spacing
-            line = max(line, if size.height > 0.0 then size.height else 24.0)
+            line = max(line, tall)
         }
-        return height + line + pad.top + pad.bottom
+        return height + line
     }
 
     /**

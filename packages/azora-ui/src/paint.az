@@ -67,114 +67,35 @@ func paintStroke(app: App!, x: Double, y: Double, w: Double, h: Double, radius: 
     else app.uiRoundRectStroke(x, y, w, h, radius, stroke, top.r, top.g, top.b, top.a)
 }
 
-/**
- * Draws [node] and its subtree.
- *
- * A node outside [clipTop]..[clipBottom] is skipped rather than drawn: that is
- * what makes a scrolled list cost the height of the window instead of the
- * length of its content.
- */
-func paintTree(
-    app: App!
-    pass: Composition!
-    node: Entity
-    clipTop: Double
-    clipBottom: Double
-) {
-    if pass.hidden(node) then return
-    fin rect = storageGetOrDefault<Rect>(store(pass), node, .())
-    fin visible = rect.y + rect.height >= clipTop && rect.y <= clipBottom
+func labelSize(style: TextStyle&, ink: Paint&): Double =
+    if style.size > 0.0 then style.size else if ink.size > 0.0 then ink.size else 14.0
 
-    if visible {
-        fin ink = storageGetOrDefault<Paint>(store(pass), node, .())
-        fin corner = storageGetOrDefault<Corner>(store(pass), node, .())
-        var fillR = ink.r
-        var fillG = ink.g
-        var fillB = ink.b
-        // A node with no Paint of its own - a caption, a layout row - fills
-        // nothing; the default paint is opaque black and would cover its parent.
-        var fillAlpha = if storageHas<Paint>(store(pass), node) then ink.alpha else 0.0
-        var bottom = ink.bottom.clone()
-        if storageHas<HoverPaint>(store(pass), node) {
-            fin pointerX = app.mouseX()
-            fin pointerY = app.mouseY()
-            if pointerX >= rect.x && pointerX < rect.x + rect.width && pointerY >= rect.y && pointerY < rect.y + rect.height &&
-                pointerY >= clipTop && pointerY <= clipBottom {
-                fin hover = storageGetOrDefault<HoverPaint>(store(pass), node, .())
-                fillR = hover.r
-                fillG = hover.g
-                fillB = hover.b
-                fillAlpha = hover.alpha
-                bottom = hover.bottom.clone()
-            }
+/** Use the same font and point size as painting, once before arranging all roots. */
+func measureLabels(app: App&, pass: Composition!) {
+    for i in 0..<storageLength<Text>(store(pass)) {
+        fin node = storageEntityAt<Text>(store(pass), i)
+        if !node.isValid || storageGetOrDefault<Owned>(pass.owned(), node, .()).owner != pass.owner then continue
+        fin label = storageGet<Text>(store(pass), node)
+        if stringLength(label.value) == 0 {
+            storageRemove<IntrinsicSize>(store(pass), node)
+            continue
         }
-        var radius = corner.radius
-        if storageHas<Clickable>(store(pass), node) {
-            fin pointerX = app.mouseX()
-            fin pointerY = app.mouseY()
-            fin over = pointerX >= rect.x && pointerX < rect.x + rect.width && pointerY >= rect.y && pointerY < rect.y + rect.height
-            fin look = paintState(resolveTheme(pass, node), controlState(pass, node, over, over && app.mouseDown(.Left)))
-            fillR = look.r
-            fillG = look.g
-            fillB = look.b
-            fillAlpha = 1.0
-            radius = look.radius
-        }
-        paintBackground(app, rect.x, rect.y, rect.width, rect.height, radius, .(fillR, fillG, fillB, fillAlpha), bottom)
-        if storageHas<Stroke>(store(pass), node) {
-            fin stroke = storageGetOrDefault<Stroke>(store(pass), node, .())
-            paintStroke(app, rect.x, rect.y, rect.width, rect.height, corner.radius, stroke.width, .(stroke.r, stroke.g, stroke.b, stroke.alpha), stroke.bottom)
-        }
-        fin label = storageGetOrDefault<Text>(store(pass), node, .())
-        if stringLength(label.value) > 0 {
-            fin style = storageGetOrDefault<TextStyle>(store(pass), node, .())
-            fin size = if style.size > 0.0 then style.size else if ink.size > 0.0 then ink.size else 14.0
-            // Text is drawn inside its own node's rectangle. It is not nudged
-            // off the edge any more: a caption inside a button is a child that
-            // the button's centring layout has already placed, so shifting it
-            // here would move it off the centre it was just given. Alignment
-            // is within the node's padding, which is the inset it asked for.
-            fin font = if style.font == 1 then uiFontSemibold else if style.font == 2 then uiFontMonospace else uiFontRegular
-            fin width = app.uiTextWidthFont(label.value, size, font)
-            fin inset = storageGetOrDefault<Padding>(store(pass), node, .())
-            fin x = if style.align == 0 then rect.x + inset.start else if style.align == 2 then rect.x + rect.width - inset.end - width else rect.x + (rect.width - width) * 0.5
-            app.uiTextFont(
-                label.value
-                x
-                paintTextTop(app, label.value, size, style, rect, inset)
-                size
-                style.r, style.g, style.b
-                font
-            )
+        fin style = storageGetOrDefault<TextStyle>(store(pass), node, .())
+        fin size = labelSize(style, storageGetOrDefault<Paint>(store(pass), node, .()))
+        fin width = app.uiTextWidthFont(label.value, size, paintFontName(style.font))
+        fin height = app.uiTextHeight(size)
+        fin previous = storageGetOrDefault<IntrinsicSize>(store(pass), node, .())
+        if width != previous.width || height != previous.height {
+            storageInsert<IntrinsicSize>(store(pass), node, .(width, height))
         }
     }
+}
 
-    // A scrolled container bounds its own content. Its children have been moved
-    // by the scroll offset, so without this a row scrolled past the top is
-    // drawn over whatever sits above the container - the toolbar, a neighbour,
-    // anything. The rectangle is restored afterwards rather than saved and
-    // put back, because containers here do not nest.
-    fin scrolls = storageHas<Scroll>(store(pass), node)
-    var childTop = clipTop
-    var childBottom = clipBottom
-    if scrolls {
-        app.setScissor(rect.x, rect.y, rect.width, rect.height)
-        // Culling still uses the tighter bounds: the scissor stops a partly
-        // visible row from spilling, and this stops a wholly invisible one from
-        // being drawn at all.
-        if rect.y > childTop then childTop = rect.y
-        if rect.y + rect.height < childBottom then childBottom = rect.y + rect.height
-    }
-
-    // Children are drawn whether or not the parent was visible: a scrolled
-    // container is usually off-screen itself while its rows are not.
-    fin count = pass.childCount(node)
-    for i in 0..<count {
-        fin child = pass.childAt(node, i)
-        if child.isValid then paintTree(app, pass, child, childTop, childBottom)
-    }
-
-    if scrolls then app.clearScissor()
+/** Draw through the same nested clip stack and control renderers as retained UI. */
+func paintTree(app: App!, pass: Composition!, node: Entity, clipTop: Double, clipBottom: Double) {
+    var list: PaintList = .()
+    recordTree(app, pass, node, clipTop, clipBottom, list)
+    replayPaint(app, list)
 }
 
 // ── Recorded painting ───────────────────────────────────────────────────
@@ -318,7 +239,8 @@ func recordTree(
             if storageHas<Clickable>(store(pass), node) {
                 fin pointerX = app.mouseX()
                 fin pointerY = app.mouseY()
-                fin over = pointerX >= rect.x && pointerX < rect.x + rect.width && pointerY >= rect.y && pointerY < rect.y + rect.height
+                fin over = pointerX >= clipLeft && pointerX < clipRight && pointerY >= clipTop && pointerY < clipBottom &&
+                    pointerX >= rect.x && pointerX < rect.x + rect.width && pointerY >= rect.y && pointerY < rect.y + rect.height
                 fin look = paintState(resolveTheme(pass, node), controlState(pass, node, over, over && app.mouseDown(.Left)))
                 fillR = look.r
                 fillG = look.g
@@ -326,7 +248,7 @@ func recordTree(
                 radius = look.radius
             }
             list.ops.add(PaintOp(0, rect.x, rect.y, rect.width, rect.height,
-                fillR, fillG, fillB, if painted || storageHas<Clickable>(store(pass), node) then 1.0 else 0.0, radius, 0.0
+                fillR, fillG, fillB, if storageHas<Clickable>(store(pass), node) then 1.0 else if painted then ink.alpha else 0.0, radius, 0.0
                 hovers, hover.r, hover.g, hover.b, hover.alpha, clipTop, clipBottom, "", 0, bottom: ink.bottom, hoverBottom: hover.bottom))
         }
         if storageHas<Stroke>(store(pass), node) {
@@ -355,7 +277,7 @@ func recordTree(
         fin label = storageGetOrDefault<Text>(store(pass), node, .())
         if stringLength(label.value) > 0 {
             fin style = storageGetOrDefault<TextStyle>(store(pass), node, .())
-            fin size = if style.size > 0.0 then style.size else if ink.size > 0.0 then ink.size else 14.0
+            fin size = labelSize(style, ink)
             fin width = app.uiTextWidthFont(label.value, size, paintFontName(style.font))
             fin inset = storageGetOrDefault<Padding>(store(pass), node, .())
             fin x = if style.align == 0 then rect.x + inset.start else if style.align == 2 then rect.x + rect.width - inset.end - width else rect.x + (rect.width - width) * 0.5
@@ -460,7 +382,8 @@ func replayPaint(app: App!, list: PaintList&, from: Int = 0, until: Int = -1) {
             var alpha = list.ops[index].alpha
             var bottom = list.ops[index].bottom.clone()
             if list.ops[index].hovers && pointerX >= x && pointerX < x + width && pointerY >= y && pointerY < y + height &&
-                pointerY >= list.ops[index].clipTop && pointerY <= list.ops[index].clipBottom {
+                pointerY >= list.ops[index].clipTop && pointerY < list.ops[index].clipBottom &&
+                (clipX.size == 0 || (pointerX >= clipX[clipX.size - 1] && pointerX < clipX[clipX.size - 1] + clipW[clipX.size - 1])) {
                 r = list.ops[index].hoverR
                 g = list.ops[index].hoverG
                 b = list.ops[index].hoverB

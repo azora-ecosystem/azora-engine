@@ -707,6 +707,8 @@ enum ModifierKind {
     BorderGradient
     HoverGradient
     CenterTextInk
+    WidthIn
+    HeightIn
 }
 
 /**
@@ -766,6 +768,12 @@ impl Modifier {
 
     /** A fixed height. */
     func &.height(value: Double): Modifier = self.then(.(.Height, value, 0.0, 0.0, 0.0))
+
+    /** Bound a width in points. A negative maximum leaves it open. */
+    func &.widthIn(min: Double = 0.0, max: Double = -1.0): Modifier = self.then(.(.WidthIn, min, max))
+
+    /** Bound a height in points. A negative maximum leaves it open. */
+    func &.heightIn(min: Double = 0.0, max: Double = -1.0): Modifier = self.then(.(.HeightIn, min, max))
 
     /** A fixed size on both axes. */
     func &.size(width: Double, height: Double): Modifier = self.width(width).height(height)
@@ -898,6 +906,9 @@ impl Modifier {
     /** A fixed height. */
     func height(value: Double): Modifier = .().height(value)
 
+    func widthIn(min: Double = 0.0, max: Double = -1.0): Modifier = .().widthIn(min, max)
+    func heightIn(min: Double = 0.0, max: Double = -1.0): Modifier = .().heightIn(min, max)
+
     /** A fixed size on both axes. */
     func size(width: Double, height: Double): Modifier = .().size(width, height)
 
@@ -949,6 +960,29 @@ pack Size derives Clone {
     var height: Double = 0.0
     /** Share of leftover space along the parent's axis; 0 when none. */
     var weight: Double = 0.0
+    var horizontal: AxisBounds = .()
+    var vertical: AxisBounds = .()
+}
+
+/** A zero maximum collapses the axis. A negative maximum is unbounded. */
+pack AxisBounds derives (Copy, Clone) {
+    fin lower: Double = 0.0
+    fin upper: Double = -1.0
+}
+
+/** Host-provided ECS resource, in logical points from each window edge. */
+pack SafeArea derives Clone {
+    fin start: Double = 0.0
+    fin top: Double = 0.0
+    fin end: Double = 0.0
+    fin bottom: Double = 0.0
+}
+
+/** Natural content size before padding, supplied by the font or image provider. */
+@Component
+pack IntrinsicSize derives Clone {
+    fin width: Double = 0.0
+    fin height: Double = 0.0
 }
 
 /** Inset between a node's rectangle and its children's. */

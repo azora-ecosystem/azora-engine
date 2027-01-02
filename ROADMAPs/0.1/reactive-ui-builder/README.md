@@ -48,7 +48,7 @@ Studio `ui.az`, `panels.az` and `forge.az` use UI primitives to build the editor
 ## Authoring model
 
 - [ ] Store a versioned UI document with stable node keys, ordered children, layout modifiers, theme tokens, bindings, action IDs, accessibility metadata and reusable component instances. Map hierarchy to ECS relations without creating two independently writable parent lists.
-- [ ] **Partial** — Provide rows, columns, flow, stack, scrolling, text, image, icon, button, toggle, slider, text input, progress, modal and virtualized list controls. Define min/max constraints, intrinsic sizing, weight, alignment, padding, clipping, safe areas and high-DPI rounding.
+- [x] Provide rows, columns, flow, stack, scrolling, text, image, icon, button, toggle, slider, text input, progress, modal and virtualized list controls. Define min/max constraints, intrinsic sizing, weight, alignment, padding, clipping, safe areas and high-DPI rounding. See [layout tests](../../../tests/ui_layout.az), [controls](../../../tests/ui_widgets.az) and the [runtime example](../../../templates/ui-compose/).
 - [ ] **Partial** — Support theme inheritance, local overrides and interaction states for normal, hover, pressed, disabled, focused and selected. Preview localized strings, missing glyphs, right-to-left layout, long labels and large text.
 - [ ] **Partial** — Expose typed bindings to component fields, resources, derived values and signals. Validate type conversions, missing recipients and binding cycles. Map user actions to project `.az` handlers through stable symbols. Keep arbitrary code in user-owned modules. Generate only clearly owned adapters and source mappings.
 
