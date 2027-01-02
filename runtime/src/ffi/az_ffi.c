@@ -110,7 +110,7 @@ int64_t az_live_heap(int64_t bytes_out) {
         if (zone->introspect->enumerator(task, &live, MALLOC_PTR_IN_USE_RANGE_TYPE,
                                          zones[i], NULL, az_count_live) != KERN_SUCCESS) return -1;
     }
-    *(int64_t *)bytes_out = live.bytes;
+    memcpy((void *)(uintptr_t)bytes_out, &live.bytes, sizeof live.bytes);
     return live.blocks;
 }
 
@@ -225,15 +225,25 @@ void az_get_region(int64_t obj, int64_t sel,
 
 #endif /* __APPLE__ */
 
-#ifndef __APPLE__
+#if defined(__GLIBC__)
 #include <malloc.h>
+#if __GLIBC_PREREQ(2, 33)
+#define AZ_HAS_MALLINFO2 1
+#endif
+#endif
 
-/* Linux has no Darwin zone enumerator. mallinfo2 reports the blocks the
- * allocator still holds, which is what the road-cells memory check reads. */
+#ifndef __APPLE__
 int64_t az_live_heap(int64_t bytes_out) {
+#ifdef AZ_HAS_MALLINFO2
+    if (!bytes_out) return -1;
     struct mallinfo2 info = mallinfo2();
-    if (bytes_out) *(int64_t *)bytes_out = (int64_t)info.uordblks;
+    int64_t bytes = (int64_t)info.uordblks;
+    memcpy((void *)(uintptr_t)bytes_out, &bytes, sizeof bytes);
     return (int64_t)info.ordblks;
+#else
+    (void)bytes_out;
+    return -1;
+#endif
 }
 #endif
 

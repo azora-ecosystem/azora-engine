@@ -35,12 +35,7 @@ func checkLeases() {
     fin next = pool.acquire() catch audioBufferLeaseInvalid()
     assert first.slot == next.slot && first.generation != next.generation panic "slot was not recycled"
     pool.write(next, 0, 0, -0.5) catch { panic "second write" }
-    var rejected = false
-    try {
-        pool.write(first, 0, 0, 1.0)
-    } catch {
-        rejected = true
-    }
+    fin rejected = try! pool.write(first, 0, 0, 1.0)
     fin current = pool.read(next, 0, 0) catch 0.0
     assert rejected && current == -0.5 panic "late decoder wrote into a recycled slot"
     pool.release(next) catch { panic "second release" }

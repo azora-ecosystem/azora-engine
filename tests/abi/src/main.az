@@ -4,6 +4,7 @@ import engine.ecs.key
 import parity
 
 bridge .C {
+    func abiPacked(address: Long): Int
     func abiSize(): Long
     func abiAlignment(): Long
     func abiPointerBytes(): Long
@@ -43,6 +44,21 @@ func checkRecord(base: Long, start: Long, size: Long, pointerBytes: Long) {
     assert abiCheck(p + 1, -key, base) == 1 panic "overlapping byte copy"
 }
 
+/** One marker, an unaligned 64-bit key and a signed word between sentinels. */
+func checkPacked(base: Long, bytes: Long)
+in assert bytes >= 22 panic "packed record needs both guards"
+{
+    fin p = base + 8
+    azPoke8(base, 7, 0x37)
+    azPoke8(base, 21, 0x73)
+    azPoke8(p, 0, 0xA5)
+    azPoke64(p, 1, -9223372036854775807 - 1)
+    azPoke32(p, 9, 2147483647)
+    assert abiPacked(p) == 1 panic "C rejected packed fields"
+    assert azPeek64(p, 1) == 9223372036854775807 && azPeek32(p, 9) == -2147483647 - 1 panic "packed boundaries"
+    assert azPeek8(base, 7) == 0x37 && azPeek8(base, 21) == 0x73 panic "packed guard changed"
+}
+
 func main() {
     fin size = abiSize()
     fin alignment = abiAlignment()
@@ -55,6 +71,7 @@ func main() {
     defer { azFree(p) }
     assert azAlloc(-1) == 0 panic "negative allocation"
     if width == 4 then assert azAlloc(4294967297) == 0 panic "allocation truncated to 32 bits"
+    checkPacked(p, bytes)
     fin blob = Blob(p, bytes as Int)
     assert blob.has(0, bytes as Int) && !blob.has(2147483647, 2) panic "overflowing range"
     assert !blob.has(1, 2147483647) && !blob.has(-1, 1) panic "invalid byte range"

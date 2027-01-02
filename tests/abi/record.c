@@ -38,3 +38,25 @@ int32_t abiCheck(int64_t address, int64_t key, int64_t owner) {
            r.gain == (float)(1.0 / 3.0) && r.time == -0x1.0000000000001p0 &&
            r.owner == (void *)(uintptr_t)owner;
 }
+
+/* Unlike a shifted Record, this wire format has no internal padding. */
+#pragma pack(push, 1)
+typedef struct {
+    uint8_t tag;
+    int64_t key;
+    int32_t count;
+} Packed;
+#pragma pack(pop)
+
+_Static_assert(sizeof(Packed) == 13 && _Alignof(Packed) == 1, "packed wire layout");
+
+int32_t abiPacked(int64_t address) {
+    Packed value;
+    void *bytes = (void *)(uintptr_t)address;
+    memcpy(&value, bytes, sizeof value);
+    if (value.tag != 0xA5 || value.key != INT64_MIN || value.count != INT32_MAX) return 0;
+    value.key = INT64_MAX;
+    value.count = INT32_MIN;
+    memcpy(bytes, &value, sizeof value);
+    return 1;
+}

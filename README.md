@@ -390,6 +390,10 @@ Add `--audio` to exercise device shutdown and reopening with the SDL callback,
 silent PCM, SDL2 and Vulkan headers. The test needs a working output device.
 
 Each C build supplies its own record size, alignment and field offsets.
+The gate also exchanges a 13-byte packed record with C and checks both
+sentinels around it. Native checks use AddressSanitizer and UBSan.
+Run `python3 tests/abi/verify.py --audio` to include callback shutdown,
+device reopening and stale handles in the same run.
 On wasm32, C owns the buffers and Azora passes opaque handles through its
 generated host. On native and Wasm64 the linker combines both languages.
 The interpreter provides the portable reference trace. Each of 600 physics

@@ -53,9 +53,11 @@ int64_t az_send_region(int64_t obj, int64_t sel,
                        int64_t x, int64_t y, int64_t z,
                        int64_t w, int64_t h, int64_t d,
                        int64_t mip, int64_t bytes, int64_t bytesPerRow);
-/* Quiescent process only. Returns live blocks (-1 on failure), writes live bytes. */
-int64_t az_live_heap(int64_t bytes_out);
 #endif /* __APPLE__ */
+
+/* Quiescent process only. Writes allocated bytes, returns a platform counter
+ * (live allocations on Darwin, free chunks on glibc) or -1 if unavailable. */
+int64_t az_live_heap(int64_t bytes_out);
 
 /* Raw memory (engine.io). Handles carry a uintptr_t in an Azora Long.
  * An allocation is zero-filled, owned by its caller and freed once with

@@ -41,7 +41,7 @@ def verify(label, output, width=None, reference=None):
     if width:
         header = rows.pop(0)
         require(header[0] == "abi" and int(header[3]) == width, f"{label}: bad ABI {header}")
-        layout = f", C size/alignment/pointer bytes {'/'.join(header[1:])}"
+        layout = f", C size/alignment/pointer bytes {'/'.join(header[1:])}, packed record"
     require(len(rows) == 606, f"{label}: incomplete output, got {len(rows)} rows")
     for tag, name, key in rows[:2]:
         # Independent unsigned FNV-1a, converted to signed only at the ABI.
