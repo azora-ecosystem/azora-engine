@@ -113,8 +113,8 @@ impl World {
         return true
     }
 
-    inline func<R> &.isRelated(source: Entity, target: Entity): Bool
-    scope return self.isAlive(source) && self.isAlive(target) &&
+    inline func<R> &.isRelated(source: Entity, target: Entity): Bool =
+        self.isAlive(source) && self.isAlive(target) &&
         linksIn<R>(self).index.linkBetween(source.id, target.id) >= 0
 
     /** What the link from [source] to [target] carries, to be changed; there must be one. */
@@ -130,8 +130,8 @@ impl World {
     inline func<R> &.sourcesOf(target: Entity): Array<Entity> = sourcesIn(self, linksIn<R>(self).index, target)
 
     /** How many are linked to [target]. */
-    inline func<R> &.countTo(target: Entity): Int
-    scope return if self.isAlive(target) then linksIn<R>(self).index.countTo(target.id) else 0
+    inline func<R> &.countTo(target: Entity): Int =
+        if self.isAlive(target) then linksIn<R>(self).index.countTo(target.id) else 0
 }
 
 func<R> linkValue(links: Links<R>!, source: Entity, target: Entity): R! {
@@ -141,8 +141,8 @@ func<R> linkValue(links: Links<R>!, source: Entity, target: Entity): R! {
     return links.values[link]
 }
 
-func targetIn(world: World&, index: RelationIndex&, source: Entity): Entity
-scope return if world.isAlive(source) then world.entityAt(index.targetOf(source.id)) else ::invalid
+func targetIn(world: World&, index: RelationIndex&, source: Entity): Entity =
+    if world.isAlive(source) then world.entityAt(index.targetOf(source.id)) else ::invalid
 
 func targetsIn(world: World&, index: RelationIndex&, source: Entity): Array<Entity> {
     var found: Array<Entity> = []

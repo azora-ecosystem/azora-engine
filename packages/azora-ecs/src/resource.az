@@ -34,13 +34,13 @@ import engine.ecs.world
 
 /** Puts [value] in the world as the resource of its type, answering whether there was one. */
 @Experimental(since: "0.1")
-inline func<T> insertResource(world: World!, value: T): Bool
-scope return storeResource<T>(world, keyOf(T.typeName), T.typeName, ResourceSlot<T>(take value))
+inline func<T> insertResource(world: World!, value: T): Bool =
+    storeResource<T>(world, keyOf(T.typeName), T.typeName, ResourceSlot<T>(take value))
 
 /** Puts [value] under [name], for a type the world has more than one of. See [insertResource]. */
 @Experimental(since: "0.1")
-inline func<T> insertResourceNamed(world: World!, name: String, value: T): Bool
-scope return storeResource<T>(world, keyOf(name), name, ResourceSlot<T>(take value))
+inline func<T> insertResourceNamed(world: World!, name: String, value: T): Bool =
+    storeResource<T>(world, keyOf(name), name, ResourceSlot<T>(take value))
 
 func<T> storeResource(world: World!, key: Long, name: String, slot: ResourceSlot<T>): Bool {
     world.resourceWrites++
@@ -126,20 +126,20 @@ func resourceStamp(world: World&, name: String): Int {
  */
 @Experimental(since: "0.1")
 @SignatureOnly
-inline func<T> resource(world: World&): T
-scope return resourceKeyed<T>(world, keyOf(T.typeName), T.typeName).value.clone()
+inline func<T> resource(world: World&): T =
+    resourceKeyed<T>(world, keyOf(T.typeName), T.typeName).value.clone()
 
 /** The world's resource of type `T`, where it is. */
-inline func<T> borrowResource(world: World&): T&|world|
-scope return resourceKeyed<T>(world, keyOf(T.typeName), T.typeName).value
+inline func<T> borrowResource(world: World&): T&|world| =
+    resourceKeyed<T>(world, keyOf(T.typeName), T.typeName).value
 
 /** The world's resource of type `T`, where it is, to be changed: its stamp moves. */
 inline func<T> editResource(world: World!): T! = resourceToEdit<T>(world, keyOf(T.typeName), T.typeName)
 
 /** The resource under [name], as a copy. See [resource]. */
 @Experimental(since: "0.1")
-inline func<T> resourceNamed(world: World&, name: String): T
-scope return resourceKeyed<T>(world, keyOf(name), name).value.clone()
+inline func<T> resourceNamed(world: World&, name: String): T =
+    resourceKeyed<T>(world, keyOf(name), name).value.clone()
 
 /** The world's resource of type `T` as a copy, or [fallback] where there is none. */
 @Experimental(since: "0.1")
@@ -160,8 +160,8 @@ func<T> resourceKeyed(world: World&, key: Long, name: String): ResourceSlot<T>&|
     return world.resources[resourcePlace(world, key, name)] as ResourceSlot<T>&
 }
 
-func<T> resourceToEdit(world: World!, key: Long, name: String): T!
-scope return resourceWritten<T>(world, resourcePlace(world, key, name))
+func<T> resourceToEdit(world: World!, key: Long, name: String): T! =
+    resourceWritten<T>(world, resourcePlace(world, key, name))
 
 /** Where the resource called [name] is among the world's. */
 func resourcePlace(world: World&, key: Long, name: String): Int {
@@ -231,8 +231,8 @@ impl ResMut<T> {
     inline func stamp(world: World&): Int = resourceStamp(world, T.typeName)
 
     @ProvidesAccess
-    inline func fromWorld(world: World!): ResMut<T>
-    scope return ResMut<T>(world, resourcePlace(world, keyOf(T.typeName), T.typeName))
+    inline func fromWorld(world: World!): ResMut<T> =
+        ResMut<T>(world, resourcePlace(world, keyOf(T.typeName), T.typeName))
 
     /** The resource, to be read. */
     prop &.value: T& = (self.world.resources[self.place] as ResourceSlot<T>&).value

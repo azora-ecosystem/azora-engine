@@ -362,8 +362,8 @@ impl World {
         }
     }
 
-    func &.isAlive(entity: Entity): Bool
-    scope return entity.id >= 0 && entity.id < self.entityCount &&
+    func &.isAlive(entity: Entity): Bool =
+        entity.id >= 0 && entity.id < self.entityCount &&
         self.alive[entity.id] && self.generations[entity.id] == entity.generation &&
         (entity.world == 0 || entity.world == self.worldId)
 
@@ -373,18 +373,17 @@ impl World {
     func &.holder(id: Int): Entity = self.handle(id, self.generations[id])
 
     /** The entity that has [id] now, or had it last. */
-    func &.entityAt(id: Int): Entity
-    scope return if id < 0 || id >= self.entityCount then ::invalid else self.handle(id, self.generations[id])
+    func &.entityAt(id: Int): Entity =
+        if id < 0 || id >= self.entityCount then ::invalid else self.handle(id, self.generations[id])
 
     func !.setName(entity: Entity, name: String)
     scope if self.isAlive(entity) then self.names[entity.id] = name
 
-    func &.getName(entity: Entity): String
-    scope return if self.isAlive(entity) then self.names[entity.id] else ""
+    func &.getName(entity: Entity): String =
+        if self.isAlive(entity) then self.names[entity.id] else ""
 
     /** The first entity called [name], or none. */
-    func &.lookup(name: String): Entity
-    scope return for id: Int in 0..<self.entityCount {
+    func &.lookup(name: String): Entity = for id: Int in 0..<self.entityCount {
         if self.alive[id] && self.names[id] == name then break self.handle(id, self.generations[id])
     } else ::invalid
 
@@ -407,11 +406,11 @@ impl World {
     func !.removeParent(entity: Entity)
     scope if self.isAlive(entity) && self.hierarchy.unlinkSource(entity.id) > 0 then self.revision++
 
-    func &.getParent(entity: Entity): Entity
-    scope return if self.isAlive(entity) then self.entityAt(self.hierarchy.targetOf(entity.id)) else ::invalid
+    func &.getParent(entity: Entity): Entity =
+        if self.isAlive(entity) then self.entityAt(self.hierarchy.targetOf(entity.id)) else ::invalid
 
-    func &.getChildCount(entity: Entity): Int
-    scope return if self.isAlive(entity) then self.hierarchy.countTo(entity.id) else 0
+    func &.getChildCount(entity: Entity): Int =
+        if self.isAlive(entity) then self.hierarchy.countTo(entity.id) else 0
 
     /** [entity]'s children, in their order. */
     func &.childrenOf(entity: Entity): Array<Entity> {
@@ -445,8 +444,8 @@ impl World {
     func !.markPrefab(entity: Entity)
     scope if self.isAlive(entity) then self.prefabs[entity.id] = true
 
-    func &.isPrefab(entity: Entity): Bool
-    scope return self.isAlive(entity) && self.prefabs[entity.id]
+    func &.isPrefab(entity: Entity): Bool =
+        self.isAlive(entity) && self.prefabs[entity.id]
 
     /** An entity for something the program keeps: a cache, a pipeline. No query over the scene answers it. */
     func !.spawnResource(name: String): Entity {
@@ -461,8 +460,8 @@ impl World {
         self.scene.remove(entity.id)
     }
 
-    func &.isResource(entity: Entity): Bool
-    scope return self.isAlive(entity) && self.resourceMarks[entity.id]
+    func &.isResource(entity: Entity): Bool =
+        self.isAlive(entity) && self.resourceMarks[entity.id]
 
     /** Begins a frame [deltaTime] seconds after the last. */
     func !.progress(deltaTime: Double) {

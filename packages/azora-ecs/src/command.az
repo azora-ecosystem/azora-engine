@@ -123,8 +123,8 @@ impl Deferred {
     func fromWorld(world: World!): Deferred = .(world)
     func stamp(world: World&): Int = 0
 
-    func !.asked(): CommandLog!
-    scope return if self.job < 0 then self.world.asked() else self.world.jobs[self.job].log
+    func !.asked(): CommandLog! =
+        if self.job < 0 then self.world.asked() else self.world.jobs[self.job].log
 
     inline func<T> !.insert(entity: Entity, value: T)
     scope deferInsert<T>(self.world, self.job, keyOf(T.typeName), T.typeName, entity, take value)

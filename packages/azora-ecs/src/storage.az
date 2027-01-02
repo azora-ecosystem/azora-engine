@@ -200,8 +200,8 @@ func<T> storageIndexOf(store: Storage<T>&, entity: Entity): Int {
 }
 
 /** Where the value of whichever entity has [id] now is in that order, or -1. */
-func<T> storageRow(store: Storage<T>&, id: Int): Int
-scope return if store.present.has(id) then store.places[store.cellOf(id)] else -1
+func<T> storageRow(store: Storage<T>&, id: Int): Int =
+    if store.present.has(id) then store.places[store.cellOf(id)] else -1
 
 /** The cell for the value of who has [id], made with its seven neighbours where there is none. */
 func<T> storageReach(store: Storage<T>!, id: Int): Int {
@@ -238,8 +238,8 @@ func<T> storagePut(store: Storage<T>!, entity: Entity, value: T): Int {
     return cell
 }
 
-func<T> storageHas(store: Storage<T>&, entity: Entity): Bool
-scope return storageCellOf<T>(store, entity) >= 0
+func<T> storageHas(store: Storage<T>&, entity: Entity): Bool =
+    storageCellOf<T>(store, entity) >= 0
 
 /** Gives [entity] the component [value], in place of the one it has. */
 func<T> storageInsert(store: Storage<T>!, entity: Entity, value: T) {
@@ -294,8 +294,8 @@ func<T: Clone> storageGetOrDefault(store: Storage<T>&, entity: Entity, defaultVa
 }
 
 /** An owned snapshot for callers that need a component beyond the storage borrow. */
-func<T: Clone> storageGetClone(store: Storage<T>&, entity: Entity): T
-scope return storageGet<T>(store, entity).clone()
+func<T: Clone> storageGetClone(store: Storage<T>&, entity: Entity): T =
+    storageGet<T>(store, entity).clone()
 
 /** Reports a write made straight through [Storage.values], so that `Changed` sees it. */
 func<T> storageTouch(store: Storage<T>!, entity: Entity): Bool {

@@ -101,8 +101,8 @@ func<T> ensureStorageKeyed(world: World!, key: Long, name: String): Storage<T>! 
  */
 @Experimental(since: "0.1")
 @SignatureOnly
-inline func<T> registerStorage(world: World!, store: Storage<T>): Bool
-scope return registerStorageNamed<T>(world, T.typeName, take store)
+inline func<T> registerStorage(world: World!, store: Storage<T>): Bool =
+    registerStorageNamed<T>(world, T.typeName, take store)
 
 /** Keeps [store] under [name]. See [registerStorage]. */
 func<T> registerStorageNamed(world: World!, name: String, store: Storage<T>): Bool {
@@ -131,8 +131,8 @@ impl World {
     inline func<T> !.storage(): Storage<T>! = ensureStorageKeyed<T>(self, keyOf(T.typeName), T.typeName)
 
     /** Gives [entity] the component [value], in place of the one it has; false where the entity is gone. */
-    inline func<T> !.insert(entity: Entity, value: T): Bool
-    scope return insertComponent<T>(self, keyOf(T.typeName), T.typeName, entity, take value)
+    inline func<T> !.insert(entity: Entity, value: T): Bool =
+        insertComponent<T>(self, keyOf(T.typeName), T.typeName, entity, take value)
 
     /** Takes component `T` from [entity], answering whether it had one. */
     inline func<T> !.remove(entity: Entity): Bool = removeComponent<T>(self, keyOf(T.typeName), T.typeName, entity)

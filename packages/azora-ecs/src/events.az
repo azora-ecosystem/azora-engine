@@ -78,8 +78,7 @@ impl Events<T> {
     }
 
     /** Where, counting from the oldest kept, the events sent after [time] begin. */
-    func &.since(time: Long): Int
-    scope return for i in self.size>..0 { if self.sentAt(i) <= time then break i + 1 } else 0
+    func &.since(time: Long): Int = for i in self.size>..0 { if self.sentAt(i) <= time then break i + 1 } else 0
 
     /** Ends a frame: this frame's events are last frame's, and last frame's are gone. */
     func !.endFrame() {

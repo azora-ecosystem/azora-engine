@@ -87,8 +87,8 @@ impl ScheduledSystem {
 }
 
 /** A duration in seconds, as the world counts time. */
-func secondsOf(period: Duration&): Double
-scope return (period.seconds as Double) + (period.nanosecondAdjustment as Double) / 1000000000
+func secondsOf(period: Duration&): Double =
+    (period.seconds as Double) + (period.nanosecondAdjustment as Double) / 1000000000
 
 /**
  * The frame's systems and the order they run in.
@@ -115,8 +115,7 @@ impl SystemPlan {
     prop &.count: Int = self.systems.size
 
     /** The number of the system called [name], or -1. */
-    func &.indexOf(name: String): Int
-    scope return for i in 0..<self.count {
+    func &.indexOf(name: String): Int = for i in 0..<self.count {
         if self.systems[i].name == name then break i
     } else -1
 
@@ -261,8 +260,8 @@ impl SystemPlan {
     }
 
     /** Now, in nanoseconds, or 0 where nobody is to know. */
-    func &.reading(): Long
-    scope return if self.measured then SystemClock().monotonicNow().readingNanoseconds else 0
+    func &.reading(): Long =
+        if self.measured then SystemClock().monotonicNow().readingNanoseconds else 0
 
     /**
      * Works out the order: by phase, then by what systems ask of each other, then
@@ -379,8 +378,7 @@ func namesListed(list: String): Array<String> {
 }
 
 /** Where [phase] stands in the frame. What systems ask of each other moves none to another phase. */
-func phaseRank(phase: SystemPhase): Int
-scope return when phase {
+func phaseRank(phase: SystemPhase): Int = when phase {
     .Startup then 0
     .PreUpdate then 1
     .FixedUpdate then 2
