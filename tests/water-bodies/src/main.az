@@ -16,6 +16,7 @@ func main() {
     fin lake = place(lakeWorld, 0.0, 4.0, 0.0)
     storageInsert<Lake>(ensureStorage(lakeWorld), lake, .())
     fin lakeHit = waterSurfaceAt(lakeWorld, 2.0, 1.0, 0.0)
+    assert lakeHit.flow.x == 0.0 && lakeHit.flow.y == 0.0 && lakeHit.flow.z == 0.0 panic "still lake"
     println("lake ${lakeHit.found} ${lakeHit.body == lake} ${waterLevelAt(lakeWorld, 2.0, 1.0, 0.0)}")
 
     var riverWorld: World = .()
@@ -28,6 +29,8 @@ func main() {
     storageInsert<RiverPoint>(ensureStorage(riverWorld), a, .(0, 8.0, 1.6))
     storageInsert<RiverPoint>(ensureStorage(riverWorld), b, .(1, 8.0, 1.6))
     fin riverHit = waterSurfaceAt(riverWorld, 10.0, 1.0, 0.0)
+    assert waterLevelAt(riverWorld, 10.0, 1.0, 0.0) == 3.0 && riverHit.height == 3.0 panic "river level"
+    assert !waterSurfaceAt(riverWorld, 10.0, 5.0, 0.0).found panic "beyond the bank"
     println("river ${riverHit.found} ${riverHit.body == river} ${riverHit.flow.x > 0.0}")
 
     var both: World = .()
@@ -36,7 +39,12 @@ func main() {
     fin sea = place(both, 0.0, 5.0, 0.0)
     storageInsert<Ocean>(ensureStorage(both), sea, .())
     fin top = waterSurfaceAt(both, 1.0, 1.0, 0.0)
+    assert top.flow.x == 0.0 && top.flow.y == 0.0 && top.flow.z == 0.0 panic "still ocean"
+    assert waterLevelAt(both, 1.0, 1.0, 0.0) == top.height panic "highest surface"
     println("under ocean ${top.body == sea}")
+    both.edit<Ocean>(sea).enabled = false
+    assert waterSurfaceAt(both, 1.0, 1.0, 0.0).body == under panic "disabled ocean hid the lake"
+    assert waterLevelAt(both, 1.0, 1.0, 0.0) == 2.0 panic "lake below a disabled ocean"
 
     var dry: World = .()
     fin none = waterSurfaceAt(dry, 0.0, 0.0, 0.0)
