@@ -20,28 +20,24 @@ test "empty and single-key tracks sample safely" {
 test "generic keys grow and preserve insertion order at equal times" {
     var track = trackNew<Int>("frames", 0)
     assert trackIsEmpty(track) && !trackSpanAt(track, 1.0).valid panic "empty track"
-    for i in 0..<8 {
-        trackKey(track, (7 - i) as Double, 7 - i, .Linear)
-    }
+    for i in 0..<8 then trackKey(track, (7 - i) as Double, 7 - i, .Linear)
     assert trackKey(track, 3.0, 33, .Step) == 4 panic "tie must follow existing key"
     fin expected: Array<Int> = [0, 1, 2, 3, 33, 4, 5, 6, 7]
     assert track.count == expected.size panic "one slot per key"
-    for i in 0..<expected.size {
+    for i in 0..<expected.size then
         assert trackAt(track, i).value == expected[i] panic "stable keys"
-    }
     assert trackAt(track, -1).value == 0 && trackAt(track, 30).value == 7 panic "clamped ends"
     assert trackDuration(track) == 7.0 panic "growth retained final value"
     fin span = trackSpanAt(track, 3.5)
-    assert span.valid && span.fromIndex == 4 && span.toIndex == 5 && span.factor == 0.0 panic "step holds"
+    assert span.valid && span.fromIndex == 4 && span.toIndex == 5 && span.factor == 0.0
+        panic "step holds"
 }
 
 pack FrameSamples { var samples: Array<Int> }
 
 test "moving keyframes preserves owned samples across growth and insertion" {
     var track = trackNew<FrameSamples>("samples", 1)
-    for i in 0..<7 {
-        trackKey(track, (6 - i) as Double, FrameSamples([6 - i, i]), .Linear)
-    }
+    for i in 0..<7 then trackKey(track, (6 - i) as Double, FrameSamples([6 - i, i]), .Linear)
     for i in 0..<7 {
         assert trackAt(track, i).value.samples[0] == i panic "sample order"
         assert trackAt(track, i).value.samples[1] == 6 - i panic "sample retained"

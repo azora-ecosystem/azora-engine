@@ -27,8 +27,8 @@
 module engine.animation.d2
 
 import std.traits
-
 import std.container.array
+
 import engine.core
 import engine.math.vec
 import engine.animation.core
@@ -182,14 +182,10 @@ func spriteSheetEmpty(): SpriteSheet = .(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
  */
 func spriteSheet(
     texture: Long
-    texWidth: Int
-    texHeight: Int
-    frameWidth: Int
-    frameHeight: Int
-    spacingX: Int
-    spacingY: Int
-    marginX: Int
-    marginY: Int
+    texWidth: Int, texHeight: Int
+    frameWidth: Int, frameHeight: Int
+    spacingX: Int, spacingY: Int
+    marginX: Int, marginY: Int
 ): SpriteSheet {
     var columns = 0
     var rows = 0
@@ -199,19 +195,8 @@ func spriteSheet(
         columns = animIntMax(usableX / (frameWidth + spacingX), 0)
         rows = animIntMax(usableY / (frameHeight + spacingY), 0)
     }
-    return SpriteSheet(
-        texture
-        texWidth
-        texHeight
-        frameWidth
-        frameHeight
-        columns
-        rows
-        spacingX
-        spacingY
-        marginX
-        marginY
-    )
+    return SpriteSheet(texture, texWidth, texHeight, frameWidth, frameHeight,
+        columns, rows, spacingX, spacingY, marginX, marginY)
 }
 
 /** A sheet of tightly packed frames with no margin or spacing. */
@@ -242,7 +227,7 @@ impl SpriteSheet {
         if index < 0 || index >= self.frameCount() || self.columns <= 0 then return .(0, 0, 0, 0)
         fin column = index % self.columns
         fin row = index / self.columns
-        return SpriteRect(
+        return .(
             self.marginX + column * (self.frameWidth + self.spacingX)
             self.marginY + row * (self.frameHeight + self.spacingY)
             self.frameWidth
@@ -253,15 +238,16 @@ impl SpriteSheet {
 
 // ── Frame animations ────────────────────────────────────────────────────
 
-func frameAnimation(name: String, first: Int, last: Int, fps: Double, loopMode: LoopMode): FrameAnimation {
-    return .(name, first, last, fps, loopMode)
-}
+func frameAnimation(
+    name: String, first: Int, last: Int, fps: Double, loopMode: LoopMode
+): FrameAnimation = .(name, first, last, fps, loopMode)
 
 impl FrameAnimation {
     func &.frameCount(): Int = animIntMax(self.last - self.first + 1, 1)
 
     /** How long one pass through the animation takes. */
-    func &.duration(): Double = if self.fps <= 0.0 then 0.0 else (self.frameCount() as Double) / self.fps
+    func &.duration(): Double =
+        if self.fps <= 0.0 then 0.0 else (self.frameCount() as Double) / self.fps
 
     /**
      * The frame to draw at [localTime] seconds into the animation.
@@ -373,17 +359,14 @@ impl SpriteAnimation {
     }
 
     /** The index of the animation called [name], or `-1`. */
-    func &.indexOf(name: String): Int {
+    func &.indexOf(name: String): Int =
         for i in 0..(self.count - 1) {
-            if self.animations[i].name == name then return i
-        }
-        return -1
-    }
+            if self.animations[i].name == name then break i
+        } else -1
 
     /** The animation at [index], or a still first frame. */
-    func &.at(index: Int): FrameAnimation {
-        return if index < 0 || index >= self.count then frameAnimation("", 0, 0, 0.0, .Once) else self.animations[index]
-    }
+    func &.at(index: Int): FrameAnimation = if index < 0 || index >= self.count
+        then frameAnimation("", 0, 0, 0.0, .Once) else self.animations[index]
 }
 
 // ── Animated sprites ────────────────────────────────────────────────────
@@ -398,7 +381,7 @@ func spriteMirror(x: Bool, y: Bool): SpriteMirror = .(x, y)
 func animatedSprite(animation: SpriteAnimation, index: Int): AnimatedSprite {
     fin chosen = animation.at(index)
     fin clip = frameAnimationClip(chosen)
-    fin player: AnimationPlayer = .(take clip, 0.0, 1.0, .Playing, BlendWeight(1.0), 0.0)
+    fin player: AnimationPlayer = .(take clip, 0.0, 1.0, .Playing, .(1.0), 0.0)
     return .(take animation, index, take player, spriteMirror(false, false), tintWhite())
 }
 
@@ -419,10 +402,8 @@ impl AnimatedSprite {
     }
 
     /** Switches to the animation called [name], if there is one. */
-    func !.playNamed(name: String) {
-        fin index = self.animation.indexOf(name)
-        if index >= 0 then self.playAnimation(index)
-    }
+    func !.playNamed(name: String)
+    scope if (index = self.animation.indexOf(name)) >= 0 then self.playAnimation(index)
 
     /** Advances the sprite's clock and reports its playback state. */
     func !.advance(dt: Double): PlaybackState = self.player.advance(dt)
@@ -432,9 +413,9 @@ impl AnimatedSprite {
 
     /** What to draw right now, mirrors included. */
     func !.currentFrame(): SpriteFrame {
-        if !self.animation.sheet.ok() then return SpriteFrame.Blank
-        fin rect = self.animation.sheet.rectOf(self.frame())
-        return if rect.w <= 0 then SpriteFrame.Blank else SpriteFrame.Frame(rect, self.mirror.x, self.mirror.y)
+        if !self.animation.sheet.ok() then return .Blank
+        return if (rect = self.animation.sheet.rectOf(self.frame())).w <= 0 then .Blank
+        else .Frame(rect, self.mirror.x, self.mirror.y)
     }
 
     /** True once a non-looping animation has run out. */
@@ -442,32 +423,26 @@ impl AnimatedSprite {
 }
 
 /** The rectangle of [frame], or a zero rectangle when there is nothing to draw. */
-func spriteFrameRect(frame: SpriteFrame): SpriteRect {
-    return when frame {
-        .Frame(rect, mirrorX, mirrorY) then rect
-        else SpriteRect(0, 0, 0, 0)
-    }
+func spriteFrameRect(frame: SpriteFrame): SpriteRect = when frame {
+    .Frame(rect, _, _) then rect
+    else .(0, 0, 0, 0)
 }
 
 /** True when [frame] has something to draw. */
-func spriteFrameVisible(frame: SpriteFrame): Bool {
-    return when frame {
-        .Frame(rect, mirrorX, mirrorY) then true
-        else false
-    }
+func spriteFrameVisible(frame: SpriteFrame): Bool = when frame {
+    .Frame(_, _, _) then true
+    else false
 }
 
 // ── Transform and colour tracks ─────────────────────────────────────────
 
 /** Empty transform curves with room for [capacity] keys each. */
-func transform2dTrack(name: String, capacity: Int): Transform2DTrack {
-    return Transform2DTrack(
-        name
-        trackNew<Vec2>(name + ".position", capacity)
-        trackNew<Vec2>(name + ".scale", capacity)
-        realTrackNew(name + ".rotation", capacity)
-    )
-}
+func transform2dTrack(name: String, capacity: Int): Transform2DTrack = .(
+    name
+    trackNew<Vec2>(name + ".position", capacity)
+    trackNew<Vec2>(name + ".scale", capacity)
+    realTrackNew(name + ".rotation", capacity)
+)
 
 /** Adds a fully specified transform key. */
 func transform2dKey(
@@ -491,20 +466,15 @@ func sampleVec2(track: Track<Vec2>&, time: Double): Vec2 {
     fin toKey: Keyframe<Vec2> = trackAt<Vec2>(track, span.toIndex)
     fin a: Vec2 = fromKey.value
     fin b: Vec2 = toKey.value
-    return Vec2(
-        lerpReal(a.x, b.x, span.factor)
-        lerpReal(a.y, b.y, span.factor)
-    )
+    return .(lerpReal(a.x, b.x, span.factor), lerpReal(a.y, b.y, span.factor))
 }
 
 /** The transform a curve holds at [time]. */
-func sampleTransform2d(track: Transform2DTrack&, time: Double): Transform2DPose {
-    return Transform2DPose(
-        sampleVec2(track.position, time)
-        sampleVec2(track.scale, time)
-        sampleReal(track.rotation, time)
-    )
-}
+func sampleTransform2d(track: Transform2DTrack&, time: Double): Transform2DPose = .(
+    sampleVec2(track.position, time)
+    sampleVec2(track.scale, time)
+    sampleReal(track.rotation, time)
+)
 
 /** A sampled 2D transform. */
 pack Transform2DPose {
@@ -514,15 +484,13 @@ pack Transform2DPose {
 }
 
 /** Empty colour curves with room for [capacity] keys each. */
-func colorTrack(name: String, capacity: Int): ColorTrack {
-    return ColorTrack(
-        name
-        realTrackNew(name + ".r", capacity)
-        realTrackNew(name + ".g", capacity)
-        realTrackNew(name + ".b", capacity)
-        realTrackNew(name + ".a", capacity)
-    )
-}
+func colorTrack(name: String, capacity: Int): ColorTrack = .(
+    name
+    realTrackNew(name + ".r", capacity)
+    realTrackNew(name + ".g", capacity)
+    realTrackNew(name + ".b", capacity)
+    realTrackNew(name + ".a", capacity)
+)
 
 /** Adds a colour key at [time]. */
 func colorKey(track: ColorTrack!, time: Double, color: TintColor, mode: Interpolation) {
@@ -533,36 +501,33 @@ func colorKey(track: ColorTrack!, time: Double, color: TintColor, mode: Interpol
 }
 
 /** The colour a curve holds at [time]. */
-func sampleColor(track: ColorTrack&, time: Double): TintColor {
-    return TintColor(
-        sampleReal(track.red, time)
-        sampleReal(track.green, time)
-        sampleReal(track.blue, time)
-        sampleReal(track.alpha, time)
-    )
-}
+func sampleColor(track: ColorTrack&, time: Double): TintColor = .(
+    sampleReal(track.red, time)
+    sampleReal(track.green, time)
+    sampleReal(track.blue, time)
+    sampleReal(track.alpha, time)
+)
 
 // ── Layers ──────────────────────────────────────────────────────────────
 
 /** An empty layer with room for [capacity] keys in each of its curves. */
-func layerAnimation(name: String, capacity: Int): LayerAnimation {
-    return LayerAnimation(
-        name
-        transform2dTrack(name, capacity)
-        colorTrack(name, capacity)
-        blendWeight(1.0)
-        true
-    )
-}
+func layerAnimation(name: String, capacity: Int): LayerAnimation = .(
+    name
+    transform2dTrack(name, capacity)
+    colorTrack(name, capacity)
+    blendWeight(1.0)
+    true
+)
 
 /** The layer's transform at [time], scaled by nothing — the weight is the caller's. */
-func layerTransformAt(layer: LayerAnimation&, time: Double): Transform2DPose = sampleTransform2d(layer.transform, time)
+func layerTransformAt(layer: LayerAnimation&, time: Double): Transform2DPose =
+    sampleTransform2d(layer.transform, time)
 
 /** The layer's colour at [time], with its weight folded into the alpha. */
 func layerColorAt(layer: LayerAnimation&, time: Double): TintColor {
     fin sampled = sampleColor(layer.color, time)
-    if !layer.visible then return .(sampled.r, sampled.g, sampled.b, 0.0)
-    return .(sampled.r, sampled.g, sampled.b, sampled.a * layer.weight.value)
+    return if !layer.visible then .(sampled.r, sampled.g, sampled.b, 0.0)
+    else .(sampled.r, sampled.g, sampled.b, sampled.a * layer.weight.value)
 }
 
 /**
@@ -571,23 +536,19 @@ func layerColorAt(layer: LayerAnimation&, time: Double): TintColor {
  * `t` of `0` is [a] and `1` is [b], so a crossfade between two animations is
  * two samples and one call.
  */
-func blendPose2d(a: Transform2DPose, b: Transform2DPose, t: Double): Transform2DPose {
-    return Transform2DPose(
-        Vec2(lerpReal(a.position.x, b.position.x, t), lerpReal(a.position.y, b.position.y, t))
-        Vec2(lerpReal(a.scale.x, b.scale.x, t), lerpReal(a.scale.y, b.scale.y, t))
-        lerpReal(a.rotation, b.rotation, t)
-    )
-}
+func blendPose2d(a: Transform2DPose, b: Transform2DPose, t: Double): Transform2DPose = .(
+    .(lerpReal(a.position.x, b.position.x, t), lerpReal(a.position.y, b.position.y, t))
+    .(lerpReal(a.scale.x, b.scale.x, t), lerpReal(a.scale.y, b.scale.y, t))
+    lerpReal(a.rotation, b.rotation, t)
+)
 
 /** Blends two colours. */
-func blendColor(a: TintColor, b: TintColor, t: Double): TintColor {
-    return TintColor(
-        lerpReal(a.r, b.r, t)
-        lerpReal(a.g, b.g, t)
-        lerpReal(a.b, b.b, t)
-        lerpReal(a.a, b.a, t)
-    )
-}
+func blendColor(a: TintColor, b: TintColor, t: Double): TintColor = .(
+    lerpReal(a.r, b.r, t)
+    lerpReal(a.g, b.g, t)
+    lerpReal(a.b, b.b, t)
+    lerpReal(a.a, b.a, t)
+)
 
 test "a sheet's frame rectangles account for margin and spacing" {
     // A 3x2 sheet of 16px frames with a 1px gap and a 2px border.
@@ -643,15 +604,18 @@ test "an animated sprite switches without restarting itself" {
     sprite.playAnimation(run)
     assert sprite.frame() == mid panic "switching to the animation already playing must be ignored"
 
-    assert spriteFrameVisible(sprite.currentFrame()) panic "a sheet-backed sprite must have a frame"
-    assert spriteFrameRect(sprite.currentFrame()).w == 16 panic "the frame rectangle must be the frame size"
+    assert spriteFrameVisible(sprite.currentFrame())
+        panic "a sheet-backed sprite must have a frame"
+    assert spriteFrameRect(sprite.currentFrame()).w == 16
+        panic "the frame rectangle must be the frame size"
 }
 
 test "a sprite using no usable sheet draws nothing rather than garbage" {
     var set = spriteAnimation(spriteSheetEmpty(), 1)
     set.add(frameAnimation("idle", 0, 1, 4.0, .Repeat))
     var sprite = animatedSprite(take set, 0)
-    assert !spriteFrameVisible(sprite.currentFrame()) panic "a sprite with no texture must report nothing to draw"
+    assert !spriteFrameVisible(sprite.currentFrame())
+        panic "a sprite with no texture must report nothing to draw"
 }
 
 test "transform and colour curves sample componentwise" {
@@ -660,7 +624,8 @@ test "transform and colour curves sample componentwise" {
     transform2dKey(track, 1.0, .(10.0, 20.0), .(2.0, 2.0), 3.0, .Linear)
 
     fin pose = sampleTransform2d(track, 0.5)
-    assert animAbs(pose.position.x - 5.0) < 0.001 && animAbs(pose.position.y - 10.0) < 0.001 panic "position must interpolate on both axes"
+    assert animAbs(pose.position.x - 5.0) < 0.001 && animAbs(pose.position.y - 10.0) < 0.001
+        panic "position must interpolate on both axes"
     assert animAbs(pose.scale.x - 1.5) < 0.001 panic "scale must interpolate"
     assert animAbs(pose.rotation - 1.5) < 0.001 panic "rotation must interpolate"
 
@@ -668,7 +633,8 @@ test "transform and colour curves sample componentwise" {
     colorKey(fade, 0.0, tintColor(1.0, 1.0, 1.0, 1.0), .Linear)
     colorKey(fade, 1.0, tintColor(1.0, 0.0, 0.0, 0.0), .Linear)
     fin half = sampleColor(fade, 0.5)
-    assert animAbs(half.g - 0.5) < 0.001 && animAbs(half.a - 0.5) < 0.001 panic "every channel must interpolate independently"
+    assert animAbs(half.g - 0.5) < 0.001 && animAbs(half.a - 0.5) < 0.001
+        panic "every channel must interpolate independently"
 }
 
 test "a layer folds its weight into its alpha" {
@@ -677,7 +643,8 @@ test "a layer folds its weight into its alpha" {
     colorKey(layer.color, 1.0, tintColor(1.0, 1.0, 1.0, 1.0), .Linear)
 
     layer.weight = blendWeight(0.25)
-    assert animAbs(layerColorAt(layer, 0.5).a - 0.25) < 0.001 panic "the layer weight must scale the sampled alpha"
+    assert animAbs(layerColorAt(layer, 0.5).a - 0.25) < 0.001
+        panic "the layer weight must scale the sampled alpha"
 
     layer.visible = false
     assert layerColorAt(layer, 0.5).a == 0.0 panic "a hidden layer must contribute nothing"
@@ -687,7 +654,8 @@ test "poses and colours blend between two samples" {
     fin a: Transform2DPose = .(Vec2(0.0, 0.0), Vec2(1.0, 1.0), 0.0)
     fin b: Transform2DPose = .(Vec2(10.0, 10.0), Vec2(3.0, 3.0), 2.0)
     fin mid = blendPose2d(a, b, 0.5)
-    assert animAbs(mid.position.x - 5.0) < 0.001 && animAbs(mid.scale.x - 2.0) < 0.001 panic "a half blend must sit halfway between the poses"
+    assert animAbs(mid.position.x - 5.0) < 0.001 && animAbs(mid.scale.x - 2.0) < 0.001
+        panic "a half blend must sit halfway between the poses"
     assert blendPose2d(a, b, 0.0).rotation == 0.0 panic "a blend of zero is the first pose"
 
     fin colour = blendColor(tintColor(0.0, 0.0, 0.0, 1.0), tintColor(1.0, 1.0, 1.0, 1.0), 0.5)

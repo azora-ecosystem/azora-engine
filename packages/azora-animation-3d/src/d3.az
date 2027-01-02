@@ -38,11 +38,11 @@ import std.traits
 import std.container.array
 import std.math::radians
 import engine.core
-import engine.math.vec
-import engine.math.mat
-import engine.math.quat
 import engine.animation.core
-import engine.math::{mat4CopyInto, mat4Identity, mat4Mul, mat4MulInto, mat4Scale, mat4Translation, vec3Zero}
+import engine.math::{
+    vec, mat, quat
+    mat4CopyInto, mat4Identity, mat4Mul, mat4MulInto, mat4Scale, mat4Translation, vec3Zero
+}
 
 /** A bone index that names no bone. */
 inline fin noBone = -1
@@ -80,9 +80,10 @@ pack BoneTransform {
 }
 
 /** The transform that changes nothing. */
-func boneTransformIdentity(): BoneTransform = .(vec3Zero(), quatIdentity(), Vec3(1.0, 1.0, 1.0))
+func boneTransformIdentity(): BoneTransform = .(vec3Zero(), quatIdentity(), .(1.0, 1.0, 1.0))
 
-func boneTransform(position: Vec3, rotation: Quat, scale: Vec3): BoneTransform = .(position, rotation, scale)
+func boneTransform(position: Vec3, rotation: Quat, scale: Vec3): BoneTransform =
+    .(position, rotation, scale)
 
 impl BoneTransform {
     /** This transform as a matrix. */
@@ -100,40 +101,35 @@ impl BoneTransform {
      * one, so it is written out per component rather than going through
      * matrices — a matrix product would have to be decomposed again to blend.
      */
-    func &.compose(child: BoneTransform): BoneTransform {
-        fin scaled = Vec3(
+    func &.compose(child: BoneTransform): BoneTransform = .(
+        self.position + self.rotation.rotate(.(
             child.position.x * self.scale.x
             child.position.y * self.scale.y
             child.position.z * self.scale.z
-        )
-        return BoneTransform(
-            self.position + self.rotation.rotate(scaled)
-            self.rotation.times(child.rotation).normalized
-            Vec3(
-                self.scale.x * child.scale.x
-                self.scale.y * child.scale.y
-                self.scale.z * child.scale.z
-            )
-        )
-    }
-}
-
-/** Component-wise interpolation between two transforms. */
-func blendTransform(a: BoneTransform, b: BoneTransform, t: Double): BoneTransform {
-    return BoneTransform(
-        Vec3(
-            lerpReal(a.position.x, b.position.x, t)
-            lerpReal(a.position.y, b.position.y, t)
-            lerpReal(a.position.z, b.position.z, t)
-        )
-        quatSlerp(a.rotation, b.rotation, t)
-        Vec3(
-            lerpReal(a.scale.x, b.scale.x, t)
-            lerpReal(a.scale.y, b.scale.y, t)
-            lerpReal(a.scale.z, b.scale.z, t)
+        ))
+        self.rotation.times(child.rotation).normalized
+        .(
+            self.scale.x * child.scale.x
+            self.scale.y * child.scale.y
+            self.scale.z * child.scale.z
         )
     )
 }
+
+/** Component-wise interpolation between two transforms. */
+func blendTransform(a: BoneTransform, b: BoneTransform, t: Double): BoneTransform = .(
+    .(
+        lerpReal(a.position.x, b.position.x, t)
+        lerpReal(a.position.y, b.position.y, t)
+        lerpReal(a.position.z, b.position.z, t)
+    )
+    quatSlerp(a.rotation, b.rotation, t)
+    .(
+        lerpReal(a.scale.x, b.scale.x, t)
+        lerpReal(a.scale.y, b.scale.y, t)
+        lerpReal(a.scale.z, b.scale.z, t)
+    )
+)
 
 // ── Skeleton ────────────────────────────────────────────────────────────
 
@@ -178,18 +174,15 @@ impl Skeleton {
     prop &.count: Int = self.bones.size
 
     /** The bone at [index], or a detached identity bone. */
-    func &.at(index: Int): Bone {
-        if index < 0 || index >= self.count then return .("", noBone, boneTransformIdentity(), mat4Identity())
-        return self.bones[index]
-    }
+    func &.at(index: Int): Bone = if index < 0 || index >= self.count
+        then .("", noBone, boneTransformIdentity(), mat4Identity())
+        else self.bones[index]
 
     /** The index of the bone called [name], or [noBone]. */
-    func &.indexOf(name: String): Int {
+    func &.indexOf(name: String): Int =
         for i in 0..(self.count - 1) {
-            if self.bones[i].name == name then return i
-        }
-        return noBone
-    }
+            if self.bones[i].name == name then break i
+        } else noBone
 
     /** True when [index] names a bone. */
     func &.has(index: Int): Bool = index >= 0 && index < self.count
@@ -231,11 +224,8 @@ func skeletonAddBone(
 
     // The bind pose's world transform is known now, so its inverse is computed
     // once here rather than per frame.
-    fin world = if parent == noBone {
-        bindLocal
-    } else {
-        skeletonBindWorld(skeleton, parent).compose(bindLocal)
-    }
+    fin world = if parent == noBone then bindLocal
+        else skeletonBindWorld(skeleton, parent).compose(bindLocal)
     skeleton.bones.add(.(name, parent, bindLocal, inverseOfRigid(world)))
     return skeleton.count - 1
 }
@@ -243,8 +233,8 @@ func skeletonAddBone(
 /** The bind-pose world transform of [index], by walking up its parents. */
 func skeletonBindWorld(skeleton: Skeleton&, index: Int): BoneTransform {
     if !skeleton.has(index) then return boneTransformIdentity()
-    fin bone = skeleton.bones[index]
-    return if bone.parent == noBone then bone.bindLocal else skeletonBindWorld(skeleton, bone.parent).compose(bone.bindLocal)
+    return if (bone = skeleton.bones[index]).parent == noBone then bone.bindLocal
+    else skeletonBindWorld(skeleton, bone.parent).compose(bone.bindLocal)
 }
 
 /**
@@ -255,19 +245,18 @@ func skeletonBindWorld(skeleton: Skeleton&, index: Int): BoneTransform {
  * is exact and cheap where a generic inverse would be neither.
  */
 func inverseOfRigid(transform: BoneTransform): Mat4 {
-    fin inverseScale = Vec3(
+    fin inverseScale: Vec3 = .(
         safeReciprocal(transform.scale.x)
         safeReciprocal(transform.scale.y)
         safeReciprocal(transform.scale.z)
     )
     fin inverseRotation = transform.rotation.conjugate()
-    fin scaledBack = Vec3(
+    fin rotated = inverseRotation.rotate(.(
         -transform.position.x,
         -transform.position.y,
         -transform.position.z
-    )
-    fin rotated = inverseRotation.rotate(scaledBack)
-    fin translated = Vec3(
+    ))
+    fin translated: Vec3 = .(
         rotated.x * inverseScale.x
         rotated.y * inverseScale.y
         rotated.z * inverseScale.z
@@ -310,7 +299,8 @@ impl Pose {
     prop &.count: Int = self.locals.size
 
     /** The local transform of [bone], or identity when out of range. */
-    func &.at(bone: Int): BoneTransform = if bone < 0 || bone >= self.count then boneTransformIdentity() else self.locals[bone]
+    func &.at(bone: Int): BoneTransform =
+        if bone < 0 || bone >= self.count then boneTransformIdentity() else self.locals[bone]
 
     /** Sets the local transform of [bone]. */
     func !.set(bone: Int, transform: BoneTransform): Unit ?! SkeletonFault {
@@ -348,8 +338,7 @@ func blendPose(a: Pose&, b: Pose&, weight: Double, into: Pose!): Unit ?! Skeleto
  */
 func blendPoseMasked(
     skeleton: Skeleton&
-    a: Pose&
-    b: Pose&
+    a: Pose&, b: Pose&
     weight: Double
     root: Int
     into: Pose!
@@ -359,11 +348,7 @@ func blendPoseMasked(
     fin t = animClamp01(weight)
     for i in 0..(a.count - 1) {
         fin inside = i == root || boneDescendsFrom(skeleton, i, root)
-        into.locals[i] = if inside {
-            blendTransform(a.locals[i], b.locals[i], t)
-        } else {
-            a.locals[i]
-        }
+        into.locals[i] = if inside then blendTransform(a.locals[i], b.locals[i], t) else a.locals[i]
     }
 }
 
@@ -431,17 +416,20 @@ pack Transform3DTrack {
 }
 
 /** Empty curves for [bone], with room for [capacity] keys each. */
-func transform3dTrack(bone: Int, capacity: Int): Transform3DTrack {
-    return Transform3DTrack(
-        bone
-        trackNew<Vec3>("position", capacity)
-        trackNew<Quat>("rotation", capacity)
-        trackNew<Vec3>("scale", capacity)
-    )
-}
+func transform3dTrack(bone: Int, capacity: Int): Transform3DTrack = .(
+    bone
+    trackNew<Vec3>("position", capacity)
+    trackNew<Quat>("rotation", capacity)
+    trackNew<Vec3>("scale", capacity)
+)
 
 /** Adds a fully specified key at [time]. */
-func transform3dKey(track: Transform3DTrack!, time: Double, value: BoneTransform, mode: Interpolation) {
+func transform3dKey(
+    track: Transform3DTrack!
+    time: Double
+    value: BoneTransform
+    mode: Interpolation
+) {
     trackInsert<Vec3>(track.position, .(time, value.position, mode))
     trackInsert<Quat>(track.rotation, .(time, value.rotation, mode))
     trackInsert<Vec3>(track.scale, .(time, value.scale, mode))
@@ -455,7 +443,7 @@ func sampleVec3(track: Track<Vec3>&, time: Double): Vec3 {
     fin toKey: Keyframe<Vec3> = trackAt<Vec3>(track, span.toIndex)
     fin a: Vec3 = fromKey.value
     fin b: Vec3 = toKey.value
-    return Vec3(
+    return .(
         lerpReal(a.x, b.x, span.factor)
         lerpReal(a.y, b.y, span.factor)
         lerpReal(a.z, b.z, span.factor)
@@ -475,11 +463,8 @@ func sampleQuat(track: Track<Quat>&, time: Double): Quat {
 
 /** The transform a bone curve holds at [time]. */
 func sampleTransform3d(track: Transform3DTrack&, time: Double): BoneTransform {
-    fin scale = if trackIsEmpty<Vec3>(track.scale) {
-        Vec3(1.0, 1.0, 1.0)
-    } else {
-        sampleVec3(track.scale, time)
-    }
+    fin scale: Vec3 = if trackIsEmpty<Vec3>(track.scale) then .(1.0, 1.0, 1.0)
+        else sampleVec3(track.scale, time)
     return .(sampleVec3(track.position, time), sampleQuat(track.rotation, time), scale)
 }
 
@@ -511,12 +496,11 @@ impl SkeletalAnimation {
     }
 
     /** The curve for [bone], or `-1`. */
-    func &.indexOfBone(bone: Int): Int {
+    func &.indexOfBone(bone: Int): Int =
         for i in 0..(self.count - 1) {
-            if self.tracks[i].bone == bone then return i
+            if self.tracks[i].bone == bone then break i
         }
-        return -1
-    }
+        else -1
 }
 
 /**
@@ -567,21 +551,23 @@ impl MorphTargetAnimation {
     }
 
     /** The index of the target called [name], or `-1`. */
-    func &.indexOf(name: String): Int {
+    func &.indexOf(name: String): Int =
         for i in 0..(self.count - 1) {
-            if self.names[i] == name then return i
-        }
-        return -1
-    }
+            if self.names[i] == name then break i
+        } else -1
 
     /** The weight of target [index] at [localTime]. */
-    func &.weightAt(index: Int, localTime: Double): Double {
-        return if index < 0 || index >= self.count then 0.0 else animClamp01(sampleReal(self.weights[index], localTime))
-    }
+    func &.weightAt(index: Int, localTime: Double): Double =
+        if index < 0 || index >= self.count then 0.0
+        else animClamp01(sampleReal(self.weights[index], localTime))
 }
 
 /** Samples every target weight into [into] at [localTime]. */
-func sampleMorphWeights(animation: MorphTargetAnimation&, localTime: Double, into: Array<Double>!): Int {
+func sampleMorphWeights(
+    animation: MorphTargetAnimation&
+    localTime: Double
+    into: Array<Double>!
+): Int {
     fin written = animIntMin(animation.count, into.size)
     for i in 0..(written - 1) then into[i] = animation.weightAt(i, localTime)
     return written
@@ -689,10 +675,12 @@ impl AnimationBlendTree {
     }
 
     /** Adds a node mixing [left] and [right] by [weight]. */
-    func !.addMix(left: Int, right: Int, weight: Double): Int = self.add(.(.Mix, -1, left, right, weight, noBone))
+    func !.addMix(left: Int, right: Int, weight: Double): Int =
+        self.add(.(.Mix, -1, left, right, weight, noBone))
 
     /** Adds a node mixing [right] over [left] beneath [maskRoot]. */
-    func !.addLayer(left: Int, right: Int, weight: Double, maskRoot: Int): Int = self.add(.(.Layer, -1, left, right, weight, maskRoot))
+    func !.addLayer(left: Int, right: Int, weight: Double, maskRoot: Int): Int =
+        self.add(.(.Layer, -1, left, right, weight, maskRoot))
 
     /** Sets the weight of node [index]. */
     func !.setWeight(index: Int, weight: Double): Unit ?! SkeletonFault {
@@ -717,19 +705,15 @@ func evaluateBlendTree(
     if node < 0 || node >= tree.count then return .UnknownBone
     fin current = tree.nodes[node]
     when current.kind {
-        .Clip {
-            samplePose(tree.animations[current.animation], localTime, into)
-        }
+        .Clip then samplePose(tree.animations[current.animation], localTime, into)
         else {
             var left = poseIdentity(into.count)
             var right = poseIdentity(into.count)
             try evaluateBlendTree(tree, skeleton, current.left, localTime, left)
             try evaluateBlendTree(tree, skeleton, current.right, localTime, right)
-            if current.kind == .Layer {
-                try blendPoseMasked(skeleton, left, right, current.weight, current.maskRoot, into)
-            } else {
-                try blendPose(left, right, current.weight, into)
-            }
+            if current.kind == .Layer
+            then try blendPoseMasked(skeleton, left, right, current.weight, current.maskRoot, into)
+            else try blendPose(left, right, current.weight, into)
         }
     }
 }
@@ -768,8 +752,10 @@ func solveIk(
     target: Vec3
     pose: Pose!
 ): Unit ?! SkeletonFault {
-    if !skeleton.has(chain.root) || !skeleton.has(chain.mid) || !skeleton.has(chain.end) then return .UnknownBone
-    if skeleton.bones[chain.mid].parent != chain.root || skeleton.bones[chain.end].parent != chain.mid then return .ChainTooShort
+    if !skeleton.has(chain.root) || !skeleton.has(chain.mid) ||
+        !skeleton.has(chain.end) then return .UnknownBone
+    if skeleton.bones[chain.mid].parent != chain.root ||
+        skeleton.bones[chain.end].parent != chain.mid then return .ChainTooShort
 
     fin world = poseToWorld(skeleton, pose)
     fin rootPos = world[chain.root].position
@@ -788,13 +774,9 @@ func solveIk(
 
     // Law of cosines: the angle between the upper bone and the line to the
     // target, from the three side lengths alone.
-    fin rootAngle = acos(
-        realClampTo(
-            (upper * upper + distance * distance - lower * lower) / (2.0 * upper * distance),
-            -1.0
-            1.0
-        )
-    )
+    fin rootAngle = acos(realClampTo(
+        (upper * upper + distance * distance - lower * lower) / (2.0 * upper * distance), -1.0, 1.0
+    ))
 
     // The pole makes the solution unique — two bones can reach a target through
     // a whole circle of poses, and this picks which way the joint points. The
@@ -822,23 +804,20 @@ func solveIk(
     fin midWorld = midDelta.times(rootDelta.times(world[chain.mid].rotation)).normalized
 
     fin blend = animClamp01(chain.weight)
-    fin parentRotation = if skeleton.bones[chain.root].parent == noBone {
-        quatIdentity()
-    } else {
-        world[skeleton.bones[chain.root].parent].rotation
-    }
+    fin parentRotation = if skeleton.bones[chain.root].parent == noBone then quatIdentity()
+        else world[skeleton.bones[chain.root].parent].rotation
 
     fin rootLocal = parentRotation.conjugate().times(rootWorld).normalized
     fin midLocal = rootWorld.conjugate().times(midWorld).normalized
 
     fin rootTransform = pose.at(chain.root)
-    pose.locals[chain.root] = BoneTransform(
+    pose.locals[chain.root] = .(
         rootTransform.position
         quatSlerp(rootTransform.rotation, rootLocal, blend)
         rootTransform.scale
     )
     fin midTransform = pose.at(chain.mid)
-    pose.locals[chain.mid] = BoneTransform(
+    pose.locals[chain.mid] = .(
         midTransform.position
         quatSlerp(midTransform.rotation, midLocal, blend)
         midTransform.scale
@@ -861,7 +840,7 @@ func rotationBetween(from: Vec3, to: Vec3): Quat {
         return quatAxisAngle(directionOf(axis), radians(180.0))
     }
     fin axis = a.cross(b)
-    return Quat(axis.x, axis.y, axis.z, 1.0 + cosine).normalized
+    return .(axis.x, axis.y, axis.z, 1.0 + cosine).normalized
 }
 
 // ── Root motion ─────────────────────────────────────────────────────────
@@ -885,7 +864,8 @@ pack RootMotion {
 }
 
 /** Root motion tracking [bone], starting from rest. */
-func rootMotion(bone: Int): RootMotion = .(bone, vec3Zero(), quatIdentity(), vec3Zero(), quatIdentity(), true)
+func rootMotion(bone: Int): RootMotion =
+    .(bone, vec3Zero(), quatIdentity(), vec3Zero(), quatIdentity(), true)
 
 /**
  * Reads this frame's root displacement and removes it from [pose].
@@ -902,7 +882,7 @@ func extractRootMotion(motion: RootMotion!, pose: Pose!): Unit ?! SkeletonFault 
     motion.deltaRotation = motion.previousRotation.conjugate().times(current.rotation).normalized
     motion.previousPosition = current.position
     motion.previousRotation = current.rotation
-    pose.locals[motion.bone] = BoneTransform(vec3Zero(), quatIdentity(), current.scale)
+    pose.locals[motion.bone] = .(vec3Zero(), quatIdentity(), current.scale)
 }
 
 /** Forgets the previous sample, so the next delta starts from [pose]. */
@@ -952,8 +932,11 @@ impl Skin {
     /**
      * Binds vertex [vertex]'s influence [influence] to [bone] with [weight].
      */
-    func !.setInfluence(vertex: Int, influence: Int, bone: Int, weight: Double): Unit ?! SkeletonFault {
-        if vertex < 0 || vertex >= self.vertexCount || influence < 0 || influence >= maxBoneInfluences then return .UnknownBone
+    func !.setInfluence(
+        vertex: Int, influence: Int, bone: Int, weight: Double
+    ): Unit ?! SkeletonFault {
+        if vertex < 0 || vertex >= self.vertexCount || influence < 0 ||
+            influence >= maxBoneInfluences then return .UnknownBone
         fin offset = vertex * maxBoneInfluences + influence
         self.boneIndices[offset] = bone
         self.weights[offset] = weight
@@ -980,7 +963,8 @@ impl Skin {
     func !.normalize() {
         for vertex in 0..(self.vertexCount - 1) {
             var total: Double = 0
-            for influence in 0..(maxBoneInfluences - 1) then total += self.weightOf(vertex, influence)
+            for influence in 0..(maxBoneInfluences - 1) then
+                total += self.weightOf(vertex, influence)
             if total > 0.000001 {
                 for influence in 0..(maxBoneInfluences - 1) {
                     fin offset = vertex * maxBoneInfluences + influence
@@ -991,12 +975,10 @@ impl Skin {
     }
 
     /** True when [bone] is within [skeleton] for every influence. */
-    func &.fits(skeleton: Skeleton&): Bool {
+    func &.fits(skeleton: Skeleton&): Bool =
         for i in 0..(self.boneIndices.size - 1) {
-            if self.weights[i] > 0.0 && !skeleton.has(self.boneIndices[i]) then return false
-        }
-        return true
-    }
+            if self.weights[i] > 0.0 && !skeleton.has(self.boneIndices[i]) then break false
+        } else true
 }
 
 /**
@@ -1023,9 +1005,8 @@ func skinVertex(skin: Skin&, vertex: Int, position: Vec3, matrices: Array<Mat4>&
     return if total <= 0.000001 then position else result * (1.0 / total)
 }
 
-func realClampTo(value: Double, low: Double, high: Double): Double {
-    return if value < low then low else { if value > high then high else value }
-}
+func realClampTo(value: Double, low: Double, high: Double): Double =
+    if value < low then low else { if value > high then high else value }
 
 test "a skeleton keeps parents before children and rejects the reverse" {
     var skeleton = skeletonNew("rig")
@@ -1041,12 +1022,7 @@ test "a skeleton keeps parents before children and rejects the reverse" {
     assert skeleton.indexOf("hip") == 1 panic "a bone must be findable by name"
     assert skeleton.indexOf("missing") == noBone panic "an unknown name must not resolve"
 
-    var rejected = false
-    try {
-        skeletonAddBone(skeleton, "bad", 99, boneTransformIdentity())
-    } catch {
-        rejected = true
-    }
+    fin rejected = try! skeletonAddBone(skeleton, "bad", 99, boneTransformIdentity())
     assert rejected panic "a parent that is not already in the skeleton must be refused"
 }
 
@@ -1062,7 +1038,8 @@ test "the bind pose composes down the hierarchy" {
 
     fin pose = poseFromBind(skeleton)
     fin world = poseToWorld(skeleton, pose)
-    assert animAbs(world[1].position.y - 2.0) < 0.001 panic "a child's world position must include its parent's"
+    assert animAbs(world[1].position.y - 2.0) < 0.001
+        panic "a child's world position must include its parent's"
     assert poseToSkinning(skeleton, pose).size == 2 panic "one skinning matrix per bone"
 }
 
@@ -1080,7 +1057,8 @@ test "a bind pose skins a vertex back to where it started" {
 
     fin matrices = poseToSkinning(skeleton, poseFromBind(skeleton))
     fin moved = skinVertex(skin, 0, .(5.0, 0.0, 0.0), matrices)
-    assert animAbs(moved.x - 5.0) < 0.001 && animAbs(moved.y) < 0.001 panic "the bind pose must be the identity for skinning"
+    assert animAbs(moved.x - 5.0) < 0.001 && animAbs(moved.y) < 0.001
+        panic "the bind pose must be the identity for skinning"
     assert skin.fits(skeleton) panic "every influence must name a real bone"
 }
 
@@ -1089,7 +1067,8 @@ test "weights are rescaled to sum to one" {
     skin.setInfluence(0, 0, 0, 1.0) catch { }
     skin.setInfluence(0, 1, 1, 3.0) catch { }
     skin.normalize()
-    assert animAbs(skin.weightOf(0, 0) - 0.25) < 0.001 && animAbs(skin.weightOf(0, 1) - 0.75) < 0.001 panic "influences must be scaled to sum to one"
+    assert animAbs(skin.weightOf(0, 0) - 0.25) < 0.001 &&
+        animAbs(skin.weightOf(0, 1) - 0.75) < 0.001 panic "influences must be scaled to sum to one"
 }
 
 test "blending mixes poses per bone, and a mask limits it to a subtree" {
@@ -1100,7 +1079,8 @@ test "blending mixes poses per bone, and a mask limits it to a subtree" {
 
     var a = poseIdentity(3)
     var b = poseIdentity(3)
-    for i in 0..2 then b.locals[i] = boneTransform(.(0.0, 10.0, 0.0), quatIdentity(), .(1.0, 1.0, 1.0))
+    for i in 0..2 then
+        b.locals[i] = boneTransform(.(0.0, 10.0, 0.0), quatIdentity(), .(1.0, 1.0, 1.0))
 
     var mixed = poseIdentity(3)
     blendPose(a, b, 0.5, mixed) catch { }
@@ -1108,7 +1088,8 @@ test "blending mixes poses per bone, and a mask limits it to a subtree" {
 
     var masked = poseIdentity(3)
     blendPoseMasked(skeleton, a, b, 1.0, arm, masked) catch { }
-    assert animAbs(masked.at(0).position.y) < 0.001 panic "a bone outside the mask must keep the base pose"
+    assert animAbs(masked.at(0).position.y) < 0.001
+        panic "a bone outside the mask must keep the base pose"
     assert animAbs(masked.at(1).position.y - 10.0) < 0.001 panic "the masked root must be blended"
     assert animAbs(masked.at(2).position.y - 10.0) < 0.001 panic "and so must its descendants"
 }
@@ -1117,13 +1098,8 @@ test "a mismatched bone count is refused rather than half-blended" {
     var short = poseIdentity(2)
     var long = poseIdentity(3)
     var into = poseIdentity(3)
-    var refused = false
-    try {
-        blendPose(short, long, 0.5, into)
-    } catch {
-        refused = true
-    }
-    assert refused panic "poses of different lengths must not blend"
+    fin rejected = try! blendPose(short, long, 0.5, into)
+    assert rejected panic "poses of different lengths must not blend"
 }
 
 test "a bone curve samples position and rotation" {
@@ -1132,20 +1108,25 @@ test "a bone curve samples position and rotation" {
     transform3dKey(
         track
         1.0
-        boneTransform(.(0.0, 4.0, 0.0), quatAxisAngle(.(0.0, 0.0, 1.0), radians(90.0)), .(1.0, 1.0, 1.0))
-        Interpolation.Linear
+        boneTransform(
+            .(0.0, 4.0, 0.0), quatAxisAngle(.(0.0, 0.0, 1.0), radians(90.0)), .(1.0, 1.0, 1.0)
+        )
+        .Linear
     )
 
     fin mid = sampleTransform3d(track, 0.5)
     assert animAbs(mid.position.y - 2.0) < 0.001 panic "position must interpolate"
     fin turned = mid.rotation.rotate(.(1.0, 0.0, 0.0))
-    assert animAbs(turned.x - 0.7071) < 0.01 && animAbs(turned.y - 0.7071) < 0.01 panic "rotation must slerp to the halfway angle"
+    assert animAbs(turned.x - 0.7071) < 0.01 && animAbs(turned.y - 0.7071) < 0.01
+        panic "rotation must slerp to the halfway angle"
 }
 
 test "an animation only writes the bones it has curves for" {
     var animation = skeletalAnimation(animationClip("wave", 1.0, .Repeat))
     var track = transform3dTrack(1, 2)
-    transform3dKey(track, 0.0, boneTransform(.(0.0, 7.0, 0.0), quatIdentity(), .(1.0, 1.0, 1.0)), .Linear)
+    transform3dKey(
+        track, 0.0, boneTransform(.(0.0, 7.0, 0.0), quatIdentity(), .(1.0, 1.0, 1.0)), .Linear
+    )
     animation.add(take track)
 
     var pose = poseIdentity(3)
@@ -1153,7 +1134,8 @@ test "an animation only writes the bones it has curves for" {
 
     assert samplePose(animation, 0.0, pose) == 1 panic "only the curve's own bone is written"
     assert animAbs(pose.at(1).position.y - 7.0) < 0.001 panic "the animated bone must be sampled"
-    assert animAbs(pose.at(0).position.x - 99.0) < 0.001 panic "an untouched bone must keep its value"
+    assert animAbs(pose.at(0).position.x - 99.0) < 0.001
+        panic "an untouched bone must keep its value"
     assert animation.indexOfBone(1) == 0 panic "a curve must be findable by bone"
     assert animation.indexOfBone(2) == -1 panic "an unanimated bone has no curve"
 }
@@ -1162,7 +1144,9 @@ test "a blend tree mixes two clips" {
     var still = skeletalAnimation(animationClip("still", 1.0, .Repeat))
     var raised = skeletalAnimation(animationClip("raised", 1.0, .Repeat))
     var track = transform3dTrack(0, 1)
-    transform3dKey(track, 0.0, boneTransform(.(0.0, 10.0, 0.0), quatIdentity(), .(1.0, 1.0, 1.0)), .Linear)
+    transform3dKey(
+        track, 0.0, boneTransform(.(0.0, 10.0, 0.0), quatIdentity(), .(1.0, 1.0, 1.0)), .Linear
+    )
     raised.add(take track)
 
     var tree = blendTreeNew()
@@ -1186,11 +1170,13 @@ test "root motion is handed to the caller and taken out of the pose" {
     pose.locals[0] = boneTransform(.(0.0, 0.0, 2.0), quatIdentity(), .(1.0, 1.0, 1.0))
     extractRootMotion(motion, pose) catch { }
     assert animAbs(motion.deltaPosition.z - 2.0) < 0.001 panic "the first step must be reported"
-    assert animAbs(pose.at(0).position.z) < 0.001 panic "and removed, so the mesh does not travel twice"
+    assert animAbs(pose.at(0).position.z) < 0.001
+        panic "and removed, so the mesh does not travel twice"
 
     pose.locals[0] = boneTransform(.(0.0, 0.0, 5.0), quatIdentity(), .(1.0, 1.0, 1.0))
     extractRootMotion(motion, pose) catch { }
-    assert animAbs(motion.deltaPosition.z - 3.0) < 0.001 panic "the next delta must be relative to the last"
+    assert animAbs(motion.deltaPosition.z - 3.0) < 0.001
+        panic "the next delta must be relative to the last"
 }
 
 test "a morph animation clamps its weights" {
@@ -1238,13 +1224,9 @@ test "an IK chain that is not a chain is refused" {
     fin c = skeletonAddBone(skeleton, "c", a, boneTransformIdentity()) catch -1
 
     var pose = poseFromBind(skeleton)
-    var refused = false
-    try {
-        // `c` is a sibling of `b`, not its child.
+    fin refused = try! // `c` is a sibling of `b`, not its child.
         solveIk(skeleton, inverseKinematics(a, b, c, .(0.0, 0.0, 1.0)), vec3Zero(), pose)
-    } catch {
-        refused = true
-    }
+
     assert refused panic "bones that do not form a chain must be refused"
 }
 
@@ -1255,13 +1237,16 @@ test "a rig advances its clock and produces skinning matrices" {
     var animation = skeletalAnimation(animationClip("bob", 1.0, .Repeat))
     var track = transform3dTrack(0, 2)
     transform3dKey(track, 0.0, boneTransformIdentity(), .Linear)
-    transform3dKey(track, 1.0, boneTransform(.(0.0, 4.0, 0.0), quatIdentity(), .(1.0, 1.0, 1.0)), .Linear)
+    transform3dKey(
+        track, 1.0, boneTransform(.(0.0, 4.0, 0.0), quatIdentity(), .(1.0, 1.0, 1.0)), .Linear
+    )
     animation.add(take track)
 
     var rig = animationRig(take skeleton, take animation)
     rig.player.play()
     rig.advance(0.5)
-    assert animAbs(rig.pose.at(0).position.y - 2.0) < 0.001 panic "the rig must sample its pose as it advances"
+    assert animAbs(rig.pose.at(0).position.y - 2.0) < 0.001
+        panic "the rig must sample its pose as it advances"
     assert rig.skinning().size == 1 panic "one matrix per bone"
 
     rig.rest()

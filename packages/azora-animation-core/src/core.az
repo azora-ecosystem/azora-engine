@@ -29,8 +29,8 @@
 module engine.animation.core
 
 import std.traits
-
 import std.container.array
+
 import engine.core
 
 /** Times closer together than this are treated as the same instant. */
@@ -42,12 +42,13 @@ inline fin animEpsilon = 0.000001
 enum Interpolation {
     /** Hold the earlier keyframe until the later one is reached. */
     Step
+    /** Interpolate at a constant rate between keyframes. */
     Linear
     /** Slow at the start. */
     EaseIn
     /** Slow at the end. */
     EaseOut
-    /** Slow at both ends — the default for anything a person will look at. */
+    /** Slow at both ends - the default for anything a person will look at. */
     EaseInOut
     /** Smoothstep: continuous in the first derivative at both keyframes. */
     Smooth
@@ -228,14 +229,13 @@ func easeInOut(t: Double): Double {
 func lerpReal(a: Double, b: Double, t: Double): Double = a + (b - a) * t
 
 /** Interpolation between two reals, eased by [mode]. */
-func interpolateReal(a: Double, b: Double, t: Double, mode: Interpolation): Double = lerpReal(a, b, easeFactor(t, mode))
+func interpolateReal(a: Double, b: Double, t: Double, mode: Interpolation): Double =
+    lerpReal(a, b, easeFactor(t, mode))
 
-func animClamp01(value: Double): Double {
-    return when true {
-        value < 0.0 then 0.0
-        value > 1.0 then 1.0
-        else value
-    }
+func animClamp01(value: Double): Double = when {
+    value < 0.0 then 0.0
+    value > 1.0 then 1.0
+    else value
 }
 
 func animMax(a: Double, b: Double): Double = if a > b then a else b
@@ -298,11 +298,12 @@ func<T> trackInsert(track: Track<T>!, key: Keyframe<T>): Int {
 }
 
 /** Adds a keyframe at [time] holding [value]. */
-func<T> trackKey(track: Track<T>!, time: Double, value: T, mode: Interpolation): Int = trackInsert<T>(track, .(time, take value, mode))
+func<T> trackKey(track: Track<T>!, time: Double, value: T, mode: Interpolation): Int =
+    trackInsert<T>(track, .(time, take value, mode))
 
 /** Borrows the nearest key on a nonempty track, clamping [index] to its ends. */
 func<T> trackAt(track: Track<T>&, index: Int): Keyframe<T>&|track| {
-    fin safe = when true {
+    fin safe = when {
         track.count <= 0 then 0
         index < 0 then 0
         index >= track.count then track.count - 1
@@ -312,7 +313,8 @@ func<T> trackAt(track: Track<T>&, index: Int): Keyframe<T>&|track| {
 }
 
 /** The time of the track's last keyframe. */
-func<T> trackDuration(track: Track<T>&): Double = if track.count <= 0 then 0.0 else track.keys[track.count - 1].time
+func<T> trackDuration(track: Track<T>&): Double =
+    if track.count <= 0 then 0.0 else track.keys[track.count - 1].time
 
 func<T> trackIsEmpty(track: Track<T>&): Bool = track.count <= 0
 
@@ -411,7 +413,7 @@ func realTrackKey(track: RealTrack!, time: Double, value: Double, mode: Interpol
 
 /** The key at [index], or the nearest end key. */
 func realTrackAt(track: RealTrack&, index: Int): RealKeyframe {
-    fin safe = when true {
+    fin safe = when {
         track.count <= 0 then 0
         index < 0 then 0
         index >= track.count then track.count - 1
@@ -421,7 +423,8 @@ func realTrackAt(track: RealTrack&, index: Int): RealKeyframe {
 }
 
 /** The time of the track's last keyframe. */
-func realTrackDuration(track: RealTrack&): Double = if track.count <= 0 then 0.0 else track.keys[track.count - 1].time
+func realTrackDuration(track: RealTrack&): Double =
+    if track.count <= 0 then 0.0 else track.keys[track.count - 1].time
 
 /** The span [time] falls in, on a sorted scalar track. */
 func realTrackSpanAt(track: RealTrack&, time: Double): TrackSpan {
@@ -515,53 +518,48 @@ func clipLocalTime(clip: AnimationClip&, elapsed: Double): Double {
  * read in reverse — which is what makes the motion reverse rather than snap
  * back to the start.
  */
-func pingPongTime(elapsed: Double, duration: Double): Double {
-    fin phase = animWrap(elapsed, duration * 2.0)
-    return if phase <= duration then phase else duration * 2.0 - phase
-}
+func pingPongTime(elapsed: Double, duration: Double): Double =
+    if (phase = animWrap(elapsed, duration * 2.0)) <= duration then phase
+    else duration * 2.0 - phase
 
 /** [elapsed] held inside `0 .. duration`, for the non-looping modes. */
-func animHold(elapsed: Double, duration: Double): Double {
-    return when true {
-        elapsed < 0.0 then 0.0
-        elapsed > duration then duration
-        else elapsed
-    }
+func animHold(elapsed: Double, duration: Double): Double = when {
+    elapsed < 0.0 then 0.0
+    elapsed > duration then duration
+    else elapsed
 }
 
 /** Which way a ping-pong clip is travelling at [elapsed]. */
 func clipDirection(clip: AnimationClip&, elapsed: Double): PlaybackDirection {
-    if clip.duration <= animEpsilon then return PlaybackDirection.Forward
+    if clip.duration <= animEpsilon then return .Forward
     return when clip.loopMode {
-        .PingPong then if animWrap(elapsed, clip.duration * 2.0) <= clip.duration {
-            PlaybackDirection.Forward
-        } else {
-            PlaybackDirection.Backward
+        .PingPong {
+            if animWrap(elapsed, clip.duration * 2.0) <= clip.duration then .Forward else .Backward
         }
-        else PlaybackDirection.Forward
+        else .Forward
     }
 }
 
 /** True when a clip started at zero has run past its end. */
-func clipHasEnded(clip: AnimationClip&, elapsed: Double): Bool {
-    return when clip.loopMode {
-        .Once then elapsed >= clip.duration
-        else false
-    }
+func clipHasEnded(clip: AnimationClip&, elapsed: Double): Bool = when clip.loopMode {
+    .Once then elapsed >= clip.duration
+    else false
 }
 
 /** The clip's progress as a `0 .. 1` fraction. */
-func clipProgress(clip: AnimationClip&, elapsed: Double): Double {
-    return if clip.duration <= animEpsilon then 1.0 else animClamp01(clipLocalTime(clip, elapsed) / clip.duration)
-}
+func clipProgress(clip: AnimationClip&, elapsed: Double): Double =
+    if clip.duration <= animEpsilon then 1.0
+    else animClamp01(clipLocalTime(clip, elapsed) / clip.duration)
 
 // ── Players ─────────────────────────────────────────────────────────────
 
 /** A player positioned at the start of [clip], stopped. */
-func animationPlayer(clip: AnimationClip): AnimationPlayer = .(take clip, 0.0, 1.0, .Stopped, BlendWeight(1.0), 0.0)
+func animationPlayer(clip: AnimationClip): AnimationPlayer =
+    .(take clip, 0.0, 1.0, .Stopped, BlendWeight(1.0), 0.0)
 
 /** A player positioned at the start of [clip], already playing. */
-func playingPlayer(clip: AnimationClip): AnimationPlayer = .(take clip, 0.0, 1.0, .Playing, BlendWeight(1.0), 0.0)
+func playingPlayer(clip: AnimationClip): AnimationPlayer =
+    .(take clip, 0.0, 1.0, .Playing, BlendWeight(1.0), 0.0)
 
 func blendWeight(value: Double): BlendWeight = .(animClamp01(value))
 
@@ -570,24 +568,23 @@ impl AnimationPlayer {
     func !.play() {
         self.elapsed = 0.0
         self.previous = 0.0
-        self.state = PlaybackState.Playing
+        self.state = .Playing
     }
 
     /** Resumes without rewinding. */
-    func !.resume() {
-        if self.state != .Playing then self.state = PlaybackState.Playing
-    }
+    func !.resume()
+    scope if self.state != .Playing then self.state = .Playing
 
     func !.pause() {
         self.previous = self.elapsed
-        if self.state == .Playing then self.state = PlaybackState.Paused
+        if self.state == .Playing then self.state = .Paused
     }
 
     /** Stops and rewinds. */
     func !.stop() {
         self.elapsed = 0.0
         self.previous = 0.0
-        self.state = PlaybackState.Stopped
+        self.state = .Stopped
     }
 
     /** Moves the clock to [time] without playing, for scrubbing a timeline. */
@@ -620,17 +617,15 @@ impl AnimationPlayer {
         self.elapsed += dt * self.speed
         if clipHasEnded(self.clip, self.elapsed) {
             self.elapsed = self.clip.duration
-            self.state = PlaybackState.Finished
+            self.state = .Finished
         }
         return self.state
     }
 }
 
 /** Forward distance to the next occurrence, excluding the starting instant. */
-func nextMarkerDistance(phase: Double, marker: Double, period: Double): Double {
-    fin distance = marker - phase
-    return if distance > 0.0 then distance else distance + period
-}
+func nextMarkerDistance(phase: Double, marker: Double, period: Double): Double =
+    if (distance = marker - phase) > 0.0 then distance else distance + period
 
 /**
  * Reports the earliest event in (previous, elapsed]. A repeat can cross the
@@ -640,7 +635,7 @@ func nextMarkerDistance(phase: Double, marker: Double, period: Double): Double {
 func playerEvent(player: AnimationPlayer&): EventFire {
     fin clip = player.clip.&
     fin delta = player.elapsed - player.previous
-    if clip.eventCount <= 0 || delta <= 0.0 || clip.duration <= animEpsilon then return EventFire.Silent
+    if clip.eventCount <= 0 || delta <= 0.0 || clip.duration <= animEpsilon then return .Silent
 
     fin period = if clip.loopMode == .PingPong then 2.0 * clip.duration else clip.duration
     fin phase = animWrap(player.previous, period)
@@ -652,9 +647,8 @@ func playerEvent(player: AnimationPlayer&): EventFire {
             var distance = time - player.previous
             if clip.loopMode == .Repeat || clip.loopMode == .PingPong {
                 distance = nextMarkerDistance(phase, time, period)
-                if clip.loopMode == .PingPong {
+                if clip.loopMode == .PingPong then
                     distance = animMin(distance, nextMarkerDistance(phase, period - time, period))
-                }
             }
             if distance > 0.0 && distance <= delta && (first < 0 || distance < best) {
                 best = distance
@@ -662,25 +656,21 @@ func playerEvent(player: AnimationPlayer&): EventFire {
             }
         }
     }
-    if first < 0 then return EventFire.Silent
+    if first < 0 then return .Silent
     fin event = clip.events[first]
-    return EventFire.Fired(event.name, event.payload, event.time)
+    return .Fired(event.name, event.payload, event.time)
 }
 
 /** True when the previous playback step crossed a marker. */
-func eventFired(fire: EventFire&): Bool {
-    return when fire {
-        .Fired(name, payload, at) then true
-        else false
-    }
+func eventFired(fire: EventFire&): Bool = when fire {
+    .Fired(name, payload, at) then true
+    else false
 }
 
 /** The name of a fired event, or the empty string. */
-func eventName(fire: EventFire&): String {
-    return when fire {
-        .Fired(name, payload, at) then name
-        else ""
-    }
+func eventName(fire: EventFire&): String = when fire {
+    .Fired(name, payload, at) then name
+    else ""
 }
 
 // ── Timelines ───────────────────────────────────────────────────────────
@@ -707,7 +697,7 @@ impl Timeline {
 
     /** Borrows the nearest player on a nonempty timeline. */
     func &.at(index: Int): AnimationPlayer&|self| {
-        fin safe = when true {
+        fin safe = when {
             self.count <= 0 then 0
             index < 0 then 0
             index >= self.count then self.count - 1
@@ -719,22 +709,22 @@ impl Timeline {
     /** Starts every player from the beginning. */
     func !.play() {
         for i in 0..<self.count then self.players[i].play()
-        self.state = PlaybackState.Playing
+        self.state = .Playing
     }
 
     func !.pause() {
         for i in 0..<self.count then self.players[i].pause()
-        self.state = PlaybackState.Paused
+        self.state = .Paused
     }
 
     func !.resume() {
         for i in 0..<self.count then self.players[i].resume()
-        self.state = PlaybackState.Playing
+        self.state = .Playing
     }
 
     func !.stop() {
         for i in 0..<self.count then self.players[i].stop()
-        self.state = PlaybackState.Stopped
+        self.state = .Stopped
     }
 
     /**
@@ -747,10 +737,9 @@ impl Timeline {
     func !.advance(dt: Double): PlaybackState {
         if self.state != .Playing then return self.state
         var allDone = true
-        for i in 0..<self.count {
+        for i in 0..<self.count then
             if self.players[i].advance(dt * self.timeScale) != .Finished then allDone = false
-        }
-        if allDone && self.count > 0 then self.state = PlaybackState.Finished
+        if allDone && self.count > 0 then self.state = .Finished
         return self.state
     }
 
@@ -783,10 +772,12 @@ func normalizeWeights(weights: Array<Double>!, count: Int) {
 }
 
 /** The contribution of [player] to a blend, `0` when it is not active. */
-func playerContribution(player: AnimationPlayer&): Double = if player.isActive() then player.weight.value else 0.0
+func playerContribution(player: AnimationPlayer&): Double =
+    if player.isActive() then player.weight.value else 0.0
 
 test "easing keeps its endpoints and bends in between" {
-    for mode in 0..0 then assert easeFactor(0.0, .Linear) == 0.0 panic "every curve must start at zero"
+    for mode in 0..0 then assert easeFactor(0.0, .Linear) == 0.0
+    panic "every curve must start at zero"
     assert easeFactor(1.0, .EaseInOut) == 1.0 panic "every curve must end at one"
     assert easeFactor(0.5, .Linear) == 0.5 panic "linear must not bend"
     assert easeFactor(0.5, .EaseIn) < 0.5 panic "ease-in must lag at the midpoint"
@@ -822,9 +813,12 @@ test "loop modes resolve the clock the way their names promise" {
     assert !clipHasEnded(repeat, 99.0) panic "a repeating clip never finishes"
 
     fin pingPong = animationClip("pingpong", 2.0, .PingPong)
-    assert animAbs(clipLocalTime(pingPong, 1.0) - 1.0) < 0.001 panic "a ping-pong must climb on the way out"
-    assert animAbs(clipLocalTime(pingPong, 3.0) - 1.0) < 0.001 panic "a ping-pong must descend on the way back"
-    assert clipDirection(pingPong, 3.0) == PlaybackDirection.Backward panic "the direction must reverse on the return leg"
+    assert animAbs(clipLocalTime(pingPong, 1.0) - 1.0) < 0.001
+        panic "a ping-pong must climb on the way out"
+    assert animAbs(clipLocalTime(pingPong, 3.0) - 1.0) < 0.001
+        panic "a ping-pong must descend on the way back"
+    assert clipDirection(pingPong, 3.0) == .Backward
+        panic "the direction must reverse on the return leg"
 }
 
 test "a player only advances while it is playing" {
@@ -838,11 +832,13 @@ test "a player only advances while it is playing" {
 
     player.pause()
     player.advance(10.0)
-    assert animAbs(player.elapsed - 0.5) < 0.001 panic "a paused player must not accumulate the pause"
+    assert animAbs(player.elapsed - 0.5) < 0.001
+        panic "a paused player must not accumulate the pause"
 
     player.resume()
     player.advance(0.5)
-    assert animAbs(player.elapsed - 1.0) < 0.001 panic "resuming must continue from where it stopped"
+    assert animAbs(player.elapsed - 1.0) < 0.001
+        panic "resuming must continue from where it stopped"
     assert animAbs(player.progress() - 0.5) < 0.001 panic "progress must follow the clock"
 
     player.speed = 2.0
@@ -852,10 +848,10 @@ test "a player only advances while it is playing" {
 
 test "a one-shot player reports finishing exactly once it is over" {
     var player = playingPlayer(animationClip("attack", 1.0, .Once))
-    assert player.advance(0.5) == PlaybackState.Playing panic "a clip half over is still playing"
-    assert player.advance(1.0) == PlaybackState.Finished panic "a clip run past its end must finish"
+    assert player.advance(0.5) == .Playing panic "a clip half over is still playing"
+    assert player.advance(1.0) == .Finished panic "a clip run past its end must finish"
     assert player.elapsed == 1.0 panic "a finished clip must rest exactly on its end"
-    assert player.advance(5.0) == PlaybackState.Finished panic "a finished clip must stay finished"
+    assert player.advance(5.0) == .Finished panic "a finished clip must stay finished"
 }
 
 test "events fire once, in the window the clock crossed" {
@@ -884,14 +880,16 @@ test "a timeline drives its players as one" {
     timeline.add(playingPlayer(animationClip("fade", 3.0, .Once)))
     timeline.play()
 
-    assert animAbs(timeline.duration() - 3.0) < 0.001 panic "a timeline is as long as its longest clip"
-    assert timeline.advance(1.5) == PlaybackState.Playing panic "a timeline is still playing while any clip is"
-    assert timeline.advance(2.0) == PlaybackState.Finished panic "a timeline finishes only once every clip has"
+    assert animAbs(timeline.duration() - 3.0) < 0.001
+        panic "a timeline is as long as its longest clip"
+    assert timeline.advance(1.5) == .Playing panic "a timeline is still playing while any clip is"
+    assert timeline.advance(2.0) == .Finished panic "a timeline finishes only once every clip has"
 
     timeline.timeScale = 0.5
     timeline.play()
     timeline.advance(1.0)
-    assert animAbs(timeline.at(0).elapsed - 0.5) < 0.001 panic "the time scale must reach every player"
+    assert animAbs(timeline.at(0).elapsed - 0.5) < 0.001
+        panic "the time scale must reach every player"
 }
 
 test "weights normalise to one" {
@@ -900,11 +898,13 @@ test "weights normalise to one" {
     weights[1] = 2.0
     weights[2] = 1.0
     normalizeWeights(weights, 3)
-    assert animAbs(weights[0] - 0.25) < 0.001 && animAbs(weights[1] - 0.5) < 0.001 panic "weights must be scaled to sum to one"
+    assert animAbs(weights[0] - 0.25) < 0.001 && animAbs(weights[1] - 0.5) < 0.001
+        panic "weights must be scaled to sum to one"
 
     var zeroed: Array<Double> = .[2]
     zeroed[0] = 0.0
     zeroed[1] = 0.0
     normalizeWeights(zeroed, 2)
-    assert zeroed[0] == 0.0 panic "an all-zero blend must be left alone rather than dividing by zero"
+    assert zeroed[0] == 0.0
+        panic "an all-zero blend must be left alone rather than dividing by zero"
 }

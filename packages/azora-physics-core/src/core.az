@@ -299,7 +299,7 @@ func wake(sleep: Sleeping!) {
 // ── Scalar helpers ──────────────────────────────────────────────────────
 
 func realClamp01(value: Double): Double {
-    return when true {
+    return when {
         value < 0.0 then 0.0
         value > 1.0 then 1.0
         else value
@@ -315,7 +315,7 @@ func realClampTo(value: Double, low: Double, high: Double): Double = realMinOf(r
 func absReal(value: Double): Double = if value < 0.0 then -value else value
 
 func realSign(value: Double): Double {
-    return when true {
+    return when {
         value > 0.0 then 1.0
         value < 0.0 then -1.0
         else 0.0
@@ -327,7 +327,7 @@ func clampTimestep(dt: Double, settings: PhysicsSettings): Double = realClampTo(
 
 /** The number of substeps [settings] asks for, held to a sane range. */
 func substepCount(settings: PhysicsSettings): Int {
-    return when true {
+    return when {
         settings.substeps < 1 then 1
         settings.substeps > 16 then 16
         else settings.substeps
