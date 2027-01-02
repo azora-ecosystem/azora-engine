@@ -87,11 +87,11 @@ Phases go in this order, once a frame:
 | `.RenderSky` … `.Render` | Drawing; [core.az](../azora-core/src/core.az) says what each stage can count on |
 | `.Audio` · `.Last` | Sound, then what waits for the frame to be over |
 
-Within a phase, `runBefore` and `runAfter` name systems or sets (`inSet`), and `order` breaks what is left even. Systems that wait for each other in a circle are reported by name, and a game refuses to start with them. `interval` runs a system once, every so many frames, or every so much time.
+Within a phase, `runBefore` and `runAfter` name systems or sets (`inSet`), and `order` breaks what is left even. A cycle report lists each participating system with its declaration line and column. Systems that merely wait on the cycle are omitted. `interval` runs a system once, every so many frames, or every so much time.
 
-Systems are found when the program is compiled, so the plan is known before it runs: `systemPlan().orderOf(.FixedUpdate)` lists it. `plan.batches(phase)` groups the systems that touch nothing in common, by what their parameters say they read and write. They still run one after another today.
+Systems are found when the program is compiled, so the plan is known before it runs: `systemPlan().orderOf(.FixedUpdate)` lists it. `plan.batches(phase)` groups the systems that touch nothing in common, by what their parameters say they read and write. The worker runner keeps each batch contiguous in plan order.
 
-A game with a window has all this done by the frame loop. A program without one does it itself, and passes over the drawing stages before `.Render`:
+A game with a window has all this done by the frame loop. A headless program can run the same phases explicitly.
 
 ```azora
 var world: World = .()
@@ -102,9 +102,26 @@ for frame: Int in 0..<150 {
 }
 ```
 
+### Running independent systems
+
+Use `runSystemsWorkers(plan, world, workers)` for a frame with a worker budget. One worker and WebAssembly execute the job list locally. The caller selects query rows and prepares storage before launching jobs. Each job owns its pending commands and write counters. At a barrier the caller joins the jobs and applies commands in phase, system, chunk and local order. A dependency such as `runAfter` puts a reader in a later batch so it sees the committed changes.
+
+A system with a single query can opt into chunks. Each word covers 64 entity IDs. The body runs once per chunk, so put per-system side effects in a separate system. Resource writes require a single invocation. Use `Deferred` to queue changes to existing handles from workers.
+
+```azora
+@System(phase: .Update, chunkWords: 1)
+func move(bodies: @query [Motion!], log: Deferred)
+scope bodies.unpack { entity, body ->
+    body.value++
+    log.insert(entity, Mark(1))
+}
+```
+
+All render phases, audio and final work run on the caller. Use `@System(mainThread: true)` for platform calls or shared state outside the declared access set. Whole-world access, multiple queries, immediate allocation through `Commands` and parameters without a worker provider also stay on the caller. Setting `world.cancelled` stops further dispatch after outstanding work joins.
+
 ### Changing the world while it is walked
 
-Do not add or take components of the entities a query walks. Ask for `Commands`: what is asked is done when the system ends, in the order it was asked, and what was asked of an entity that has gone meanwhile is passed over.
+Queue structural edits through `Commands` while walking a query. The serial runner commits them after the system ends. The worker runner commits after the batch. Both skip commands for stale entities.
 
 ```azora
 commands.insert(police, Stopped())
@@ -139,7 +156,7 @@ linksOf<Chases>(world).eachTarget(police) { id, chase -> … }
 
 A clone takes its links with it. A scene file writes each link once, with its type, ends, order and payload, and load rebuilds both indices.
 
-`runSystemsWorkers(plan, world, workers)` runs a frame and merges each batch's commands by system order. Render, audio and last stay on the calling thread. `world.cancelled` stops the next batch. One to an entity inside the tree that was cloned leads to that entity's copy; one that leaves the tree still leads where it did, or is dropped with `outside: .Drop`.
+A link to another entity inside a cloned tree follows that entity’s copy. An external link keeps its original target unless the caller chooses `outside: .Drop` or `outside: .Reject`.
 
 `Related<R>` keeps sources that have any outgoing link. `RelatedTo<R, T>` keeps sources whose target has `T`. `linksOf<R>(world).eachEdge` walks one result per link. `joinRelated<R>` returns source and target for every edge between two row sets. `joinOnTarget<R, S>` returns left source, right source and shared target. `descendantsOf<R>` and `ancestorsOf<R>` walk a bounded depth and visit a cycle once. `sharedTargets<R>` returns source, source, target for every pair that meets.
 
@@ -220,5 +237,6 @@ Run it on your machine with `bash tools/build.sh tests/ecs-benchmark release` an
 - [x] Unit tests beside the code of the modules.
 - [x] The [guide program](../../tests/ecs_guide.az), [query filters](../../tests/query_filters.az) and the [ECS integration projects](../../tests/) print the same interpreted and natively: `bash tests/run.sh`.
 - [x] The Engine's templates and Studio run on it.
-- [ ] WebAssembly: the ECS does not build for it yet.
-- [ ] Systems of one batch on several threads.
+- [x] [Worker replay](../../tests/ecs_workers.az) checks conflicts, ordered child links, command playback, pinned callbacks and cancellation with a serial run and worker budgets of 1, 2 and 8. On Wasm, supply `azoraTimeMonotonicNanoseconds` when measuring systems.
+- [x] [Cycle diagnostics](../../tests/ecs_schedule_cycle.az) exclude downstream systems.
+- [ ] Verify remaining ECS programs on WebAssembly.

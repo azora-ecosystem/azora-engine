@@ -1,0 +1,115 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+module app
+import std.io
+import engine.core
+import engine.ecs
+
+@Component
+pack Motion {
+    var value: Int
+    fin root: Entity
+}
+
+threadlocal var caller: Bool = false
+
+@Component
+pack Heat { var value: Int }
+@Component
+pack Mark { var value: Int }
+@Resource
+pack Score { var value: Int = 0 }
+
+@System(phase: .Update, chunkWords: 1)
+func move(bodies: @query [Motion!], log: Deferred)
+scope bodies.unpack { entity, body ->
+    body.value++
+    log.insert(entity, Mark(1))
+    log.setParent(entity, body.root)
+}
+
+@System(phase: .Update)
+func cool(hot: @query [Heat!], log: Deferred)
+scope hot.unpack { entity, heat ->
+    heat.value--
+    log.remove<Mark>(entity)
+    log.insert(entity, Mark(2))
+}
+
+@System(phase: .Update)
+func count(score: ResMut<Score>)
+scope score.edit().value++
+
+@System(phase: .Update)
+func push(bodies: @query [Motion!])
+scope bodies.unpack { _, body -> body.value *= 2 }
+
+@System(phase: .PreUpdate)
+func cancel(world: World!) scope world.cancelled = true
+
+@System(phase: .Update, mainThread: true)
+func platform()
+scope assert caller panic "platform left caller"
+
+@System(phase: .RenderShadow)
+func shadow(score: ResMut<Score>)
+in assert caller panic "render left caller"
+scope score.edit().value += 10
+
+func replay(workers: Int) {
+    var plan = systemPlan()
+    var world: World = .()
+    plan.setEnabled("cancel", false)
+    plan.measured = true
+    assert plan.systems[plan.indexOf("move")].worker panic "query should be worker eligible"
+    assert !plan.systems[plan.indexOf("platform")].worker panic "pin ignored"
+    fin groups = plan.batches(.Update)
+    assert groups.size == 2 && groups[0].size == 3 panic "conflict must split the group"
+    insertResource(world, Score())
+    for i in 0..<137 {
+        fin entity = world.spawn()
+        if i % 9 == 0 then continue
+        world.insert(entity, Motion(i, world.entityAt(0)))
+        world.insert(entity, Heat(i))
+    }
+    if workers == 0 then runSystems(plan, world) else runSystemsWorkers(plan, world, workers)
+    var checked = 0
+    var rows = QueryOf<Motion&, Heat&, Mark&>::provide(world)
+    rows.unpack { entity, motion, heat, mark ->
+        assert motion.value == (entity.id + 1) * 2 && heat.value == entity.id - 1 panic "lost write"
+        assert mark.value == 2 panic "command order"
+        checked++
+    }
+    fin children = world.childrenOf(world.entityAt(0))
+    assert children.size == checked panic "lost attach"
+    for i in 1..<children.size then assert children[i - 1].id < children[i].id panic "chunk order"
+    assert world.jobs.size == 0 && world.pending.size == 0 panic "unfinished jobs"
+    assert world.runs[plan.indexOf("move")].times == 1 panic "one clock per system"
+    println("workers=$workers checked=$checked score=${resource<Score>(world).value}")
+}
+
+func main() {
+    caller = true
+    var cancelled: World = .()
+    fin plan = systemPlan()
+    runSystemsWorkers(plan, cancelled, 8)
+    assert cancelled.cancelled && cancelled.jobs.size == 0 panic "cancellation"
+    replay(0)
+    replay(1)
+    replay(2)
+    replay(8)
+}

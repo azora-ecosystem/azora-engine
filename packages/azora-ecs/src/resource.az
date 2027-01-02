@@ -198,6 +198,10 @@ impl Res<T> {
     inline func fromWorld(world: World!): Res<T> = Res(resource<T>(world))
 }
 
+impl WorkerParam for Res<T> {
+    inline func fromWorker(world: World!, job: Int): Res<T> = Res<T>::fromWorld(world)
+}
+
 impl SystemParam for Res<T> {
     inline func declareAccess(access: SystemAccess!) { access.term().read("resource ${T.typeName}") }
 }
@@ -219,6 +223,7 @@ impl SystemParam for Res<T> {
 pack ResMut<T> {
     var world: World!
     var place: Int
+    var job: Int = -1
 }
 
 impl ResMut<T> {
@@ -233,11 +238,24 @@ impl ResMut<T> {
     prop &.value: T& = (self.world.resources[self.place] as ResourceSlot<T>&).value
 
     /** The resource, to be changed. */
-    func !.edit(): T! = resourceWritten<T>(self.world, self.place)
+    func !.edit(): T! {
+        if self.job < 0 then return resourceWritten<T>(self.world, self.place)
+        self.world.jobs[self.job].edits.add(self.place)
+        let slot: ResourceSlot<T>! = self.world.resources[self.place] as ResourceSlot<T>!
+        return slot.value
+    }
+}
+
+impl WorkerParam for ResMut<T> {
+    inline func fromWorker(world: World!, job: Int): ResMut<T> =
+        ResMut<T>(world, resourcePlace(world, keyOf(T.typeName), T.typeName), job)
 }
 
 impl SystemParam for ResMut<T> {
-    inline func declareAccess(access: SystemAccess!) { access.term().write("resource ${T.typeName}") }
+    inline func declareAccess(access: SystemAccess!) {
+        access.chunkSafe = false
+        access.term().write("resource ${T.typeName}")
+    }
 }
 
 test scope {

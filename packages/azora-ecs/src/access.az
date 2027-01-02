@@ -30,9 +30,8 @@
  * Both write `Velocity`, and never the same one. [SystemAccess.conflicts] knows,
  * and `SystemPlan.batches` puts the two side by side.
  *
- * What it is for: an inspector that shows who touches what, and a program that
- * wants to know why two systems are ordered. The plan runs systems one after
- * another whatever it says.
+ * The worker runner uses these groups as barriers. The serial runner keeps the
+ * same resolved order, and inspectors can explain which accesses conflict.
  *
  * @since 0.1.0
  */
@@ -100,6 +99,7 @@ pack SystemAccess {
     var writesWorld: Bool = false
     /** The types it asks for that do not say what they use: a window, a frame, what a package adds. */
     var untold: Array<String> = []
+    var chunkSafe: Bool = true
 }
 
 impl SystemAccess {

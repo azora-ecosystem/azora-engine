@@ -30,8 +30,8 @@
  * by a system's name or the name of a set of them), then by `order`, then as
  * they are declared: the same every time the program runs.
  *
- * Systems run one after another. What a system asked for through `Commands` is
- * done when it ends, so the next one sees it.
+ * The serial runner commits after each system. The worker runner selects rows
+ * on the caller, runs independent work, then commits in plan order at a barrier.
  *
  * @since 0.0.1
  */
@@ -44,6 +44,9 @@ import std.time
 import engine.core
 import engine.ecs.access
 import engine.ecs.log
+import engine.ecs.key
+import engine.ecs.rows
+import engine.ecs.storage
 import engine.ecs.entity
 import engine.ecs.world
 
@@ -72,6 +75,10 @@ pack ScheduledSystem {
     fin editorWhilePaused: Bool = false
     /** Cleared to leave the system out while its decorator stays. */
     var enabled: Bool = true
+    fin line: Int = 0
+    fin column: Int = 0
+    fin worker: Bool = false
+    fin chunkWords: Int = 0
 }
 
 impl ScheduledSystem {
@@ -137,29 +144,24 @@ impl SystemPlan {
         return system.enabled && (!editing || (system.editor && (!paused || system.editorWhilePaused)))
     }
 
-    /**
-     * [phase]'s systems in groups, each as early as it can be: those in one group
-     * are in nobody's way there, and wait for nobody there. What [SystemAccess]
-     * says, for an inspector to show; the plan runs them one after another.
-     */
+    /** Consecutive groups keep deferred commands in resolved order across barriers. */
     func &.batches(phase: SystemPhase): Array<Array<Int>> {
         var groups: Array<Array<Int>> = []
-        // Which group each system is in, by its number.
-        var place: Array<Int> = .[self.count]
-        for later: Int in 0..<self.resolved.size {
-            fin slot = self.resolved[later]
+        for slot in self.resolved {
             if self.systems[slot].phase != phase then continue
-            var group = 0
-            for earlier: Int in 0..<later {
-                fin other = self.resolved[earlier]
-                if self.systems[other].phase != phase || place[other] < group then continue
-                if self.waits(slot, other) then group = place[other] + 1
+            var barrier = groups.size == 0
+            if !barrier {
+                for other in groups[groups.size - 1] {
+                    if self.waits(slot, other) {
+                        barrier = true
+                        break
+                    }
+                }
             }
-            place[slot] = group
-            if group == groups.size then groups.add([])
-            groups[group].add(slot)
+            if barrier then groups.add([])
+            groups[groups.size - 1].add(slot)
         }
-        return groups
+        return take groups
     }
 
     /** Whether system [slot] has to run after [other], which the order puts before it. */
@@ -296,7 +298,13 @@ impl SystemPlan {
         self.cyclic = true
         for i in 0..<self.count {
             if placed[i] then continue
-            self.cycleReport += if self.cycleReport == "" then self.systems[i].name else ", ${self.systems[i].name}"
+            // Kahn also leaves downstream systems unplaced. Only name real cycles.
+            if edges.inCycle(i) {
+                let entry: ScheduledSystem& = self.systems[i]
+                if self.cycleReport != "" then self.cycleReport += ", "
+                self.cycleReport += entry.name
+                if entry.line > 0 then self.cycleReport += " (line ${entry.line}, column ${entry.column})"
+            }
             self.resolved.add(i)
         }
         self.cycleReport += " wait for each other"
@@ -331,6 +339,27 @@ pack SystemEdges {
 }
 
 impl SystemEdges {
+    /** Reachability is only needed on a failed topological sort. */
+    func &.inCycle(start: Int): Bool {
+        var seen: Array<Bool> = .[self.waits.size]
+        var pending: Array<Int> = [start]
+        var head = 0
+        while head < pending.size {
+            fin here = pending[head]
+            head++
+            for edge in 0..<self.from.size {
+                if self.from[edge] != here then continue
+                fin next = self.to[edge]
+                if next == start then return true
+                if !seen[next] {
+                    seen[next] = true
+                    pending.add(next)
+                }
+            }
+        }
+        return false
+    }
+
     func !.add(earlier: Int, later: Int) {
         self.from.add(earlier)
         self.to.add(later)
@@ -386,10 +415,14 @@ func systemPlanDeclare(
     access: SystemAccess = .()
     editor: Bool = false
     editorWhilePaused: Bool = false
+    line: Int = 0
+    column: Int = 0
+    worker: Bool = false
+    chunkWords: Int = 0
 )
 scope plan.systems.add(
     ScheduledSystem(
-        name, phase, order, runBefore, runAfter, inSet, take interval, take access, editor, editorWhilePaused
+        name, phase, order, runBefore, runAfter, inSet, take interval, take access, editor, editorWhilePaused, true, line, column, worker, chunkWords
     )
 )
 
@@ -405,8 +438,17 @@ func systemPlan(): SystemPlan {
     var plan: SystemPlan = .()
     inline for S in reflect<*>.withAnnot<System> {
         var access: SystemAccess = .()
+        var worker = !reflect<S>.annotMeta<System>.mainThread
+        var queries = 0
         inline for P in reflect<S>.params {
             inline if P is SystemParam then P::declareAccess(access) else access.untold.add(P.typeName)
+            inline if P is WorkerParam {
+                inline if P is WorkerQuery then queries++
+            } else worker = false
+        }
+        fin chunkWords = reflect<S>.annotMeta<System>.chunkWords
+        if chunkWords < 0 || (chunkWords > 0 && (!worker || queries != 1 || !access.chunkSafe)) {
+            panic "chunkWords needs a worker system with one query and no shared writes in ${reflect<S>.declName}"
         }
         systemPlanDeclare(
             plan
@@ -420,6 +462,10 @@ func systemPlan(): SystemPlan {
             take access
             reflect<S>.annotMeta<System>.editor
             reflect<S>.annotMeta<System>.editorWhilePaused
+            reflect<S>.declLine
+            reflect<S>.declColumn
+            worker && queries <= 1
+            chunkWords
         )
     }
     plan.resolve()
@@ -443,12 +489,12 @@ func systemPlanEmpty(): SystemPlan = .()
  * ```
  */
 @Experimental(since: "0.1")
-func runPhase(plan: SystemPlan&, phase: SystemPhase, world: World!) {
-    plan.run(phase, world) { slot ->
-        inline for S in reflect<*>.withAnnot<System> with index {
-            if index == slot then S(inline for P in reflect<S>.params { P::fromWorld(world) })
-        }
-    }
+func runPhase(plan: SystemPlan&, phase: SystemPhase, world: World!)
+scope plan.run(phase, world) { slot -> invokeSystem(world, slot) }
+
+func invokeSystem(world: World!, slot: Int)
+scope inline for S in reflect<*>.withAnnot<System> with index {
+    if index == slot then S(inline for P in reflect<S>.params { P::fromWorld(world) })
 }
 
 /**
@@ -462,18 +508,21 @@ func runSystems(plan: SystemPlan&, world: World!) {
     while world.consumeFixedStep() then runPhase(plan, .FixedUpdate, world)
     runPhase(plan, .Update, world)
     runPhase(plan, .PostUpdate, world)
-    runPhase(plan, .Render, world)
-    runPhase(plan, .Audio, world)
-    runPhase(plan, .Last, world)
+    runPinnedPhases(plan, world)
 }
 
-/**
- * Runs one frame on [workers] workers. Render, audio and last stay on the
- * calling thread. Commands merge by system order after each batch.
- * One worker is the serial reference. More workers still run a batch on the
- * calling thread when the systems share one world, and the merged result is
- * the same.
- */
+/** All render passes, audio and final host work stay on the calling thread. */
+func runPinnedPhases(plan: SystemPlan&, world: World!) {
+    for slot in plan.resolved {
+        if world.cancelled then return
+        if phaseRank(plan.systems[slot].phase) < phaseRank(.RenderSky) || !plan.takesPart(slot) then continue
+        for turn: Int in 0..<plan.turns(slot, world) {
+            plan.runOne(slot, world) { at -> invokeSystem(world, at) }
+        }
+    }
+}
+
+/** One worker executes the same job list locally, including on single-threaded hosts. */
 func runSystemsWorkers(plan: SystemPlan&, world: World!, workers: Int) {
     world.cancelled = false
     runPhaseWorkers(plan, .Startup, world, workers)
@@ -481,43 +530,148 @@ func runSystemsWorkers(plan: SystemPlan&, world: World!, workers: Int) {
     while !world.cancelled && world.consumeFixedStep() then runPhaseWorkers(plan, .FixedUpdate, world, workers)
     runPhaseWorkers(plan, .Update, world, workers)
     runPhaseWorkers(plan, .PostUpdate, world, workers)
-    runPhaseWorkers(plan, .Render, world, 1)
-    runPhaseWorkers(plan, .Audio, world, 1)
-    runPhaseWorkers(plan, .Last, world, 1)
+    if !world.cancelled then runPinnedPhases(plan, world)
+}
+
+/** Resolve query membership and grow tables while the caller owns the world. */
+func prepareJobs(world: World!, slot: Int, chunkWords: Int) {
+    var rows: Rows = .()
+    inline for S in reflect<*>.withAnnot<System> with index {
+        if index == slot {
+            inline for P in reflect<S>.params {
+                inline if P is WorkerQuery then rows = P::selectRows(world)
+            }
+        }
+    }
+    if chunkWords <= 0 || rows.words.size <= chunkWords {
+        world.jobs.add(.(slot, world.clock, take rows))
+        return
+    }
+    var chunk: Rows = .()
+    for i in 0..<rows.words.size {
+        chunk.words.add(rows.words[i])
+        chunk.bits.add(rows.bits[i])
+        if chunk.words.size == chunkWords || i + 1 == rows.words.size {
+            world.jobs.add(.(slot, world.clock, take chunk))
+            chunk = .()
+        }
+    }
+}
+
+func invokeJob(world: World!, job: Int) {
+    fin slot = world.jobs[job].slot
+    fin measured = world.jobs[job].measured
+    fin began: Long = if measured then SystemClock().monotonicNow().readingNanoseconds else 0
+    inline for S in reflect<*>.withAnnot<System> with index {
+        if slot == index then S(inline for P in reflect<S>.params {
+            if P is WorkerParam then P::fromWorker(world, job) else P::fromWorld(world)
+        })
+    }
+    if measured then world.jobs[job].elapsed = SystemClock().monotonicNow().readingNanoseconds - began
+}
+
+/** A range borrows the frozen world until the join in runRange. */
+pack JobRange {
+    var world: World!
+    fin first: Int
+    fin end: Int
+}
+
+/** Split a fixed range. The caller runs one half and joins the other before returning. */
+func runRange(world: World!, first: Int, end: Int, workers: Int) {
+    if workers < 2 || end - first < 2 {
+        for job in first..<end then invokeJob(world, job)
+        return
+    }
+    fin middle = first + (end - first) / 2
+    var part = JobRange(world, first, middle)
+    fin left = async [part.!, workers] { runRange(part.world, part.first, part.end, workers / 2) }
+    runRange(world, middle, end, workers - workers / 2)
+    await left
+}
+
+/** Translate job-local storage numbers and preserve each storage's FIFO of payloads. */
+func mergeJob(world: World!, job: SystemJob!) {
+    if job.measured then world.runs[job.slot].cost += (job.elapsed as Double) / 1000000
+    for i in 0..<job.revisions.size then world.storages[i].revision += job.revisions[i]
+    for place in job.edits {
+        world.resourceWrites++
+        world.resourceStamps[place] = world.resourceWrites
+    }
+    if job.log.size == 0 then return
+    var places: Array<Int> = []
+    for i in 0..<job.staged.size {
+        fin name = job.names.names[i]
+        fin place = world.components.place(keyOf(name), name)
+        places.add(place)
+        if place == world.storages.size {
+            world.storages.add(take job.staged[i])
+        } else {
+            for k in 0..<job.staged[i].staged.size {
+                storageStage<Any>(world.storages[place], take job.staged[i].staged[k])
+            }
+        }
+    }
+    for i in 0..<job.log.size {
+        fin kind = job.log.kinds[i]
+        fin entity = job.log.entities[i]
+        fin local = job.log.places[i]
+        when kind {
+            .Insert then world.pending.add(kind, entity, places[local])
+            .Remove {
+                fin place = world.components.find(keyOf(job.removals[local]))
+                if place >= 0 then world.pending.add(kind, entity, place)
+            }
+            .Attach then world.pending.attach(entity, job.log.parents[local])
+            else world.pending.add(kind, entity)
+        }
+    }
+}
+
+func finishJobs(world: World!, workers: Int, measured: Bool) {
+    if world.jobs.size == 0 then return
+    for i in 0..<world.jobs.size {
+        world.jobs[i].revisions = .[world.storages.size]
+        world.jobs[i].measured = measured
+    }
+    runRange(world, 0, world.jobs.size, workers)
+    for i in 0..<world.jobs.size {
+        var job = take world.jobs[i]
+        mergeJob(world, job)
+    }
+    world.jobs.clear()
 }
 
 func runPhaseWorkers(plan: SystemPlan&, phase: SystemPhase, world: World!, workers: Int) {
     if world.cancelled then return
-    fin pinned = phase == .Render || phase == .Audio || phase == .Last
+    fin pinned = phaseRank(phase) >= phaseRank(.RenderSky)
     fin groups = plan.batches(phase)
     for group in groups {
         if world.cancelled then return
         world.batching = true
         for slot in group {
-            if !plan.takesPart(slot) then continue
+            if !plan.takesPart(slot) || world.cancelled then continue
+            let system: ScheduledSystem& = plan.systems[slot]
             for turn: Int in 0..<plan.turns(slot, world) {
-                plan.runOne(slot, world) { at ->
-                    inline for S in reflect<*>.withAnnot<System> with index {
-                        if index == at then S(inline for P in reflect<S>.params { P::fromWorld(world) })
+                // A catch-up turn observes the preceding turn's writes.
+                if world.cancelled then break
+                if turn > 0 || pinned || !system.worker then finishJobs(world, workers, plan.measured)
+                if system.worker && !pinned {
+                    plan.runOne(slot, world) { at -> prepareJobs(world, at, system.chunkWords) }
+                } else {
+                    plan.runOne(slot, world) { at -> invokeSystem(world, at) }
+                    if slot < world.logs.size && world.logs[slot].size > 0 {
+                        world.pending.append(world.logs[slot])
+                        world.logs[slot] = .()
                     }
                 }
             }
         }
-        // Each log already contains every catch-up turn of this system.
-        // Drain it once, after any host commands staged before the batch.
-        for slot in group {
-            if slot >= world.logs.size || world.logs[slot].size == 0 then continue
-            world.pending.append(world.logs[slot])
-            world.logs[slot] = .()
-        }
+        finishJobs(world, workers, plan.measured)
         world.batching = false
         world.commit()
         world.flushObservers()
     }
-    // One world is written by one system at a time. [workers] above 1 and a
-    // phase that is not [pinned] still merge commands in system order, and the
-    // result matches the single-worker path.
-    if workers > 1 && !pinned then world.batching = false
 }
 
 test "systems run in the order they ask for, however they are declared" {

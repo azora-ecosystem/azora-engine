@@ -101,6 +101,68 @@ func<T> askInsert(world: World!, place: Int, entity: Entity, value: T) {
     world.asked().add(.Insert, entity, place)
 }
 
+/**
+ * Commands on existing handles. A worker only appends to its own log and
+ * owns its staged values until the barrier. Use Commands on the caller for
+ * spawning, which needs the real allocator to return an id immediately.
+ */
+pack Deferred {
+    var world: World!
+    fin job: Int = -1
+}
+
+impl SystemParam for Deferred {
+    func declareAccess(access: SystemAccess!) {}
+}
+
+impl WorkerParam for Deferred {
+    func fromWorker(world: World!, job: Int): Deferred = .(world, job)
+}
+
+impl Deferred {
+    func fromWorld(world: World!): Deferred = .(world)
+    func stamp(world: World&): Int = 0
+
+    func !.asked(): CommandLog!
+    scope return if self.job < 0 then self.world.asked() else self.world.jobs[self.job].log
+
+    inline func<T> !.insert(entity: Entity, value: T)
+    scope deferInsert<T>(self.world, self.job, keyOf(T.typeName), T.typeName, entity, take value)
+
+    inline func<T> !.remove(entity: Entity)
+    scope deferRemove(self.world, self.job, keyOf(T.typeName), T.typeName, entity)
+
+    func !.despawn(entity: Entity) scope self.asked().add(.Despawn, entity)
+    func !.setParent(child: Entity, parent: Entity) scope self.asked().attach(child, parent)
+}
+
+func<T> deferInsert(world: World!, job: Int, key: Long, name: String, entity: Entity, value: T) {
+    if job < 0 {
+        askInsert<T>(world, placeKeyed<T>(world, key, name), entity, take value)
+        return
+    }
+    let local: SystemJob! = world.jobs[job]
+    fin slot = local.names.place(key, name)
+    if slot == local.staged.size {
+        var made = Storage<T>()
+        local.staged.add(take made)
+    }
+    storageStage<T>(local.staged[slot] as Storage<T>!, take value)
+    local.log.add(.Insert, entity, slot)
+}
+
+func deferRemove(world: World!, job: Int, key: Long, name: String, entity: Entity) {
+    if job < 0 {
+        fin place = world.components.find(key)
+        if place >= 0 then world.asked().add(.Remove, entity, place)
+        return
+    }
+    // A prior worker can insert a component that did not exist at launch.
+    let local: SystemJob! = world.jobs[job]
+    local.removals.add(name)
+    local.log.add(.Remove, entity, local.removals.size - 1)
+}
+
 test scope {
     pack Fuse derives (Copy, Clone) { var left: Int = 3 }
 

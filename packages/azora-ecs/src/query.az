@@ -82,6 +82,7 @@ pack QueryWhere<F, ...T> {
     var departures: Int
     /** Where the candidate set is kept on the world, or -1. */
     var slot: Int = -1
+    var job: Int = -1
     /** Where each component's storage is among the world's. */
     inline for Ty in ...T with index {
         inline "place$index: Int"
@@ -129,7 +130,7 @@ spec OptionalTerm {
 
     func termPlace(world: World!): Int
     func termRead(world: World!, place: Int, id: Int): Self
-    func termStamp(world: World!, place: Int, id: Int, now: Long)
+    func termStamp(world: World!, place: Int, id: Int, now: Long, job: Int)
     func termDeclare(term: AccessTerm!)
     func termRevision(world: World&): Int
 }
@@ -156,7 +157,7 @@ impl Maybe<C> {
         return .(store.values.at(slot))
     }
 
-    inline func termStamp(world: World!, place: Int, id: Int, now: Long) {}
+    inline func termStamp(world: World!, place: Int, id: Int, now: Long, job: Int) {}
 
     inline func termDeclare(term: AccessTerm!) {
         term.read(accessName<C>())
@@ -179,13 +180,13 @@ impl MaybeMut<C> {
         return .(store.values.at(slot))
     }
 
-    inline func termStamp(world: World!, place: Int, id: Int, now: Long) {
+    inline func termStamp(world: World!, place: Int, id: Int, now: Long, job: Int) {
         let store: Storage<C>! = storageIn<C>(world, place)
         if !store.present.has(id) then return
         fin slot = store.cellOf(id)
         if slot >= 0 && slot < store.changedAt.size {
             store.changedAt[slot] = now
-            store.revision++
+            noteQueryWrite(world, place, job)
         }
     }
 
@@ -308,6 +309,7 @@ impl QueryWhere<F, ...T> {
             0
             0
             -1
+            -1
             inline for Ty in ...T with index then place$index
             inline for Ty in ...T then -1
         )
@@ -356,6 +358,7 @@ impl QueryWhere<F, ...T> {
             0
             0
             0
+            -1
             -1
             inline for Ty in ...T with index then place$index
             inline for Ty in ...T then -1
@@ -458,7 +461,6 @@ impl QueryWhere<F, ...T> {
                 var departures = 0
                 inline for Ty in ...T with index {
                     fin cell$index = store$index.cellOf(first)
-                    let page$index = store$index.values.pages[cell$index >> 6].!
                     departures += store$index.present.departures
                 }
                 if departures != self.gone {
@@ -467,10 +469,11 @@ impl QueryWhere<F, ...T> {
                 }
                 inline for Ty in ...T with index {
                     inline if reflect<Ty>.mutability == ParamMutability.Exclusive {
-                        if eight != 0 then store$index.revision++
+                        if eight != 0 then noteQueryWrite(self.world, self.place$index, self.job)
                         stampEight(store$index.changedAt, cell$index, eight, self.now)
                     }
                 }
+                inline for Ty in ...T with index then let page$index = store$index.values.pages[cell$index >> 6].!
                 while eight != 0 {
                     fin at = trailingZeros(eight)
                     eight &= eight - 1
@@ -506,9 +509,9 @@ impl QueryWhere<F, ...T> {
                 if present {
                     inline for Ty in ...T with index {
                         inline if Ty.typeName == "Maybe" || Ty.typeName == "MaybeMut" {
-                            Ty::termStamp(self.world, self.place$index, id, self.now)
+                            Ty::termStamp(self.world, self.place$index, id, self.now, self.job)
                         } else inline if reflect<Ty>.mutability == ParamMutability.Exclusive {
-                            self.world.storages[self.place$index].revision++
+                            noteQueryWrite(self.world, self.place$index, self.job)
                             fin written$index = self.world.storages[self.place$index].cellOf(id)
                             self.world.storages[self.place$index].changedAt[written$index] = self.now
                         }
@@ -557,13 +560,38 @@ impl QueryWhere<F, ...T> {
         self.eight &= self.eight - 1
         inline for Ty in ...T with index {
             inline if Ty.typeName == "Maybe" || Ty.typeName == "MaybeMut" {
-                Ty::termStamp(self.world, self.place$index, self.first + place, self.now)
+                Ty::termStamp(self.world, self.place$index, self.first + place, self.now, self.job)
             } else inline if reflect<Ty>.mutability == ParamMutability.Exclusive {
-                self.world.storages[self.place$index].revision++
+                noteQueryWrite(self.world, self.place$index, self.job)
                 self.world.storages[self.place$index].changedAt[self.cell$index + place] = self.now
             }
         }
         return place
+    }
+}
+
+/** Workers touch disjoint cells, but the revision belongs to the whole storage. */
+func noteQueryWrite(world: World!, place: Int, job: Int) {
+    if job < 0 then world.storages[place].revision++
+    else world.jobs[job].revisions[place]++
+}
+
+impl WorkerQuery for QueryWhere<F, ...T> {
+    func selectRows(world: World!): Rows {
+        fin selected: QueryWhere<F, ...T> = ::provide(world)
+        return selected.foundRows().copied()
+    }
+}
+
+impl WorkerParam for QueryWhere<F, ...T> {
+    func fromWorker(world: World!, job: Int): QueryWhere<F, ...T> {
+        // selectRows has registered every storage. No worker grows a table.
+        var query: QueryWhere<F, ...T> = ::providePlaces(world)
+        query.job = job
+        query.now = world.jobs[job].now
+        query.rows = take world.jobs[job].rows
+        query.gone = query.departed()
+        return take query
     }
 }
 
