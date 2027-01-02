@@ -19,6 +19,34 @@ module engine.ui.reactive
 import std.container.array
 import engine.core
 import engine.ecs
+import engine.ui.compose
+import std.reactive::Subscription
+
+/** Each keyed node owns its subscriptions until the entity leaves the tree.
+ * Subscription also wraps an effect's cleanup and disposes it once on drop.
+ */
+@Component
+pack NodeLifetime {
+    var keys: Array<String> = []
+    var handles: Array<Subscription> = []
+}
+
+impl Composition {
+    /** Start a named subscription once, even when siblings are reordered. */
+    func !.retain(node: Entity, key: String, start: inline () -> Subscription): Bool {
+        if !self.owns(node) then return false
+        if !self.world.has<NodeLifetime>(node) then self.world.insert(node, NodeLifetime())
+        for held in self.world.get<NodeLifetime>(node).keys then if held == key then return false
+        self.world.edit<NodeLifetime>(node).keys.add(key)
+        var handle = start()
+        if self.owns(node) then self.world.edit<NodeLifetime>(node).handles.add(take handle)
+        return true
+    }
+
+    /** Register a cleanup under a key local to this node. */
+    func !.onDispose(node: Entity, key: String, cleanup: escaping () -> Unit): Bool =
+        self.retain(node, key) { Subscription(true, cleanup) }
+}
 
 /** Revisions observed by one reactive UI owner. */
 @Experimental(since: "0.1")

@@ -46,9 +46,7 @@ inline func<T> refreshText(
     source: Entity
     display: inline (T&) -> String
 ): Bool {
-    if pass.disposed || !pass.world.isAlive(binding.node) then return false
-    if !pass.world.has<Owned>(binding.node) || pass.world.get<Owned>(binding.node).owner != pass.owner then return false
-    if !pass.world.has<Text>(binding.node) then return false
+    if !pass.owns(binding.node) || !pass.world.has<Text>(binding.node) then return false
     fin revision = data.revision
     // A row number and generation can be identical across game worlds.
     fin row = storageIndexOf<T>(data, source)

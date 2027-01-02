@@ -33,9 +33,7 @@ import engine.ui.compose
 
 /** Whether [node] can take focus. */
 func focusable(pass: Composition!, node: Entity): Bool {
-    if !pass.world.isAlive(node) then return false
-    if pass.hidden(node) then return false
-    if !storageHas<Owned>(store(pass), node) || storageGet<Owned>(store(pass), node).owner != pass.owner then return false
+    if !pass.owns(node) || pass.hidden(node) then return false
     if !storageHas<Clickable>(store<Clickable>(pass), node) then return false
     return storageGetOrDefault<Clickable>(store<Clickable>(pass), node, .()).enabled
 }
@@ -120,11 +118,53 @@ func clearFocus(pass: Composition!) {
     }
 }
 
-/** Puts focus on [node] when it can take it. */
-func focusNode(pass: Composition!, node: Entity): Bool {
+/** Keyboard focus and pointer capture obey the same visibility and modal boundary. */
+func eligible(pass: Composition!, node: Entity): Bool {
     if !focusable(pass, node) || hiddenAbove(pass, node) then return false
     fin modal = openModal(pass)
-    if modal.isValid && !nodeInside(pass, modal, node) then return false
+    return !modal.isValid || nodeInside(pass, modal, node)
+}
+
+/** A drag follows the retained entity. Despawning it releases the capture. */
+@Component
+pack PointerCapture { fin pointer: Int }
+
+func capturedPointer(pass: Composition&, pointer: Int = 0): Entity {
+    let captures = storageOf<PointerCapture>(pass.world)
+    for i in 0..<captures.size {
+        if captures.values[i].pointer == pointer && pass.owns(captures.entities[i]) then return captures.entities[i]
+    }
+    return ::invalid
+}
+
+func releasePointer(pass: Composition!, pointer: Int = 0): Bool {
+    fin node = capturedPointer(pass, pointer)
+    return node.isValid && pass.world.remove<PointerCapture>(node)
+}
+
+func capturePointer(pass: Composition!, node: Entity, pointer: Int = 0): Bool {
+    if !eligible(pass, node) then return false
+    fin previous = capturedPointer(pass, pointer)
+    if previous == node then return true
+    // A control receives one drag at a time. Leave the first finger in control.
+    if pass.world.has<PointerCapture>(node) then return false
+    if previous.isValid then pass.world.remove<PointerCapture>(previous)
+    return pass.world.insert(node, PointerCapture(pointer))
+}
+
+/** A control that became hidden, disabled or blocked by a dialog loses capture. */
+func pointerTarget(pass: Composition!, x: Double, y: Double, pointer: Int = 0): Entity {
+    fin node = capturedPointer(pass, pointer)
+    if node.isValid {
+        if eligible(pass, node) then return node
+        releasePointer(pass, pointer)
+    }
+    return hitFocusable(pass, x, y)
+}
+
+/** Puts focus on [node] when it can take it. */
+func focusNode(pass: Composition!, node: Entity): Bool {
+    if !eligible(pass, node) then return false
     clearFocus(pass)
     storageInsert<Focused>(store<Focused>(pass), node, .())
     return true

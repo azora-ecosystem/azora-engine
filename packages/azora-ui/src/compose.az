@@ -149,6 +149,10 @@ impl Composition {
 }
 
 impl Composition {
+    /** A stale handle, another world or a different composition cannot own this node. */
+    func &.owns(node: Entity): Bool =
+        !self.disposed && self.world.has<Owned>(node) && self.world.get<Owned>(node).owner == self.owner
+
     /** Opening an idle pass is constant-time. Mark nodes only when a description runs. */
     func Composition!.begin()
     in assert !self.disposed panic "cannot compose a disposed owner"
@@ -332,14 +336,7 @@ impl Composition {
         return if at < 0 then 0 else self.cursors().values[at].next
     }
 
-    /**
-     * Ends the self, removing every node this owner did not claim.
-     *
-     * Children are disposed before parents would be a stronger guarantee than this
-     * gives: removal here is by entity, and a parent's disappearance leaves its
-     * children unclaimed in the same self, so both go. Ordering matters once
-     * disposal runs user code, which it does not yet (§10.3).
-     */
+    /** Remove unclaimed nodes leaf first. Node-owned state is dropped on despawn. */
     func Composition!.commit(): Int {
         if !self.composed {
             // A reactive owner may skip its description. begin() reset the
@@ -413,7 +410,7 @@ impl Composition {
     }
 
     /** Requests another description pass even when its external revision is unchanged. */
-    func !.invalidate() { self.dirty = true }
+    func !.invalidate() scope self.dirty = true
 
     /** Removes every node and component owned by this composition. */
     func !.dispose(): Int {

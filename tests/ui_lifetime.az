@@ -1,0 +1,94 @@
+/*
+ * Copyright 2026 AzoraLabs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+module app
+import std.io
+import engine.core
+import engine.ecs
+import engine.ui.node
+import engine.ui.compose
+import engine.ui.focus
+import engine.ui.reactive
+import std.reactive
+import std.memory.shared
+
+@Component
+pack Fade { var elapsed: Double }
+
+func main() {
+    var world: World = .()
+    var view = Composition::of(world, "list")
+    var other = Composition::of(world, "overlay")
+    var source = state(1)
+    var calls = sharedOf(0)
+    var order = sharedOf(0)
+
+    view.begin()
+    fin root = view.claim(::invalid, "root")
+    fin row = view.claim(root, "row")
+    fin editor = view.claim(row, "editor")
+    fin sibling = view.claim(root, "other")
+    fin separate = view.claim(sibling, "editor")
+    world.insert(editor, Clickable(true))
+    world.insert(editor, UiTextField(value: "draft", caret: 4, anchor: 1))
+    world.insert(row, Scroll(23.0, 100.0))
+    world.insert(row, Fade(0.75))
+    view.commit()
+    assert focusNode(view, editor) && capturePointer(view, editor) panic "input"
+    assert !capturePointer(view, editor, 1) && capturedPointer(view) == editor panic "second finger stole drag"
+    world.edit<Clickable>(editor).enabled = false
+    pointerTarget(view, -20.0, -30.0)
+    assert !capturedPointer(view).isValid panic "disabled control kept capture"
+    world.edit<Clickable>(editor).enabled = true
+    assert capturePointer(view, editor) && releasePointer(view) && !releasePointer(view) panic "release once"
+    assert capturePointer(view, editor) panic "recapture"
+    assert !capturePointer(other, editor) && !capturedPointer(other).isValid panic "owner boundary"
+
+    view.retain(editor, "speed") {
+        source.subscribe [calls.clone()] { value: Int -> calls.set(calls.get + value) }
+    }
+    view.onDispose(editor, "effect") [order.clone()] { order.set(order.get * 10 + 1) }
+    view.onDispose(row, "effect") [order.clone()] { order.set(order.get * 10 + 2) }
+
+    view.begin()
+    view.claim(::invalid, "root")
+    view.claim(root, "other")
+    assert view.claim(sibling, "editor") == separate panic "same key under another parent"
+    view.claim(root, "row")
+    fin kept = view.claim(row, "editor")
+    view.onDispose(kept, "effect") [order.clone()] { order.set(99) }
+    view.commit()
+    source.set(2)
+    assert kept == editor && focusedNode(view) == editor panic "lost focus"
+    assert world.get<UiTextField>(kept).caret == 4 && world.get<UiTextField>(kept).anchor == 1 panic "selection"
+    assert world.get<Scroll>(row).offset == 23.0 && world.get<Fade>(row).elapsed == 0.75 panic "retained state"
+    assert pointerTarget(view, -20.0, -30.0) == editor panic "drag outside bounds"
+    assert calls.get == 3 && order.get == 0 panic "effect restarted on reorder"
+
+    view.begin()
+    view.claim(::invalid, "root")
+    view.claim(root, "other")
+    view.claim(sibling, "editor")
+    assert view.commit() == 2 panic "removed subtree"
+    source.set(4)
+    assert !capturedPointer(view).isValid && !releasePointer(view) panic "capture survived removal"
+    assert !focusedNode(view).isValid && world.isAlive(separate) panic "focus leaked"
+    assert !view.owns(editor) && calls.get == 3 && order.get == 12 panic "node cleanup"
+    view.dispose()
+    view.dispose()
+    source.set(8)
+    println("calls=${calls.get} cleanup=${order.get}")
+}

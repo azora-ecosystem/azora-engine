@@ -51,10 +51,12 @@ func setSlider(pass: Composition!, node: Entity, value: Double): Double {
     if !sliderEnabled(pass, node) || !storageHas<Slider>(store<Slider>(pass), node) {
         return storageGetOrDefault<Slider>(store<Slider>(pass), node, .()).value
     }
-    var slider = storageGet<Slider>(store<Slider>(pass), node).clone()
-    slider.value = clampValue(snapValue(value, slider.min, slider.step), slider.min, slider.max)
-    slider.label = labelOf(slider.value)
-    fin stored = slider.value
+    fin current = storageGet<Slider>(store<Slider>(pass), node)
+    fin stored = clampValue(snapValue(value, current.min, current.step), current.min, current.max)
+    if current.value == stored && current.label != "" then return stored
+    var slider = current.clone()
+    slider.value = stored
+    slider.label = labelOf(stored)
     storageInsert<Slider>(store<Slider>(pass), node, take slider)
     return stored
 }

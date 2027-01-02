@@ -344,12 +344,18 @@ react func runUiColored(
         ui.action = 0
         fin before = focusOrder(pass)
         fin was = focusedNode(pass)
-        fin hover = hitFocusable(pass, ui.app.mouseX(), ui.app.mouseY())
-        if ui.app.mouseClicked(.Left) && hover.isValid {
+        fin pressed = ui.app.mouseClicked(.Left)
+        fin held = ui.app.mouseDown(.Left)
+        if pressed || !held then releasePointer(pass)
+        fin hover = pointerTarget(pass, ui.app.mouseX(), ui.app.mouseY())
+        if pressed && hover.isValid {
             focusNode(pass, hover)
             ui.action = actionAt(pass, hover)
             activateChoice(pass, hover)
-            if storageHas<Slider>(store(pass), hover) then slideTo(pass, hover, ui.app.mouseX())
+            if held && pass.world.has<Slider>(hover) then capturePointer(pass, hover)
+        }
+        if hover.isValid && (pressed || capturedPointer(pass) == hover) && pass.world.has<Slider>(hover) {
+            slideTo(pass, hover, ui.app.mouseX())
         }
         if ui.keyPressed(.Escape) {
             fin modal = openDialogEntity(pass)
