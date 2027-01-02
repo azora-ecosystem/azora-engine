@@ -2,7 +2,7 @@
 
 [Azora Engine + Studio 0.1](../../VERSION_0_1_ROADMAP.md) · May 2027 · [Release criteria](../../VERSION_0_1_ROADMAP.md#release-qualification)
 
-**Experimental** · [Water components](../../../packages/azora-water/src/components.az) · [Spectrum](../../../packages/azora-water/src/spectrum.az) · [Queries](../../../packages/azora-water/src/query.az) · [Shore](../../../packages/azora-water/src/shore.az)
+**Experimental** · [Water components](../../../packages/azora-hydro/src/components.az) · [Spectrum](../../../packages/azora-hydro/src/spectrum.az) · [Queries](../../../packages/azora-hydro/src/query.az) · [Shore](../../../packages/azora-hydro/src/shore.az)
 
 **Baseline.** Ocean work includes spectral waves, CPU sampling, shore maps, foam, underwater rendering and exclusion volumes. `Lake`, `River`, `RiverPoint` and `Buoyancy` declarations exist. A complete river-to-lake workflow needs simulation, drawing, queries and editor verification together.
 
@@ -14,7 +14,7 @@
 
 **Engine — Partial** · **Studio — Foundation** · [Test record and scope](../AUDIT.md)
 
-Engine [ocean systems](../../../packages/azora-water/src/ocean.az) contain wave drawing and shoreline updates. `waterSurfaceAt` and `waterLevelAt` hit a lake or river that covers the sample, and return that body's id. An ocean still answers where it is the highest enabled water. A river returns its flow; a lake or ocean returns zero flow. `River`, `RiverPoint`, `Lake` and `Buoyancy` have schemas but no corresponding complete solver was found. Hull flotation is a separate vehicle path.
+Engine [ocean systems](../../../packages/azora-hydro/src/ocean.az) contain wave drawing and shoreline updates. `waterSurfaceAt` and `waterLevelAt` hit a lake or river that covers the sample, and return that body's id. An ocean still answers where it is the highest enabled water. A river returns its flow; a lake or ocean returns zero flow. `River`, `RiverPoint`, `Lake` and `Buoyancy` have schemas but no corresponding complete solver was found. Hull flotation is a separate vehicle path.
 
 Studio `viewport.az` runs shared scene phases and `fields.az` supplies generic inspection. No dedicated ocean, river, lake or downhill-tracing tool was found in the native command set. Ocean visual quality was not measured.
 

@@ -19,7 +19,7 @@ A map that has no `key` never becomes large. While it is large the wheel of the 
 
 ## What is drawn on it
 
-A sheet is an `.azon` file with `"format": "azora-map"`: lines and areas, each of a kind. [mapsheet](../azora-scene/src/mapsheet.az) reads and writes it and knows nothing of streets. Each package draws its own things with a function that is marked `@MapSource`: the [streets](../azora-roads/src/mapping.az), the shape of the [land](../azora-landscape/src/mapping.az) and the [water](../azora-water/src/mapping.az). A package of yours does it in the same way.
+A sheet is an `.azon` file with `"format": "azora-map"`: lines and areas, each of a kind. [mapsheet](../azora-scene/src/mapsheet.az) reads and writes it and knows nothing of streets. Each package draws its own things with a function that is marked `@MapSource`: the [streets](../azora-roads/src/mapping.az), the shape of the [land](../azora-landscape/src/mapping.az) and the [water](../azora-hydro/src/mapping.az). A package of yours does it in the same way.
 
 A game only reads the sheet. Whatever changes the streets while a game runs does not change the map.
 

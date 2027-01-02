@@ -1,6 +1,6 @@
 # Water, roads and vegetation — plan of 2026-11-24
 
-The owner's request of 2026-11-24: continue `azora-water` (more components,
+The owner's request of 2026-11-24: continue `azora-hydro` (more components,
 real ocean simulation, rivers through mountains); make the road system stable
 with realistic intersections, lane editing and professional tools (fences,
 curbs, sidewalks and crossings, signs, working traffic lights), in the editor
@@ -20,7 +20,7 @@ fixed step or from absolute time, easings `1 - exp(-k dt)`.
 The whole engine works as systems over components: every feature is small
 components plus `@System` functions that query them - simulation and
 drawing alike - in the feature's own package (weather in azora-weather,
-water in azora-water...), never imperative calls from `drawScene` or Studio.
+water in azora-hydro...), never imperative calls from `drawScene` or Studio.
 A package's systems ask for what they need by parameter type (`World`,
 `Time`, `App`, `SceneView`, `AudioOutput`, `EditorCamera`,
 `ParticlePipelines`, queries with `with`/`without`); engine.game provides
@@ -88,7 +88,7 @@ the same systems on the edited scene: those marked `@System(editor: true)`.
   `vegetationChecks.az`; the same project runs as a game with scenes for each
   area (coast, city, forest) and opens in Studio.
 
-## Water (W) — `azora-water`, module `engine.water.*`
+## Water (W) — `azora-hydro`, module `engine.water.*`
 
 - [x] W1 Spectrum: `OceanSpectrum` (wind speed/bearing or the scene wind,
   fetch, JONSWAP peak sharpening, directional spread, swell, choppiness, three
@@ -203,7 +203,7 @@ Test project and a look in Studio/game before it is ticked.
 - F2: `engine.render.hooks` (`@SceneDraw(stage: .Opaque|.Shadow, order:)`,
   `SceneDrawFrame`, `sceneDrawOrder`); `App.drawSceneFeatures` runs them in
   `drawScene` and in the sun's cascade. azora-render no longer depends on
-  azora-water: water registers `drawWaterSurfaces`, azora-game (the scene
+  azora-hydro: water registers `drawWaterSurfaces`, azora-game (the scene
   game's composition) and the facade import engine.water. Also
   `App.writeSceneUniforms` / `App.bindSceneLighting` (engine.gpu.draw): a
   package's own pipeline gets the standard `U3` block and the scene's lighting

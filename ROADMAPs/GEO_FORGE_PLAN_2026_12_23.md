@@ -43,7 +43,7 @@ Read in the sources on 2026-12-23.
 
 ## Packages
 
-`azora-water` becomes `azora-hydro` first, module `engine.water` becomes `engine.hydro`. Components keep their names, so
+`azora-hydro` becomes `azora-hydro` first, module `engine.water` becomes `engine.hydro`. Components keep their names, so
 saved scenes load unchanged.
 
 | Package | Module | Built on | What is in it |

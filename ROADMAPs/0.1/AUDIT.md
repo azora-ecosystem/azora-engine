@@ -47,7 +47,7 @@ Counts refer only to the 21 feature READMEs. They include verified sub-capabilit
 ## Findings that change implementation priorities
 
 1. **Road coverage hides a valid island.** The Dolomites roundabout geometry leaves its center open. At the rim height and zero margin, [foliagePaved](../../packages/azora-foliage/src/gpu.az#L268) rejected the center. The sampled asphalt and a point 5 m below it behaved as intended. This is a geometric predicate test. It does not certify every painted or rendered instance.
-2. **Water data and simulation differ.** River and lake types exist. Both [public queries](../../packages/azora-water/src/query.az) iterate ocean storage. A bare lake and river gave no hit, then adding an ocean produced that ocean's ID. Hull buoyancy currently samples height. No current was returned by the inspected surface query.
+2. **Water data and simulation differ.** River and lake types exist. Both [public queries](../../packages/azora-hydro/src/query.az) iterate ocean storage. A bare lake and river gave no hit, then adding an ocean produced that ocean's ID. Hull buoyancy currently samples height. No current was returned by the inspected surface query.
 3. **Editor separation remains incomplete.** Shared stroke interpolation lives in Studio `landscape.az`. Starter movement and pickup rules run from `starter.course`. Engine still exposes [editor scheduling](../../packages/azora-game/src/game.az#L177) and a [Studio-specific shader invocation](../../tools/shader-cook.sh#L7). See the [migration checks](engineering/README.md#existing-seams-to-inspect-first).
 
 ## Test record
