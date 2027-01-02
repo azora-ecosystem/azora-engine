@@ -119,6 +119,14 @@ scope bodies.unpack { entity, body ->
 
 All render phases, audio and final work run on the caller. Use `@System(mainThread: true)` for platform calls or shared state outside the declared access set. Whole-world access, multiple queries, immediate allocation through `Commands` and parameters without a worker provider also stay on the caller. Setting `world.cancelled` stops further dispatch after outstanding work joins.
 
+### Checking deterministic playback
+
+Set `world.traceCommands = true` to retain each nonempty barrier's merged command log in `world.commandTrace`. Read it before the next `beginFrame`, which clears the trace. The log records command kinds, handles and storage slots. Inserted values move to component storage as usual. For a portable comparison use component names and logical entity IDs with generations. Storage slots and world IDs are local to a run.
+
+The [replay test](../../tests/ecs_replay.az) runs six ticks with 520 drivers. Each driver inserts exactly one claim per tick, so its committed priority is also its command payload. Ordered child lists and the contested seat winner are checked separately. Tick three cancels after the claim barrier and keeps the previous winner. The next frame resumes normally. Run `bash tests/run.sh ecs_replay` to compare each tick with the checked-in component, edge and command hashes.
+
+The fixture uses integers. For a floating-point reduction that needs bitwise replay, keep chunk boundaries fixed and combine partial results in a fixed order. Regrouping additions by worker count can change rounding. Tests for approximate results should specify an absolute or relative tolerance separately from the exact hashes.
+
 ### Changing the world while it is walked
 
 Queue structural edits through `Commands` while walking a query. The serial runner commits them after the system ends. The worker runner commits after the batch. Both skip commands for stale entities.

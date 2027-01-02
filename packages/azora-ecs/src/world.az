@@ -136,6 +136,11 @@ pack World {
     var events: Array<Events<Any>> = []
     /** What systems asked for and is still to be done. */
     var pending: CommandLog = .()
+    /** Opt in to retaining merged command headers through the end of this frame.
+     * Each nonempty barrier owns one log. Inserted values belong to storage.
+     */
+    var traceCommands: Bool = false
+    var commandTrace: Array<CommandLog> = []
     /** One log for each system while a batch records commands apart. */
     var logs: Array<CommandLog> = []
     /** Never resized between launch and join. */
@@ -471,6 +476,7 @@ impl World {
 
     /** What [progress] does, without time for fixed steps: an editor's frame, where nothing is simulated. */
     func !.beginFrame(deltaTime: Double) {
+        if self.commandTrace.size > 0 then self.commandTrace.clear()
         self.tick++
         self.deltaTime = deltaTime
         self.totalTime += deltaTime
@@ -599,7 +605,7 @@ impl World {
     func !.commit() {
         if self.pending.size == 0 then return
         self.observers.barriers++
-        fin log = take self.pending
+        var log = take self.pending
         self.pending = .()
         var leaving: Presence = .()
         // The storages somebody is to leave, once no more leave right after.
@@ -630,6 +636,7 @@ impl World {
             }
         }
         self.close(closing)
+        if self.traceCommands then self.commandTrace.add(take log)
         self.endBarrier()
     }
 
